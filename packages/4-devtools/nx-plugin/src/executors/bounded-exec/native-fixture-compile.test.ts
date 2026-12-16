@@ -39,6 +39,46 @@ import { readRecord, updateRecord, VERDICT_FILE } from './verdict.js';
 
 const GIB = 1024 * 1024 * 1024;
 
+/**
+ * Shared per-promise flight tracker for tests: registers each reader lease as soon as its promise
+ * resolves (never waiting for `Promise.all`), races `entered` latches against early leader
+ * settlement, and aborts/drains/releases every reader BEFORE `pool.close()` in `finally`.
+ */
+function createFlightTestTracker() {
+  const readers: (() => Promise<void>)[] = [];
+  const started: Promise<unknown>[] = [];
+  const latches: (() => void)[] = [];
+  const abort = new AbortController();
+  const track = <T extends Awaited<ReturnType<typeof precompileNativeTestOnce>>>(p: Promise<T>): Promise<T> => {
+    const tracked = p.then((out) => {
+      if (out.kind === 'compiled' || out.kind === 'waited' || out.kind === 'cached') {
+        readers.push(out.releaseArtifacts);
+      }
+      return out;
+    });
+    started.push(tracked);
+    return tracked;
+  };
+  const awaitEntered = <T>(entered: Promise<void>, op: Promise<T>, label: string): Promise<void> =>
+    Promise.race([
+      entered,
+      op.then((out) => {
+        throw new Error(`${label} settled before entering compile: ${JSON.stringify(out)}`);
+      }),
+    ]);
+  const registerLatch = (release: () => void): void => {
+    latches.push(release);
+  };
+  const cleanup = async (pool: { close: () => Promise<unknown> }): Promise<void> => {
+    abort.abort();
+    for (const release of latches) release();
+    await Promise.allSettled(started);
+    await Promise.allSettled(readers.map((r) => r()));
+    await pool.close();
+  };
+  return { track, awaitEntered, registerLatch, cleanup, signal: abort.signal };
+}
+
 describe('native-fixture-compile singleflight precompilation', () => {
   it('bounds compile parallelism and memory charge to fit container memory via the proven kernel', () => {
     const MIB = 1024 * 1024;
@@ -106,51 +146,54 @@ describe('native-fixture-compile singleflight precompilation', () => {
     if (!made.ok) return;
     const inherited = readInheritedCpuPool(made.pool.environment);
     if (inherited === null) throw new Error('expected inherited pool');
+    const tracker = createFlightTestTracker();
     try {
       let compiles = 0;
       let observedCargoMakeflags: string | undefined;
       const leaderEntered = Promise.withResolvers<void>();
       const releaseLeader = Promise.withResolvers<void>();
+      tracker.registerLatch(() => releaseLeader.resolve());
 
       const runOne = (shard: number) =>
-        precompileNativeTestOnce({
-          cwd: store,
-          workspaceRoot: store,
-          workspaceDataDir: store,
-          cargoArgs: ['-p', 'cowshed-core'],
-          fixtureCommand: 'true',
-          fixtureTimeoutMs: 60_000,
-          storeDir: store,
-          inherited,
-          cores: 4,
-          taskId: `cowshed:shard${shard}`,
-          env: {},
-          appendStderr: () => {},
-          readMemoryBytes: async () => 32 * GIB,
-          runCompileMeasured: async (env, fixtureDir) => {
-            compiles += 1;
-            observedCargoMakeflags = env.CARGO_MAKEFLAGS;
-            leaderEntered.resolve();
-            await releaseLeader.promise;
-            writeFileSync(
-              join(fixtureDir, 'cargo-metadata.json'),
-              JSON.stringify({ packages: [], workspace_root: store, target_directory: join(store, 'target') }),
-            );
-            writeFileSync(
-              join(fixtureDir, 'binaries-metadata.json'),
-              JSON.stringify({ 'rust-build-meta': { 'target-directory': join(store, 'target') }, 'rust-binaries': {} }),
-            );
-            return { exitCode: 0, peakBytes: 6 * GIB };
-          },
-        });
+        tracker.track(
+          precompileNativeTestOnce({
+            cwd: store,
+            workspaceRoot: store,
+            workspaceDataDir: store,
+            cargoArgs: ['-p', 'cowshed-core'],
+            fixtureCommand: 'true',
+            fixtureTimeoutMs: 60_000,
+            storeDir: store,
+            inherited,
+            cores: 4,
+            taskId: `cowshed:shard${shard}`,
+            env: {},
+            withdrawn: tracker.signal,
+            appendStderr: () => {},
+            readMemoryBytes: async () => 32 * GIB,
+            runCompileMeasured: async (env, fixtureDir) => {
+              compiles += 1;
+              observedCargoMakeflags = env.CARGO_MAKEFLAGS;
+              leaderEntered.resolve();
+              await releaseLeader.promise;
+              writeFileSync(
+                join(fixtureDir, 'cargo-metadata.json'),
+                JSON.stringify({ packages: [], workspace_root: store, target_directory: join(store, 'target') }),
+              );
+              writeFileSync(
+                join(fixtureDir, 'binaries-metadata.json'),
+                JSON.stringify({
+                  'rust-build-meta': { 'target-directory': join(store, 'target') },
+                  'rust-binaries': {},
+                }),
+              );
+              return { exitCode: 0, peakBytes: 6 * GIB };
+            },
+          }),
+        );
 
       const first = runOne(1);
-      await Promise.race([
-        leaderEntered.promise,
-        first.then((o) => {
-          throw new Error(`first flight settled before entering leader compile: ${JSON.stringify(o)}`);
-        }),
-      ]);
+      await tracker.awaitEntered(leaderEntered.promise, first, 'first flight');
       // Start three sibling followers while leader is actively compiling.
       const followers = [runOne(2), runOne(3), runOne(4)];
       releaseLeader.resolve();
@@ -174,54 +217,50 @@ describe('native-fixture-compile singleflight precompilation', () => {
       const later = await runOne(5);
       expect(later.kind).toBe('cached');
       expect(compiles).toBe(1);
-      for (const out of [...outcomes, later]) {
-        if (out.kind === 'compiled' || out.kind === 'waited' || out.kind === 'cached') {
-          await out.releaseArtifacts();
-        }
-      }
 
       // Verify build-script env hygiene end-to-end: stripped per-task vars (`NX_TASK_HASH`, `NO_COLOR`)
       // MUST NOT reach the compiler child, while changing a custom build-script env var MUST run a separate compile!
       const envObserved: NodeJS.ProcessEnv[] = [];
       const envRun = (env: NodeJS.ProcessEnv) =>
-        precompileNativeTestOnce({
-          cwd: store,
-          workspaceRoot: store,
-          workspaceDataDir: store,
-          cargoArgs: ['-p', 'cowshed-env-hygiene'],
-          fixtureCommand: 'true',
-          fixtureTimeoutMs: 60_000,
-          storeDir: store,
-          inherited,
-          cores: 4,
-          taskId: 'cowshed:env',
-          env,
-          appendStderr: () => {},
-          readMemoryBytes: async () => 32 * GIB,
-          runCompileMeasured: async (childEnv, fixtureDir) => {
-            envObserved.push({ ...childEnv });
-            writeFileSync(
-              join(fixtureDir, 'cargo-metadata.json'),
-              JSON.stringify({ packages: [], workspace_root: store, target_directory: join(store, 'target') }),
-            );
-            writeFileSync(
-              join(fixtureDir, 'binaries-metadata.json'),
-              JSON.stringify({ 'rust-build-meta': { 'target-directory': join(store, 'target') }, 'rust-binaries': {} }),
-            );
-            return { exitCode: 0, peakBytes: 2 * GIB };
-          },
-        });
+        tracker.track(
+          precompileNativeTestOnce({
+            cwd: store,
+            workspaceRoot: store,
+            workspaceDataDir: store,
+            cargoArgs: ['-p', 'cowshed-env-hygiene'],
+            fixtureCommand: 'true',
+            fixtureTimeoutMs: 60_000,
+            storeDir: store,
+            inherited,
+            cores: 4,
+            taskId: 'cowshed:env',
+            env,
+            withdrawn: tracker.signal,
+            appendStderr: () => {},
+            readMemoryBytes: async () => 32 * GIB,
+            runCompileMeasured: async (childEnv, fixtureDir) => {
+              envObserved.push({ ...childEnv });
+              writeFileSync(
+                join(fixtureDir, 'cargo-metadata.json'),
+                JSON.stringify({ packages: [], workspace_root: store, target_directory: join(store, 'target') }),
+              );
+              writeFileSync(
+                join(fixtureDir, 'binaries-metadata.json'),
+                JSON.stringify({
+                  'rust-build-meta': { 'target-directory': join(store, 'target') },
+                  'rust-binaries': {},
+                }),
+              );
+              return { exitCode: 0, peakBytes: 2 * GIB };
+            },
+          }),
+        );
       const envA1 = await envRun({ CUSTOM_BUILD_SCRIPT_VAR: 'alpha', NX_TASK_HASH: 'hash-1', NO_COLOR: '1' });
       const envA2 = await envRun({ CUSTOM_BUILD_SCRIPT_VAR: 'alpha', NX_TASK_HASH: 'hash-2', NO_COLOR: '0' });
       const envB1 = await envRun({ CUSTOM_BUILD_SCRIPT_VAR: 'beta', NX_TASK_HASH: 'hash-1' });
       expect(envA1.kind).toBe('compiled');
       expect(envA2.kind).toBe('cached');
       expect(envB1.kind).toBe('compiled');
-      for (const out of [envA1, envA2, envB1]) {
-        if (out.kind === 'compiled' || out.kind === 'waited' || out.kind === 'cached') {
-          await out.releaseArtifacts();
-        }
-      }
       expect(envObserved).toHaveLength(2);
       expect(envObserved[0]?.NX_TASK_HASH).toBeUndefined();
       expect(envObserved[0]?.NO_COLOR).toBeUndefined();
@@ -589,7 +628,7 @@ describe('native-fixture-compile singleflight precompilation', () => {
         expect(aliasDotDot.error).toContain("parent traversal ('..')");
       }
     } finally {
-      await made.pool.close();
+      await tracker.cleanup(made.pool);
       rmSync(store, { recursive: true, force: true });
     }
   });
@@ -1483,14 +1522,15 @@ describe('native-fixture-compile singleflight precompilation', () => {
         await made2.pool.close();
       }
 
-      // 2b) Teardown liveness proof: (a) an early follower refusal while a leader succeeds and
-      //     (b) an unexpected-success assertion failure MUST both surface the original error
-      //     promptly without hanging `pool.close()`!
+      // 2b) Teardown liveness proof using the shared `createFlightTestTracker`:
+      //     (a) early follower refusal while leader succeeds,
+      //     (b) unexpected-success assertion failure, AND
+      //     (c) leader refusal BEFORE `runCompileMeasured` starts (so `entered` never resolves)
+      //     MUST all surface the original failure promptly without hanging `pool.close()`!
       const runWithSafeTeardown = async (
         scenario: (args: {
           inherited: NonNullable<ReturnType<typeof readInheritedCpuPool>>;
-          track: <T extends Awaited<ReturnType<typeof precompileNativeTestOnce>>>(p: Promise<T>) => Promise<T>;
-          abort: AbortController;
+          tracker: ReturnType<typeof createFlightTestTracker>;
           releaseLeader: { promise: Promise<void>; resolve: () => void };
           poolClose: () => Promise<{ ok: boolean }>;
         }) => Promise<void>,
@@ -1499,37 +1539,21 @@ describe('native-fixture-compile singleflight precompilation', () => {
         if (!made.ok) throw new Error(made.error);
         const inh = readInheritedCpuPool(made.pool.environment);
         if (inh === null) throw new Error('expected inherited pool');
-        const readers: (() => Promise<void>)[] = [];
-        const started: Promise<unknown>[] = [];
-        const abort = new AbortController();
+        const tracker = createFlightTestTracker();
         const releaseLeader = Promise.withResolvers<void>();
-        const track = <T extends Awaited<ReturnType<typeof precompileNativeTestOnce>>>(p: Promise<T>): Promise<T> => {
-          const t = p.then((out) => {
-            if (out.kind === 'compiled' || out.kind === 'waited' || out.kind === 'cached') {
-              readers.push(out.releaseArtifacts);
-            }
-            return out;
-          });
-          started.push(t);
-          return t;
-        };
+        tracker.registerLatch(() => releaseLeader.resolve());
         let caught: unknown;
         try {
           await scenario({
             inherited: inh,
-            track,
-            abort,
+            tracker,
             releaseLeader,
             poolClose: () => made.pool.close(),
           });
         } catch (error) {
           caught = error;
         } finally {
-          abort.abort();
-          releaseLeader.resolve();
-          await Promise.allSettled(started);
-          await Promise.allSettled(readers.map((r) => r()));
-          await made.pool.close();
+          await tracker.cleanup(made.pool);
         }
         if (!(caught instanceof Error)) {
           throw new Error(`expected scenario error, got ${String(caught)}`);
@@ -1537,9 +1561,9 @@ describe('native-fixture-compile singleflight precompilation', () => {
         return caught;
       };
 
-      const earlyFollowerErr = await runWithSafeTeardown(async ({ inherited, track, releaseLeader }) => {
+      const earlyFollowerErr = await runWithSafeTeardown(async ({ inherited, tracker, releaseLeader }) => {
         const entered = Promise.withResolvers<void>();
-        const leader = track(
+        const leader = tracker.track(
           precompileNativeTestOnce({
             cwd: store,
             workspaceRoot: store,
@@ -1552,6 +1576,7 @@ describe('native-fixture-compile singleflight precompilation', () => {
             cores: 4,
             taskId: 'cowshed:teardown-leader',
             env: {},
+            withdrawn: tracker.signal,
             appendStderr: () => {},
             readMemoryBytes: async () => 32 * GIB,
             runCompileMeasured: async (_env, fixtureDir) => {
@@ -1562,11 +1587,11 @@ describe('native-fixture-compile singleflight precompilation', () => {
             },
           }),
         );
-        await entered.promise;
+        await tracker.awaitEntered(entered.promise, leader, 'earlyFollower leader');
         // Inject an early follower refusal (aborted signal) while the leader finishes and acquires a reader lease.
         const followerAbort = new AbortController();
         followerAbort.abort();
-        const refusedFollower = await track(
+        const refusedFollower = await tracker.track(
           precompileNativeTestOnce({
             cwd: store,
             workspaceRoot: store,
@@ -1592,42 +1617,77 @@ describe('native-fixture-compile singleflight precompilation', () => {
       });
       expect(earlyFollowerErr.message).toBe('injected-early-follower-refusal');
 
-      const unexpectedSuccessErr = await runWithSafeTeardown(async ({ inherited, track, releaseLeader, poolClose }) => {
+      const unexpectedSuccessErr = await runWithSafeTeardown(
+        async ({ inherited, tracker, releaseLeader, poolClose }) => {
+          const entered = Promise.withResolvers<void>();
+          const leader = tracker.track(
+            precompileNativeTestOnce({
+              cwd: store,
+              workspaceRoot: store,
+              workspaceDataDir: store,
+              cargoArgs: ['-p', 'cowshed-teardown-unexpected-pass'],
+              fixtureCommand: 'true',
+              fixtureTimeoutMs: 60_000,
+              storeDir: store,
+              inherited,
+              cores: 4,
+              taskId: 'cowshed:teardown-unexpected-pass',
+              env: {},
+              withdrawn: tracker.signal,
+              appendStderr: () => {},
+              readMemoryBytes: async () => 32 * GIB,
+              runCompileMeasured: async (_env, fixtureDir) => {
+                entered.resolve();
+                await releaseLeader.promise;
+                writeBundle(fixtureDir);
+                return { exitCode: 0, peakBytes: 1 * GIB };
+              },
+            }),
+          );
+          await tracker.awaitEntered(entered.promise, leader, 'unexpectedSuccess leader');
+          void poolClose();
+          releaseLeader.resolve();
+          const out = await leader;
+          // Checking outcome BEFORE awaiting `poolClose()` throws immediately; `finally` releases the
+          // individually tracked reader so `pool.close()` resolves without hanging!
+          if (out.kind !== 'failed') {
+            throw new Error('injected-unexpected-success');
+          }
+        },
+      );
+      expect(unexpectedSuccessErr.message).toBe('injected-unexpected-success');
+
+      const leaderRefusedBeforeStartErr = await runWithSafeTeardown(async ({ inherited, tracker }) => {
         const entered = Promise.withResolvers<void>();
-        const leader = track(
+        const preAborted = new AbortController();
+        preAborted.abort();
+        const leader = tracker.track(
           precompileNativeTestOnce({
             cwd: store,
             workspaceRoot: store,
             workspaceDataDir: store,
-            cargoArgs: ['-p', 'cowshed-teardown-unexpected-pass'],
+            cargoArgs: ['-p', 'cowshed-teardown-refused-before-start'],
             fixtureCommand: 'true',
             fixtureTimeoutMs: 60_000,
             storeDir: store,
             inherited,
             cores: 4,
-            taskId: 'cowshed:teardown-unexpected-pass',
+            taskId: 'cowshed:teardown-pre-refused',
             env: {},
+            withdrawn: preAborted.signal,
             appendStderr: () => {},
             readMemoryBytes: async () => 32 * GIB,
-            runCompileMeasured: async (_env, fixtureDir) => {
+            runCompileMeasured: async () => {
               entered.resolve();
-              await releaseLeader.promise;
-              writeBundle(fixtureDir);
               return { exitCode: 0, peakBytes: 1 * GIB };
             },
           }),
         );
-        await entered.promise;
-        void poolClose();
-        releaseLeader.resolve();
-        const out = await leader;
-        // Checking outcome BEFORE awaiting `poolClose()` throws immediately; `finally` releases the
-        // individually tracked reader so `pool.close()` resolves without hanging!
-        if (out.kind !== 'failed') {
-          throw new Error('injected-unexpected-success');
-        }
+        // `entered` will NEVER resolve because the leader refused before `runCompileMeasured` ran;
+        // `awaitEntered` MUST race against `leader` and surface the refusal immediately without hanging!
+        await tracker.awaitEntered(entered.promise, leader, 'pre-refused leader');
       });
-      expect(unexpectedSuccessErr.message).toBe('injected-unexpected-success');
+      expect(leaderRefusedBeforeStartErr.message).toContain('pre-refused leader settled before entering compile');
 
       // 3) Contrast: explicit `AbortSignal` withdrawal MUST cancel cleanly instead of succeeding!
       const made3 = await createCpuPool(4, new Promise<void>(() => {}), { bytes: 32 * GIB, source: 'test' });
@@ -2532,6 +2592,242 @@ describe('native-fixture-compile singleflight precompilation', () => {
         await made.pool.close();
       }
     } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('serializes cancellation with launch in peak-waiter (delayed guard attach & stderr-holding descendant) and sends ZERO blind numeric PGID kills after affirmative waiter retirement', async () => {
+    if (process.platform === 'win32') return;
+    const root = mkdtempSync(join(tmpdir(), 'smoo-waiter-serial-cancel-'));
+    const savedMbx = process.env.COWSHED_MBX_SOCKET;
+    const savedMbxScheduler = process.env.MBX_SCHEDULER;
+    delete process.env.COWSHED_MBX_SOCKET;
+    delete process.env.MBX_SCHEDULER;
+    try {
+      writeFileSync(
+        join(root, 'Cargo.toml'),
+        '[package]\nname = "serial-cancel"\nversion = "0.1.0"\nedition = "2021"\n',
+      );
+      const made = await createCpuPool(4, new Promise<void>(() => {}), { bytes: 32 * GIB, source: 'test' });
+      expect(made.ok).toBe(true);
+      if (!made.ok) return;
+      const inherited = readInheritedCpuPool(made.pool.environment);
+      if (inherited === null) throw new Error('expected inherited pool');
+
+      // (1) Cancellation while `attach-owner` is delayed at a proxy socket:
+      //     `peak-waiter` MUST NOT spawn the command, MUST send affirmative `owner-retired: { ok: true }`
+      //     once attach completes, and a conflicting lock request MUST then proceed cleanly!
+      const attachSaw = Promise.withResolvers<void>();
+      const releaseAttach = Promise.withResolvers<void>();
+      const proxyDir = await ownedSocketDirectory('delay-attach-', 'p.sock');
+      const proxySock = join(proxyDir, 'p.sock');
+      const proxySockets = new Set<Socket>();
+      const proxy = createServer((client) => {
+        proxySockets.add(client);
+        client.on('close', () => proxySockets.delete(client));
+        const upstream = connect(inherited.socket);
+        proxySockets.add(upstream);
+        upstream.on('close', () => proxySockets.delete(upstream));
+        let buf = '';
+        client.on('data', (chunk: Buffer) => {
+          buf += chunk.toString('utf8');
+          for (let nl = buf.indexOf('\n'); nl !== -1; nl = buf.indexOf('\n')) {
+            const line = `${buf.slice(0, nl)}\n`;
+            buf = buf.slice(nl + 1);
+            if (line.includes('"op":"attach-owner"')) {
+              attachSaw.resolve();
+              void releaseAttach.promise.then(() => {
+                if (upstream.writable) upstream.write(line);
+              });
+            } else if (upstream.writable) {
+              upstream.write(line);
+            }
+          }
+        });
+        upstream.on('data', (c) => {
+          if (client.writable) client.write(c);
+        });
+        upstream.on('error', () => client.destroy());
+        client.on('error', () => upstream.destroy());
+        upstream.on('close', () => client.end());
+        client.on('close', () => upstream.end());
+      });
+      await new Promise<void>((done) => proxy.listen(proxySock, done));
+
+      const neverStartedSentinel = join(root, 'must-never-exist.txt');
+      const delayAbort = new AbortController();
+      try {
+        const delayedCompile = runMeasuredCompile({
+          label: 'serial-cancel:delayed-attach',
+          workload: 'rust-precompile',
+          demandJobs: 2,
+          cwd: root,
+          env: {},
+          inherited: { socket: proxySock, tokens: 4 },
+          lockIds: ['cargo:delayed-attach-lock'],
+          verdictDirectory: join(root, 'verdict-delayed'),
+          killAfterMs: 100,
+          withdrawn: delayAbort.signal,
+          appendStderr: () => {},
+          readMemoryBytes: async () => 32 * GIB,
+          spawnTarget: () => ({
+            file: '/bin/sh',
+            args: ['-c', `echo STARTED > ${JSON.stringify(neverStartedSentinel)}; sleep 30`],
+          }),
+        });
+        await Promise.race([
+          attachSaw.promise,
+          delayedCompile.then((r) => {
+            throw new Error(`delayedCompile finished before attach-owner arrived: ${JSON.stringify(r)}`);
+          }),
+        ]);
+        // Cancel BEFORE `attach-owner` is released!
+        delayAbort.abort();
+        // Release `attach-owner` after cancellation has been signalled to `peak-waiter`.
+        releaseAttach.resolve();
+        const delayedRes = await delayedCompile;
+        expect(delayedRes.ok).toBe(false);
+        expect(delayedRes.cancelled).toBe(true);
+        expect(delayedRes.error ?? '').not.toContain('retire');
+        expect(delayedRes.error ?? '').not.toContain('taint');
+        expect(existsSync(neverStartedSentinel)).toBe(false);
+
+        // Conflicting lock request MUST succeed cleanly (lock was NOT tainted or leaked!).
+        const afterDelay = await takeParentCpuTokens(inherited, 1, null, {
+          lockIds: ['cargo:delayed-attach-lock'],
+        });
+        expect(afterDelay.granted).toBe(true);
+        if (afterDelay.granted) {
+          afterDelay.release();
+          await afterDelay.closed;
+        }
+
+        // (2) Cancellation AFTER launch while command spawns a TERM-ignoring descendant that keeps
+        //     `stderr` open: `peak-waiter` escalates `SIGTERM -> killAfterMs -> SIGKILL`, retires the
+        //     descendant cleanly, closes stderr, and settles `owner-retired` without hanging!
+        const readyGateDir = await ownedSocketDirectory('stderr-gate-', 'g.sock');
+        const readyGateSock = join(readyGateDir, 'g.sock');
+        const descReady = Promise.withResolvers<number>();
+        const readyServer = createServer((sock) => {
+          let sbuf = '';
+          sock.on('data', (c) => {
+            sbuf += c.toString('utf8');
+            const m = /PID:(\d+)/.exec(sbuf);
+            if (m !== null) {
+              descReady.resolve(Number(m[1]));
+              sock.end();
+            }
+          });
+        });
+        await new Promise<void>((done) => readyServer.listen(readyGateSock, done));
+        const stderrAbort = new AbortController();
+        try {
+          const notifyScript = join(root, 'notify-desc.cjs');
+          writeFileSync(
+            notifyScript,
+            `const net = require('node:net');\nconst s = net.connect(${JSON.stringify(readyGateSock)}, () => { s.end('PID:' + process.env.DESC_PID + '\\n'); });\n`,
+          );
+          const descScript = join(root, 'stderr-desc.sh');
+          writeFileSync(
+            descScript,
+            `#!/bin/sh\ntrap '' TERM\nDESC_PID=$$ ${JSON.stringify(process.execPath)} ${JSON.stringify(notifyScript)}\nsleep 30\n`,
+            { mode: 0o755 },
+          );
+          const stderrCompile = runMeasuredCompile({
+            label: 'serial-cancel:stderr-holder',
+            workload: 'rust-precompile',
+            demandJobs: 2,
+            cwd: root,
+            env: { PATH: process.env.PATH },
+            inherited,
+            lockIds: ['cargo:stderr-holder-lock'],
+            verdictDirectory: join(root, 'verdict-stderr'),
+            killAfterMs: 100,
+            withdrawn: stderrAbort.signal,
+            appendStderr: () => {},
+            readMemoryBytes: async () => 32 * GIB,
+            spawnTarget: () => ({
+              file: '/bin/sh',
+              args: [
+                '-c',
+                // Background descendant ignores SIGTERM and keeps stderr (fd 2) open!
+                `${JSON.stringify(descScript)} & wait`,
+              ],
+            }),
+          });
+          const descPid = await Promise.race([
+            descReady.promise,
+            stderrCompile.then((r) => {
+              throw new Error(`stderrCompile finished before descendant started: ${JSON.stringify(r)}`);
+            }),
+          ]);
+          stderrAbort.abort();
+          const stderrRes = await stderrCompile;
+          expect(stderrRes.ok).toBe(false);
+          expect(stderrRes.cancelled).toBe(true);
+          expect(stderrRes.error ?? '').not.toContain('retire');
+          expect(stderrRes.error ?? '').not.toContain('taint');
+          let descAlive = true;
+          try {
+            process.kill(descPid, 0);
+          } catch {
+            descAlive = false;
+          }
+          expect(descAlive).toBe(false);
+
+          const afterStderr = await takeParentCpuTokens(inherited, 1, null, {
+            lockIds: ['cargo:stderr-holder-lock'],
+          });
+          expect(afterStderr.granted).toBe(true);
+          if (afterStderr.granted) {
+            afterStderr.release();
+            await afterStderr.closed;
+          }
+        } finally {
+          await new Promise<void>((done) => readyServer.close(() => done()));
+          rmSync(readyGateDir, { recursive: true, force: true });
+        }
+
+        // (3) Clean exit-0 lock-bearing command via `runBoundedExec` (without a supervisor) MUST
+        //     consume `peak-waiter`'s affirmative `ownerRetired: { ok: true }` verdict and send
+        //     ZERO blind numeric `killer.kill` signals after waiter retirement!
+        const realKiller = createProcessTreeKiller();
+        const killCalls: { pid: number; signal: NodeJS.Signals }[] = [];
+        const spyKiller = {
+          kill: (pid: number, signal: NodeJS.Signals): Promise<void> => {
+            killCalls.push({ pid, signal });
+            return realKiller.kill(pid, signal);
+          },
+        };
+        const fakeBin = join(root, 'bin');
+        mkdirSync(fakeBin, { recursive: true });
+        writeFileSync(join(fakeBin, 'napi'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+        const cleanResult = await runBoundedExec(
+          {
+            command: `${join(fakeBin, 'napi')} build --platform --release`,
+            cwd: root,
+            timeoutMs: 30_000,
+          },
+          {
+            root,
+            record: { task: { id: 'addon:clean-no-blind-kill', hash: null }, directory: join(root, 'rec-clean') },
+          },
+          spyKiller,
+          null,
+          inherited,
+        );
+        expect(cleanResult.success).toBe(true);
+        expect(killCalls).toEqual([]);
+      } finally {
+        releaseAttach.resolve();
+        for (const s of proxySockets) s.destroy();
+        await new Promise<void>((done) => proxy.close(() => done()));
+        rmSync(proxyDir, { recursive: true, force: true });
+        await made.pool.close();
+      }
+    } finally {
+      if (savedMbx !== undefined) process.env.COWSHED_MBX_SOCKET = savedMbx;
+      if (savedMbxScheduler !== undefined) process.env.MBX_SCHEDULER = savedMbxScheduler;
       rmSync(root, { recursive: true, force: true });
     }
   });

@@ -55,7 +55,9 @@ function isBunSpawner(runtime: unknown): runtime is BunSpawner {
 const SAMPLE_MS = 250;
 const OWNER_POOL_ENV = 'BOUNDED_EXEC_OWNER_POOL';
 const OWNER_TOKEN_ENV = 'BOUNDED_EXEC_OWNER_TOKEN';
+const KILL_AFTER_ENV = 'BOUNDED_EXEC_KILL_AFTER_MS';
 const IGNORED = ['SIGINT', 'SIGTERM', 'SIGHUP'] as const;
+const signalExitCode = (sig: NodeJS.Signals): number => (sig === 'SIGINT' ? 130 : sig === 'SIGHUP' ? 129 : 143);
 const bun: unknown = Reflect.get(globalThis, 'Bun');
 const [reportFd, list, file, ...args] = process.argv.slice(2);
 if (!isBunSpawner(bun) || HOST_MEMORY === null || reportFd === undefined || list === undefined || file === undefined) {
@@ -67,7 +69,8 @@ const report = (
     | { started: number }
     | { peakBytes: number; source: 'tree' | 'rusage' | 'rusage-fallback' }
     | { unmeasured: string }
-    | { retireFailed: string },
+    | { retireFailed: string }
+    | { ownerRetired: { ok: true } | { ok: false; reason: string } },
 ): void => {
   try {
     writeSync(Number(reportFd), `${JSON.stringify(line)}\n`);
@@ -78,8 +81,15 @@ const report = (
 
 const ownerPoolSocket = process.env[OWNER_POOL_ENV];
 const ownerToken = process.env[OWNER_TOKEN_ENV];
+const rawKillAfter = process.env[KILL_AFTER_ENV];
 delete process.env[OWNER_POOL_ENV];
 delete process.env[OWNER_TOKEN_ENV];
+delete process.env[KILL_AFTER_ENV];
+const parsedKillAfter = rawKillAfter !== undefined ? Number(rawKillAfter) : Number.NaN;
+const killAfterMs =
+  Number.isFinite(parsedKillAfter) && parsedKillAfter >= 0 ? Math.min(parsedKillAfter, 30_000) : 2_000;
+const wantsOwnerGuard =
+  ownerPoolSocket !== undefined && ownerPoolSocket !== '' && ownerToken !== undefined && ownerToken !== '';
 
 interface OwnerGuardConnection {
   readonly socket: Socket;
@@ -174,21 +184,46 @@ async function attachOwnerGuard(socketPath: string, token: string): Promise<Owne
   });
 }
 
+// Serialize cancellation with launch inside `peak-waiter` when guarding a lock-bearing command:
+// signals arriving BEFORE `Bun.spawn` prevent launch completely and confirm `ownerRetired: { ok: true }`
+// (nothing spawned); signals arriving AFTER `Bun.spawn` escalate `SIGTERM -> killAfterMs -> SIGKILL`
+// against the command's own group and retire all retained descendants before exiting.
+let cancelSignal: NodeJS.Signals | null = null;
+let cancelAfterSpawn: ((sig: NodeJS.Signals) => void) | null = null;
+const ignore = (): void => {};
+const onGuardedSignal = (sig: NodeJS.Signals): void => {
+  cancelSignal ??= sig;
+  cancelAfterSpawn?.(sig);
+};
+if (wantsOwnerGuard) {
+  for (const signal of IGNORED) process.on(signal, () => onGuardedSignal(signal));
+} else {
+  for (const signal of IGNORED) process.on(signal, ignore);
+}
+
 let ownerGuard: OwnerGuardConnection | null = null;
-if (ownerPoolSocket !== undefined && ownerPoolSocket !== '' && ownerToken !== undefined && ownerToken !== '') {
+if (wantsOwnerGuard) {
   ownerGuard = await attachOwnerGuard(ownerPoolSocket, ownerToken);
   if (ownerGuard === null) {
+    if (cancelSignal !== null) {
+      // Cancelled before attach succeeded: nothing was spawned!
+      report({ ownerRetired: { ok: true } });
+      process.exit(signalExitCode(cancelSignal));
+    }
     report({ unmeasured: 'owner-guard attach to cpu-pool was refused before spawn' });
     writeSync(2, 'bounded-exec: owner-guard attach to cpu-pool failed; refusing to start compile\n');
     process.exit(1);
+  }
+  if (cancelSignal !== null) {
+    await ownerGuard.sendRetired(true);
+    report({ ownerRetired: { ok: true } });
+    process.exit(signalExitCode(cancelSignal));
   }
 }
 
 const passed = list === '' ? [] : list.split(',').map(Number);
 const stdio: (number | 'inherit' | 'ignore')[] = ['inherit', 'inherit', 'inherit'];
 for (let fd = 3; fd <= Math.max(2, ...passed); fd += 1) stdio.push(passed.includes(fd) ? fd : 'ignore');
-const ignore = (): void => {};
-for (const signal of IGNORED) process.on(signal, ignore);
 let child: BunSubprocess;
 try {
   // When guarding a lock-bearing command, place the command in its own process group (`detached`)
@@ -201,6 +236,7 @@ try {
 } catch (error) {
   const reason = error instanceof Error ? error.message : String(error);
   await ownerGuard?.sendRetired(true);
+  if (ownerGuard !== null) report({ ownerRetired: { ok: true } });
   report({ unmeasured: `the command did not start: ${reason}` });
   writeSync(2, `bounded-exec: could not start ${file}: ${reason}\n`);
   process.exit(1);
@@ -263,6 +299,8 @@ const retireOwnedSubtree = (): Promise<string | null> => {
           signalVerifiedMember(
             { pid: root, birthUs: rootBirth.birthUs, precision: rootBirth.precision, inGroup: true },
             'SIGKILL',
+            HOST_OWNED_MEMBER_PROBES,
+            commandGroupPid,
           );
         } else {
           try {
@@ -274,8 +312,9 @@ const retireOwnedSubtree = (): Promise<string | null> => {
       },
     });
     if (!result.ok) {
-      report({ retireFailed: result.reason });
       await ownerGuard?.sendRetired(false, result.reason);
+      report({ retireFailed: result.reason });
+      report({ ownerRetired: { ok: false, reason: result.reason } });
       return result.reason;
     }
     await child.exited;
@@ -289,8 +328,9 @@ const retireOwnedSubtree = (): Promise<string | null> => {
     });
     observationGap = merge_observation_gap(observationGap, postExit.stepDecision, postExit.probeFailed);
     if (!postExit.ok) {
-      report({ retireFailed: postExit.reason });
       await ownerGuard?.sendRetired(false, postExit.reason);
+      report({ retireFailed: postExit.reason });
+      report({ ownerRetired: { ok: false, reason: postExit.reason } });
       return postExit.reason;
     }
     const verdict = decide_lock_retirement(
@@ -305,15 +345,57 @@ const retireOwnedSubtree = (): Promise<string | null> => {
         postExit.members.length > 0
           ? `members-left in group ${commandGroupPid}: [${postExit.members.map((m) => m.pid).join(', ')}]`
           : (observationFailure ?? 'unresolved observation gap during owned subtree retirement');
-      report({ retireFailed: msg });
       await ownerGuard?.sendRetired(false, msg);
+      report({ retireFailed: msg });
+      report({ ownerRetired: { ok: false, reason: msg } });
       return msg;
     }
     await ownerGuard?.sendRetired(true);
+    report({ ownerRetired: { ok: true } });
     return null;
   })();
   return retirePromise;
 };
+
+let cancelPromise: Promise<void> | null = null;
+const cancelSpawnedCommand = (sig: NodeJS.Signals): Promise<void> => {
+  if (cancelPromise !== null) return cancelPromise;
+  cancelPromise = (async (): Promise<void> => {
+    if (!childExited) {
+      try {
+        if (process.platform !== 'win32') process.kill(-commandGroupPid, sig);
+        else process.kill(root, sig);
+      } catch {
+        // Command group already exited.
+      }
+      if (killAfterMs > 0) {
+        let graceTimer: NodeJS.Timeout | undefined;
+        await Promise.race([
+          child.exited,
+          new Promise<void>((done) => {
+            graceTimer = setTimeout(done, killAfterMs);
+            graceTimer.unref();
+          }),
+        ]);
+        clearTimeout(graceTimer);
+      }
+      if (!childExited) {
+        writeSync(2, `bounded-exec: Force-killing command after killAfterMs=${killAfterMs}\n`);
+      }
+    }
+    const failedReason = await retireOwnedSubtree();
+    process.exit(failedReason === null ? signalExitCode(sig) : 1);
+  })();
+  return cancelPromise;
+};
+if (ownerGuard !== null) {
+  cancelAfterSpawn = (sig: NodeJS.Signals) => {
+    void cancelSpawnedCommand(sig);
+  };
+  if (cancelSignal !== null) {
+    void cancelSpawnedCommand(cancelSignal);
+  }
+}
 
 let retireRequested = false;
 ownerGuard?.onRetire(() => {
@@ -345,6 +427,10 @@ const sampler = setInterval(() => {
 await child.exited;
 clearInterval(sampler);
 await reading;
+if (cancelPromise !== null) {
+  await cancelPromise;
+  process.exit(signalExitCode(cancelSignal ?? 'SIGTERM'));
+}
 if (retireRequested && retirePromise !== null) {
   await retirePromise;
   process.exit(137);
@@ -396,13 +482,15 @@ if (ownerGuard !== null) {
       }
     } else {
       const reason = observationFailure ?? 'unresolved observation gap during owned subtree retirement';
-      report({ retireFailed: reason });
       await ownerGuard.sendRetired(false, reason);
+      report({ retireFailed: reason });
+      report({ ownerRetired: { ok: false, reason } });
       writeSync(2, `bounded-exec: owner retirement check failed (${reason}); tainting locks\n`);
       process.exit(1);
     }
   } else {
     await ownerGuard.sendRetired(true);
+    report({ ownerRetired: { ok: true } });
   }
 }
 if (child.signalCode !== null) {

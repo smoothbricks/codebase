@@ -23,15 +23,19 @@ const WAITER = fileURLToPath(
   new URL(import.meta.url.endsWith('.ts') ? './peak-waiter.ts' : './peak-waiter.js', import.meta.url),
 );
 
+/** Explicit owner-guard retirement verdict reported by `peak-waiter.ts` on `PEAK_FD`. */
+export type WaiterOwnerRetirement = { readonly ok: true } | { readonly ok: false; readonly reason: string };
+
 /**
  * One JSON line the waiter writes: the command's pid once it started it, then, once the command ended, its peak in
- * bytes or why it has none.
+ * bytes or why it has none, and for lock-guarded runs an explicit `ownerRetired` verdict.
  */
 type WaiterLine =
   | { readonly started: number & typia.tags.Type<'uint32'> }
   | { readonly peakBytes: number & typia.tags.Type<'uint64'>; readonly source?: PeakObservationSource }
   | { readonly unmeasured: string }
-  | { readonly retireFailed: string };
+  | { readonly retireFailed: string }
+  | { readonly ownerRetired: WaiterOwnerRetirement };
 const isWaiterLine = typia.createEquals<WaiterLine>();
 
 /** A leaf's peak in bytes (with its winning source), or why it went unmeasured. */
@@ -98,6 +102,11 @@ export interface WaiterReport {
   readonly peak: Promise<LeafPeak>;
   /** Non-null if the waiter failed to verify owned process-group retirement on exit. */
   readonly retireFailed: Promise<string | null>;
+  /**
+   * Affirmative owner-guard retirement verdict emitted by `peak-waiter.ts` (`{ ok: true }` or `{ ok: false, reason }`),
+   * or `null` if the waiter ended without reporting retirement (e.g. non-guarded run or waiter killed before reporting).
+   */
+  readonly ownerRetired: Promise<WaiterOwnerRetirement | null>;
 }
 
 /** What the waiter reports on `stream`: the command's pid as it starts it, and the command's peak once it ends. */
@@ -107,6 +116,7 @@ export function readWaiterReport(stream: Readable | null | undefined): WaiterRep
       started: Promise.resolve(null),
       peak: Promise.resolve({ kind: 'unmeasured', reason: 'the waiter was started without its report descriptor' }),
       retireFailed: Promise.resolve(null),
+      ownerRetired: Promise.resolve(null),
     };
   }
   // `Promise.withResolvers` would read better but needs lib es2024; this package inherits lib es2022 from
@@ -119,9 +129,14 @@ export function readWaiterReport(stream: Readable | null | undefined): WaiterRep
   const retireFailed = new Promise<string | null>((done) => {
     resolveRetireFailed = done;
   });
+  let resolveOwnerRetired!: (verdict: WaiterOwnerRetirement | null) => void;
+  const ownerRetired = new Promise<WaiterOwnerRetirement | null>((done) => {
+    resolveOwnerRetired = done;
+  });
   // The waiter's last word: the line after its start, or what was wrong with a line.
   let end: LeafPeak | null = null;
   let retireFailure: string | null = null;
+  let ownerRetirement: WaiterOwnerRetirement | null = null;
   const line = (text: string): void => {
     let parsed: unknown;
     try {
@@ -135,6 +150,12 @@ export function readWaiterReport(stream: Readable | null | undefined): WaiterRep
       name(parsed.started);
     } else if ('retireFailed' in parsed) {
       retireFailure ??= parsed.retireFailed;
+    } else if ('ownerRetired' in parsed) {
+      ownerRetirement = parsed.ownerRetired;
+      if (!parsed.ownerRetired.ok) {
+        retireFailure ??= parsed.ownerRetired.reason;
+      }
+      resolveOwnerRetired(parsed.ownerRetired);
     } else {
       end =
         'peakBytes' in parsed
@@ -156,14 +177,16 @@ export function readWaiterReport(stream: Readable | null | undefined): WaiterRep
     stream.once('error', (error: Error) => {
       name(null);
       resolveRetireFailed(retireFailure);
+      resolveOwnerRetired(ownerRetirement ?? (retireFailure === null ? null : { ok: false, reason: retireFailure }));
       settle({ kind: 'unmeasured', reason: `its report descriptor: ${error.message}` });
     });
     stream.once('close', () => {
       if (pending.trim() !== '') line(pending.trim());
       name(null);
       resolveRetireFailed(retireFailure);
+      resolveOwnerRetired(ownerRetirement ?? (retireFailure === null ? null : { ok: false, reason: retireFailure }));
       settle(end ?? { kind: 'unmeasured', reason: 'the waiter ended before it could report the command' });
     });
   });
-  return { started, peak, retireFailed };
+  return { started, peak, retireFailed, ownerRetired };
 }

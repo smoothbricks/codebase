@@ -382,23 +382,32 @@ export function createHostOwnedMemberProbes(
     }
     return null;
   };
-  let useBootstrap = false;
-  const makePassProbes = (passBoot: OwnedMemberProbes | null): OwnedMemberProbes => {
-    let activeBoot = passBoot;
-    const ensurePassBoot = (): OwnedMemberProbes | null => {
-      if (activeBoot !== null) return activeBoot;
-      const boot = getBootstrap();
+  // Long-lived state holds ONLY the selected backend choice — NEVER a cached process snapshot!
+  let backend: 'procinfo' | 'linux-proc' | 'darwin-ps' = 'procinfo';
+  const selectBootstrapBackend = (): OwnedMemberProbes | null => {
+    const boot = getBootstrap();
+    if (boot === null) return null;
+    backend = platform === 'linux' ? 'linux-proc' : 'darwin-ps';
+    return boot;
+  };
+  const makeProbes = (scopedPass: boolean, initialPassBoot: OwnedMemberProbes | null): OwnedMemberProbes => {
+    // Only a short-lived `beginPass()` instance caches a single pass snapshot; standalone calls on
+    // the long-lived base probe always read fresh state.
+    let passBoot: OwnedMemberProbes | null = scopedPass ? initialPassBoot : null;
+    const resolveBootstrap = (): OwnedMemberProbes | null => {
+      const boot = selectBootstrapBackend();
       if (boot === null) return null;
-      activeBoot = boot.beginPass !== undefined ? boot.beginPass() : boot;
-      return activeBoot;
+      if (!scopedPass) return boot;
+      passBoot ??= boot.beginPass !== undefined ? boot.beginPass() : boot;
+      return passBoot;
     };
     const runWithBootstrap = <T extends { readonly kind: 'ok' | 'gone' | 'error' }>(
       primary: () => T,
       secondary: (boot: OwnedMemberProbes) => T,
       onError: (reason: string) => T,
     ): T => {
-      if (useBootstrap) {
-        const boot = ensurePassBoot();
+      if (backend !== 'procinfo') {
+        const boot = resolveBootstrap();
         if (boot === null) {
           return onError(`no OS-native process bootstrap probe is available on ${platform}`);
         }
@@ -408,8 +417,7 @@ export function createHostOwnedMemberProbes(
         return primary();
       } catch (error) {
         if (isProcinfoAddonUnavailable(error)) {
-          useBootstrap = true;
-          const boot = ensurePassBoot();
+          const boot = resolveBootstrap();
           if (boot !== null) {
             return secondary(boot);
           }
@@ -419,8 +427,16 @@ export function createHostOwnedMemberProbes(
     };
     return {
       platform,
-      cheapGroupInPass: useBootstrap && platform === 'darwin',
-      beginPass: () => makePassProbes(useBootstrap ? (getBootstrap()?.beginPass?.() ?? getBootstrap()) : null),
+      get cheapGroupInPass(): boolean {
+        return backend === 'darwin-ps';
+      },
+      beginPass: () => {
+        if (backend !== 'procinfo') {
+          const boot = getBootstrap();
+          return makeProbes(true, boot?.beginPass !== undefined ? boot.beginPass() : boot);
+        }
+        return makeProbes(true, null);
+      },
       groupPids:
         platform === 'linux' || platform === 'darwin' || adapter.groupPids !== null
           ? (pgid: number): PidListProbeResult =>
@@ -457,7 +473,7 @@ export function createHostOwnedMemberProbes(
         ),
     };
   };
-  return makePassProbes(null);
+  return makeProbes(false, null);
 }
 
 export const HOST_OWNED_MEMBER_PROBES: OwnedMemberProbes = createHostOwnedMemberProbes();
@@ -846,6 +862,7 @@ export interface RetireOwnedMembersInput {
   readonly pauseMs: number;
   readonly signalMember?: (member: VerifiedOwnedMember, signal: NodeJS.Signals) => void;
   readonly signalRoot?: () => void;
+  readonly killProcess?: (pid: number, signal: NodeJS.Signals) => void;
 }
 
 export type RetireOwnedMembersResult = { readonly ok: true } | { readonly ok: false; readonly reason: string };
@@ -862,7 +879,8 @@ export async function retireOwnedMembers(input: RetireOwnedMembersInput): Promis
   const groupPid = input.groupPid ?? input.selfPid;
   const doSignal =
     input.signalMember ??
-    ((member: VerifiedOwnedMember, sig: NodeJS.Signals) => signalVerifiedMember(member, sig, probes.startedUs));
+    ((member: VerifiedOwnedMember, sig: NodeJS.Signals) =>
+      signalVerifiedMember(member, sig, probes, groupPid, input.killProcess));
   let observationGap = false;
   for (let round = 0; round <= input.maxRounds; round += 1) {
     const childAlive = input.isChildAlive();
@@ -925,32 +943,55 @@ export async function retireOwnedMembers(input: RetireOwnedMembersInput): Promis
   return { ok: false, reason: `members-left in group ${groupPid}` };
 }
 
+const defaultKillProcess = (pid: number, signal: NodeJS.Signals): void => {
+  process.kill(pid, signal);
+};
+
 /**
- * Re-verify `pid`'s immutable birth timestamp immediately before signalling it (guards against PID
- * reuse). Refuses to signal an outside-group PID whose birth was verified only at coarse 1-second
- * `ps lstart` granularity.
+ * Re-verify `pid`'s current birth identity AND (when coarse 1-second `ps lstart` precision applies)
+ * current process-group membership together from a single fresh snapshot immediately before
+ * signalling it (guards against PID reuse and stale group membership). Refuses to signal an
+ * outside-group or group-changed PID whose birth was verified only at coarse 1-second granularity.
  */
 export function signalVerifiedMember(
   member: VerifiedOwnedMember,
   signal: NodeJS.Signals,
-  startedUsProbe: (pid: number) => BirthProbeResult = HOST_OWNED_MEMBER_PROBES.startedUs,
-): void {
-  const current = startedUsProbe(member.pid);
+  probes: OwnedMemberProbes = HOST_OWNED_MEMBER_PROBES,
+  groupPid?: number,
+  killProcess: (pid: number, sig: NodeJS.Signals) => void = defaultKillProcess,
+): boolean {
+  const fresh = probes.beginPass !== undefined ? probes.beginPass() : probes;
+  const current = fresh.startedUs(member.pid);
   if (current.kind !== 'ok') {
-    return;
+    return false;
+  }
+  let currentInGroup = false;
+  if (member.precision === 's' || current.precision === 's') {
+    if (groupPid === undefined || fresh.groupPids === null) {
+      return false;
+    }
+    const groupRes = fresh.groupPids(groupPid);
+    if (groupRes.kind !== 'ok') {
+      return false;
+    }
+    currentInGroup = groupRes.pids.includes(member.pid);
+  } else {
+    currentInGroup = member.inGroup;
   }
   const cmp = compareBirthIdentity(
     { birthUs: member.birthUs, precision: member.precision },
     { birthUs: current.birthUs, precision: current.precision },
     false,
-    member.inGroup,
+    currentInGroup,
   );
   if (cmp !== 'match') {
-    return;
+    return false;
   }
   try {
-    process.kill(member.pid, signal);
+    killProcess(member.pid, signal);
+    return true;
   } catch {
     // Process exited between birth check and kill.
+    return false;
   }
 }

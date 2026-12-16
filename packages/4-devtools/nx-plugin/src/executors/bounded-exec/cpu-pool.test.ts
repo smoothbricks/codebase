@@ -30,6 +30,7 @@ import {
   parseDarwinPsTable,
   readLinuxProcGroupPids,
   retireOwnedMembers,
+  signalVerifiedMember,
 } from './owned-members.js';
 import { flatMemory } from './pool-admission.js';
 import { CPU_POOL_ENV, type InheritedCpuPool, readInheritedCpuPool } from './pool-environment.js';
@@ -1540,6 +1541,90 @@ describe('protocol v2, lock-set exclusivity, exclusive oversize, and socket sing
     expect(darwinBadWalk.probeFailed).toBe(true);
     if (!darwinBadWalk.ok) {
       expect(darwinBadWalk.reason).toContain('malformed-proc-row');
+    }
+
+    // Long-lived cold Darwin `createHostOwnedMemberProbes` MUST NOT cache a launch-time `ps` snapshot:
+    // (a) A child spawned AFTER launch-time `startedUs(root)` MUST be discovered and signalled via the
+    //     default `signalVerifiedMember` path (never reusing a stale launch snapshot!).
+    // (b) A group change between census and pre-signal verification under coarse 1-second `ps lstart`
+    //     precision MUST refuse to signal the group-changed PID!
+    const missingAddonErr = (): never => {
+      const cause = Object.assign(new Error('Cannot find module procinfo.node'), { code: 'MODULE_NOT_FOUND' });
+      throw new Error('Could not load procinfo.darwin-arm64.node from .cache/native-dev.', { cause });
+    };
+    let mockRootAlive = true;
+    let mockChildSpawned = false;
+    let mockChildAlive = true;
+    const coldDarwinProbes = createHostOwnedMemberProbes(
+      'darwin',
+      {
+        groupPids: () => missingAddonErr(),
+        childPids: () => missingAddonErr(),
+        startedUs: () => missingAddonErr(),
+      },
+      () => {
+        const lines: string[] = [];
+        if (mockRootAlive) lines.push('200 100 200 Mon Dec 16 10:00:00 2026');
+        if (mockChildSpawned && mockChildAlive) lines.push('201 200 200 Mon Dec 16 10:00:01 2026');
+        return parseDarwinPsTable(lines.join('\n'));
+      },
+    );
+    // Launch-time standalone lookup sees ONLY root 200.
+    const launchRoot = coldDarwinProbes.startedUs(200);
+    expect(launchRoot.kind).toBe('ok');
+    const launchRootBirth: BirthIdentity | null =
+      launchRoot.kind === 'ok' ? { birthUs: launchRoot.birthUs, precision: launchRoot.precision } : null;
+    // Child 201 spawns AFTER launch!
+    mockChildSpawned = true;
+    const defaultSignalled: number[] = [];
+    const postLaunchRetire = await retireOwnedMembers({
+      selfPid: 100,
+      groupPid: 200,
+      rootPid: 200,
+      isChildAlive: () => mockRootAlive,
+      rootBirth: launchRootBirth,
+      knownBirths: new Map(launchRootBirth !== null ? [[200, launchRootBirth]] : []),
+      probes: coldDarwinProbes,
+      maxRounds: 4,
+      pauseMs: 1,
+      killProcess: (pid) => {
+        defaultSignalled.push(pid);
+        if (pid === 200) mockRootAlive = false;
+        if (pid === 201) mockChildAlive = false;
+      },
+    });
+    expect(postLaunchRetire).toEqual({ ok: true });
+    expect(defaultSignalled).toContain(200);
+    expect(defaultSignalled).toContain(201);
+
+    // Group change between census and pre-signal verification under coarse 1-second `ps lstart`:
+    // census saw pid 201 in group 200, then before signalling pid 201 moved to group 999 -> MUST refuse!
+    let groupChangedPgid = 200;
+    const groupChangeProbes = createDarwinBootstrapProbes(() =>
+      parseDarwinPsTable(`201 1 ${groupChangedPgid} Mon Dec 16 10:00:01 2026\n`),
+    );
+    const beforeChange = collectOwnedMembers({
+      selfPid: 100,
+      groupPid: 200,
+      rootPid: 200,
+      childAlive: false,
+      rootBirth: null,
+      knownBirths: new Map(),
+      probes: groupChangeProbes,
+    });
+    expect(beforeChange.ok).toBe(true);
+    if (beforeChange.ok) {
+      const target = beforeChange.members.find((m) => m.pid === 201);
+      expect(target).toBeDefined();
+      if (target !== undefined) {
+        groupChangedPgid = 999;
+        const staleGroupSignals: number[] = [];
+        const sent = signalVerifiedMember(target, 'SIGKILL', groupChangeProbes, 200, (pid) => {
+          staleGroupSignals.push(pid);
+        });
+        expect(sent).toBe(false);
+        expect(staleGroupSignals).toEqual([]);
+      }
     }
 
     // Cold `procinfo` bootstrap fallback: when `@smoothbricks/procinfo` throws a missing-addon error

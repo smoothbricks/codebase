@@ -1413,6 +1413,7 @@ async function runCommand(
     if (needsOwnerGuard && grant !== null && grant.ownerToken !== null && inherited !== null) {
       env.BOUNDED_EXEC_OWNER_POOL = inherited.socket;
       env.BOUNDED_EXEC_OWNER_TOKEN = grant.ownerToken;
+      env.BOUNDED_EXEC_KILL_AFTER_MS = String(killAfterMs);
     }
     let child: ChildProcess;
     if (fixture !== null) {
@@ -1786,22 +1787,21 @@ async function runCommand(
       appendStderr(text);
     });
 
-    const resolveTargetGroupPid = async (): Promise<number | undefined> => {
-      if (!needsOwnerGuard || waiterReport === null || process.platform === 'win32') {
-        return child.pid;
-      }
-      if (runner !== null) return runner;
-      if (!state.settled) {
-        await settledWithin(runnerPid, Math.min(250, Math.max(50, killAfterMs)));
-      }
-      return runner ?? child.pid;
-    };
-
-    // The graceful pass: SIGTERM to the whole group. A signal that fails is told, not thrown: every caller has more to do
-    // after it, `terminate` the force-kill and the signal handler its releases and the signal it gives back.
-    const killChildTree = async (targetPid?: number): Promise<void> => {
-      const pid = targetPid ?? (needsOwnerGuard && waiterReport !== null ? (runner ?? child.pid) : child.pid);
+    // The graceful pass: SIGTERM to the whole group (or directly to `peak-waiter` when guarding a
+    // lock-bearing command so `peak-waiter` serializes cancellation with launch and runs its own
+    // `SIGTERM -> killAfterMs -> SIGKILL -> retireOwnedSubtree` path without a PID-report guess).
+    const killChildTree = async (): Promise<void> => {
+      const pid = child.pid;
       if (!pid) {
+        return;
+      }
+      if (needsOwnerGuard && waiterReport !== null) {
+        state.sentSignal = true;
+        try {
+          process.kill(pid, 'SIGTERM');
+        } catch {
+          // Waiter already exited.
+        }
         return;
       }
       try {
@@ -1997,31 +1997,30 @@ async function runCommand(
       }
     };
     // Single memoized verified retirement path before releasing a lock-bearing CPU grant: drains the
-    // waiter's retirement status, retires any supervised subtree, and force-kills/verifies any leftover
-    // group members so `clear-owner` is NEVER sent while a descendant may still hold Cargo's lock.
+    // waiter's affirmative retirement verdict (or retires any supervised subtree) without ever sending
+    // a blind second `killProcessGroup` to a remembered numeric PGID (`specs/cowshed/11_shell.md`).
     let retireLockPromise: Promise<void> | null = null;
     const retireBeforeLockRelease = (): Promise<void> => {
       if (!needsOwnerGuard) return Promise.resolve();
       retireLockPromise ??= (async () => {
-        if (waiterReport !== null) {
-          const waiterErr = await waiterReport.retireFailed;
-          if (waiterErr !== null) {
-            state.retireError ??= waiterErr;
-          }
-        }
-        await retireSubtree();
-        if (owner === null && process.platform !== 'win32') {
-          const groups =
-            runner !== null && child.pid !== undefined && runner !== child.pid
-              ? [runner, child.pid]
-              : child.pid !== undefined
-                ? [child.pid]
-                : [];
-          for (const groupPid of groups) {
-            if (groupListed(groupPid)) {
-              await forceKill(groupPid);
+        if (owner !== null) {
+          if (waiterReport !== null) {
+            const waiterErr = await waiterReport.retireFailed;
+            if (waiterErr !== null) {
+              state.retireError ??= waiterErr;
             }
           }
+          await retireSubtree();
+          return;
+        }
+        // Without a supervisor, rely strictly on the surviving `peak-waiter`'s affirmative
+        // `ownerRetired` verdict; missing evidence fails closed (tainting locks) rather than
+        // signalling an unowned numeric PGID.
+        const waiterRetired = waiterReport === null ? null : await waiterReport.ownerRetired;
+        if (waiterRetired === null) {
+          state.retireError ??= 'owner-guard waiter exited without confirming retirement';
+        } else if (!waiterRetired.ok) {
+          state.retireError ??= waiterRetired.reason;
         }
       })();
       return retireLockPromise;
@@ -2029,22 +2028,44 @@ async function runCommand(
     const terminate = async (): Promise<void> => {
       // The gate's state is taken before the teardown frees a core: a case running now ran, one waiting never starts.
       gated?.cases.ending();
-      // When `peak-waiter` guards a lock-bearing command, the command leads its own process group
-      // (`runner`) outside `peak-waiter`'s group (`child.pid`). Escalate against the command's
-      // group first so `peak-waiter` stays alive to retire outside-group descendants and send
-      // `owner-retired` to `cpu-pool`.
-      const targetGroup = await resolveTargetGroupPid();
-      await killChildTree(targetGroup);
+      if (needsOwnerGuard && waiterReport !== null && child.pid !== undefined) {
+        // Signal `peak-waiter` directly so cancellation is serialized cleanly with launch and
+        // `peak-waiter` performs `SIGTERM -> killAfterMs -> SIGKILL -> retireOwnedSubtree -> owner-retired`.
+        await killChildTree();
+        const waiterBudgetMs = Math.max(killAfterMs, 0) + REAP_AFTER_FORCE_KILL_MS;
+        if (!state.settled) {
+          await settledWithin(exitPromise, waiterBudgetMs);
+        }
+        if (state.settled) {
+          return;
+        }
+        // Waiter itself failed to exit within escalation grace: force-kill the waiter so missing
+        // guard acknowledgement taints locks in `cpu-pool`.
+        state.forceKillNeeded = true;
+        state.retireError ??= 'owner-guard waiter did not exit after cancellation';
+        appendStderr(`Force-killing unresponsive owner-guard waiter after killAfterMs=${killAfterMs}: ${command}\n`);
+        try {
+          process.kill(child.pid, 'SIGKILL');
+        } catch {
+          // Waiter exited right before SIGKILL.
+        }
+        await settledWithin(exitPromise, REAP_AFTER_FORCE_KILL_MS);
+        if (!state.settled) {
+          resolveExit({ code: 1, signal: 'SIGKILL' });
+        }
+        return;
+      }
+      await killChildTree();
       if (!state.settled && killAfterMs > 0) {
         await settledWithin(exitPromise, killAfterMs);
       }
       if (state.settled) {
-        if (targetGroup !== undefined && groupListed(targetGroup)) {
+        if (child.pid !== undefined && groupListed(child.pid)) {
           state.forceKillNeeded = true;
           appendStderr(
             `Force-killing what the ${state.expiry === null ? 'command' : 'timed-out command'} left in its process group: ${command}\n`,
           );
-          await forceKill(targetGroup);
+          await forceKill(child.pid);
         }
         return;
       }
@@ -2052,18 +2073,10 @@ async function runCommand(
       appendStderr(
         `Force-killing ${state.expiry === null ? 'command' : 'timed out command'} after killAfterMs=${killAfterMs}: ${command}\n`,
       );
-      if (targetGroup !== undefined) await forceKill(targetGroup);
-      // If we force-killed the command's own group, wait for `peak-waiter` to finish retiring any
-      // outside-group descendants and send `owner-retired` before falling back to killing the waiter.
-      if (targetGroup !== undefined && child.pid !== undefined && targetGroup !== child.pid && !state.settled) {
-        await settledWithin(exitPromise, REAP_AFTER_FORCE_KILL_MS);
-        if (!state.settled) {
-          await forceKill(child.pid);
-        }
-      }
+      if (child.pid !== undefined) await forceKill(child.pid);
       // The repeats wait for the group to empty, the leader with it. Windows has no process groups, so there they have
       // nothing to wait on once the one signal is sent, and the leader's exit is awaited as it always was.
-      if (process.platform === 'win32' || targetGroup === undefined) {
+      if (process.platform === 'win32' || child.pid === undefined) {
         await settledWithin(exitPromise, REAP_AFTER_FORCE_KILL_MS);
       }
       if (!state.settled) {
