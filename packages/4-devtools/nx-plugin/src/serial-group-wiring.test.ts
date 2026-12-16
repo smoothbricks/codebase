@@ -74,7 +74,7 @@ describe('the real-APFS serial groups of this repository', () => {
     // The three cases. An unrelated crate reruns neither group. A scenario edit reruns the device group alone,
     // because no host crate depends on the crate the scenarios live in. A change to the production substrate, or to
     // what it links, reruns both, because the host crates link it too.
-    expect(reruns('packages/1-base/columine/crates/columine-vm/src/lib.rs')).toEqual({ device: false, host: false });
+    expect(reruns('packages/2-storage/lmao/crates/lmao-wasm/src/lib.rs')).toEqual({ device: false, host: false });
     expect(reruns(`${crates}/cowshed-apfs-tests/src/tests.rs`)).toEqual({ device: true, host: false });
     expect(reruns(`${crates}/cowshed-apfs/src/lib.rs`)).toEqual({ device: true, host: true });
     expect(reruns(`${crates}/cowshed-os/src/lib.rs`)).toEqual({ device: true, host: true });

@@ -35,19 +35,6 @@
         "@scriptc/types": "^0.4.17",
       },
     },
-    "packages/1-base/bitmosaic": {
-      "name": "@smoothbricks/bitmosaic",
-      "version": "0.0.0",
-    },
-    "packages/1-base/columine": {
-      "name": "@smoothbricks/columine",
-      "version": "0.4.4-next.0",
-      "devDependencies": {
-        "@smoothbricks/validation": "workspace:*",
-        "@uwdata/flechette": "^2.8.1",
-        "typescript": "^6.0.3",
-      },
-    },
     "packages/1-base/duration": {
       "name": "@smoothbricks/duration",
       "version": "0.1.13-next.0",
@@ -322,6 +309,8 @@
         "smoo-nx-tsconfig-inputs": "./dist/bin/smoo-nx-tsconfig-inputs.js",
         "smoo-nx-cross-test-archive": "./dist/bin/smoo-nx-cross-test-archive.js",
         "smoo-nx-platform-test-runner": "./dist/bin/smoo-nx-platform-test-runner.js",
+        "smoo-nx-ttsc-go-work": "./dist/bin/smoo-nx-ttsc-go-work.js",
+        "smoo-nx-prepare-ttsc-hosts": "./dist/bin/smoo-nx-prepare-ttsc-hosts.js",
       },
       "dependencies": {
         "@nx/js": "24.1.1",
@@ -1890,15 +1879,11 @@
 
     "@smoothbricks/bend-emit": ["@smoothbricks/bend-emit@workspace:packages/3-compiler/bend-emit"],
 
-    "@smoothbricks/bitmosaic": ["@smoothbricks/bitmosaic@workspace:packages/1-base/bitmosaic"],
-
     "@smoothbricks/build-inputs": ["@smoothbricks/build-inputs@workspace:packages/4-devtools/build-inputs"],
 
     "@smoothbricks/cargo-retain": ["@smoothbricks/cargo-retain@workspace:packages/4-devtools/cargo-retain"],
 
     "@smoothbricks/cli": ["@smoothbricks/cli@workspace:packages/4-devtools/cli"],
-
-    "@smoothbricks/columine": ["@smoothbricks/columine@workspace:packages/1-base/columine"],
 
     "@smoothbricks/cowshed": ["@smoothbricks/cowshed@workspace:packages/6-platform/cowshed"],
 

@@ -7,9 +7,6 @@
       "path": "./packages/1-base/aspects"
     },
     {
-      "path": "./packages/1-base/columine"
-    },
-    {
       "path": "./packages/1-base/duration"
     },
     {
