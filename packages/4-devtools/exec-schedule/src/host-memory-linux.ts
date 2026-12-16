@@ -111,11 +111,15 @@ const decodeOctal = (field: string): string =>
 function cgroup2Mounts(mountinfo: string): { root: string; point: string }[] {
   const mounts: { root: string; point: string }[] = [];
   for (const line of mountinfo.split('\n')) {
+    if (line.length === 0) continue;
     const fields = line.split(' ');
     const separator = fields.indexOf('-');
-    const [root, point] = [fields[3], fields[4]];
-    if (separator !== -1 && fields[separator + 1] === 'cgroup2' && root !== undefined && point !== undefined) {
-      mounts.push({ root: decodeOctal(root), point: decodeOctal(point) });
+    if (separator !== -1 && separator + 1 < fields.length && fields.length > 4 && fields[separator + 1] === 'cgroup2') {
+      const root = fields[3];
+      const point = fields[4];
+      if (root !== undefined && point !== undefined) {
+        mounts.push({ root: decodeOctal(root), point: decodeOctal(point) });
+      }
     }
   }
   return mounts;
