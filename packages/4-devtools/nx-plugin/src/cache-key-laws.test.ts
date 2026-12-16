@@ -717,7 +717,7 @@ async function materializeExtendedTsconfigs(
         );
         const pkgRoot = dirname(pkgManifest);
         assertInsideRoot(pkgRoot, resolved, `package extends ${entry}`);
-        const nextDestPkgRoot = assertInsideRoot(
+        const nextDestPkgRoot = assertPhysicalWriteTarget(
           viewRoot,
           join(dirname(safeDest), 'node_modules', pkgName),
           `nested extends pkg ${pkgName}`,
@@ -725,10 +725,14 @@ async function materializeExtendedTsconfigs(
         await mkdir(nextDestPkgRoot, { recursive: true });
         await copyFile(
           pkgManifest,
-          assertInsideRoot(viewRoot, join(nextDestPkgRoot, 'package.json'), `nested extends manifest ${pkgName}`),
+          assertPhysicalWriteTarget(
+            viewRoot,
+            join(nextDestPkgRoot, 'package.json'),
+            `nested extends manifest ${pkgName}`,
+          ),
           constants.COPYFILE_FICLONE,
         );
-        const nextDest = assertInsideRoot(
+        const nextDest = assertPhysicalWriteTarget(
           viewRoot,
           join(nextDestPkgRoot, relative(pkgRoot, resolved)),
           `nested extends config ${entry}`,
@@ -756,7 +760,7 @@ async function materializeExtendedTsconfigs(
       const pkgManifest = createRequire(join(fromDir, 'package.json')).resolve(`${pkgName}/package.json`);
       const pkgRoot = dirname(pkgManifest);
       assertInsideRoot(pkgRoot, resolved, `workspace package extends ${entry} in ${file}`);
-      const destPkgRoot = assertInsideRoot(
+      const destPkgRoot = assertPhysicalWriteTarget(
         viewRoot,
         join(viewRoot, dirname(file), 'node_modules', pkgName),
         `workspace extends pkg ${pkgName}`,
@@ -764,13 +768,17 @@ async function materializeExtendedTsconfigs(
       await mkdir(destPkgRoot, { recursive: true });
       await copyFile(
         pkgManifest,
-        assertInsideRoot(viewRoot, join(destPkgRoot, 'package.json'), `workspace extends manifest ${pkgName}`),
+        assertPhysicalWriteTarget(viewRoot, join(destPkgRoot, 'package.json'), `workspace extends manifest ${pkgName}`),
         constants.COPYFILE_FICLONE,
       );
       await copyPackageChain(
         resolved,
         pkgRoot,
-        assertInsideRoot(viewRoot, join(destPkgRoot, relative(pkgRoot, resolved)), `workspace extends config ${entry}`),
+        assertPhysicalWriteTarget(
+          viewRoot,
+          join(destPkgRoot, relative(pkgRoot, resolved)),
+          `workspace extends config ${entry}`,
+        ),
         destPkgRoot,
       );
     }
@@ -790,8 +798,9 @@ async function materializeWorkspaceView(
   outputs: Readonly<Record<string, RepresentativeOutput>>,
 ): Promise<void> {
   const dirs = new Set<string>();
-  for (const file of indexedFiles) dirs.add(dirname(assertInsideRoot(viewRoot, join(viewRoot, file), file)));
-  for (const file of Object.keys(outputs)) dirs.add(dirname(assertInsideRoot(viewRoot, join(viewRoot, file), file)));
+  for (const file of indexedFiles) dirs.add(dirname(assertPhysicalWriteTarget(viewRoot, join(viewRoot, file), file)));
+  for (const file of Object.keys(outputs))
+    dirs.add(dirname(assertPhysicalWriteTarget(viewRoot, join(viewRoot, file), file)));
   await Promise.all([...dirs].map((dir) => mkdir(dir, { recursive: true })));
 
   const realViewRoot = realpathSync(viewRoot);
@@ -969,9 +978,10 @@ function diffColdHashes(first: ColdHashRun, second: ColdHashRun): string[] {
 
 /**
  * Assert that each cold child enumerated the full Rust runner roster (using the shared ordinal comparator) and that
- * EVERY required `(runner, producer)` pair (never skipping a missing producer and never letting one sibling mask
- * another) expanded >= 1 file matching both the runtime read glob and the runner's selector scope (enforcing direct
- * dependency membership when all matching selectors have `transitive: false`) with valid SHA-256 digests.
+ * EVERY required `(runner, producer)` pair — derived independently of `owner.unkeyed` so a missing edge or missing
+ * selector can never disappear from the required set — expanded >= 1 file where the EXACT SAME FILE satisfies the
+ * runtime read glob, matches a selector of `owner`, satisfies that selector's direct/transitive reach, and carries a
+ * valid SHA-256 digest.
  */
 function assertProducerFamiliesExpanded(run: ColdHashRun, judged: readonly Judged[]): void {
   const expectedRunners = judged.map(({ runner }) => runner.id).sort(ordinalCompare);
@@ -989,7 +999,7 @@ function assertProducerFamiliesExpanded(run: ColdHashRun, judged: readonly Judge
       const entry = run.hashes[owner.runner.id];
       expect(entry, `missing cold hash entry for ${owner.runner.id}`).toBeDefined();
       const leafProducers = Object.entries(owner.evidence)
-        .filter(([taskId, ev]) => ev === read.evidence && !owner.unkeyed.includes(taskId))
+        .filter(([, ev]) => ev === read.evidence)
         .map(([taskId]) => taskId)
         .sort(ordinalCompare);
       for (const leafProducerId of leafProducers) {
@@ -1000,25 +1010,23 @@ function assertProducerFamiliesExpanded(run: ColdHashRun, judged: readonly Judge
           `${owner.runner.id} must expand required producer ${leafProducerId} (via ${producerLabel})`,
         ).toBeDefined();
         const expandedFiles = expanded ?? [];
-        const matchingSelectors = owner.selectors.filter(({ glob }) =>
-          expandedFiles.some((file) => new Bun.Glob(glob).match(file)),
-        );
+        const runtimeReadFiles = expandedFiles.filter((file) => readMatcher.match(file));
         expect(
-          matchingSelectors.length,
-          `${owner.runner.id} selectors matched no expanded file of ${leafProducerId} (expanded: ${JSON.stringify(expandedFiles)})`,
-        ).toBeGreaterThan(0);
-        if (matchingSelectors.every(({ transitive }) => !transitive)) {
-          expect(
-            entry?.directDependencies.includes(leafProducerId),
-            `${owner.runner.id} selects ${leafProducerId} with transitive:false, so ${leafProducerId} must be a direct dependency`,
-          ).toBe(true);
-        }
-        const matched = expandedFiles.filter((file) => readMatcher.match(file));
-        expect(
-          matched.length,
+          runtimeReadFiles.length,
           `${owner.runner.id} depends on ${leafProducerId} (via ${producerLabel}) but Nx expandOutputs matched no file for ${read.glob} (expanded: ${JSON.stringify(expandedFiles)})`,
         ).toBeGreaterThan(0);
-        for (const file of matched) {
+        const keyedReadFiles = runtimeReadFiles.filter((file) =>
+          owner.selectors.some(
+            ({ glob, transitive }) =>
+              new Bun.Glob(glob).match(file) &&
+              (transitive || entry?.directDependencies.includes(leafProducerId) === true),
+          ),
+        );
+        expect(
+          keyedReadFiles.length,
+          `${owner.runner.id} reads ${JSON.stringify(runtimeReadFiles)} from ${leafProducerId} (via ${producerLabel}), but no reachable selector of ${owner.runner.id} matches the exact runtime-read file (selectors: ${JSON.stringify(owner.selectors)}, expanded: ${JSON.stringify(expandedFiles)})`,
+        ).toBeGreaterThan(0);
+        for (const file of keyedReadFiles) {
           expect(run.fileDigests[file], `missing digest for expanded file ${file}`).toMatch(/^[a-f0-9]{64}$/);
         }
       }
@@ -1300,6 +1308,64 @@ describe('the cache keys of the Rust runners of this repository, judged by specs
     };
     expect(() => assertProducerFamiliesExpanded(missingOnePair, judged)).toThrow(
       /must expand required producer cowshed:capability-probe/,
+    );
+    // Even if `owner.unkeyed` lists the missing producer, it must NOT be silently dropped from required pairs.
+    const judgedWithUnkeyed = judged.map((entry) =>
+      entry.runner.id === targetId ? { ...entry, unkeyed: [...entry.unkeyed, 'cowshed:capability-probe'] } : entry,
+    );
+    expect(() => assertProducerFamiliesExpanded(missingOnePair, judgedWithUnkeyed)).toThrow(
+      /must expand required producer cowshed:capability-probe/,
+    );
+  });
+
+  it('refuses when a producer emits both JS and .d.ts files, the runtime reads JS, and the runner selector keys only .d.ts', async () => {
+    const judged = await judgedRunners();
+    const { workspace } = await ownedWorkspaceView(judged);
+    const full = parseColdHashRun(await runInRepositoryNx(COLD_HASH_SCRIPT, workspace, { preload: false }));
+    const tsConsumer = judged.find(
+      ({ runner, evidence }) => runner.crate === 'cowshed-core' && evidence['cowshed:tsc-js'] !== undefined,
+    );
+    expect(tsConsumer).toBeDefined();
+    const targetId = tsConsumer?.runner.id ?? '';
+    const targetHash = full.hashes[targetId];
+    expect(targetHash).toBeDefined();
+    const jsFile = 'packages/6-platform/cowshed/dist/ts/index.js';
+    const dtsFile = 'packages/6-platform/cowshed/dist/ts/index.d.ts';
+    const withBothFiles: ColdHashRun = {
+      ...full,
+      fileDigests: {
+        ...full.fileDigests,
+        [jsFile]: 'a'.repeat(64),
+        [dtsFile]: 'b'.repeat(64),
+      },
+      hashes: {
+        ...full.hashes,
+        [targetId]: {
+          value: targetHash?.value ?? '',
+          command: targetHash?.command ?? '',
+          nodes: targetHash?.nodes ?? {},
+          directDependencies: targetHash?.directDependencies ?? [],
+          producerOutputs: {
+            ...(targetHash?.producerOutputs ?? {}),
+            'cowshed:tsc-js': [dtsFile, jsFile],
+          },
+        },
+      },
+    };
+    // Replace the runner's JS selector with a `.d.ts`-only selector: the selector matches `index.d.ts` and the
+    // runtime read matches `index.js`, so independent checks would falsely pass, whereas exact-same-file matching fails.
+    const dtsOnlyJudged = judged.map((entry) =>
+      entry.runner.id === targetId
+        ? {
+            ...entry,
+            selectors: entry.selectors.map((sel) =>
+              sel.glob.includes('dist/ts') ? { ...sel, glob: '**/dist/ts/**/*.d.ts' } : sel,
+            ),
+          }
+        : entry,
+    );
+    expect(() => assertProducerFamiliesExpanded(withBothFiles, dtsOnlyJudged)).toThrow(
+      /no reachable selector of .* matches the exact runtime-read file/,
     );
   });
 
