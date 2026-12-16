@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it } from 'bun:test';
 import { createHash } from 'node:crypto';
-import { chmodSync, lstatSync, readFileSync, utimesSync, writeFileSync } from 'node:fs';
+import { chmodSync, lstatSync, mkdirSync, readFileSync, utimesSync, writeFileSync } from 'node:fs';
 import {
   chmod,
   mkdir,
@@ -25,10 +25,12 @@ import typia from 'typia';
 import { pastTick } from './__tests__/past-tick.js';
 import {
   censusStart,
+  formatNodeDeltas,
   type GraphInstallationCensus,
   graphInstallationIdentity,
   type GraphWitness,
   installationIdentityOf,
+  movedNodeDeltas,
   movedNodes,
   nodeStamp,
   nodesUnchanged,
@@ -38,6 +40,7 @@ import {
   recordedInstallationCensus,
   recordedStamp,
   reusableGraph,
+  roleDirectoryMembers,
   SAME_TICK_NS,
   snapshotsEqual,
   stampMove,
@@ -709,6 +712,121 @@ describe('installed graph input identity', () => {
         null,
       ),
     ).toBeNull();
+  });
+
+  it('allows creating/removing unpublished .cache beside a published package during inspection, while refusing newly matched files', async () => {
+    const { plugin, resolver } = await packages();
+    let scratchTouched = false;
+    let detail = '';
+    const mutateScratch: typeof resolver = (name, paths) => {
+      const resolved = resolver(name, paths);
+      if (name === 'alias' && !scratchTouched) {
+        // Creating and removing `<pkg>/.cache` mutates the package root's mtime, but matches no publication glob.
+        const cache = join(plugin, '.cache');
+        const marker = join(cache, 'ttsc-plugin-hosts');
+        mkdirSync(cache, { recursive: true });
+        writeFileSync(marker, 'scratch');
+        scratchTouched = true;
+      }
+      return resolved;
+    };
+    const proof = graphInstallationIdentity(
+      root,
+      { plugins: ['@smoothbricks/nx-plugin'] },
+      mutateScratch,
+      expandOutputs,
+      null,
+      (reason) => {
+        detail = reason;
+      },
+    );
+    expect(scratchTouched).toBe(true);
+    expect(proof).not.toBeNull();
+    expect(detail).toBe('');
+
+    // Adding a newly matched file inside the published `dist` directory during inspection MUST still refuse with a structured delta.
+    let publishedAdded = false;
+    let publishedDetail = '';
+    const mutatePublished: typeof resolver = (name, paths) => {
+      const resolved = resolver(name, paths);
+      if (name === 'alias' && !publishedAdded) {
+        writeFileSync(join(plugin, 'dist', 'extra.js'), 'exports.extra = true;');
+        publishedAdded = true;
+      }
+      return resolved;
+    };
+    expect(
+      graphInstallationIdentity(
+        root,
+        { plugins: ['@smoothbricks/nx-plugin'] },
+        mutatePublished,
+        expandOutputs,
+        null,
+        (reason) => {
+          publishedDetail = reason;
+        },
+      ),
+    ).toBeNull();
+    expect(publishedAdded).toBe(true);
+    expect(publishedDetail).toContain('members [publication]');
+    expect(publishedDetail).toContain(join(plugin, 'dist'));
+    expect(publishedDetail).toContain('added=[extra.js]');
+  });
+
+  it('reports structured deltas for members, moved, ctime, and missing nodes, and keeps product role strict under .cache', async () => {
+    const dir = join(root, '.cache-product');
+    await mkdir(dir, { recursive: true });
+    const file = join(dir, 'bin.sh');
+    await writeFile(file, '#!/bin/sh\necho 1\n');
+    await chmod(file, 0o755);
+    await pastTick();
+    const dirStats = lstatSync(dir, { bigint: true });
+    const fileStats = lstatSync(file, { bigint: true });
+    const fileSha = createHash('sha256').update('#!/bin/sh\necho 1\n').digest('hex');
+
+    // Product role includes dot-prefixed entries under a .cache directory.
+    await writeFile(join(dir, '.hidden'), 'secret');
+    expect(roleDirectoryMembers(dir, ['product'])).toEqual(['.hidden', 'bin.sh']);
+    const memberDeltas = movedNodeDeltas([{ path: dir, stamp: nodeStamp(dirStats), roles: ['product'] }], {
+      evidence: () => ({ roles: ['product'], type: 'directory', mode: 0o755, entries: ['bin.sh'] }),
+    });
+    expect(memberDeltas).toHaveLength(1);
+    expect(memberDeltas[0]).toMatchObject({
+      reason: 'members',
+      roles: ['product'],
+      path: dir,
+      added: ['.hidden'],
+    });
+    const formattedMembers = formatNodeDeltas(memberDeltas);
+    expect(formattedMembers).toContain('members [product]');
+    expect(formattedMembers).toContain('added=[.hidden]');
+    expect(formattedMembers).toContain('old=(dev=');
+    expect(formattedMembers).toContain('new=(dev=');
+
+    // Executable mode change refuses even with same bytes and replaced inode.
+    const tmp = `${file}.tmp`;
+    await writeFile(tmp, '#!/bin/sh\necho 1\n');
+    await chmod(tmp, 0o644);
+    await rename(tmp, file);
+    const modeDeltas = movedNodeDeltas([{ path: file, stamp: nodeStamp(fileStats), roles: ['publication'] }], {
+      evidence: () => ({ roles: ['publication'], type: 'file', mode: 0o755, sha256: fileSha }),
+      allowSameContentInodeReplacement: true,
+    });
+    expect(modeDeltas).toHaveLength(1);
+    expect(modeDeltas[0]?.reason).toBe('moved');
+    expect(formatNodeDeltas(modeDeltas)).toContain('mode=0100755');
+    expect(formatNodeDeltas(modeDeltas)).toContain('mode=0100644');
+
+    // Missing node reports resolved->missing with error code.
+    await rm(file);
+    const missingDeltas = movedNodeDeltas([{ path: file, stamp: nodeStamp(fileStats), roles: ['product'] }]);
+    expect(missingDeltas).toHaveLength(1);
+    expect(missingDeltas[0]).toMatchObject({
+      reason: 'missing',
+      code: 'ENOENT',
+      transition: 'resolved->missing',
+    });
+    expect(formatNodeDeltas(missingDeltas)).toContain('resolved->missing');
   });
 
   it('refuses an unproved directory link instead of overlooking external plugin files', async () => {

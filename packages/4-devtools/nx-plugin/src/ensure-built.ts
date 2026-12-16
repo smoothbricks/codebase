@@ -51,12 +51,14 @@ import {
   nodesUnchanged,
   type NodeWitness,
   provenInstallationCensus,
+  type PublicationSpec,
   readArtifactWitness,
   readGraphWitness,
   recordedInstallationCensus,
   recordedStamp,
   reusableGraph,
   snapshotsEqual,
+  type WitnessRole,
   type WorkspaceSnapshot,
   workspaceSnapshot,
   writeWitness,
@@ -215,8 +217,11 @@ export interface EnsureBuiltProducerTaskInputs {
   readonly hashDetails: Readonly<NxNative.TaskHashDetails>;
   readonly files: readonly EnsureBuiltProducerFileInput[];
 }
-/** A tool node recorded in a producer receipt: its content witness plus the stamp the producer's census read it at. */
-export type EnsureBuiltProducerToolNode = EnsureBuiltOutputReceipt & { readonly stamp: string };
+/** A tool node recorded in a producer receipt: its content witness, witness roles, and the producer census stamp it was read at. */
+export type EnsureBuiltProducerToolNode = EnsureBuiltOutputReceipt & {
+  readonly stamp: string;
+  readonly roles: readonly WitnessRole[];
+};
 export interface EnsureBuiltProducerTool {
   readonly kind: 'module' | 'executable';
   readonly name: string;
@@ -225,6 +230,8 @@ export interface EnsureBuiltProducerTool {
   readonly physicalPath: string;
   readonly missing: readonly string[];
   readonly resolutions: readonly { readonly name: string; readonly from: string; readonly target: string | null }[];
+  /** Declared package publication rules (`files` + `exports`), re-expanded at check time to catch newly matching files. */
+  readonly publications?: readonly PublicationSpec[];
   /** Absolute node paths bind the physical closure, including package-owned build-volume aliases. */
   readonly nodes: readonly EnsureBuiltProducerToolNode[];
   readonly sha256: string;

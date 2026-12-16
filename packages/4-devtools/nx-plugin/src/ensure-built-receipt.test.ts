@@ -283,6 +283,27 @@ describe('provider receipt', () => {
     });
   });
 
+  it('strictly checks a declared output beneath a directory named .cache (including hidden files and byte mutations)', async () => {
+    const cacheDir = join(root, '.cache/product-out');
+    await mkdir(cacheDir, { recursive: true });
+    await writeFile(join(cacheDir, 'artifact.json'), '{"v":1}');
+    const cacheTask: Task = { ...task, outputs: ['.cache/product-out'] };
+    const first = providerReceipt(root, cacheTask.id, [cacheTask], proof, expandOutputs, source, producer);
+    expect(first.disposition).toBe('hit');
+    if (first.disposition !== 'hit') throw new Error(first.reason.detail);
+    await writeFile(join(cacheDir, '.extra'), 'hidden');
+    const withHidden = providerReceipt(root, cacheTask.id, [cacheTask], proof, expandOutputs, source, producer);
+    expect(withHidden.disposition).toBe('hit');
+    if (withHidden.disposition !== 'hit') throw new Error(withHidden.reason.detail);
+    expect(withHidden.receipt.producer.outputSha256).not.toBe(first.receipt.producer.outputSha256);
+    await rm(join(cacheDir, '.extra'));
+    await writeFile(join(cacheDir, 'artifact.json'), '{"v":2}');
+    const mutated = providerReceipt(root, cacheTask.id, [cacheTask], proof, expandOutputs, source, producer);
+    expect(mutated.disposition).toBe('hit');
+    if (mutated.disposition !== 'hit') throw new Error(mutated.reason.detail);
+    expect(mutated.receipt.producer.outputSha256).not.toBe(first.receipt.producer.outputSha256);
+  });
+
   it('binds a tracked symlink by its link text', async () => {
     await symlink('source.txt', join(root, 'tracked-link'));
     git('add', 'tracked-link');
@@ -722,6 +743,7 @@ describe('published producer receipt validation', () => {
         mode: toolMode,
         sha256: toolSha,
         stamp: recordedStamp(toolStats, censusStart()),
+        roles: ['resolution'],
       };
       const makeTool = (
         node: Extract<EnsureBuiltProducerToolNode, { readonly type: 'file' }>,
@@ -817,7 +839,7 @@ describe('published producer receipt validation', () => {
         await writeFile(
           receiptPath,
           JSON.stringify({
-            version: 1,
+            version: 2,
             disposition: 'published',
             receipt,
             projectGraph,
@@ -946,10 +968,16 @@ describe('published producer receipt validation', () => {
               return originalExpand(...args);
             };
             try {
-              expect(readProducerReceipt(root, 'app:build')).toEqual({
-                ok: false,
-                detail: `Producer tool namespace changed during independent product validation: ${toolPath}`,
-              });
+              const duringValidation = readProducerReceipt(root, 'app:build');
+              expect(duringValidation.ok).toBe(false);
+              if (!duringValidation.ok) {
+                expect(duringValidation.detail).toContain(
+                  'Producer tool namespace changed during independent product validation:',
+                );
+                expect(duringValidation.detail).toContain(toolPath);
+                expect(duringValidation.detail).toContain('[resolution]');
+                expect(duringValidation.detail).toContain('sha256=');
+              }
             } finally {
               native.expandOutputs = originalExpand;
               await writeFile(toolPath, originalToolBytes);
@@ -958,14 +986,18 @@ describe('published producer receipt validation', () => {
           },
         },
         {
-          name: 'a tool file rewritten in place before validation starts refuses naming the node',
+          name: 'a tool file rewritten in place before validation starts refuses with a structured delta naming the node',
           run: async () => {
             await writeFile(toolPath, '#!/bin/sh\nexit 2\n');
             try {
-              expect(readProducerReceipt(root, 'app:build')).toEqual({
-                ok: false,
-                detail: `Producer tool/module bytes changed: fixture-tool (${toolPath})`,
-              });
+              const rewritten = readProducerReceipt(root, 'app:build');
+              expect(rewritten.ok).toBe(false);
+              if (!rewritten.ok) {
+                expect(rewritten.detail).toContain('Producer tool/module bytes changed: fixture-tool');
+                expect(rewritten.detail).toContain(toolPath);
+                expect(rewritten.detail).toContain('[resolution]');
+                expect(rewritten.detail).toContain('sha256=');
+              }
             } finally {
               await writeFile(toolPath, originalToolBytes);
               await chmod(toolPath, toolMode);

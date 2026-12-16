@@ -19,11 +19,15 @@ import { CARGO_TOOLCHAIN_PIN_INPUTS, cargoRuntimeInput, cargoToolchainPathsInput
 import {
   type CensusRead,
   censusStart,
-  directoryMembers,
+  formatNodeDeltas,
+  movedNodeDeltas,
   movedNodes,
   type NodeWitness,
+  type PublicationSelection,
   recordedStamp,
+  roleDirectoryMembers,
   type StampFields,
+  type WitnessRole,
 } from './ensure-built-witness.js';
 import type {
   EnsureBuiltOutputReceipt,
@@ -163,9 +167,11 @@ export function receiptNode(
   census?: { readonly start: bigint; readonly observed: NodeWitness[] },
   recorded?: (path: string, stats: StampFields) => string | undefined,
   known?: CensusRead,
+  roles: readonly WitnessRole[] = ['product'],
+  publications?: ReadonlyMap<string, PublicationSelection>,
 ): EnsureBuiltOutputReceipt {
   const stats = known?.stats ?? lstatSync(path, { bigint: true });
-  census?.observed.push({ path, stamp: recordedStamp(stats, known?.start ?? census.start) });
+  census?.observed.push({ path, stamp: recordedStamp(stats, known?.start ?? census.start), roles });
   const mode = Number(stats.mode & 0o7777n);
   if (stats.isFile())
     return {
@@ -176,7 +182,7 @@ export function receiptNode(
     };
   if (stats.isSymbolicLink()) return { path: name, type: 'symlink', mode, linkText: readlinkSync(path) };
   if (stats.isDirectory()) {
-    const entries = known?.entries ?? directoryMembers(path);
+    const entries = known?.entries ?? roleDirectoryMembers(path, roles, publications);
     return {
       path: name,
       type: 'directory',
@@ -499,7 +505,7 @@ export function providerReceipt(
         for (const segment of entry.split('/').slice(0, -1)) {
           parent = join(parent, segment);
           const stats = lstatSync(parent, { bigint: true });
-          observed.push({ path: parent, stamp: recordedStamp(stats, census.start) });
+          observed.push({ path: parent, stamp: recordedStamp(stats, census.start), roles: ['product'] });
           parents.add(parent);
           if (!stats.isDirectory()) return failed(`Symlinked public output parent ${parent}`);
         }
@@ -519,15 +525,29 @@ export function providerReceipt(
     // An output whose stamp does not prove it (its ctime alone moved, or it was read in the tick it changed in, as a
     // task's last writes are) is re-read against its record. A parent directory binds only the real directory the path
     // runs through, which the device, inode and mode its kept stamp still show.
-    const moved = movedNodes(observed, (path) => {
-      const record = outputs.get(relative(root, path));
-      if (record === undefined) return parents.has(path);
-      const now = receiptNode(path, record.path);
-      return record.type === 'directory' && now.type === 'directory'
-        ? record.mode === now.mode && JSON.stringify(record.entries) === JSON.stringify(now.entries)
-        : JSON.stringify(record) === JSON.stringify(now);
+    const deltas = movedNodeDeltas(observed, {
+      defaultRoles: ['product'],
+      evidence: (path) => {
+        const record = outputs.get(relative(root, path));
+        if (record === undefined) return { roles: ['product'], type: 'directory' };
+        if (record.type === 'file')
+          return { roles: ['product'], type: 'file', mode: record.mode, sha256: record.sha256 };
+        if (record.type === 'symlink')
+          return { roles: ['product'], type: 'symlink', mode: record.mode, linkText: record.linkText };
+        return { roles: ['product'], type: 'directory', mode: record.mode, entries: record.entries };
+      },
+      sameOnCtime: (path) => {
+        const record = outputs.get(relative(root, path));
+        if (record === undefined) return parents.has(path);
+        const now = receiptNode(path, record.path);
+        return record.type === 'directory' && now.type === 'directory'
+          ? record.mode === now.mode && JSON.stringify(record.entries) === JSON.stringify(now.entries)
+          : JSON.stringify(record) === JSON.stringify(now);
+      },
+      currentEntries: (path, roles) => roleDirectoryMembers(path, roles),
     });
-    if (moved !== null) return failed(`Public outputs changed during independent census: ${moved}`);
+    if (deltas.length > 0)
+      return failed(`Public outputs changed during independent census: ${formatNodeDeltas(deltas)}`);
     const outputSha256 = createHash('sha256').update(JSON.stringify(receipts)).digest('hex');
     return {
       disposition: 'hit',
