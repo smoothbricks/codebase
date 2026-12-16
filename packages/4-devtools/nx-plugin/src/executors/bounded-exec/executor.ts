@@ -153,6 +153,7 @@ import {
   type OperationalCause,
   readJunitReport,
   taskDirectory,
+  updateRecord,
   withJunitReport,
   writeRecord,
 } from './verdict.js';
@@ -556,6 +557,7 @@ async function runCommand(
   // Before spawn there is nothing to retire. Once started, only the owner's terminal retirement permits deletion.
   let subtreeRetired = true;
   let subtreeRetirementFailed = false;
+  let requireGuardedRetirement = false;
   // Inside a sandbox whose exec host holds a RAM host lease (`<mount>/h<5>`), recognize it without probing the
   // volume marker or lock and take a `<lease>/<5>` subdirectory (unless the target declared its own env.TMPDIR).
   const hostLease = tempVolume === null ? null : await recognizeHostLease(process.env.TMPDIR, tempVolume.mountpoint);
@@ -651,9 +653,12 @@ async function runCommand(
     const answer = await admission;
     admission = null;
     if (answer.kind !== 'admitted') {
-      appendStderr(
-        `cowshed: the command ran without an owned subtree (${answer.kind === 'refused' ? `supervisor: ${answer.reason}` : answer.detail}); nothing retires what it left running\n`,
-      );
+      const msg = `the command ran without an owned subtree (${answer.kind === 'refused' ? `supervisor: ${answer.reason}` : answer.detail}); nothing retires what it left running`;
+      appendStderr(`cowshed: ${msg}\n`);
+      if (requireGuardedRetirement) {
+        subtreeRetirementFailed = true;
+        state.retireError ??= msg;
+      }
       return;
     }
     // What the command left running is a leak, whichever way the command ended: its supervisor ends exactly the
@@ -676,6 +681,9 @@ async function runCommand(
         return;
       case 'refused':
         subtreeRetirementFailed = true;
+        if (requireGuardedRetirement) {
+          state.retireError ??= `the supervisor refused to retire the command's processes (${retired.reason})`;
+        }
         appendStderr(`cowshed: the supervisor refused to retire the command's processes (${retired.reason})\n`);
         return;
       case 'failed':
@@ -1064,6 +1072,7 @@ async function runCommand(
     let commandSpawned = false;
     const needsOwnerGuard =
       grant !== null && grant.ownerToken !== null && inherited !== null && process.platform !== 'win32';
+    requireGuardedRetirement = needsOwnerGuard;
     const releaseCpu = (): Promise<void> => {
       cpuReleased ??= (async () => {
         try {
@@ -1170,17 +1179,20 @@ async function runCommand(
         cpu.tokens >= 1
           ? ({ jobs: cpu.tokens, peakBytes, source: peakSource, enforcedJobs } as const)
           : null;
-      const nextPeakHistory = recordPeakObservation(lastPeakHistory, credibleObservation, credibleObservation !== null);
-      await writeRecord(recordDirectory, {
-        task: task.id,
-        hash: task.hash,
-        verdict,
-        ...(cpu ? { cpu } : {}),
-        ...(parentWait ? { cpuWait: parentWait } : {}),
-        peakBytes,
-        // Always persist `peakHistory` (including `[]`) on passed verdicts so a first `rusage-fallback`
-        // or unenforced passed run is never misclassified as a legacy v1 record on reread.
-        ...(nextPeakHistory.length > 0 || verdict.outcome === 'passed' ? { peakHistory: nextPeakHistory } : {}),
+      await updateRecord(recordDirectory, (current) => {
+        const baseHistory = current?.peakHistory !== undefined ? current.peakHistory : lastPeakHistory;
+        const nextPeakHistory = recordPeakObservation(baseHistory, credibleObservation, credibleObservation !== null);
+        return {
+          task: task.id,
+          hash: task.hash,
+          verdict,
+          ...(cpu ? { cpu } : {}),
+          ...(parentWait ? { cpuWait: parentWait } : {}),
+          peakBytes,
+          // Always persist `peakHistory` (including `[]`) on passed verdicts so a first `rusage-fallback`
+          // or unenforced passed run is never misclassified as a legacy v1 record on reread.
+          ...(nextPeakHistory.length > 0 || verdict.outcome === 'passed' ? { peakHistory: nextPeakHistory } : {}),
+        };
       });
     };
     // A run refused before its command starts says why, gives back its grant and RAM, and records the failure.
@@ -1244,7 +1256,7 @@ async function runCommand(
           if (lifecycleFailure !== null || state.expiry !== null || state.settled) return;
           lifecycleFailure = { kind: 'executor', message: `progress channel: ${detail}` };
           appendStderr(`bounded-exec: ${lifecycleFailure.message}\n`);
-          termination = terminate();
+          void ensureTerminated();
         },
       });
       if (!served.ok) {
@@ -1264,7 +1276,7 @@ async function runCommand(
           if (lifecycleFailure !== null || state.expiry !== null || state.settled) return;
           lifecycleFailure = { kind: 'executor', message: `case gate: ${detail}` };
           appendStderr(`bounded-exec: ${lifecycleFailure.message}\n`);
-          termination = terminate();
+          void ensureTerminated();
         },
       });
       if (!served.ok) {
@@ -1520,7 +1532,7 @@ async function runCommand(
               resultFailure = error;
               lifecycleFailure ??= { kind: 'executor', message: error };
               appendStderr(`bounded-exec: ${error}\n`);
-              termination = terminate();
+              void ensureTerminated();
             }
           },
     );
@@ -1703,7 +1715,7 @@ async function runCommand(
       if (error !== null && lifecycleFailure === null) {
         lifecycleFailure = { kind: 'executor', message: error };
         appendStderr(`bounded-exec: ${error}\n`);
-        termination = terminate();
+        void ensureTerminated();
       }
     };
     if (lifecycle !== null) {
@@ -1911,7 +1923,7 @@ async function runCommand(
         }
       }
       cancelCapture();
-      termination = terminate();
+      void ensureTerminated();
     };
 
     // Whether the group still lists members. A probe that fails proves nothing about the group, so it is told, and the
@@ -1954,21 +1966,25 @@ async function runCommand(
         tell(`${msg}\n`);
       }
     };
-    // Single verified retirement path before releasing a lock-bearing CPU grant: drains the waiter's
-    // retirement status, retires any supervised subtree, and force-kills/verifies any leftover group
-    // members so `clear-owner` is NEVER sent while a descendant may still hold Cargo's lock.
-    const retireBeforeLockRelease = async (): Promise<void> => {
-      if (!needsOwnerGuard) return;
-      if (waiterReport !== null) {
-        const waiterErr = await waiterReport.retireFailed;
-        if (waiterErr !== null) {
-          state.retireError ??= waiterErr;
+    // Single memoized verified retirement path before releasing a lock-bearing CPU grant: drains the
+    // waiter's retirement status, retires any supervised subtree, and force-kills/verifies any leftover
+    // group members so `clear-owner` is NEVER sent while a descendant may still hold Cargo's lock.
+    let retireLockPromise: Promise<void> | null = null;
+    const retireBeforeLockRelease = (): Promise<void> => {
+      if (!needsOwnerGuard) return Promise.resolve();
+      retireLockPromise ??= (async () => {
+        if (waiterReport !== null) {
+          const waiterErr = await waiterReport.retireFailed;
+          if (waiterErr !== null) {
+            state.retireError ??= waiterErr;
+          }
         }
-      }
-      await retireSubtree();
-      if (owner === null && child.pid !== undefined && process.platform !== 'win32' && groupListed(child.pid)) {
-        await forceKill(child.pid);
-      }
+        await retireSubtree();
+        if (owner === null && child.pid !== undefined && process.platform !== 'win32' && groupListed(child.pid)) {
+          await forceKill(child.pid);
+        }
+      })();
+      return retireLockPromise;
     };
     const terminate = async (): Promise<void> => {
       // The gate's state is taken before the teardown frees a core: a case running now ran, one waiting never starts.
@@ -2025,7 +2041,7 @@ async function runCommand(
         if (lifecycleFailure !== null || state.expiry !== null || state.settled) return;
         lifecycleFailure = cause;
         appendStderr(`bounded-exec: ${cause.message}\n`);
-        termination = terminate();
+        void ensureTerminated();
       };
       channel.on('error', (error) => failGrant(descriptorFailure(error.message)));
       if (reserved !== null) {
@@ -2213,7 +2229,12 @@ async function runCommand(
         appendStderr(`${describeRamTempError(full)}\n`);
       }
     }
-    const failed = code !== 0 || state.expiry !== null || state.poolCloseError !== null || lifecycleFailure !== null;
+    const failed =
+      code !== 0 ||
+      state.expiry !== null ||
+      state.poolCloseError !== null ||
+      state.retireError !== null ||
+      lifecycleFailure !== null;
     const failureVerdict: HostTaskFailureVerdict =
       state.expiry !== null ? 'timed-out' : exitCode === null && exitSignal !== null ? 'signalled' : 'failed';
     await releaseLease(failed, failureVerdict);

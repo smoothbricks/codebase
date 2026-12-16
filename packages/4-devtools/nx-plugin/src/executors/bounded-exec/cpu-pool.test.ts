@@ -13,7 +13,7 @@ import {
   writeSync,
 } from 'node:fs';
 import { writeFile } from 'node:fs/promises';
-import { connect, type Socket } from 'node:net';
+import { connect, createServer, type Socket } from 'node:net';
 import { dirname, join } from 'node:path';
 import { createInterface } from 'node:readline';
 import typia from 'typia';
@@ -997,7 +997,7 @@ describe('protocol v2, lock-set exclusivity, exclusive oversize, and socket sing
   });
 
   it('bounds multibyte UTF-8 completion errors within MAX_REQUEST_BYTES and reports explicit ack failure when server closes', async () => {
-    const { pool, parent } = await openPool(2);
+    const { parent } = await openPool(2);
     const leader1 = await joinCpuPoolFlight(parent, 'flight:utf8', 'leader');
     expect(leader1.kind).toBe('leader');
     if (leader1.kind !== 'leader') return;
@@ -1010,13 +1010,33 @@ describe('protocol v2, lock-set exclusivity, exclusive oversize, and socket sing
       expect(late1.outcome.status).toBe('failed');
     }
 
-    // If the pool closes before completion ack arrives, complete() returns { ok: false } instead of silently succeeding!
-    const leader2 = await joinCpuPoolFlight(parent, 'flight:lost-ack', 'leader');
-    expect(leader2.kind).toBe('leader');
-    if (leader2.kind !== 'leader') return;
-    await pool.close();
-    const ack2 = await leader2.complete({ status: 'succeeded' });
-    expect(ack2.ok).toBe(false);
+    // If a server closes the socket before completion ack arrives, complete() returns { ok: false } instead of silently succeeding!
+    const dropDir = await ownedSocketDirectory('drop-ack-', 'p.sock');
+    const dropSocket = join(dropDir, 'p.sock');
+    const dropServer = createServer((sock) => {
+      let sentLeader = false;
+      sock.on('data', () => {
+        if (!sentLeader) {
+          sentLeader = true;
+          sock.write(`${JSON.stringify({ ok: true, flight: 'leader', server: process.pid })}\n`);
+        } else {
+          // Close without sending `{"ok":true,"flight":"recorded"}`!
+          sock.destroy();
+        }
+      });
+    });
+    await new Promise<void>((done) => dropServer.listen(dropSocket, done));
+    try {
+      const leader2 = await joinCpuPoolFlight({ socket: dropSocket, tokens: 2 }, 'flight:lost-ack', 'leader');
+      expect(leader2.kind).toBe('leader');
+      if (leader2.kind === 'leader') {
+        const ack2 = await leader2.complete({ status: 'succeeded' });
+        expect(ack2.ok).toBe(false);
+      }
+    } finally {
+      await new Promise<void>((done) => dropServer.close(() => done()));
+      rmSync(dropDir, { recursive: true, force: true });
+    }
   });
 
   it('wakes a runnable disjoint peer via FIFO token return while a lock-blocked head waits, and preserves the lending barrier', async () => {
@@ -1289,7 +1309,7 @@ describe('protocol v2, lock-set exclusivity, exclusive oversize, and socket sing
       expect(failedGroup.reason).toContain('EPERM');
     }
 
-    // Reused PID (different birth timestamp) MUST NOT be returned as an owned kill target!
+    // Reused PID (different birth timestamp) MUST NOT be returned OR have its unrelated children expanded!
     const reused = collectOwnedMembers({
       selfPid: 100,
       rootPid: 200,
@@ -1299,11 +1319,12 @@ describe('protocol v2, lock-set exclusivity, exclusive oversize, and socket sing
       probes: {
         platform: 'darwin',
         groupPids: () => [200, 300],
-        childPids: () => [],
-        startedUs: (pid) => (pid === 200 ? 9_999_999 : 2_000_000),
+        childPids: (pid) => (pid === 200 ? [999] : []),
+        startedUs: (pid) => (pid === 200 ? 9_999_999 : pid === 999 ? 9_999_999 : 2_000_000),
       },
     });
     expect(reused).toEqual({ ok: true, members: [{ pid: 300, birthUs: 2_000_000 }] });
+    expect(knownBirths.has(999)).toBe(false);
 
     // Unavailable group enumeration on Linux MUST fail closed (`ok: false`), never assuming empty!
     const linuxNoGroup = collectOwnedMembers({

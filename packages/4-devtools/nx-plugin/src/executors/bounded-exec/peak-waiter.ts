@@ -209,6 +209,19 @@ let childExited = false;
 void child.exited.then(() => {
   childExited = true;
 });
+const retainOwnedBirths = (): void => {
+  if (ownerGuard === null) return;
+  collectOwnedMembers({
+    selfPid: process.pid,
+    rootPid: root,
+    childAlive: !childExited,
+    rootBirthUs,
+    knownBirths,
+  });
+};
+// Retain initial descendant births right at launch (not just at shutdown) so descendants that
+// later leave the process group stay tracked in `knownBirths` (`11_shell.md`).
+retainOwnedBirths();
 
 let retirePromise: Promise<void> | null = null;
 const retireOwnedSubtree = (): Promise<void> => {
@@ -305,6 +318,7 @@ let treeSampled = false;
 let unreadTree: string | null = null;
 let reading: Promise<void> | null = null;
 const sample = async (): Promise<void> => {
+  retainOwnedBirths();
   try {
     treePeak = Math.max(treePeak, await memory.treeResidentBytes(root));
     treeSampled = true;

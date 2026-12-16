@@ -1,9 +1,9 @@
 import { execFile } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { closeSync, constants, openSync, readSync, writeSync } from 'node:fs';
-import { chmod, rm } from 'node:fs/promises';
+import { chmod, rm, rmdir } from 'node:fs/promises';
 import { connect, createServer, type Server, Socket } from 'node:net';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { promisify } from 'node:util';
 import typia from 'typia';
 import { ownedSocketDirectory } from '../../testing.js';
@@ -127,6 +127,8 @@ interface JoinFlightRequest {
   version: number & typia.tags.Type<'uint32'> & typia.tags.Minimum<1>;
   flightKey: string & typia.tags.MinLength<1> & typia.tags.MaxLength<256>;
   task?: string & typia.tags.MaxLength<256>;
+  /** Run-scoped artifact directory owned and retired by this cpu-pool once flights drain and pool closes. */
+  artifactDir?: string & typia.tags.MinLength<1> & typia.tags.MaxLength<1024>;
 }
 
 /** Leader completion message sent on the same open `join-flight` socket. */
@@ -584,6 +586,7 @@ export function joinCpuPoolFlight(
   withdrawn?: AbortSignal,
   completeAckTimeoutMs: number = FLIGHT_COMPLETE_ACK_MS,
   onFollowerSubscribed?: () => void,
+  artifactDir?: string,
 ): Promise<FlightJoin> {
   if (parent.socket.length === 0 || parent.socket.includes('\0')) {
     return Promise.resolve({
@@ -811,6 +814,7 @@ export function joinCpuPoolFlight(
       version: CPU_POOL_PROTOCOL_VERSION,
       flightKey: key,
       ...(task === undefined ? {} : { task: task.slice(0, MAX_TASK_LENGTH) }),
+      ...(artifactDir === undefined || artifactDir.length === 0 ? {} : { artifactDir: artifactDir.slice(0, 1024) }),
     };
     connection.write(`${JSON.stringify(req)}\n`, () => {
       wait.sent();
@@ -1121,6 +1125,15 @@ export async function createCpuPool(
   const taintedLocks = new Map<string, string>();
   const activeRetirements = new Map<Extract<Phase, { kind: 'holding' }>, () => void>();
   const pendingRetirements = new Set<Promise<void>>();
+  const flightArtifactDirs = new Set<string>();
+  let runningFlights = 0;
+  const flightDrainWaiters: (() => void)[] = [];
+  const notifyFlightDrained = (): void => {
+    if (runningFlights > 0) return;
+    while (flightDrainWaiters.length > 0) {
+      flightDrainWaiters.shift()?.();
+    }
+  };
   const findTaintedLock = (lockIds: readonly string[]): { readonly lock: string; readonly reason: string } | null => {
     for (const lock of lockIds) {
       const reason = taintedLocks.get(lock);
@@ -1268,6 +1281,7 @@ export async function createCpuPool(
     const existing = flights.get(flightKey);
     if (existing === undefined || existing.kind === 'done') return;
     flights.set(flightKey, { kind: 'done', result });
+    runningFlights = Math.max(0, runningFlights - 1);
     const reply: CpuPoolReply =
       result.status === 'succeeded'
         ? { ok: true, flight: 'result', status: 'succeeded' }
@@ -1279,6 +1293,7 @@ export async function createCpuPool(
       else follower.socket.destroy();
     }
     existing.followers.clear();
+    notifyFlightDrained();
   };
 
   function drain(arrived: number): void {
@@ -1715,9 +1730,13 @@ export async function createCpuPool(
           );
           return;
         }
+        if (parsed.artifactDir !== undefined && parsed.artifactDir.length > 0) {
+          flightArtifactDirs.add(parsed.artifactDir);
+        }
         const existing = flights.get(parsed.flightKey);
         if (existing === undefined) {
           flights.set(parsed.flightKey, { kind: 'running', leader: child, followers: new Set() });
+          runningFlights += 1;
           child.phase = { kind: 'flight-leader', flightKey: parsed.flightKey };
           socket.write(frame({ ok: true, flight: 'leader', server: process.pid }));
         } else if (existing.kind === 'running') {
@@ -1814,42 +1833,51 @@ export async function createCpuPool(
 
   const shutdown = (): Promise<CloseOutcome> => {
     shut ??= (async (): Promise<CloseOutcome> => {
+      // Stop admitting new connections/grants while draining any active in-flight compilations to
+      // their single terminal result (`specs/cowshed/05_gateway.md:2881-2889`).
       closing = true;
-      clearInterval(heartbeat);
       clearTimeout(settle);
       idle.observe(lending.now(), 0, false);
       stopWatching();
-      flights.clear();
       await started;
       // Settle every in-flight retirement deterministically on shutdown so shutdown NEVER hangs.
       for (const holder of [...activeRetirements.keys()]) {
         releaseHoldingPhase(holder);
         settleRetirement(holder);
       }
-      // Announce orderly accounting shutdown to active holders, flight leaders, and flight followers
-      // (`05_gateway.md`) before closing so live work is never misclassified as unexpected death.
+      // Announce orderly accounting shutdown to active CPU grant holders (`05_gateway.md`),
+      // destroy idle/queued sockets, and KEEP active `flight-leader` & `flight-follower` sockets
+      // open until every running flight delivers its single terminal result!
       const shutdownNotice = frame({ ok: true, shutdown: true });
       for (const [socket, child] of children) {
-        if (
-          (child.phase.kind === 'holding' ||
-            child.phase.kind === 'flight-leader' ||
-            child.phase.kind === 'flight-follower') &&
-          socket.writable
-        ) {
+        if (child.phase.kind === 'holding' && socket.writable) {
           socket.end(shutdownNotice);
           const destroyFallback = setTimeout(() => {
             if (!socket.destroyed) socket.destroy();
           }, 25);
           destroyFallback.unref();
+        } else if (child.phase.kind === 'flight-leader' || child.phase.kind === 'flight-follower') {
+          // Keep open while active flights drain to one terminal outcome.
         } else {
           socket.destroy();
         }
+      }
+      if (runningFlights > 0) {
+        // eslint-disable-next-line deadline/no-unbounded-wait -- WHY unbounded: active flights end when their leader completes or its socket closes on process exit
+        await new Promise<void>((done) => {
+          flightDrainWaiters.push(done);
+        });
+      }
+      clearInterval(heartbeat);
+      flights.clear();
+      for (const [socket] of children) {
+        if (!socket.destroyed) socket.destroy();
       }
       if (pendingRetirements.size > 0) {
         await Promise.allSettled([...pendingRetirements]);
       }
       if (listening) {
-        // eslint-disable-next-line deadline/no-unbounded-wait -- WHY unbounded: every accepted socket was destroyed just above, so the server closes without waiting on a peer
+        // eslint-disable-next-line deadline/no-unbounded-wait -- WHY unbounded: every accepted socket was closed or destroyed just above, so the server closes without waiting on a peer
         await new Promise<void>((done) => {
           server.close((error) => {
             if (error) {
@@ -1874,6 +1902,16 @@ export async function createCpuPool(
         await rm(directory, { recursive: true, force: true });
       } catch (error) {
         failures.push(`its directory was not removed: ${describe(error)}`);
+      }
+      // Retire every flight artifact directory owned by this pool run after active flights drained.
+      const parentDirs = new Set<string>();
+      for (const artifactDir of flightArtifactDirs) {
+        parentDirs.add(dirname(artifactDir));
+        await rm(artifactDir, { recursive: true, force: true }).catch(() => {});
+      }
+      flightArtifactDirs.clear();
+      for (const parentDir of parentDirs) {
+        await rmdir(parentDir).catch(() => {});
       }
       return failures.length === 0
         ? { ok: true }

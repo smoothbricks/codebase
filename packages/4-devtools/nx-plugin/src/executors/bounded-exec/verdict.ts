@@ -1,6 +1,6 @@
 import { randomBytes } from 'node:crypto';
 import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import type { PeakObservation } from '@smoothbricks/exec-schedule/admission';
 import typia from 'typia';
 import type { CpuGrantRecord } from './cpu-grant.js';
@@ -529,11 +529,60 @@ export async function clearTaskDirectory(directory: string): Promise<void> {
   ]);
 }
 
+const verdictDirQueues = new Map<string, Promise<void>>();
+
 export async function writeRecord(directory: string, record: BoundedExecRecord): Promise<void> {
   const target = join(directory, VERDICT_FILE);
   const staged = `${target}.${process.pid}.${randomBytes(4).toString('hex')}`;
   await writeFile(staged, `${JSON.stringify(record, null, 2)}\n`);
   await rename(staged, target);
+}
+
+/**
+ * Serialize read-latest -> merge -> atomic-write of `verdict.json` per cost-key/task directory
+ * both in-process (FIFO promise queue) and cross-process (`FileLock` on `verdict.lock`), so
+ * concurrent or out-of-order completions sharing a cost key never clobber each other's `peakHistory`.
+ */
+export async function updateRecord(
+  directory: string,
+  build: (current: BoundedExecRecord | null) => BoundedExecRecord,
+): Promise<BoundedExecRecord> {
+  const key = resolve(directory);
+  const prior = verdictDirQueues.get(key) ?? Promise.resolve();
+  let releaseQueue!: () => void;
+  const mine = new Promise<void>((done) => {
+    releaseQueue = done;
+  });
+  const chained = prior.then(() => mine);
+  verdictDirQueues.set(key, chained);
+  await prior;
+  try {
+    await mkdir(directory, { recursive: true });
+    const native = await import('nx/src/native/index.js');
+    const lock = native.IS_WASM ? null : new native.FileLock(join(directory, 'verdict.lock'));
+    lock?.lock();
+    try {
+      let current: BoundedExecRecord | null = null;
+      try {
+        current = await readRecord(directory);
+      } catch (error) {
+        if (!isNotFound(error)) {
+          // Preserve corrupt-verdict visibility to callers if needed; treat unreadable JSON as null only on ENOENT.
+          throw error;
+        }
+      }
+      const next = build(current);
+      await writeRecord(directory, next);
+      return next;
+    } finally {
+      lock?.unlock();
+    }
+  } finally {
+    releaseQueue();
+    if (verdictDirQueues.get(key) === chained) {
+      verdictDirQueues.delete(key);
+    }
+  }
 }
 
 /** The record in `directory`, or `null` when there is none. A malformed record throws. */

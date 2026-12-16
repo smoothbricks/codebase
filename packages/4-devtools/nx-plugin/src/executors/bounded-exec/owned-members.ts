@@ -101,7 +101,6 @@ function describeError(error: unknown): string {
  */
 export function collectOwnedMembers(input: CollectOwnedMembersInput): OwnedMembersOutcome {
   const probes = input.probes ?? HOST_OWNED_MEMBER_PROBES;
-  const candidatePids = new Set<number>();
 
   // Fail closed on ALL platforms if process-group enumeration is unavailable: never assume empty
   // because reparented descendants can outlive an exited root leader (`11_shell.md`).
@@ -120,50 +119,17 @@ export function collectOwnedMembers(input: CollectOwnedMembersInput): OwnedMembe
       reason: `membership-unreadable: could not read process group ${input.selfPid}: ${describeError(error)}`,
     };
   }
-  for (const pid of group) {
-    if (pid !== input.selfPid) candidatePids.add(pid);
-  }
-  // Always re-verify previously observed owned descendants even after the root leader exits.
-  for (const pid of input.knownBirths.keys()) {
-    if (pid !== input.selfPid) candidatePids.add(pid);
-  }
 
-  const stack: number[] = input.childAlive ? [input.rootPid, ...candidatePids] : [...candidatePids];
+  const verifiedByPid = new Map<number, VerifiedOwnedMember>();
   const visited = new Set<number>([input.selfPid]);
-  while (stack.length > 0) {
-    const cur = stack.pop();
-    if (cur === undefined || visited.has(cur)) continue;
-    visited.add(cur);
-    candidatePids.add(cur);
-    let children: number[];
-    try {
-      children = probes.childPids(cur);
-    } catch (error) {
-      // Distinguish a transient exited descendant from a real kernel probe failure.
-      let aliveBirth: number | null;
-      try {
-        aliveBirth = probes.startedUs(cur);
-      } catch (birthError) {
-        return {
-          ok: false,
-          reason: `membership-unreadable: could not inspect child processes of ${cur}: ${describeError(error)} (birth check failed: ${describeError(birthError)})`,
-        };
-      }
-      if ((cur === input.rootPid && input.childAlive) || aliveBirth !== null) {
-        return {
-          ok: false,
-          reason: `membership-unreadable: could not read child processes of ${cur}: ${describeError(error)}`,
-        };
-      }
-      continue;
-    }
-    for (const descendant of children) {
-      if (!visited.has(descendant)) stack.push(descendant);
-    }
-  }
+  const stack: VerifiedOwnedMember[] = [];
 
-  const verified: VerifiedOwnedMember[] = [];
-  for (const pid of candidatePids) {
+  // Validate a candidate PID's birth identity BEFORE admitting it or walking its children!
+  // If a remembered PID was recycled by the OS, reject it immediately so its new unrelated children
+  // are NEVER expanded or admitted into the owned process set.
+  const admitIfOwned = (pid: number): { readonly ok: true } | { readonly ok: false; readonly reason: string } => {
+    if (visited.has(pid)) return { ok: true };
+    visited.add(pid);
     let birth: number | null;
     try {
       birth = probes.startedUs(pid);
@@ -173,19 +139,82 @@ export function collectOwnedMembers(input: CollectOwnedMembersInput): OwnedMembe
         reason: `membership-unreadable: could not read birth identity for pid ${pid}: ${describeError(error)}`,
       };
     }
-    if (birth === null) continue;
+    if (birth === null) return { ok: true };
     if (pid === input.rootPid && input.rootBirthUs !== null && birth !== input.rootBirthUs) {
-      continue;
+      return { ok: true };
     }
     const prior = input.knownBirths.get(pid);
     if (prior !== undefined) {
-      if (prior !== birth) continue;
+      if (prior !== birth) return { ok: true };
     } else {
       input.knownBirths.set(pid, birth);
     }
-    verified.push({ pid, birthUs: birth });
+    const member: VerifiedOwnedMember = { pid, birthUs: birth };
+    verifiedByPid.set(pid, member);
+    stack.push(member);
+    return { ok: true };
+  };
+
+  // Seed initial candidates ONLY through `admitIfOwned` (identity checked BEFORE any expansion!).
+  const initialSeeds: number[] = [];
+  if (input.childAlive) initialSeeds.push(input.rootPid);
+  for (const pid of group) {
+    if (pid !== input.selfPid) initialSeeds.push(pid);
   }
-  return { ok: true, members: verified };
+  for (const pid of input.knownBirths.keys()) {
+    if (pid !== input.selfPid) initialSeeds.push(pid);
+  }
+  for (const pid of initialSeeds) {
+    const admitted = admitIfOwned(pid);
+    if (!admitted.ok) return admitted;
+  }
+
+  while (stack.length > 0) {
+    const cur = stack.pop();
+    if (cur === undefined) continue;
+    let children: number[];
+    try {
+      children = probes.childPids(cur.pid);
+    } catch (error) {
+      // Distinguish a transient exited descendant from a real kernel probe failure.
+      let aliveBirth: number | null;
+      try {
+        aliveBirth = probes.startedUs(cur.pid);
+      } catch (birthError) {
+        return {
+          ok: false,
+          reason: `membership-unreadable: could not inspect child processes of ${cur.pid}: ${describeError(error)} (birth check failed: ${describeError(birthError)})`,
+        };
+      }
+      if ((cur.pid === input.rootPid && input.childAlive) || aliveBirth === cur.birthUs) {
+        return {
+          ok: false,
+          reason: `membership-unreadable: could not read child processes of ${cur.pid}: ${describeError(error)}`,
+        };
+      }
+      continue;
+    }
+    // Re-check parent birth identity after reading `childPids` so a mid-read PID recycle discards unrelated children!
+    let postBirth: number | null;
+    try {
+      postBirth = probes.startedUs(cur.pid);
+    } catch (error) {
+      return {
+        ok: false,
+        reason: `membership-unreadable: could not re-verify birth identity for pid ${cur.pid}: ${describeError(error)}`,
+      };
+    }
+    if (postBirth !== null && postBirth !== cur.birthUs) {
+      verifiedByPid.delete(cur.pid);
+      continue;
+    }
+    for (const descendant of children) {
+      const admitted = admitIfOwned(descendant);
+      if (!admitted.ok) return admitted;
+    }
+  }
+
+  return { ok: true, members: [...verifiedByPid.values()] };
 }
 
 /** Re-verify `pid`'s immutable birth timestamp immediately before signalling it (guards against PID reuse). */
