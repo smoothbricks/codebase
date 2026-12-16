@@ -818,6 +818,8 @@ export interface RunMeasuredCompileOptions {
   readonly subtreeOwner?: SubtreeOwner | null | undefined;
   /** Optional lifecycle notification fired when the spawned waiter/command process emits `exit`. */
   readonly onProcessExit?: (pid: number | undefined) => void;
+  /** Optional timer scheduler for deterministic deadline testing; defaults to `setTimeout` / `clearTimeout`. */
+  readonly scheduleTimeout?: (fn: () => void, ms: number) => () => void;
 }
 
 export interface MeasuredCompileResult {
@@ -840,6 +842,12 @@ function shellEscapeArg(arg: string): string {
   return `'${arg.replaceAll("'", "'\\''")}'`;
 }
 
+const defaultScheduleTimeout = (fn: () => void, ms: number): (() => void) => {
+  const handle = setTimeout(fn, ms);
+  handle.unref();
+  return () => clearTimeout(handle);
+};
+
 async function runWithWaiterAndSubtree(
   target: MeasuredSpawnTarget,
   cwd: string,
@@ -851,6 +859,7 @@ async function runWithWaiterAndSubtree(
   cancelSignal?: AbortSignal,
   requireOwnerGuard = false,
   onProcessExit?: (pid: number | undefined) => void,
+  scheduleTimeout: (fn: () => void, ms: number) => () => void = defaultScheduleTimeout,
 ): Promise<{
   readonly exitCode: number;
   readonly signal: NodeJS.Signals | null;
@@ -955,7 +964,7 @@ async function runWithWaiterAndSubtree(
   let outputError: string | null = null;
   let spawnErrorCode: string | undefined;
   let spawnErrorMessage: string | undefined;
-  let timeoutHandle: NodeJS.Timeout | undefined;
+  let cancelTimeout: (() => void) | undefined;
   let termination: Promise<void> | null = null;
 
   const flushStdout = (): void => {
@@ -1067,7 +1076,7 @@ async function runWithWaiterAndSubtree(
   };
 
   if (timeoutMs !== undefined && timeoutMs > 0) {
-    timeoutHandle = setTimeout(() => {
+    cancelTimeout = scheduleTimeout(() => {
       if (stdioClosed) return;
       timedOut = true;
       if (waiterExited) {
@@ -1077,7 +1086,6 @@ async function runWithWaiterAndSubtree(
       appendStderr(`cowshed: compile timed out after ${timeoutMs}ms; terminating process tree\n`);
       void terminateTree();
     }, timeoutMs);
-    timeoutHandle.unref();
   }
 
   const onCancel = (): void => {
@@ -1216,7 +1224,7 @@ async function runWithWaiterAndSubtree(
       resolveClosed();
     }
   } finally {
-    clearTimeout(timeoutHandle);
+    cancelTimeout?.();
     cancelSignal?.removeEventListener('abort', onCancel);
   }
 
@@ -1479,6 +1487,7 @@ export async function runMeasuredCompile(options: RunMeasuredCompileOptions): Pr
         cancelController.signal,
         requireOwnerGuard,
         options.onProcessExit,
+        options.scheduleTimeout,
       );
       exitCode = ran.exitCode;
       signal = ran.signal;
