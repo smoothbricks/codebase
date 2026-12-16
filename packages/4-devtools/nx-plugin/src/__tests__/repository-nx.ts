@@ -8,8 +8,18 @@ import { nxFixtureRoot } from './fixture-nx-env.js';
 /** The repository this package is built in: its own nextest config, nx.json and manifests are what these tests judge. */
 export const REPOSITORY = fileURLToPath(new URL('../../../../..', import.meta.url));
 
-// The child computes outside this package's bunfig; it takes the same transform preload as the test runner.
-const VALIDATION_PRELOAD = fileURLToPath(import.meta.resolve('@smoothbricks/validation/bun/preload'));
+/** Resolve the Bun transform preload strictly from `workspaceRoot`'s own installation (never leaking the live checkout). */
+function validationPreloadFor(workspaceRoot: string): string {
+  return Bun.resolveSync(
+    '@smoothbricks/validation/bun/preload',
+    join(workspaceRoot, 'packages', '4-devtools', 'nx-plugin'),
+  );
+}
+
+export interface RepositoryNxOptions {
+  /** Pass `--preload` for scripts that import `.ts` sources; pure-JS view scripts set `false` so nothing outside the view loads. */
+  readonly preload?: boolean;
+}
 
 /**
  * What `script` (an ES module body, run by `bun -e` at `workspaceRoot`, defaulting to the repository root) writes to
@@ -18,13 +28,18 @@ const VALIDATION_PRELOAD = fileURLToPath(import.meta.resolve('@smoothbricks/vali
  * file cache and sockets belong to the fixture, so it neither starts a daemon nor writes the checkout's graph cache.
  * Each call costs a child process.
  */
-export async function runInRepositoryNx(script: string, workspaceRoot: string = REPOSITORY): Promise<string> {
+export async function runInRepositoryNx(
+  script: string,
+  workspaceRoot: string = REPOSITORY,
+  options?: RepositoryNxOptions,
+): Promise<string> {
   const data = await nxFixtureRoot('repository-nx-');
   try {
+    const preloadArgs = options?.preload === false ? [] : ['--preload', validationPreloadFor(workspaceRoot)];
     const env = Object.fromEntries(
       Object.entries(process.env).filter(([key]) => !key.startsWith('NX_') && !key.startsWith('MBX_')),
     );
-    const run = spawnSync(process.execPath, ['--preload', VALIDATION_PRELOAD, '-e', script], {
+    const run = spawnSync(process.execPath, [...preloadArgs, '-e', script], {
       cwd: workspaceRoot,
       encoding: 'utf8',
       maxBuffer: 256 * 1024 * 1024,

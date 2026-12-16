@@ -10,7 +10,7 @@
 // one for every platform (nx.json's targetDefaults), so a read the tests of any platform make is a read on all of them.
 import { afterAll, describe, expect, it } from 'bun:test';
 import { spawnSync } from 'node:child_process';
-import { constants } from 'node:fs';
+import { constants, existsSync } from 'node:fs';
 import {
   chmod,
   copyFile,
@@ -28,31 +28,33 @@ import {
   writeFile,
 } from 'node:fs/promises';
 import { createRequire } from 'node:module';
-import { dirname, isAbsolute, join, posix, relative, resolve } from 'node:path';
+import { dirname, isAbsolute, join, posix, relative, resolve, sep } from 'node:path';
 import type { ProjectGraph } from 'nx/src/config/project-graph';
 import type { Task } from 'nx/src/config/task-graph';
 import type { TargetConfiguration } from 'nx/src/devkit-exports.js';
 import { createTaskGraph } from 'nx/src/tasks-runner/create-task-graph.js';
+import { readConfigFile, sys as typescriptSys } from 'typescript';
 import typia from 'typia';
 import * as model from './__tests__/cache-key-model.js';
 import * as executor from './__tests__/executor-key-model.js';
-import { withNxFixture } from './__tests__/fixture-nx-env.js';
+import { openNxFixture, type OwnedNxFixture } from './__tests__/fixture-nx-env.js';
 import { testFileInstallation } from './__tests__/owned-installation.js';
 import { REPOSITORY, runInRepositoryNx } from './__tests__/repository-nx.js';
 import { packageNameFromCargoTestTarget } from './cargo-workspace.js';
 import { isRecord } from './type-guards.js';
 
 const installation = testFileInstallation();
-afterAll(() => installation.retire());
+let sharedViewFixture: OwnedNxFixture | undefined;
+let sharedViewPromise: Promise<OwnedNxFixture> | undefined;
+afterAll(async () => {
+  try {
+    if (sharedViewFixture !== undefined) await sharedViewFixture.retire();
+  } finally {
+    await installation.retire();
+  }
+});
 
 const DIAGNOSTICS_RELATIVE_PATH = 'packages/6-platform/cowshed/.cache/capability-probe/diagnostics.json';
-const REQUIRED_PRODUCER_FAMILIES = [
-  '**/capability-probe/diagnostics.json',
-  '**/cowshed.*.node',
-  '**/apfs-test-sweep/cowshed-test-sweep',
-  '**/sandbox-exec/cowshed-sandbox-exec',
-  '**/dist/ts/**/*',
-] as const;
 
 const BOUNDED_EXEC = '@smoothbricks/nx-plugin:bounded-exec';
 const TYPESCRIPT_EMIT = '@smoothbricks/nx-plugin:typescript-emit';
@@ -346,12 +348,16 @@ interface ColdRunnerHash {
   readonly value: string;
   readonly command: string;
   readonly nodes: Readonly<Record<string, string>>;
+  /** Sorted files expanded by Nx's `expandOutputs` for each producer dependency of this runner. */
+  readonly producerOutputs: Readonly<Record<string, readonly string[]>>;
 }
 
 interface ColdHashRun {
+  /** Sorted Rust runner IDs independently enumerated by this cold child process. */
+  readonly runners: readonly string[];
   readonly hashes: Readonly<Record<string, ColdRunnerHash>>;
-  /** Files matched by Nx's actual `expandOutputs` in the workspace view, keyed by required selector glob. */
-  readonly expanded: Readonly<Record<string, readonly string[]>>;
+  /** SHA-256 digests of every file expanded across all runners' selected producer outputs. */
+  readonly fileDigests: Readonly<Record<string, string>>;
 }
 
 const parseColdHashRun = typia.json.createAssertParse<ColdHashRun>();
@@ -363,15 +369,13 @@ const graph = await createProjectGraphAsync({ exitOnError: false });
 process.stdout.write(JSON.stringify({ nodes: graph.nodes, dependencies: graph.dependencies }));`;
 
 /**
- * What Nx hashes for each runner, in a cold process of its own against `process.cwd()`: both the final hash and the
- * sanitized per-input component vector, plus Nx's actual `expandOutputs` expansion for every required selector family.
+ * Cold child script run against `process.cwd()`: independently builds the project graph, enumerates its own Rust
+ * runner roster, constructs the task graph, runs Nx's real task hasher, expands every owning runner's dependency
+ * producer outputs via Nx's `expandOutputs`, and emits sanitized component vectors + file SHA-256 digests.
  * Raw environment variable values are never emitted: any `env:` component is SHA-256 hashed before serialization.
  */
-function hashScript(runners: readonly Runner[], requiredFamilies: readonly string[]): string {
-  const pairs = JSON.stringify(runners.map(({ project, target }) => [project, target]));
-  const families = JSON.stringify(requiredFamilies);
-  return `const { createHash } = await import('node:crypto');
-const { lstatSync, readdirSync } = await import('node:fs');
+const COLD_HASH_SCRIPT = `const { createHash } = await import('node:crypto');
+const { lstatSync, readdirSync, readFileSync, readlinkSync } = await import('node:fs');
 const { join } = await import('node:path');
 const { createProjectGraphAsync } = await import('nx/src/project-graph/project-graph.js');
 const { createTaskGraph } = await import('nx/src/tasks-runner/create-task-graph.js');
@@ -379,16 +383,86 @@ const { createTaskHasher } = await import('nx/src/hasher/create-task-hasher.js')
 const { readNxJson } = await import('nx/src/config/nx-json.js');
 const { expandOutputs } = await import('nx/src/native');
 const graph = await createProjectGraphAsync({ exitOnError: false });
-const runners = ${pairs};
-const families = ${families};
-const taskGraph = createTaskGraph(graph, {}, [...new Set(runners.map(([project]) => project))], [...new Set(runners.map(([, target]) => target))], undefined, {});
-const tasks = runners.map(([project, target]) => taskGraph.tasks[project + ':' + target]);
+const commandOf = (target) => {
+  const options = target?.options;
+  if (typeof options !== 'object' || options === null) return '';
+  if (typeof options.command === 'string') return options.command;
+  return Array.isArray(options.commands) ? options.commands.filter((c) => typeof c === 'string').join(' && ') : '';
+};
+const runnerPairs = Object.values(graph.nodes)
+  .flatMap((node) =>
+    Object.entries(node.data.targets ?? {}).flatMap(([target, configuration]) => {
+      const options = configuration?.options;
+      const hasNativeTest =
+        typeof options === 'object' &&
+        options !== null &&
+        typeof options.nativeTest === 'object' &&
+        options.nativeTest !== null &&
+        options.command === undefined;
+      return configuration?.executor === '@smoothbricks/nx-plugin:bounded-exec' &&
+        (/^cargo\\b/.test(commandOf(configuration)) || hasNativeTest)
+        ? [[node.name, target]]
+        : [];
+    }),
+  )
+  .sort(([lp, lt], [rp, rt]) => (lp + ':' + lt).localeCompare(rp + ':' + rt));
+const runners = runnerPairs.map(([project, target]) => project + ':' + target);
+const taskGraph = createTaskGraph(
+  graph,
+  {},
+  [...new Set(runnerPairs.map(([project]) => project))],
+  [...new Set(runnerPairs.map(([, target]) => target))],
+  undefined,
+  {},
+);
+const tasks = runners.map((id) => taskGraph.tasks[id]);
 const results = await createTaskHasher(graph, readNxJson(process.cwd())).hashTasks(tasks, taskGraph, process.env, process.cwd());
 const sanitize = (nodes) => Object.fromEntries(
   Object.entries(nodes ?? {})
     .sort(([left], [right]) => left.localeCompare(right))
     .map(([key, value]) => [key, key.startsWith('env:') ? 'env-sha256:' + createHash('sha256').update(String(value)).digest('hex') : String(value)]),
 );
+const fileDigests = {};
+const producerFileCache = new Map();
+const collectFiles = (rel, out) => {
+  const full = join(process.cwd(), rel);
+  const st = lstatSync(full, { throwIfNoEntry: false });
+  if (st === undefined) return;
+  if (st.isDirectory()) {
+    for (const name of readdirSync(full).sort()) collectFiles(rel + '/' + name, out);
+  } else {
+    out.add(rel);
+    if (!Object.hasOwn(fileDigests, rel)) {
+      fileDigests[rel] = st.isSymbolicLink()
+        ? 'symlink:' + readlinkSync(full)
+        : createHash('sha256').update(readFileSync(full)).digest('hex');
+    }
+  }
+};
+const expandedForProducer = (producerId) => {
+  const cached = producerFileCache.get(producerId);
+  if (cached !== undefined) return cached;
+  const producer = taskGraph.tasks[producerId];
+  const declared = producer?.outputs ?? [];
+  const entries = declared.length === 0 ? [] : expandOutputs(process.cwd(), declared);
+  const files = new Set();
+  for (const entry of entries) collectFiles(entry, files);
+  const list = [...files].sort();
+  producerFileCache.set(producerId, list);
+  return list;
+};
+const closureDependencies = (rootId) => {
+  const seen = new Set();
+  const queue = (taskGraph.dependencies[rootId] ?? []).map((edge) => edge.id);
+  for (let id = queue.pop(); id !== undefined; id = queue.pop()) {
+    if (seen.has(id)) continue;
+    seen.add(id);
+    for (const edge of taskGraph.dependencies[id] ?? []) {
+      if (!seen.has(edge.id)) queue.push(edge.id);
+    }
+  }
+  return [...seen].sort();
+};
 const hashes = Object.fromEntries(
   tasks.map((task, index) => [
     task.id,
@@ -396,29 +470,13 @@ const hashes = Object.fromEntries(
       value: results[index].value,
       command: results[index].details?.command ?? '',
       nodes: sanitize(results[index].details?.nodes),
+      producerOutputs: Object.fromEntries(
+        closureDependencies(task.id).map((depId) => [depId, expandedForProducer(depId)]),
+      ),
     },
   ]),
 );
-const declaredOutputs = [...new Set(Object.values(taskGraph.tasks).flatMap((task) => task.outputs ?? []))];
-const actualExpanded = declaredOutputs.length === 0 ? [] : expandOutputs(process.cwd(), declaredOutputs);
-const expandedFiles = new Set();
-const collectFiles = (rel) => {
-  const full = join(process.cwd(), rel);
-  const st = lstatSync(full, { throwIfNoEntry: false });
-  if (st === undefined) return;
-  if (st.isDirectory()) {
-    for (const name of readdirSync(full)) collectFiles(rel + '/' + name);
-  } else {
-    expandedFiles.add(rel);
-  }
-};
-for (const entry of actualExpanded) collectFiles(entry);
-const expandedList = [...expandedFiles].sort();
-const expanded = Object.fromEntries(
-  families.map((glob) => [glob, expandedList.filter((file) => new Bun.Glob(glob).match(file))]),
-);
-process.stdout.write(JSON.stringify({ hashes, expanded }));`;
-}
+process.stdout.write(JSON.stringify({ runners, hashes, fileDigests }));`;
 
 let cachedIndexedFiles: readonly string[] | undefined;
 
@@ -486,14 +544,55 @@ function representativeProducerOutputs(
   return outputs;
 }
 
+/** Assert `candidate` resolves strictly inside `root` (never equal to `root`, never escaping via `..` or absolute paths). */
+function assertInsideRoot(root: string, candidate: string, label: string): string {
+  const normalizedRoot = resolve(root);
+  const normalized = resolve(candidate);
+  const rel = relative(normalizedRoot, normalized);
+  if (rel === '' || rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel)) {
+    throw new Error(`Workspace view path escapes ${normalizedRoot} (${label}): ${candidate}`);
+  }
+  return normalized;
+}
+
+const isTsConfigExtends = typia.createIs<{ readonly extends?: string | readonly string[] }>();
+
+function readTsConfigExtends(configPath: string): readonly string[] {
+  const readResult = readConfigFile(configPath, typescriptSys.readFile);
+  if (readResult.error !== undefined) {
+    throw new Error(`Failed to parse TypeScript config ${configPath}: ${String(readResult.error.messageText)}`);
+  }
+  const config: unknown = readResult.config;
+  if (!isTsConfigExtends(config)) {
+    throw new Error(`Unexpected extends shape in TypeScript config ${configPath}`);
+  }
+  if (config.extends === undefined) return [];
+  return typeof config.extends === 'string' ? [config.extends] : config.extends;
+}
+
+function resolveRelativeTsConfig(fromDir: string, spec: string): string {
+  for (const candidate of [
+    resolve(fromDir, spec),
+    resolve(fromDir, `${spec}.json`),
+    resolve(fromDir, spec, 'tsconfig.json'),
+  ]) {
+    if (existsSync(candidate) && typescriptSys.fileExists(candidate)) return candidate;
+  }
+  throw new Error(`Unresolved relative tsconfig extends ${JSON.stringify(spec)} from ${fromDir}`);
+}
+
 /**
  * Materialize package-resolved `tsconfig` extends chains (e.g. `astro/tsconfigs/strict`, `expo/tsconfig.base`) into the
- * workspace view's per-package `node_modules` as independent file copies (no hardlinks to the live checkout), so cold
- * graph construction resolves every workspace project's full extends chain without needing the entire root `node_modules`.
+ * workspace view's per-package `node_modules` as independent file copies (no hardlinks to the live checkout), using
+ * TypeScript's own JSONC config reader and verifying every destination stays strictly inside `viewRoot`.
  */
-async function materializeExtendedTsconfigs(viewRoot: string, indexedFiles: readonly string[]): Promise<void> {
+async function materializeExtendedTsconfigs(
+  sourceRoot: string,
+  viewRoot: string,
+  indexedFiles: readonly string[],
+): Promise<void> {
   const visited = new Set<string>();
-  const resolveConfig = (fromDir: string, spec: string): string | null => {
+  const resolvePackageConfig = (fromDir: string, spec: string): string => {
     const req = createRequire(join(fromDir, 'package.json'));
     for (const candidate of [spec, `${spec}.json`, `${spec}/tsconfig.json`]) {
       try {
@@ -502,62 +601,105 @@ async function materializeExtendedTsconfigs(viewRoot: string, indexedFiles: read
         // Try the next TypeScript extends resolution suffix.
       }
     }
-    return null;
+    throw new Error(`Unresolved package tsconfig extends ${JSON.stringify(spec)} from ${fromDir}`);
   };
-  const parseTsConfigExtends = typia.json.createIsParse<{ extends?: string | readonly string[] }>();
-  const copyChain = async (sourceConfig: string, destConfig: string): Promise<void> => {
-    if (visited.has(destConfig)) return;
-    visited.add(destConfig);
-    await mkdir(dirname(destConfig), { recursive: true });
-    await copyFile(sourceConfig, destConfig, constants.COPYFILE_FICLONE);
-    const parsed = parseTsConfigExtends(await readFile(sourceConfig, 'utf8'));
-    if (parsed === null) return;
-    const rawExtends = parsed.extends;
-    const specs = typeof rawExtends === 'string' ? [rawExtends] : (rawExtends ?? []);
-    for (const entry of specs) {
-      if (entry.startsWith('.') || isAbsolute(entry)) {
-        const nextSource = resolve(dirname(sourceConfig), entry.endsWith('.json') ? entry : `${entry}.json`);
-        const nextDest = resolve(dirname(destConfig), entry.endsWith('.json') ? entry : `${entry}.json`);
-        await copyChain(nextSource, nextDest);
-      } else {
-        const resolved = resolveConfig(dirname(sourceConfig), entry);
-        if (resolved === null) continue;
-        const pkgName = entry.startsWith('@') ? entry.split('/').slice(0, 2).join('/') : (entry.split('/')[0] ?? entry);
-        const pkgRoot = dirname(
-          createRequire(join(dirname(sourceConfig), 'package.json')).resolve(`${pkgName}/package.json`),
+  const copyPackageChain = async (
+    sourceConfig: string,
+    sourceBoundRoot: string,
+    destConfig: string,
+    destBoundRoot: string,
+  ): Promise<void> => {
+    const safeDest = assertInsideRoot(viewRoot, destConfig, `tsconfig ${sourceConfig}`);
+    if (visited.has(safeDest)) return;
+    visited.add(safeDest);
+    await mkdir(dirname(safeDest), { recursive: true });
+    await copyFile(sourceConfig, safeDest, constants.COPYFILE_FICLONE);
+    for (const entry of readTsConfigExtends(sourceConfig)) {
+      if (isAbsolute(entry)) {
+        throw new Error(`Refusing absolute tsconfig extends outside workspace view: ${entry} in ${sourceConfig}`);
+      }
+      if (entry.startsWith('.')) {
+        const nextSource = resolveRelativeTsConfig(dirname(sourceConfig), entry);
+        assertInsideRoot(sourceBoundRoot, nextSource, `relative extends ${entry} in ${sourceConfig}`);
+        const nextDest = assertInsideRoot(
+          viewRoot,
+          join(destBoundRoot, relative(sourceBoundRoot, nextSource)),
+          `relative extends dest ${entry}`,
         );
-        const rel = relative(pkgRoot, resolved);
-        const nextDest = join(dirname(destConfig), 'node_modules', pkgName, rel);
-        await copyChain(resolved, nextDest);
+        await copyPackageChain(nextSource, sourceBoundRoot, nextDest, destBoundRoot);
+      } else {
+        const resolved = resolvePackageConfig(dirname(sourceConfig), entry);
+        const pkgName = entry.startsWith('@') ? entry.split('/').slice(0, 2).join('/') : (entry.split('/')[0] ?? entry);
+        const pkgManifest = createRequire(join(dirname(sourceConfig), 'package.json')).resolve(
+          `${pkgName}/package.json`,
+        );
+        const pkgRoot = dirname(pkgManifest);
+        assertInsideRoot(pkgRoot, resolved, `package extends ${entry}`);
+        const nextDestPkgRoot = assertInsideRoot(
+          viewRoot,
+          join(dirname(safeDest), 'node_modules', pkgName),
+          `nested extends pkg ${pkgName}`,
+        );
+        await mkdir(nextDestPkgRoot, { recursive: true });
+        await copyFile(
+          pkgManifest,
+          assertInsideRoot(viewRoot, join(nextDestPkgRoot, 'package.json'), `nested extends manifest ${pkgName}`),
+          constants.COPYFILE_FICLONE,
+        );
+        const nextDest = assertInsideRoot(
+          viewRoot,
+          join(nextDestPkgRoot, relative(pkgRoot, resolved)),
+          `nested extends config ${entry}`,
+        );
+        await copyPackageChain(resolved, pkgRoot, nextDest, nextDestPkgRoot);
       }
     }
   };
   for (const file of indexedFiles) {
     if (!/(?:^|\/)tsconfig(?:\.[^/]+)?\.json$/u.test(file)) continue;
-    const parsed = parseTsConfigExtends(await readFile(join(REPOSITORY, file), 'utf8'));
-    if (parsed === null) continue;
-    const rawExtends = parsed.extends;
-    const specs = typeof rawExtends === 'string' ? [rawExtends] : (rawExtends ?? []);
-    for (const entry of specs) {
-      if (entry.startsWith('.') || isAbsolute(entry)) continue;
-      const fromDir = dirname(join(REPOSITORY, file));
-      const resolved = resolveConfig(fromDir, entry);
-      if (resolved === null) continue;
+    const sourceConfig = assertInsideRoot(sourceRoot, join(sourceRoot, file), `workspace tsconfig ${file}`);
+    if (!existsSync(sourceConfig)) continue;
+    for (const entry of readTsConfigExtends(sourceConfig)) {
+      if (isAbsolute(entry)) {
+        throw new Error(`Refusing absolute tsconfig extends outside workspace view: ${entry} in ${file}`);
+      }
+      if (entry.startsWith('.')) {
+        const nextSource = resolveRelativeTsConfig(dirname(sourceConfig), entry);
+        assertInsideRoot(sourceRoot, nextSource, `workspace relative extends ${entry} in ${file}`);
+        continue;
+      }
+      const fromDir = dirname(sourceConfig);
+      const resolved = resolvePackageConfig(fromDir, entry);
       const pkgName = entry.startsWith('@') ? entry.split('/').slice(0, 2).join('/') : (entry.split('/')[0] ?? entry);
       const pkgManifest = createRequire(join(fromDir, 'package.json')).resolve(`${pkgName}/package.json`);
       const pkgRoot = dirname(pkgManifest);
-      const destPkgRoot = join(viewRoot, dirname(file), 'node_modules', pkgName);
+      assertInsideRoot(pkgRoot, resolved, `workspace package extends ${entry} in ${file}`);
+      const destPkgRoot = assertInsideRoot(
+        viewRoot,
+        join(viewRoot, dirname(file), 'node_modules', pkgName),
+        `workspace extends pkg ${pkgName}`,
+      );
       await mkdir(destPkgRoot, { recursive: true });
-      await copyFile(pkgManifest, join(destPkgRoot, 'package.json'), constants.COPYFILE_FICLONE);
-      await copyChain(resolved, join(destPkgRoot, relative(pkgRoot, resolved)));
+      await copyFile(
+        pkgManifest,
+        assertInsideRoot(viewRoot, join(destPkgRoot, 'package.json'), `workspace extends manifest ${pkgName}`),
+        constants.COPYFILE_FICLONE,
+      );
+      await copyPackageChain(
+        resolved,
+        pkgRoot,
+        assertInsideRoot(viewRoot, join(destPkgRoot, relative(pkgRoot, resolved)), `workspace extends config ${entry}`),
+        destPkgRoot,
+      );
     }
   }
 }
 
 /**
  * Materialize an owned immutable workspace view from `sourceRoot`: copies every indexed source/config file with
- * CoW/byte copy (never hardlinks), preserves relative symlinks and executable modes, links the test file's owned
- * `node_modules` copy, and writes deterministic representative outputs for every selected producer family.
+ * CoW/byte copy (never hardlinks), preserves relative symlinks (verified strictly inside `viewRoot`) and executable
+ * modes, links the test file's owned `node_modules` copy, and writes deterministic representative outputs for every
+ * selected producer family.
  */
 async function materializeWorkspaceView(
   sourceRoot: string,
@@ -566,13 +708,13 @@ async function materializeWorkspaceView(
   outputs: Readonly<Record<string, RepresentativeOutput>>,
 ): Promise<void> {
   const dirs = new Set<string>();
-  for (const file of indexedFiles) dirs.add(dirname(join(viewRoot, file)));
-  for (const file of Object.keys(outputs)) dirs.add(dirname(join(viewRoot, file)));
+  for (const file of indexedFiles) dirs.add(dirname(assertInsideRoot(viewRoot, join(viewRoot, file), file)));
+  for (const file of Object.keys(outputs)) dirs.add(dirname(assertInsideRoot(viewRoot, join(viewRoot, file), file)));
   await Promise.all([...dirs].map((dir) => mkdir(dir, { recursive: true })));
 
   const copyEntry = async (file: string): Promise<void> => {
-    const src = join(sourceRoot, file);
-    const dst = join(viewRoot, file);
+    const src = assertInsideRoot(sourceRoot, join(sourceRoot, file), `source ${file}`);
+    const dst = assertInsideRoot(viewRoot, join(viewRoot, file), `dest ${file}`);
     let stats: Awaited<ReturnType<typeof lstat>>;
     try {
       stats = await lstat(src);
@@ -583,6 +725,7 @@ async function materializeWorkspaceView(
     if (stats.isSymbolicLink()) {
       const target = await readlink(src);
       if (isAbsolute(target)) throw new Error(`Refusing absolute symlink in repository view: ${file} -> ${target}`);
+      assertInsideRoot(viewRoot, resolve(dirname(dst), target), `symlink ${file} -> ${target}`);
       await symlink(target, dst);
     } else if (stats.isFile()) {
       await copyFile(src, dst, constants.COPYFILE_FICLONE);
@@ -595,38 +738,52 @@ async function materializeWorkspaceView(
   for (let index = 0; index < indexedFiles.length; index += batchSize) {
     await Promise.all(indexedFiles.slice(index, index + batchSize).map(copyEntry));
   }
-  await materializeExtendedTsconfigs(viewRoot, indexedFiles);
+  await materializeExtendedTsconfigs(sourceRoot, viewRoot, indexedFiles);
   // Mirror the repository's workspace layout for `@smoothbricks/nx-plugin` so `pluginInstalledIn(viewRoot)` sees it as
   // a workspace project (resolving inside `viewRoot/packages/4-devtools/nx-plugin`, outside `node_modules`), while
   // every package file and dependency still comes from the owned immutable installation copy (never the live checkout).
   const ownedModules = await installation.nodeModules();
-  const viewModules = join(viewRoot, 'node_modules');
+  const viewModules = assertInsideRoot(viewRoot, join(viewRoot, 'node_modules'), 'view node_modules');
   await mkdir(viewModules, { recursive: true });
   for (const entry of await readdir(ownedModules)) {
     if (entry === '@smoothbricks') continue;
-    await symlink(join(ownedModules, entry), join(viewModules, entry));
+    await symlink(join(ownedModules, entry), assertInsideRoot(viewRoot, join(viewModules, entry), `module ${entry}`));
   }
   const ownedScope = join(ownedModules, '@smoothbricks');
-  const viewScope = join(viewModules, '@smoothbricks');
+  const viewScope = assertInsideRoot(viewRoot, join(viewModules, '@smoothbricks'), 'view @smoothbricks');
   await mkdir(viewScope, { recursive: true });
   for (const entry of await readdir(ownedScope)) {
     if (entry === 'nx-plugin') continue;
-    await symlink(join(ownedScope, entry), join(viewScope, entry));
+    await symlink(
+      join(ownedScope, entry),
+      assertInsideRoot(viewRoot, join(viewScope, entry), `scoped module ${entry}`),
+    );
   }
   const ownedPluginRoot = await realpath(join(ownedScope, 'nx-plugin'));
-  const viewPluginRoot = join(viewRoot, 'packages', '4-devtools', 'nx-plugin');
-  await cp(join(ownedPluginRoot, 'dist'), join(viewPluginRoot, 'dist'), {
+  const viewPluginRoot = assertInsideRoot(
+    viewRoot,
+    join(viewRoot, 'packages', '4-devtools', 'nx-plugin'),
+    'view nx-plugin',
+  );
+  await cp(join(ownedPluginRoot, 'dist'), assertInsideRoot(viewRoot, join(viewPluginRoot, 'dist'), 'nx-plugin dist'), {
     recursive: true,
     verbatimSymlinks: true,
     mode: constants.COPYFILE_FICLONE,
   });
   // `ownedPluginRoot` lives at `<owned>/node_modules/.store/<n>/node_modules/@smoothbricks/nx-plugin`, so two levels up
   // is its isolated dependency `node_modules` directory.
-  await symlink(dirname(dirname(ownedPluginRoot)), join(viewPluginRoot, 'node_modules'), 'dir');
-  await symlink('../../packages/4-devtools/nx-plugin', join(viewScope, 'nx-plugin'), 'dir');
+  await symlink(
+    dirname(dirname(ownedPluginRoot)),
+    assertInsideRoot(viewRoot, join(viewPluginRoot, 'node_modules'), 'nx-plugin node_modules'),
+    'dir',
+  );
+  const pluginLinkTarget = '../../packages/4-devtools/nx-plugin';
+  const pluginLinkPath = assertInsideRoot(viewRoot, join(viewScope, 'nx-plugin'), '@smoothbricks/nx-plugin link');
+  assertInsideRoot(viewRoot, resolve(dirname(pluginLinkPath), pluginLinkTarget), '@smoothbricks/nx-plugin target');
+  await symlink(pluginLinkTarget, pluginLinkPath, 'dir');
   await Promise.all(
     Object.entries(outputs).map(async ([file, spec]) => {
-      const dst = join(viewRoot, file);
+      const dst = assertInsideRoot(viewRoot, join(viewRoot, file), `representative output ${file}`);
       await writeFile(dst, spec.content);
       if (spec.mode !== undefined) await chmod(dst, spec.mode);
     }),
@@ -634,26 +791,57 @@ async function materializeWorkspaceView(
 }
 
 /**
- * Structured diff of two cold hash runs, grouped by diverging input component and affected runner IDs.
+ * Structured diff of two cold hash runs, comparing independently enumerated runner rosters, per-runner hashes,
+ * sanitized component vectors, per-producer output expansions, and selected file presence/digests.
  * Never reruns hashing and never prints raw environment values.
  */
 function diffColdHashes(first: ColdHashRun, second: ColdHashRun): string[] {
-  const allIds = [...new Set([...Object.keys(first.hashes), ...Object.keys(second.hashes)])].sort();
   const byCause = new Map<string, string[]>();
   const record = (cause: string, runnerId: string) => {
     const list = byCause.get(cause);
     if (list === undefined) byCause.set(cause, [runnerId]);
     else list.push(runnerId);
   };
+  const firstRoster = new Set(first.runners);
+  const secondRoster = new Set(second.runners);
+  const allIds = [
+    ...new Set([...first.runners, ...second.runners, ...Object.keys(first.hashes), ...Object.keys(second.hashes)]),
+  ].sort();
   for (const id of allIds) {
+    if (firstRoster.has(id) !== secondRoster.has(id)) {
+      record(
+        `runner roster: first=${firstRoster.has(id) ? 'present' : 'absent'} vs second=${secondRoster.has(id) ? 'present' : 'absent'}`,
+        id,
+      );
+    }
     const left = first.hashes[id];
     const right = second.hashes[id];
     if (left === undefined || right === undefined) {
       record(
-        `runner presence: first=${left === undefined ? 'absent' : 'present'} vs second=${right === undefined ? 'absent' : 'present'}`,
+        `runner hash presence: first=${left === undefined ? 'absent' : 'present'} vs second=${right === undefined ? 'absent' : 'present'}`,
         id,
       );
       continue;
+    }
+    const producers = [
+      ...new Set([...Object.keys(left.producerOutputs), ...Object.keys(right.producerOutputs)]),
+    ].sort();
+    for (const producerId of producers) {
+      const leftFiles = left.producerOutputs[producerId] ?? [];
+      const rightFiles = right.producerOutputs[producerId] ?? [];
+      if (leftFiles.join('\0') !== rightFiles.join('\0')) {
+        record(
+          `producer expansion ${producerId}: first=[${leftFiles.join(',')}] vs second=[${rightFiles.join(',')}]`,
+          id,
+        );
+      }
+      for (const file of new Set([...leftFiles, ...rightFiles])) {
+        const leftDigest = first.fileDigests[file] ?? 'absent';
+        const rightDigest = second.fileDigests[file] ?? 'absent';
+        if (leftDigest !== rightDigest) {
+          record(`selected file ${file}: first=${leftDigest} vs second=${rightDigest}`, id);
+        }
+      }
     }
     if (left.value === right.value) continue;
     let foundComponent = false;
@@ -678,12 +866,58 @@ function diffColdHashes(first: ColdHashRun, second: ColdHashRun): string[] {
   );
 }
 
-/** Assert Nx's actual `expandOutputs` in the workspace view matched every required producer family (never silently empty). */
-function assertProducerFamiliesExpanded(run: ColdHashRun): void {
-  for (const family of REQUIRED_PRODUCER_FAMILIES) {
-    expect(run.expanded[family], `Nx expandOutputs matched no file for ${family}`).toBeDefined();
-    expect(run.expanded[family]?.length ?? 0, `Nx expandOutputs matched no file for ${family}`).toBeGreaterThan(0);
+/**
+ * Assert that each cold child enumerated the full Rust runner roster and that Nx's actual `expandOutputs` for EVERY
+ * owning runner's selected producer (including the `wire-fixtures.json` corpus for `cowshed-napi`) matched >= 1 file
+ * with a valid SHA-256 digest (never silently empty).
+ */
+function assertProducerFamiliesExpanded(run: ColdHashRun, judged: readonly Judged[]): void {
+  const expectedRunners = judged.map(({ runner }) => runner.id).sort();
+  expect(run.runners).toEqual(expectedRunners);
+  for (const read of RUNTIME_READS) {
+    const producerLabel = `${read.producer.project}:${read.producer.target}`;
+    const owners = judged.filter(
+      ({ runner }) =>
+        read.targets?.includes(runner.target) === true || (runner.crate !== null && read.crates.includes(runner.crate)),
+    );
+    expect(owners.length, `no Rust runners own runtime read ${producerLabel} (${read.glob})`).toBeGreaterThan(0);
+    const matcher = new Bun.Glob(read.glob);
+    let matchedOwners = 0;
+    for (const owner of owners) {
+      const entry = run.hashes[owner.runner.id];
+      expect(entry, `missing cold hash entry for ${owner.runner.id}`).toBeDefined();
+      const leafProducers = Object.entries(owner.evidence)
+        .filter(([, ev]) => ev === read.evidence)
+        .map(([taskId]) => taskId);
+      for (const leafProducerId of leafProducers) {
+        const expanded = entry?.producerOutputs[leafProducerId];
+        if (expanded === undefined) continue;
+        const matched = expanded.filter((file) => matcher.match(file));
+        expect(
+          matched.length,
+          `${owner.runner.id} depends on ${leafProducerId} (via ${producerLabel}) but Nx expandOutputs matched no file for ${read.glob} (expanded: ${JSON.stringify(expanded)})`,
+        ).toBeGreaterThan(0);
+        for (const file of matched) {
+          expect(run.fileDigests[file], `missing digest for expanded file ${file}`).toMatch(/^[a-f0-9]{64}$/);
+        }
+        matchedOwners += 1;
+      }
+    }
+    expect(matchedOwners, `no owning runner expanded ${producerLabel} matching ${read.glob}`).toBeGreaterThan(0);
   }
+}
+
+/** One shared owned immutable workspace view reused across the cold cache-key law tests (c), (c1), and (c2). */
+async function ownedWorkspaceView(judged: readonly Judged[]): Promise<OwnedNxFixture> {
+  sharedViewPromise ??= (async () => {
+    const indexed = indexedRepositoryFiles();
+    const outputs = representativeProducerOutputs(judged, new Set(indexed));
+    const fixture = await openNxFixture('cache-key-law-view-', 'workspace');
+    sharedViewFixture = fixture;
+    await materializeWorkspaceView(REPOSITORY, fixture.workspace, indexed, outputs);
+    return fixture;
+  })();
+  return sharedViewPromise;
 }
 
 let repository: Promise<readonly Judged[]> | undefined;
@@ -761,19 +995,13 @@ describe('the cache keys of the Rust runners of this repository, judged by specs
 
   it('(c) hashes every runner the same in two cold computations of one owned immutable tree', async () => {
     const judged = await judgedRunners();
-    const runners = judged.map(({ runner }) => runner);
-    const indexed = indexedRepositoryFiles();
-    const outputs = representativeProducerOutputs(judged, new Set(indexed));
-    const script = hashScript(runners, REQUIRED_PRODUCER_FAMILIES);
-    await withNxFixture('cache-key-law-c-', async ({ workspace }) => {
-      await materializeWorkspaceView(REPOSITORY, workspace, indexed, outputs);
-      const first = parseColdHashRun(await runInRepositoryNx(script, workspace));
-      const second = parseColdHashRun(await runInRepositoryNx(script, workspace));
-      assertProducerFamiliesExpanded(first);
-      assertProducerFamiliesExpanded(second);
-      expect(diffColdHashes(first, second)).toEqual([]);
-      expect(new Set(Object.values(first.hashes).map(({ value }) => value)).size).toBeGreaterThan(1);
-    });
+    const { workspace } = await ownedWorkspaceView(judged);
+    const first = parseColdHashRun(await runInRepositoryNx(COLD_HASH_SCRIPT, workspace, { preload: false }));
+    const second = parseColdHashRun(await runInRepositoryNx(COLD_HASH_SCRIPT, workspace, { preload: false }));
+    assertProducerFamiliesExpanded(first, judged);
+    assertProducerFamiliesExpanded(second, judged);
+    expect(diffColdHashes(first, second)).toEqual([]);
+    expect(new Set(Object.values(first.hashes).map(({ value }) => value)).size).toBeGreaterThan(1);
   });
 
   it('(c1) modifying only the pinned diagnostics.json in the owned view changes all 16 cowshed-core hashes while leaving cowshed-cli hashes identical', async () => {
@@ -783,74 +1011,109 @@ describe('the cache keys of the Rust runners of this repository, judged by specs
     const cliIds = runners.filter(({ crate }) => crate === 'cowshed-cli').map(({ id }) => id);
     expect(coreIds).toHaveLength(16);
     expect(cliIds.length).toBeGreaterThan(0);
-    const indexed = indexedRepositoryFiles();
-    const outputs = representativeProducerOutputs(judged, new Set(indexed));
-    const script = hashScript(runners, REQUIRED_PRODUCER_FAMILIES);
-    await withNxFixture('cache-key-law-diag-', async ({ workspace }) => {
-      await materializeWorkspaceView(REPOSITORY, workspace, indexed, outputs);
-      const before = parseColdHashRun(await runInRepositoryNx(script, workspace));
-      assertProducerFamiliesExpanded(before);
-      await writeFile(
-        join(workspace, DIAGNOSTICS_RELATIVE_PATH),
-        '{"pinned_case":["error[E0603]: changed diagnostic verdict"]}\n',
-      );
-      const after = parseColdHashRun(await runInRepositoryNx(script, workspace));
-      assertProducerFamiliesExpanded(after);
+    const { workspace } = await ownedWorkspaceView(judged);
+    const diagnosticsPath = assertInsideRoot(workspace, join(workspace, DIAGNOSTICS_RELATIVE_PATH), 'diagnostics');
+    const originalBytes = await readFile(diagnosticsPath, 'utf8');
+    try {
+      const before = parseColdHashRun(await runInRepositoryNx(COLD_HASH_SCRIPT, workspace, { preload: false }));
+      assertProducerFamiliesExpanded(before, judged);
+      await writeFile(diagnosticsPath, '{"pinned_case":["error[E0603]: changed diagnostic verdict"]}\n');
+      const after = parseColdHashRun(await runInRepositoryNx(COLD_HASH_SCRIPT, workspace, { preload: false }));
+      assertProducerFamiliesExpanded(after, judged);
       const changedCore = coreIds.filter((id) => before.hashes[id]?.value !== after.hashes[id]?.value);
       const changedCli = cliIds.filter((id) => before.hashes[id]?.value !== after.hashes[id]?.value);
       expect(changedCore).toEqual(coreIds);
       expect(changedCli).toEqual([]);
-    });
+    } finally {
+      await writeFile(diagnosticsPath, originalBytes);
+    }
   });
 
   it('(c2) a barrier-controlled external unlink and republish of diagnostics.json between Child 1 and Child 2 cannot change the pinned view hashes', async () => {
     const judged = await judgedRunners();
-    const runners = judged.map(({ runner }) => runner);
-    const indexed = indexedRepositoryFiles();
-    const outputs = representativeProducerOutputs(judged, new Set(indexed));
-    const script = hashScript(runners, REQUIRED_PRODUCER_FAMILIES);
-    await withNxFixture('cache-key-law-live-', async ({ workspace: liveCheckout }) => {
-      await materializeWorkspaceView(REPOSITORY, liveCheckout, indexed, outputs);
-      await withNxFixture('cache-key-law-pinned-', async ({ workspace: pinnedView }) => {
-        await materializeWorkspaceView(liveCheckout, pinnedView, indexed, outputs);
-        const liveDiagnostics = join(liveCheckout, DIAGNOSTICS_RELATIVE_PATH);
-        const pinnedDiagnostics = join(pinnedView, DIAGNOSTICS_RELATIVE_PATH);
-        const pinnedBefore = await stat(pinnedDiagnostics);
-        const liveBefore = await stat(liveDiagnostics);
-        // Pinned view owns an independent inode (never hardlinked to the mutable source checkout).
-        expect(pinnedBefore.ino).not.toBe(liveBefore.ino);
-        const pinnedBytesBefore = await readFile(pinnedDiagnostics, 'utf8');
+    const { root, workspace: pinnedView } = await ownedWorkspaceView(judged);
+    const pinnedDiagnostics = assertInsideRoot(
+      pinnedView,
+      join(pinnedView, DIAGNOSTICS_RELATIVE_PATH),
+      'pinned diagnostics',
+    );
+    const originalBytes = await readFile(pinnedDiagnostics, 'utf8');
+    const externalDir = join(root, 'external-live-checkout');
+    const liveDiagnostics = join(externalDir, 'diagnostics.json');
+    await mkdir(externalDir, { recursive: true });
+    try {
+      // Seed the external live diagnostics file and clone it into the pinned view with COPYFILE_FICLONE (no hardlink).
+      await writeFile(liveDiagnostics, originalBytes);
+      await copyFile(liveDiagnostics, pinnedDiagnostics, constants.COPYFILE_FICLONE);
+      const pinnedBefore = await stat(pinnedDiagnostics);
+      const liveBefore = await stat(liveDiagnostics);
+      expect(pinnedBefore.ino).not.toBe(liveBefore.ino);
 
-        const child1Done = Promise.withResolvers<void>();
-        const externalRepublished = Promise.withResolvers<void>();
-        const externalMutator = (async () => {
-          await child1Done.promise;
-          // Exact capability-probe.sh protocol: unlink before compile, then atomic rename on completion.
+      const first = parseColdHashRun(await runInRepositoryNx(COLD_HASH_SCRIPT, pinnedView, { preload: false }));
+      // Barrier: Child 1 has exited; run the exact capability-probe.sh unlink + atomic rename protocol externally
+      // via Promise.allSettled so any mutator failure surfaces immediately instead of hanging a deferred promise.
+      const [mutated] = await Promise.allSettled([
+        (async () => {
           await rm(liveDiagnostics);
           await expect(lstat(liveDiagnostics)).rejects.toThrow();
           const staging = `${liveDiagnostics}.republish`;
           await writeFile(staging, '{"pinned_case":["error[E0603]: live checkout republished"]}\n');
           await rename(staging, liveDiagnostics);
-          externalRepublished.resolve();
-        })();
+        })(),
+      ]);
+      if (mutated.status === 'rejected') throw mutated.reason;
+      const second = parseColdHashRun(await runInRepositoryNx(COLD_HASH_SCRIPT, pinnedView, { preload: false }));
 
-        const first = parseColdHashRun(await runInRepositoryNx(script, pinnedView));
-        child1Done.resolve();
-        await externalRepublished.promise;
-        await externalMutator;
-        const second = parseColdHashRun(await runInRepositoryNx(script, pinnedView));
-
-        assertProducerFamiliesExpanded(first);
-        assertProducerFamiliesExpanded(second);
-        expect(diffColdHashes(first, second)).toEqual([]);
-        expect((await stat(pinnedDiagnostics)).ino).toBe(pinnedBefore.ino);
-        expect(await readFile(pinnedDiagnostics, 'utf8')).toBe(pinnedBytesBefore);
-      });
-    });
+      assertProducerFamiliesExpanded(first, judged);
+      assertProducerFamiliesExpanded(second, judged);
+      expect(diffColdHashes(first, second)).toEqual([]);
+      expect((await stat(pinnedDiagnostics)).ino).toBe(pinnedBefore.ino);
+      expect(await readFile(pinnedDiagnostics, 'utf8')).toBe(originalBytes);
+    } finally {
+      await writeFile(pinnedDiagnostics, originalBytes);
+      await rm(externalDir, { recursive: true, force: true });
+    }
   });
 
-  it('groups diverging cold hash components by affected runner IDs without leaking raw env values', () => {
+  it('refuses workspace view escapes (absolute extends, escaping relative symlinks, and unresolved extends)', async () => {
+    const judged = await judgedRunners();
+    const { root } = await ownedWorkspaceView(judged);
+    const escapeCase = join(root, 'escape-check');
+    const src = join(escapeCase, 'src');
+    const dst = join(escapeCase, 'dst');
+    await mkdir(src, { recursive: true });
+    await mkdir(dst, { recursive: true });
+    try {
+      expect(() => assertInsideRoot(dst, join(dst, '..', 'outside.txt'), 'parent traversal')).toThrow(/escapes/);
+      expect(() => assertInsideRoot(dst, '/etc/hosts', 'absolute path')).toThrow(/escapes/);
+
+      await writeFile(
+        join(src, 'tsconfig.abs.json'),
+        '/* JSONC comment */\n{ "extends": "/tmp/outside-tsconfig.json", }\n',
+      );
+      await expect(materializeExtendedTsconfigs(src, dst, ['tsconfig.abs.json'])).rejects.toThrow(
+        /Refusing absolute tsconfig extends/,
+      );
+
+      await writeFile(join(src, 'tsconfig.missing.json'), '{ "extends": "no-such-tsconfig-pkg/base" }\n');
+      await expect(materializeExtendedTsconfigs(src, dst, ['tsconfig.missing.json'])).rejects.toThrow(
+        /Unresolved package tsconfig extends/,
+      );
+
+      await symlink('../../outside-target', join(src, 'escape-link'));
+      await expect(materializeWorkspaceView(src, dst, ['escape-link'], {})).rejects.toThrow(/escapes/);
+    } finally {
+      await rm(escapeCase, { recursive: true, force: true });
+    }
+  });
+
+  it('groups diverging cold hash components, rosters, expansions, and digests by affected runner IDs without leaking raw env values', () => {
     const base: ColdHashRun = {
+      runners: [
+        'cowshed:cargo-test-cowshed-cli-1',
+        'cowshed:cargo-test-cowshed-core-1',
+        'cowshed:cargo-test-cowshed-core-2',
+      ],
       hashes: {
         'cowshed:cargo-test-cowshed-core-1': {
           value: 'h1',
@@ -859,6 +1122,7 @@ describe('the cache keys of the Rust runners of this repository, judged by specs
             '**/capability-probe/diagnostics.json:out': 'aaa',
             'env:SECRET_TOKEN': 'env-sha256:111',
           },
+          producerOutputs: { 'cowshed:capability-probe': [DIAGNOSTICS_RELATIVE_PATH] },
         },
         'cowshed:cargo-test-cowshed-core-2': {
           value: 'h2',
@@ -867,16 +1131,23 @@ describe('the cache keys of the Rust runners of this repository, judged by specs
             '**/capability-probe/diagnostics.json:out': 'aaa',
             'env:SECRET_TOKEN': 'env-sha256:111',
           },
+          producerOutputs: { 'cowshed:capability-probe': [DIAGNOSTICS_RELATIVE_PATH] },
         },
         'cowshed:cargo-test-cowshed-cli-1': {
           value: 'h3',
           command: 'cargo test',
           nodes: { 'env:SECRET_TOKEN': 'env-sha256:111' },
+          producerOutputs: {},
         },
       },
-      expanded: {},
+      fileDigests: { [DIAGNOSTICS_RELATIVE_PATH]: 'a'.repeat(64) },
     };
     const diverged: ColdHashRun = {
+      runners: [
+        'cowshed:cargo-test-cowshed-cli-1',
+        'cowshed:cargo-test-cowshed-core-1',
+        'cowshed:cargo-test-cowshed-core-2',
+      ],
       hashes: {
         'cowshed:cargo-test-cowshed-core-1': {
           value: 'h1-diff',
@@ -885,6 +1156,7 @@ describe('the cache keys of the Rust runners of this repository, judged by specs
             '**/capability-probe/diagnostics.json:out': 'bbb',
             'env:SECRET_TOKEN': 'env-sha256:111',
           },
+          producerOutputs: { 'cowshed:capability-probe': [DIAGNOSTICS_RELATIVE_PATH] },
         },
         'cowshed:cargo-test-cowshed-core-2': {
           value: 'h2-diff',
@@ -893,16 +1165,19 @@ describe('the cache keys of the Rust runners of this repository, judged by specs
             '**/capability-probe/diagnostics.json:out': 'bbb',
             'env:SECRET_TOKEN': 'env-sha256:111',
           },
+          producerOutputs: { 'cowshed:capability-probe': [DIAGNOSTICS_RELATIVE_PATH] },
         },
         'cowshed:cargo-test-cowshed-cli-1': {
           value: 'h3',
           command: 'cargo test',
           nodes: { 'env:SECRET_TOKEN': 'env-sha256:111' },
+          producerOutputs: {},
         },
       },
-      expanded: {},
+      fileDigests: { [DIAGNOSTICS_RELATIVE_PATH]: 'b'.repeat(64) },
     };
     expect(diffColdHashes(base, diverged)).toEqual([
+      `selected file ${DIAGNOSTICS_RELATIVE_PATH}: first=${'a'.repeat(64)} vs second=${'b'.repeat(64)} (2 runners: cowshed:cargo-test-cowshed-core-1, cowshed:cargo-test-cowshed-core-2)`,
       'component **/capability-probe/diagnostics.json:out: first=aaa vs second=bbb (2 runners: cowshed:cargo-test-cowshed-core-1, cowshed:cargo-test-cowshed-core-2)',
     ]);
   });
