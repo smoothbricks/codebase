@@ -222,6 +222,7 @@ interface CargoMetadataDoc {
   readonly packages: readonly { readonly name: string }[];
   readonly workspace_root: string;
   readonly target_directory: string;
+  readonly build_directory?: string | undefined;
 }
 
 const isCargoMetadataDoc = typia.createIs<CargoMetadataDoc>();
@@ -1633,6 +1634,7 @@ function validateReusableFixtureArtifacts(
   }
   const hasLayoutToml = existsSync(join(dir, 'layout.toml'));
   const finalDir = join(dir, 'final');
+  let allowedBuildDir: string | null = null;
   if (hasLayoutToml && !isRealDirectory(finalDir)) {
     return { ok: false, reason: `precompile flight wrote layout.toml without final/ directory exports in ${dir}` };
   }
@@ -1646,6 +1648,10 @@ function validateReusableFixtureArtifacts(
       reason: `precompile flight mismatched target-directory (${targetDir}) vs cargo-metadata.json (${parsedCargo.target_directory})`,
     };
   }
+  const cargoBuildDir =
+    parsedCargo.build_directory !== undefined && parsedCargo.build_directory.trim() !== ''
+      ? parsedCargo.build_directory.trim()
+      : null;
   if (hasLayoutToml) {
     let realFlightDir: string;
     let realFinalDir: string;
@@ -1667,33 +1673,74 @@ function validateReusableFixtureArtifacts(
         reason: `precompile flight with layout.toml expected target-directory ${finalDir}, got ${targetDir}`,
       };
     }
-  }
-  let cachedRealTargetDir: string | null = null;
-  const resolveRealTargetDir = (): string | null => {
-    if (cachedRealTargetDir !== null) return cachedRealTargetDir;
+    let parsedLayout: unknown;
     try {
-      const resolved = realpathSync(targetDir);
-      if (!statSync(resolved).isDirectory()) return null;
-      cachedRealTargetDir = resolved;
+      parsedLayout = parseToml(readFileSync(join(dir, 'layout.toml'), 'utf8'));
+    } catch (error) {
+      return {
+        ok: false,
+        reason: `precompile flight wrote invalid layout.toml in ${dir}: ${error instanceof Error ? error.message : String(error)}`,
+      };
+    }
+    if (!isCargoConfigDocument(parsedLayout) || parsedLayout.build === undefined) {
+      return { ok: false, reason: `precompile flight wrote malformed [build] table in layout.toml in ${dir}` };
+    }
+    const layoutTargetDir = parsedLayout.build['target-dir']?.trim() ?? '';
+    const layoutBuildDir = parsedLayout.build['build-dir']?.trim() ?? '';
+    if (layoutTargetDir === '' || canonicalizePath(layoutTargetDir) !== canonicalizePath(finalDir)) {
+      return {
+        ok: false,
+        reason: `precompile flight layout.toml target-dir (${layoutTargetDir}) does not match ${finalDir}`,
+      };
+    }
+    if (layoutBuildDir !== '') {
+      if (cargoBuildDir === null || canonicalizePath(layoutBuildDir) !== canonicalizePath(cargoBuildDir)) {
+        return {
+          ok: false,
+          reason: `precompile flight layout.toml build-dir (${layoutBuildDir}) does not match cargo-metadata.json build_directory (${cargoBuildDir ?? 'missing'})`,
+        };
+      }
+      allowedBuildDir = layoutBuildDir;
+    }
+  } else if (cargoBuildDir !== null) {
+    allowedBuildDir = cargoBuildDir;
+  }
+  const realRootCache = new Map<string, string | null>();
+  const resolveRealRoot = (rootDir: string): string | null => {
+    const cached = realRootCache.get(rootDir);
+    if (cached !== undefined) return cached;
+    try {
+      const resolved = realpathSync(rootDir);
+      if (!statSync(resolved).isDirectory()) {
+        realRootCache.set(rootDir, null);
+        return null;
+      }
+      realRootCache.set(rootDir, resolved);
       return resolved;
     } catch {
+      realRootCache.set(rootDir, null);
       return null;
     }
   };
   const checkPhysicalBinary = (
     kindLabel: string,
     rawPath: string,
+    allowedRoots: readonly string[],
   ): { readonly ok: true } | { readonly ok: false; readonly reason: string } => {
-    if (!isWithinDirectory(targetDir, rawPath)) {
-      return { ok: false, reason: `precompile flight placed ${kindLabel} ${rawPath} outside ${targetDir}` };
+    const matchedRoot = allowedRoots.find((root) => isWithinDirectory(root, rawPath));
+    if (matchedRoot === undefined) {
+      return {
+        ok: false,
+        reason: `precompile flight placed ${kindLabel} ${rawPath} outside ${allowedRoots.join(' or ')}`,
+      };
     }
-    const binPath = resolve(targetDir, rawPath);
+    const binPath = resolve(matchedRoot, rawPath);
     if (!isRegularFile(binPath)) {
       return { ok: false, reason: `precompile flight missing regular file for ${kindLabel} ${binPath}` };
     }
-    const realTarget = resolveRealTargetDir();
-    if (realTarget === null) {
-      return { ok: false, reason: `precompile flight target-directory ${targetDir} is not a real directory` };
+    const realRoot = resolveRealRoot(matchedRoot);
+    if (realRoot === null) {
+      return { ok: false, reason: `precompile flight artifact root ${matchedRoot} is not a real directory` };
     }
     let realBin: string;
     try {
@@ -1704,14 +1751,18 @@ function validateReusableFixtureArtifacts(
         reason: `precompile flight could not resolve ${kindLabel} ${binPath}: ${error instanceof Error ? error.message : String(error)}`,
       };
     }
-    if (!isWithinDirectory(realTarget, realBin)) {
+    if (!isWithinDirectory(realRoot, realBin)) {
       return {
         ok: false,
-        reason: `precompile flight ${kindLabel} ${binPath} physically escapes ${realTarget} (resolved ${realBin})`,
+        reason: `precompile flight ${kindLabel} ${binPath} physically escapes ${realRoot} (resolved ${realBin})`,
       };
     }
     return { ok: true };
   };
+  const testBinaryRoots =
+    allowedBuildDir !== null && canonicalizePath(allowedBuildDir) !== canonicalizePath(targetDir)
+      ? [targetDir, allowedBuildDir]
+      : [targetDir];
   const nonTest = parsedBinaries['rust-build-meta']['non-test-binaries'];
   if (nonTest !== undefined) {
     for (const entries of Object.values(nonTest)) {
@@ -1719,7 +1770,7 @@ function validateReusableFixtureArtifacts(
         if (entry.name.trim() === '' || entry.kind.trim() === '' || entry.path.trim() === '') {
           return { ok: false, reason: `precompile flight wrote malformed non-test-binaries entry in ${dir}` };
         }
-        const checked = checkPhysicalBinary('promoted binary', entry.path);
+        const checked = checkPhysicalBinary('promoted binary', entry.path, [targetDir]);
         if (!checked.ok) return checked;
       }
     }
@@ -1731,7 +1782,7 @@ function validateReusableFixtureArtifacts(
         reason: `precompile flight wrote rust-binaries entry with empty binary-id or binary-path in ${dir}`,
       };
     }
-    const checked = checkPhysicalBinary('test binary', entry['binary-path']);
+    const checked = checkPhysicalBinary('test binary', entry['binary-path'], testBinaryRoots);
     if (!checked.ok) return checked;
   }
   return { ok: true };

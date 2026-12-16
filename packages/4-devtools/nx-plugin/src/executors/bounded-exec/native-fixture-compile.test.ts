@@ -372,6 +372,113 @@ describe('native-fixture-compile singleflight precompilation', () => {
       if (escapedVerdict.ok) {
         expect(escapedVerdict.history).toEqual([]);
       }
+
+      // Private `layout.toml` split mode: promoted `non-test-binaries` live inside `<flight>/final` (`target-dir`)
+      // while test `rust-binaries` live inside `build-dir` (`cargo-metadata.json`'s `build_directory`).
+      const splitOk = await precompileNativeTestOnce({
+        cwd: store,
+        workspaceRoot: store,
+        workspaceDataDir: store,
+        cargoArgs: ['-p', 'cowshed-layout-split-ok'],
+        fixtureCommand: 'true',
+        fixtureTimeoutMs: 60_000,
+        storeDir: store,
+        inherited,
+        cores: 4,
+        taskId: 'cowshed:layout-split-ok',
+        env: {},
+        appendStderr: () => {},
+        readMemoryBytes: async () => 32 * GIB,
+        runCompileMeasured: async (_env, fixtureDir) => {
+          const finalDir = join(fixtureDir, 'final');
+          const sharedBuildDir = join(store, 'shared-build-dir');
+          mkdirSync(join(finalDir, 'debug'), { recursive: true });
+          mkdirSync(join(sharedBuildDir, 'debug', 'deps'), { recursive: true });
+          const promotedBin = join(finalDir, 'debug', 'tool-bin');
+          const testBin = join(sharedBuildDir, 'debug', 'deps', 'beta-test');
+          writeFileSync(promotedBin, 'ELF');
+          writeFileSync(testBin, 'ELF');
+          writeFileSync(
+            join(fixtureDir, 'layout.toml'),
+            `[build]\nbuild-dir = ${JSON.stringify(sharedBuildDir)}\ntarget-dir = ${JSON.stringify(finalDir)}\n`,
+          );
+          writeFileSync(
+            join(fixtureDir, 'cargo-metadata.json'),
+            JSON.stringify({
+              packages: [],
+              workspace_root: store,
+              target_directory: finalDir,
+              build_directory: sharedBuildDir,
+            }),
+          );
+          writeFileSync(
+            join(fixtureDir, 'binaries-metadata.json'),
+            JSON.stringify({
+              'rust-build-meta': {
+                'target-directory': finalDir,
+                'non-test-binaries': {
+                  pkg: [{ name: 'tool-bin', kind: 'bin', path: promotedBin }],
+                },
+              },
+              'rust-binaries': {
+                'pkg::beta': { 'binary-id': 'pkg::beta', 'binary-path': testBin },
+              },
+            }),
+          );
+          return { exitCode: 0, peakBytes: 2 * GIB };
+        },
+      });
+      expect(splitOk.kind).toBe('compiled');
+
+      // Mismatched `layout.toml` `build-dir` vs `cargo-metadata.json` `build_directory` MUST fail closed!
+      const splitMismatch = await precompileNativeTestOnce({
+        cwd: store,
+        workspaceRoot: store,
+        workspaceDataDir: store,
+        cargoArgs: ['-p', 'cowshed-layout-split-mismatch'],
+        fixtureCommand: 'true',
+        fixtureTimeoutMs: 60_000,
+        storeDir: store,
+        inherited,
+        cores: 4,
+        taskId: 'cowshed:layout-split-mismatch',
+        env: {},
+        appendStderr: () => {},
+        readMemoryBytes: async () => 32 * GIB,
+        runCompileMeasured: async (_env, fixtureDir) => {
+          const finalDir = join(fixtureDir, 'final');
+          const buildDirA = join(store, 'build-a');
+          const buildDirB = join(store, 'build-b');
+          mkdirSync(finalDir, { recursive: true });
+          mkdirSync(buildDirA, { recursive: true });
+          mkdirSync(buildDirB, { recursive: true });
+          writeFileSync(
+            join(fixtureDir, 'layout.toml'),
+            `[build]\nbuild-dir = ${JSON.stringify(buildDirA)}\ntarget-dir = ${JSON.stringify(finalDir)}\n`,
+          );
+          writeFileSync(
+            join(fixtureDir, 'cargo-metadata.json'),
+            JSON.stringify({
+              packages: [],
+              workspace_root: store,
+              target_directory: finalDir,
+              build_directory: buildDirB,
+            }),
+          );
+          writeFileSync(
+            join(fixtureDir, 'binaries-metadata.json'),
+            JSON.stringify({
+              'rust-build-meta': { 'target-directory': finalDir },
+              'rust-binaries': {},
+            }),
+          );
+          return { exitCode: 0, peakBytes: 2 * GIB };
+        },
+      });
+      expect(splitMismatch.kind).toBe('failed');
+      if (splitMismatch.kind === 'failed') {
+        expect(splitMismatch.error).toContain('layout.toml build-dir');
+      }
     } finally {
       await made.pool.close();
       rmSync(store, { recursive: true, force: true });
