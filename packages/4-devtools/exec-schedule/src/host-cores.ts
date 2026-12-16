@@ -73,6 +73,20 @@ function readCpuinfoSync(): string | null {
   }
 }
 
+let cachedLinuxPhysicalTopology: number | null | undefined;
+
+function readStaticLinuxPhysicalTopology(): number | null {
+  if (cachedLinuxPhysicalTopology !== undefined) {
+    return cachedLinuxPhysicalTopology;
+  }
+  const sysfs = readLinuxSysfsPhysicalCores();
+  const cpuinfo = readCpuinfoSync();
+  const parsedCpuinfo = cpuinfo === null ? null : parseLinuxPhysicalCores(cpuinfo);
+  cachedLinuxPhysicalTopology =
+    sysfs !== null && parsedCpuinfo !== null ? Math.max(sysfs, parsedCpuinfo) : (sysfs ?? parsedCpuinfo);
+  return cachedLinuxPhysicalTopology;
+}
+
 export interface PhysicalCoresOptions {
   readonly platform?: NodeJS.Platform;
   readonly logical?: number;
@@ -84,6 +98,10 @@ export interface PhysicalCoresOptions {
  * Physical core count for CPU pool and runner sizing, clamped to `os.availableParallelism()` so
  * cpuset/affinity ceilings narrower than physical cores are respected while hyperthreads on SMT
  * Linux hosts are not double-counted as independent cores.
+ *
+ * Host physical core topology is cached once per process/worker so hot-path callers (such as
+ * dynamic container cpuset checks) pay only a single `os.availableParallelism()` syscall instead
+ * of hundreds of synchronous sysfs reads.
  */
 export function physicalCores(options?: PhysicalCoresOptions): number {
   const logical = Math.max(1, options?.logical ?? availableParallelism());
@@ -96,9 +114,14 @@ export function physicalCores(options?: PhysicalCoresOptions): number {
     const physical = parseLinuxPhysicalCores(cpuinfo);
     return physical === null ? logical : Math.min(physical, logical);
   }
-  const sysfs = (options?.readSysfsCores ?? readLinuxSysfsPhysicalCores)();
-  const cpuinfo = readCpuinfoSync();
-  const parsedCpuinfo = cpuinfo === null ? null : parseLinuxPhysicalCores(cpuinfo);
-  const physical = sysfs !== null && parsedCpuinfo !== null ? Math.max(sysfs, parsedCpuinfo) : (sysfs ?? parsedCpuinfo);
+  if (options?.readSysfsCores !== undefined) {
+    const sysfs = options.readSysfsCores();
+    const cpuinfo = readCpuinfoSync();
+    const parsedCpuinfo = cpuinfo === null ? null : parseLinuxPhysicalCores(cpuinfo);
+    const physical =
+      sysfs !== null && parsedCpuinfo !== null ? Math.max(sysfs, parsedCpuinfo) : (sysfs ?? parsedCpuinfo);
+    return physical === null ? logical : Math.min(physical, logical);
+  }
+  const physical = readStaticLinuxPhysicalTopology();
   return physical === null ? logical : Math.min(physical, logical);
 }

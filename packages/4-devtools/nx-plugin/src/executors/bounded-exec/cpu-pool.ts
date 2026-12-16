@@ -604,7 +604,9 @@ export async function createCpuPool(
       stopWatching();
       return;
     }
-    syncCapacity();
+    if (queue.length > 0) {
+      syncCapacity();
+    }
     // A child that half-closed or failed while queued leaves the line. Its `close` finds it gone from the queue.
     for (let at = queue.length - 1; at >= 0; at -= 1) {
       if (queue[at]?.child.socket.writable === false) queue.splice(at, 1);
@@ -675,7 +677,10 @@ export async function createCpuPool(
         );
       }
     }
-    if (admission.waiting === 'cpu') {
+    // Watch the jobserver fifo only when at least one token is held outside socket children (e.g. by
+    // Cargo reading the fifo directly). When socket children hold all `capacity` tokens, their own
+    // socket `close` handlers wake `drain(0)` directly, avoiding constant fifo fd open/destroy churn.
+    if (admission.waiting === 'cpu' && heldTokens < capacity) {
       watchForTokens();
     } else {
       stopWatching();
