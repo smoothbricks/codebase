@@ -8,6 +8,7 @@
  * interface so host plugins, static compilers, and unit tests all run the exact same logic.
  */
 
+import { runnerDemand } from '@smoothbricks/exec-schedule/runner-sizing';
 import {
   ALL_VERDICTS_EXECUTOR,
   type AllVerdictsOptions,
@@ -41,11 +42,13 @@ import {
   type CargoTestReadSpec,
   cargoToolchainInputs,
   type CargoWorkspaceReadPlan,
+  type DeclaredNativeTestOptions,
   type DeclaredTargetFacts,
   type DeclaredTargetOptionFacts,
   ESLINT_CONFIG_FILES,
   ESLINT_SOURCES_TOKEN,
   ESLINT_TYPED_CONFIG_FILES,
+  fileHashInput,
   type FinalizedProjectInference,
   type FinalizeProjectInferenceFacts,
   GO_SCAN_SKIP_DIRS,
@@ -68,13 +71,17 @@ import {
   MUTATION_TIMEOUT_MS,
   type NamedInputsMap,
   type NapiPlatform,
+  type NativeBoundedExecOptions,
+  NEXTEST_REPO_CONFIG_PATH,
   OXLINT_CONFIG_FILES,
   type PackageExportsValue,
   type PlannedLintCommands,
+  PLUGIN_NEXTEST_CONFIG_PATH,
   PLUGIN_PACKAGE,
   type ProjectNamedInputsFacts,
   runsFrozenCargo,
   runtimeInput,
+  SCRIPTC_NATIVE_EXECUTOR,
   type TargetOptionsSpec,
   type TaskDependencySpec,
   type TaskInputSpec,
@@ -1352,6 +1359,131 @@ export function replacesDeclaredTargetCommand(
   );
 }
 
+const PREBUILT_NEXTEST_PATTERN = /(?<![\w-])--(?:binaries-metadata|archive-file)(?=[=\s]|$)/;
+
+/**
+ * Pure Cargo-leaf classification shared by inference finalization and bounded-exec scheduling:
+ * backed directly by `@smoothbricks/exec-schedule/runner-sizing`.
+ */
+export function runsAsCargoLeafCommand(command: string): boolean {
+  const demand = runnerDemand(command, undefined, 1, {});
+  return (
+    demand.kind === 'cargo' ||
+    demand.kind === 'cargo-mutants' ||
+    (demand.kind === 'nextest' && !PREBUILT_NEXTEST_PATTERN.test(command))
+  );
+}
+
+/** Plugin executors the plugin's own build runs: they load from a prior dist, so none can wait for `plugin:build`. */
+export const BOOTSTRAP_PLUGIN_EXECUTORS: ReadonlySet<string> = new Set([
+  TYPESCRIPT_EMIT_EXECUTOR,
+  SCRIPTC_NATIVE_EXECUTOR,
+]);
+
+/**
+ * Pure prerequisite edge ensuring a workspace-owned plugin's executors are built before any
+ * non-bootstrap plugin executor runs.
+ */
+export function pluginBuildDependsOnForProject(
+  pluginProjectName: string | undefined,
+  executor: string | undefined,
+): TaskDependencySpec[] {
+  if (pluginProjectName === undefined || executor === undefined) return [];
+  if (!executor.startsWith(`${PLUGIN_PACKAGE}:`) || BOOTSTRAP_PLUGIN_EXECUTORS.has(executor)) return [];
+  return [{ projects: [pluginProjectName], target: 'build' }];
+}
+
+/**
+ * Merge compatible inferred bounded-exec options (such as `cwd`, `parallelism`, `idleTimeoutMs`,
+ * `killAfterMs`, and `env`) beneath a declared `nativeTest` override so declaring `nativeTest`
+ * never silently discards inferred workspace `cwd` or serial-group `parallelism: 1`.
+ */
+export function mergeNativeTestTargetOptions(
+  inferred: TargetOptionsSpec | undefined,
+  declared: DeclaredNativeTestOptions,
+): NativeBoundedExecOptions {
+  const inferredNativeCommand =
+    inferred !== undefined && 'nativeTest' in inferred && inferred.nativeTest !== undefined
+      ? inferred.command
+      : undefined;
+  const inferredCwd = inferred !== undefined && 'cwd' in inferred ? inferred.cwd : undefined;
+  const inferredEnv = inferred !== undefined && 'env' in inferred ? inferred.env : undefined;
+  const inferredParallelism = inferred !== undefined && 'parallelism' in inferred ? inferred.parallelism : undefined;
+  const inferredIdleTimeoutMs =
+    inferred !== undefined && 'idleTimeoutMs' in inferred ? inferred.idleTimeoutMs : undefined;
+  const inferredTimeoutMs = inferred !== undefined && 'timeoutMs' in inferred ? inferred.timeoutMs : undefined;
+  const inferredCpuActiveTimeoutMs =
+    inferred !== undefined && 'cpuActiveTimeoutMs' in inferred ? inferred.cpuActiveTimeoutMs : undefined;
+  const inferredKillAfterMs = inferred !== undefined && 'killAfterMs' in inferred ? inferred.killAfterMs : undefined;
+  const inferredExclusive = inferred !== undefined && 'exclusive' in inferred ? inferred.exclusive : undefined;
+  const inferredForwardAllArgs =
+    inferred !== undefined && 'forwardAllArgs' in inferred ? inferred.forwardAllArgs : undefined;
+  const inferredArgs = inferred !== undefined && 'args' in inferred ? inferred.args : undefined;
+  const inferredTemplateClones =
+    inferred !== undefined && 'templateClones' in inferred ? inferred.templateClones : undefined;
+  const mergedEnv =
+    inferredEnv !== undefined || declared.env !== undefined ? { ...inferredEnv, ...declared.env } : undefined;
+  const effectiveCommand = declared.command ?? inferredNativeCommand;
+  const effectiveCwd = declared.cwd ?? inferredCwd;
+  const effectiveParallelism = declared.parallelism ?? inferredParallelism;
+  const effectiveIdleTimeoutMs = declared.idleTimeoutMs ?? inferredIdleTimeoutMs;
+  const effectiveTimeoutMs = declared.timeoutMs ?? inferredTimeoutMs;
+  const effectiveCpuActiveTimeoutMs = declared.cpuActiveTimeoutMs ?? inferredCpuActiveTimeoutMs;
+  const effectiveKillAfterMs = declared.killAfterMs ?? inferredKillAfterMs;
+  const effectiveExclusive = declared.exclusive ?? inferredExclusive;
+  const effectiveForwardAllArgs = declared.forwardAllArgs ?? inferredForwardAllArgs;
+  const effectiveArgs =
+    declared.args !== undefined
+      ? typeof declared.args === 'string'
+        ? declared.args
+        : [...declared.args]
+      : inferredArgs;
+  const effectiveTemplateClones = declared.templateClones ?? inferredTemplateClones;
+  return {
+    nativeTest: declared.nativeTest,
+    ...(effectiveCommand === undefined ? {} : { command: effectiveCommand }),
+    ...(effectiveCwd === undefined ? {} : { cwd: effectiveCwd }),
+    ...(mergedEnv === undefined ? {} : { env: mergedEnv }),
+    ...(effectiveParallelism === undefined ? {} : { parallelism: effectiveParallelism }),
+    ...(effectiveIdleTimeoutMs === undefined ? {} : { idleTimeoutMs: effectiveIdleTimeoutMs }),
+    ...(effectiveTimeoutMs === undefined ? {} : { timeoutMs: effectiveTimeoutMs }),
+    ...(effectiveCpuActiveTimeoutMs === undefined ? {} : { cpuActiveTimeoutMs: effectiveCpuActiveTimeoutMs }),
+    ...(effectiveKillAfterMs === undefined ? {} : { killAfterMs: effectiveKillAfterMs }),
+    ...(effectiveExclusive === undefined ? {} : { exclusive: effectiveExclusive }),
+    ...(effectiveForwardAllArgs === undefined ? {} : { forwardAllArgs: effectiveForwardAllArgs }),
+    ...(effectiveArgs === undefined ? {} : { args: effectiveArgs }),
+    ...(effectiveTemplateClones === undefined ? {} : { templateClones: effectiveTemplateClones }),
+  };
+}
+
+/**
+ * Pure merge pass for declared `bounded-exec` targets carrying `options.nativeTest`, preserving
+ * compatible inferred options (`cwd`, `parallelism`, bounds, `env`) and falling back to Cargo
+ * closure + nextest config inputs when no inputs were inferred.
+ */
+export function applyDeclaredNativeTestTargets(
+  targets: Record<string, InferredTargetConfig>,
+  declaredTargets: Readonly<Record<string, DeclaredTargetFacts>>,
+  projectRoot: string,
+  cargoWorkspaceProjectRoot: string | null,
+  pluginNextestConfigInput?: TaskInputSpec,
+): void {
+  for (const [name, declared] of Object.entries(declaredTargets)) {
+    if (declared.executor !== BOUNDED_EXEC_EXECUTOR || declared.nativeTestOptions === undefined) continue;
+    targets[name] ??= {};
+    const target = targets[name];
+    target.executor = BOUNDED_EXEC_EXECUTOR;
+    target.cache ??= true;
+    target.metadata = { ...target.metadata, ...CARGO_PRODUCER_METADATA, smooTaskKind: 'test' };
+    target.inputs ??= [
+      CARGO_CLOSURE_INPUT,
+      `{workspaceRoot}/${posixJoin(cargoWorkspaceProjectRoot ?? projectRoot, NEXTEST_REPO_CONFIG_PATH)}`,
+      pluginNextestConfigInput ?? fileHashInput(PLUGIN_NEXTEST_CONFIG_PATH),
+    ];
+    target.options = mergeNativeTestTargetOptions(target.options, declared.nativeTestOptions);
+  }
+}
+
 function extractOptionFactsFromSpec(
   raw: TargetOptionsSpec | Partial<TargetOptionsSpec> | undefined,
 ): DeclaredTargetOptionFacts | null {
@@ -1360,12 +1492,122 @@ function extractOptionFactsFromSpec(
   const args = 'args' in raw && (typeof raw.args === 'string' || Array.isArray(raw.args)) ? raw.args : undefined;
   const cwd = 'cwd' in raw && typeof raw.cwd === 'string' ? raw.cwd : undefined;
   const env = 'env' in raw && raw.env !== undefined ? raw.env : undefined;
+  const hasNativeTest = 'nativeTest' in raw && raw.nativeTest !== undefined;
+  const hasIdleTimeout = 'idleTimeoutMs' in raw && typeof raw.idleTimeoutMs === 'number';
+  const hasNapiDebugEnv = env?.NAPI_DEBUG_ADDON === '1';
   return {
     ...(command !== undefined ? { command } : {}),
     ...(args !== undefined ? { args } : {}),
     ...(cwd !== undefined ? { cwd } : {}),
     ...(env !== undefined ? { env } : {}),
+    ...(hasNativeTest ? { hasNativeTest: true } : {}),
+    ...(hasIdleTimeout ? { hasIdleTimeout: true } : {}),
+    ...(hasNapiDebugEnv ? { hasNapiDebugEnv: true } : {}),
   };
+}
+
+function boundedCommandFromOptionFacts(options: DeclaredTargetOptionFacts): string | null {
+  if (typeof options.command !== 'string') return null;
+  return boundedCommand({
+    command: options.command,
+    args: typeof options.args === 'string' ? options.args : options.args !== undefined ? [...options.args] : undefined,
+  });
+}
+
+/**
+ * Pure wiring of workspace-owned `procinfo` addon producer edges onto every `bounded-exec` target
+ * that needs native process lineage or liveness inspection.
+ */
+export function wireProcinfoAddonConsumers(
+  targets: Record<string, InferredTargetConfig>,
+  declaredTargets: Readonly<Record<string, DeclaredTargetFacts>>,
+  projectName: string,
+  hostPlatform: NapiPlatform | null,
+  procinfoDependsOn: readonly TaskDependencySpec[],
+): void {
+  if (procinfoDependsOn.length === 0) return;
+  const isProcinfoProject = procinfoDependsOn.some((dep) => {
+    if (typeof dep !== 'object' || dep === null || !('projects' in dep)) return false;
+    const projects = dep.projects;
+    return Array.isArray(projects) ? projects.includes(projectName) : projects === projectName;
+  });
+  for (const name of new Set([...Object.keys(targets), ...Object.keys(declaredTargets)])) {
+    const declared = declaredTargets[name];
+    const executor = declared?.executor !== undefined ? declared.executor : targets[name]?.executor;
+    if (executor !== BOUNDED_EXEC_EXECUTOR || name === 'release-check') continue;
+    if (isProcinfoProject && (name === 'cargo-napi' || name.startsWith('napi-'))) continue;
+    const runs = collectOptionRuns(declared, targets[name]);
+    const needsAddon = runs.some(
+      (options) =>
+        options.hasNativeTest === true ||
+        runsAsCargoLeafCommand(boundedCommandFromOptionFacts(options) ?? '') ||
+        options.hasIdleTimeout === true ||
+        hostPlatform?.targetFamily === 'linux',
+    );
+    if (!needsAddon) continue;
+    if (targets[name]?.executor !== undefined && targets[name]?.executor !== executor) targets[name] = {};
+    targets[name] ??= {};
+    const target = targets[name];
+    target.dependsOn = [...(target.dependsOn ?? []), ...procinfoDependsOn];
+  }
+}
+
+/**
+ * Pure wiring of local `napi-debug` addon producer dependency and output-file input onto targets
+ * declaring `NAPI_DEBUG_ADDON=1`.
+ */
+export function wireNapiDebugConsumers(
+  targets: Record<string, InferredTargetConfig>,
+  declaredTargets: Readonly<Record<string, DeclaredTargetFacts>>,
+): void {
+  if (targets['napi-debug'] === undefined) return;
+  for (const name of new Set([...Object.keys(targets), ...Object.keys(declaredTargets)])) {
+    const declared = declaredTargets[name];
+    const runs = collectOptionRuns(declared, targets[name]);
+    if (!runs.some((options) => options.hasNapiDebugEnv === true || options.env?.NAPI_DEBUG_ADDON === '1')) continue;
+    const executor = declared?.executor !== undefined ? declared.executor : targets[name]?.executor;
+    if (targets[name]?.executor !== undefined && targets[name]?.executor !== executor) {
+      targets[name] = {};
+    }
+    targets[name] ??= {};
+    const target = targets[name];
+    const named = [...(target.dependsOn ?? []), ...(declared?.dependsOn ?? [])];
+    if (!named.includes('napi-debug')) {
+      target.dependsOn = [...(target.dependsOn ?? []), 'napi-debug'];
+    }
+    const inputs = target.inputs ?? (declared?.hasDeclaredInputs === true ? [] : ['default', '^production']);
+    target.inputs = [...inputs, { dependentTasksOutputFiles: '**/*.node', transitive: false }];
+  }
+}
+
+/**
+ * Pure wiring of workspace-owned plugin build prerequisites onto every target running a
+ * non-bootstrap `@smoothbricks/nx-plugin:*` executor.
+ */
+export function wirePluginBuildDependencies(
+  targets: Record<string, InferredTargetConfig>,
+  declaredTargets: Readonly<Record<string, DeclaredTargetFacts>>,
+  packageName: string | undefined,
+  pluginProjectName: string | undefined,
+): void {
+  if (packageName === PLUGIN_PACKAGE || pluginProjectName === undefined) return;
+  for (const name of new Set([...Object.keys(targets), ...Object.keys(declaredTargets)])) {
+    if (name === 'release-check') continue;
+    const declared = declaredTargets[name];
+    const executor = declared?.executor !== undefined ? declared.executor : targets[name]?.executor;
+    const edge = pluginBuildDependsOnForProject(pluginProjectName, executor);
+    if (edge.length === 0) continue;
+    if (targets[name]?.executor !== undefined && targets[name]?.executor !== executor) {
+      targets[name] = {};
+    }
+    targets[name] ??= {};
+    const target = targets[name];
+    const present = new Set((target.dependsOn ?? []).map((dependency) => JSON.stringify(dependency)));
+    target.dependsOn = [
+      ...(target.dependsOn ?? []),
+      ...edge.filter((dependency) => !present.has(JSON.stringify(dependency))),
+    ];
+  }
 }
 
 function collectOptionRuns(
@@ -1548,7 +1790,7 @@ export function wireTtscPreloadedTestTargets(
 
 /**
  * Pure project-level `namedInputs` builder (`bunLockScope`, `typecheckCompiler`, versionless inputs,
- * `cargoToolchain`, `goToolchain`, `cargoClosure`).
+ * `cargoToolchain`, `goToolchain`, `cargoClosure`, and declared per-crate `cargoCrateClosures`).
  */
 export function inferProjectNamedInputs(facts: ProjectNamedInputsFacts): NamedInputsMap {
   const allTargetNames = [...Object.keys(facts.targets), ...facts.declaredTargetNames];
@@ -1558,7 +1800,7 @@ export function inferProjectNamedInputs(facts: ProjectNamedInputsFacts): NamedIn
     replacesDeclaredTargetCommand(facts.declaredTypecheck, facts.targets.typecheck.executor)
       ? []
       : facts.typecheckCompilerInputs;
-  return {
+  const namedInputs: NamedInputsMap = {
     [BUN_LOCK_SCOPE_NAMED_INPUT]: [facts.projectBunLockInput],
     ...(typecheckCompilerInputs.length === 0 ? {} : { [TYPECHECK_COMPILER_NAMED_INPUT]: [...typecheckCompilerInputs] }),
     ...(facts.versionlessProjectInputs === null
@@ -1578,6 +1820,16 @@ export function inferProjectNamedInputs(facts: ProjectNamedInputsFacts): NamedIn
       : {}),
     ...(facts.cargoClosureInputs === null ? {} : { [CARGO_CLOSURE_INPUT]: [...facts.cargoClosureInputs] }),
   };
+  if (facts.crateClosureNamedInputs !== undefined) {
+    const manifestPath = facts.packageJsonPath ?? posixJoin(facts.projectRoot, 'package.json');
+    for (const [inputName, crateInputsList] of Object.entries(facts.crateClosureNamedInputs)) {
+      if (inputName in namedInputs) {
+        throw new Error(`${manifestPath}: cargoCrateClosures key "${inputName}" collides with an inferred namedInput`);
+      }
+      namedInputs[inputName] = [...crateInputsList];
+    }
+  }
+  return namedInputs;
 }
 
 /**
@@ -1603,13 +1855,33 @@ export function collectReferencedCargoLockDirectories(
 
 /**
  * Complete shared pure finalization pass over a project's assembled targets and acquired facts.
- * Runs Cargo fetch/toolchain/lock wiring, host-native aliases, build aggregate, `typecheck-tests`
- * dependency wiring, `ttsc-plugin-hosts` consumer wiring, semantic task-kind metadata, project
- * `namedInputs`, and referenced Cargo lock-scope directories in one canonical order.
+ * Runs declared `nativeTest` option merging, `procinfo` addon and `napi-debug` consumer wiring,
+ * Cargo fetch/toolchain/lock wiring, host-native aliases, build aggregate, `typecheck-tests`
+ * dependency wiring, `ttsc-plugin-hosts` consumer wiring, semantic task-kind metadata,
+ * workspace-owned plugin prerequisites, project `namedInputs` (including per-crate closures),
+ * and referenced Cargo lock-scope directories in one canonical order.
  */
 export function finalizeProjectInference(facts: FinalizeProjectInferenceFacts): FinalizedProjectInference {
   const { targets, declaredTargets } = facts;
   const declaredTargetNames = Object.keys(declaredTargets);
+
+  applyDeclaredNativeTestTargets(
+    targets,
+    declaredTargets,
+    facts.projectRoot,
+    facts.cargoWorkspaceProjectRoot ?? null,
+    facts.pluginNextestConfigInput,
+  );
+
+  wireProcinfoAddonConsumers(
+    targets,
+    declaredTargets,
+    facts.projectName,
+    facts.hostPlatform,
+    facts.procinfoDependsOn ?? [],
+  );
+
+  wireNapiDebugConsumers(targets, declaredTargets);
 
   finalizeCargoTargets(targets, facts.cargo);
 
@@ -1643,8 +1915,11 @@ export function finalizeProjectInference(facts: FinalizeProjectInferenceFacts): 
 
   applyInferredTaskKindMetadata(targets);
 
+  wirePluginBuildDependencies(targets, declaredTargets, facts.packageName, facts.pluginProjectName);
+
   const namedInputs = inferProjectNamedInputs({
     projectRoot: facts.projectRoot,
+    packageJsonPath: facts.packageJsonPath,
     targets,
     declaredTargetNames,
     declaredTypecheck: declaredTargets.typecheck,
@@ -1653,6 +1928,7 @@ export function finalizeProjectInference(facts: FinalizeProjectInferenceFacts): 
     versionlessProjectInputs: facts.versionlessProjectInputs,
     hasGoModule: facts.hasGoModule,
     cargoClosureInputs: facts.cargoClosureInputs,
+    crateClosureNamedInputs: facts.crateClosureNamedInputs,
   });
 
   const referencedCargoLockDirectories = collectReferencedCargoLockDirectories([

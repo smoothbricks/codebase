@@ -10,7 +10,7 @@
 
 import { cargoCrossTestTargetName } from './cross-check-policy.js';
 import type { AllVerdictsOptions } from './executors/all-verdicts/schema.js';
-import type { BoundedExecOptions } from './executors/bounded-exec/schema.js';
+import type { BoundedExecOptions, NativeTestOptions } from './executors/bounded-exec/schema.js';
 import type { ScriptcNativeOptions } from './executors/scriptc-native/schema.js';
 import type { TypeScriptEmitOptions } from './executors/typescript-emit/schema.js';
 
@@ -76,6 +76,14 @@ export {
   RELEASE_CONFIGURATION,
 } from './platform-targets.js';
 export { RUNTIME_INPUT_SCRIPT, runtimeInput, scriptcVersionInput, shellWord } from './runtime-input.js';
+import { runtimeInput as makeRuntimeInput, shellWord as makeShellWord } from './runtime-input.js';
+
+/** A runtime input that changes when the file's bytes do: the runtime hashes the file itself. */
+export function fileHashInput(path: string): { runtime: string } {
+  return makeRuntimeInput(
+    `bun -e 'console.log(new Bun.CryptoHasher("sha256").update(require("node:fs").readFileSync(process.argv[1])).digest("hex"))' ${makeShellWord(path)}`,
+  );
+}
 export { BOUNDED_TEST_IDLE_TIMEOUT_MS, BOUNDED_TEST_KILL_AFTER_MS } from './test-backstop.js';
 
 export const PLUGIN_PACKAGE = '@smoothbricks/nx-plugin';
@@ -637,6 +645,22 @@ export interface TtscPreloadedTestBinding {
   readonly effectiveCwd: string;
 }
 
+export interface DeclaredNativeTestOptions {
+  readonly nativeTest: NativeTestOptions;
+  readonly command?: string;
+  readonly cwd?: string;
+  readonly env?: Readonly<Record<string, string>>;
+  readonly parallelism?: number;
+  readonly idleTimeoutMs?: number;
+  readonly timeoutMs?: number;
+  readonly cpuActiveTimeoutMs?: number;
+  readonly killAfterMs?: number;
+  readonly exclusive?: boolean;
+  readonly forwardAllArgs?: boolean;
+  readonly args?: string | readonly string[];
+  readonly templateClones?: boolean;
+}
+
 export interface DeclaredTargetOptionFacts {
   readonly command?: string;
   readonly commands?: readonly string[];
@@ -645,6 +669,8 @@ export interface DeclaredTargetOptionFacts {
   readonly tsConfig?: string;
   readonly env?: Readonly<Record<string, string>>;
   readonly hasNativeTest?: boolean;
+  readonly hasIdleTimeout?: boolean;
+  readonly hasNapiDebugEnv?: boolean;
 }
 
 export interface DeclaredTargetFacts {
@@ -652,7 +678,9 @@ export interface DeclaredTargetFacts {
   readonly command?: string;
   readonly dependsOn?: readonly TaskDependencySpec[];
   readonly inputs?: readonly TaskInputSpec[];
+  readonly hasDeclaredInputs?: boolean;
   readonly options?: DeclaredTargetOptionFacts;
+  readonly nativeTestOptions?: DeclaredNativeTestOptions;
   readonly configurations?: Readonly<Record<string, DeclaredTargetOptionFacts>>;
 }
 
@@ -669,6 +697,7 @@ export interface CargoTargetFinalizationFacts {
 
 export interface ProjectNamedInputsFacts {
   readonly projectRoot: string;
+  readonly packageJsonPath?: string;
   readonly targets: Readonly<Record<string, InferredTargetConfig>>;
   readonly declaredTargetNames: readonly string[];
   readonly declaredTypecheck: DeclaredTargetFacts | undefined;
@@ -677,11 +706,18 @@ export interface ProjectNamedInputsFacts {
   readonly versionlessProjectInputs: readonly TaskInputSpec[] | null;
   readonly hasGoModule: boolean;
   readonly cargoClosureInputs: readonly TaskInputSpec[] | null;
+  readonly crateClosureNamedInputs?: Readonly<Record<string, readonly TaskInputSpec[]>>;
 }
 
 export interface FinalizeProjectInferenceFacts {
   readonly projectName: string;
   readonly projectRoot: string;
+  readonly packageName?: string;
+  readonly packageJsonPath?: string;
+  readonly pluginProjectName?: string;
+  readonly procinfoDependsOn?: readonly TaskDependencySpec[];
+  readonly cargoWorkspaceProjectRoot?: string | null;
+  readonly pluginNextestConfigInput?: TaskInputSpec;
   readonly targets: Record<string, InferredTargetConfig>;
   readonly declaredTargets: Readonly<Record<string, DeclaredTargetFacts>>;
   readonly hostPlatform: NapiPlatform | null;
@@ -696,6 +732,7 @@ export interface FinalizeProjectInferenceFacts {
   readonly projectBunLockInput: TaskInputSpec;
   readonly versionlessProjectInputs: readonly TaskInputSpec[] | null;
   readonly cargoClosureInputs: readonly TaskInputSpec[] | null;
+  readonly crateClosureNamedInputs?: Readonly<Record<string, readonly TaskInputSpec[]>>;
 }
 
 export interface FinalizedProjectInference {

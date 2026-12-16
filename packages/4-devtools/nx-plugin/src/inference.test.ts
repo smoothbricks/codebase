@@ -1,10 +1,22 @@
 import { describe, expect, it } from 'bun:test';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, posix, resolve } from 'node:path';
 import { useFixtureCargoHome } from '@smoothbricks/cargo-retain/testing/fixture-cargo-home';
 import typia from 'typia';
 import { prepareCargoFixture } from './__tests__/cargo-fixture.js';
+import { cargoClosureInputs, cargoCrateClosureInputs, indexedCargoSources } from './cargo-closure-input.js';
+import { readCargoResolve, resolutionIndexOf } from './cargo-source-hash.js';
+import { cargoPackagesTestInputs, cargoProducerOutputInputs } from './cargo-workspace.js';
 import { createNodesV2ForPlatform } from './index.js';
 import {
   boundedTestDefaults,
@@ -42,12 +54,14 @@ import {
   typescriptEmitWrites,
   watchCommandFromTestCommand,
 } from './inference.js';
+import { hashVersionlessCrateManifests } from './manifest-hash.js';
 import {
   ALL_VERDICTS_EXECUTOR,
   BOUNDED_EXEC_EXECUTOR,
   BOUNDED_TEST_IDLE_TIMEOUT_MS,
   BOUNDED_TEST_KILL_AFTER_MS,
   BUN_LOCK_SCOPE_NAMED_INPUT,
+  CARGO_CLOSURE_INPUT,
   CARGO_CROSS_LINT_TARGET,
   CARGO_FETCH_TARGET,
   CARGO_PRODUCER_METADATA,
@@ -58,9 +72,12 @@ import {
   cargoFetchedInput,
   type CargoWorkspaceReadPlan,
   ESLINT_SOURCES_TOKEN,
+  fileHashInput,
   GO_TOOLCHAIN_NAMED_INPUT,
   goCrossTestBuildTargetName,
   goToolchainInputs,
+  NEXTEST_REPO_CONFIG_PATH,
+  PLUGIN_NEXTEST_CONFIG_PATH,
   PLUGIN_PACKAGE,
   RELEASE_REWRITTEN_WORKSPACE_INPUTS,
   runtimeInput,
@@ -154,12 +171,14 @@ function collectTransitiveImportSpecifiers(entryFiles: readonly string[]): {
 describe('@smoothbricks/nx-plugin/model and /inference contracts', () => {
   it('keeps model.ts and inference.ts 100% free of @nx/devkit, nx/*, node:*, typia, and smol-toml imports', () => {
     const srcDir = resolve(import.meta.dir);
+    const execScheduleRunnerSizing = resolve(srcDir, '../../exec-schedule/src/runner-sizing.ts');
     const { external, visited } = collectTransitiveImportSpecifiers([
       join(srcDir, 'model.ts'),
       join(srcDir, 'inference.ts'),
+      execScheduleRunnerSizing,
     ]);
-    expect(visited.length).toBeGreaterThanOrEqual(2);
-    expect(external).toEqual([]);
+    expect(visited.length).toBeGreaterThanOrEqual(3);
+    expect(external).toEqual(['@smoothbricks/exec-schedule/runner-sizing']);
 
     const packageJson = typia.assert<{
       exports: Record<string, string | Record<string, string>>;
@@ -579,13 +598,30 @@ describe('@smoothbricks/nx-plugin/model and /inference contracts', () => {
     const workspaceRoot = mkdtempSync(join(tmpdir(), 'sb-inference-parity-'));
     try {
       mkdirSync(join(workspaceRoot, 'packages/demo/src'), { recursive: true });
+      mkdirSync(join(workspaceRoot, 'packages/demo/crates/core/src'), { recursive: true });
       mkdirSync(join(workspaceRoot, 'packages/demo/node_modules/@parity'), { recursive: true });
       mkdirSync(join(workspaceRoot, 'packages/live-dep/src'), { recursive: true });
+      mkdirSync(join(workspaceRoot, 'packages/nx-plugin'), { recursive: true });
+      mkdirSync(join(workspaceRoot, 'packages/procinfo'), { recursive: true });
+      mkdirSync(join(workspaceRoot, 'node_modules/@smoothbricks'), { recursive: true });
       writeFileSync(
         join(workspaceRoot, 'package.json'),
         JSON.stringify({ name: '@parity/root', private: true, workspaces: ['packages/*'] }),
       );
       writeFileSync(join(workspaceRoot, 'tsconfig.base.json'), JSON.stringify({ compilerOptions: { strict: true } }));
+      writeFileSync(
+        join(workspaceRoot, 'packages/nx-plugin/package.json'),
+        JSON.stringify({ name: '@smoothbricks/nx-plugin', nx: { name: 'nx-plugin' } }),
+      );
+      writeFileSync(join(workspaceRoot, 'packages/nx-plugin/nextest.toml'), '[profile.default]\n');
+      writeFileSync(
+        join(workspaceRoot, 'packages/procinfo/package.json'),
+        JSON.stringify({ name: '@smoothbricks/procinfo', nx: { name: 'procinfo' } }),
+      );
+      symlinkSync(
+        join(workspaceRoot, 'packages/nx-plugin'),
+        join(workspaceRoot, 'node_modules/@smoothbricks/nx-plugin'),
+      );
       writeFileSync(
         join(workspaceRoot, 'packages/live-dep/package.json'),
         JSON.stringify({
@@ -604,6 +640,15 @@ describe('@smoothbricks/nx-plugin/model and /inference contracts', () => {
         join(workspaceRoot, 'packages/demo/node_modules/@parity/live-dep'),
       );
       writeFileSync(
+        join(workspaceRoot, 'packages/demo/Cargo.toml'),
+        '[workspace]\nresolver = "2"\nmembers = ["crates/core"]\n',
+      );
+      writeFileSync(
+        join(workspaceRoot, 'packages/demo/crates/core/Cargo.toml'),
+        '[package]\nname = "core"\nversion = "0.1.0"\nedition = "2021"\n',
+      );
+      writeFileSync(join(workspaceRoot, 'packages/demo/crates/core/src/lib.rs'), 'pub fn core() -> i32 { 1 }\n');
+      writeFileSync(
         join(workspaceRoot, 'packages/demo/package.json'),
         JSON.stringify({
           name: '@parity/demo',
@@ -611,12 +656,18 @@ describe('@smoothbricks/nx-plugin/model and /inference contracts', () => {
           dependencies: { '@parity/live-dep': 'workspace:*' },
           scripts: { test: 'bun test --timeout=0' },
           nx: {
+            metadata: {
+              cargoCrateClosures: {
+                coreClosure: { packages: ['core'] },
+              },
+            },
             targets: {
               test: {
                 executor: BOUNDED_EXEC_EXECUTOR,
                 options: {
                   command: 'bun test --timeout=0',
                   cwd: '{projectRoot}',
+                  idleTimeoutMs: 60000,
                 },
               },
             },
@@ -642,10 +693,17 @@ describe('@smoothbricks/nx-plugin/model and /inference contracts', () => {
         join(workspaceRoot, 'packages/demo/demo_test.go'),
         'package demo\nimport "testing"\nfunc TestA(t *testing.T) {}\n',
       );
+      await prepareCargoFixture(join(workspaceRoot, 'packages/demo'));
 
       const [, createNodes] = createNodesV2ForPlatform('darwin', 'arm64');
       const results = await createNodes(
-        ['package.json', 'packages/demo/package.json', 'packages/live-dep/package.json'],
+        [
+          'package.json',
+          'packages/demo/package.json',
+          'packages/live-dep/package.json',
+          'packages/nx-plugin/package.json',
+          'packages/procinfo/package.json',
+        ],
         {},
         {
           workspaceRoot,
@@ -664,6 +722,18 @@ describe('@smoothbricks/nx-plugin/model and /inference contracts', () => {
       expect(demoProject?.targets?.['ttsc-plugin-hosts']?.inputs).toContain(
         '{workspaceRoot}/packages/live-dep/tsconfig.lib.json',
       );
+      // Workspace-owned plugin & procinfo edges and per-crate namedInputs are wired!
+      expect(demoProject?.targets?.test?.dependsOn).toContainEqual({ projects: ['procinfo'], target: 'napi-native' });
+      expect(demoProject?.targets?.test?.dependsOn).toContainEqual({ projects: ['nx-plugin'], target: 'build' });
+      expect(demoProject?.targets?.['cargo-test-core']?.dependsOn).toContainEqual({
+        projects: ['procinfo'],
+        target: 'napi-native',
+      });
+      expect(demoProject?.targets?.['cargo-test-core']?.dependsOn).toContainEqual({
+        projects: ['nx-plugin'],
+        target: 'build',
+      });
+      expect(demoProject?.namedInputs?.coreClosure).toBeDefined();
 
       // Reconstruct the exact same project purely through @smoothbricks/nx-plugin/inference planners + finalizeProjectInference!
       const pureFs = memoryWorkspaceFs({
@@ -699,9 +769,13 @@ describe('@smoothbricks/nx-plugin/model and /inference contracts', () => {
 
       const demoBunLock = { externalDependencies: ['bun-lock:packages/demo'] };
       const rootBunLock = { externalDependencies: ['bun-lock:.'] };
+      const demoCrateHash = await hashVersionlessCrateManifests('packages/demo', workspaceRoot);
       const versionlessPackageInputs = [
         '!{projectRoot}/package.json',
         { json: '{projectRoot}/package.json', excludeFields: ['version'] },
+        ...(demoCrateHash === null
+          ? []
+          : ['!{projectRoot}/**/Cargo.toml', `{projectRoot}/.versionless-crate-manifests/${demoCrateHash}`]),
       ];
       const versionlessRootManifestInput = {
         json: '{workspaceRoot}/package.json',
@@ -763,16 +837,83 @@ describe('@smoothbricks/nx-plugin/model and /inference contracts', () => {
         hasTestScript: true,
         bunLockInput: demoBunLock,
       });
+
+      const sources = await indexedCargoSources(workspaceRoot);
+      const demoCargoRoot = join(workspaceRoot, 'packages/demo');
+      const cargoResolve = await readCargoResolve(
+        join(demoCargoRoot, 'Cargo.toml'),
+        workspaceRoot,
+        resolutionIndexOf(workspaceRoot),
+      );
+      const closureSource = {
+        manifest: 'packages/demo/Cargo.toml',
+        workspaceRoot,
+        root: realpathSync(workspaceRoot),
+        cargo: cargoResolve,
+        indexed: new Set(['packages/demo/Cargo.toml', 'packages/demo/crates/core/Cargo.toml']),
+        sources,
+        compiledFilesCache: new Map(),
+      };
+      const coreInputs = await cargoPackagesTestInputs({
+        workspaceRoot,
+        absoluteProjectRoot: demoCargoRoot,
+        memberDirs: ['crates/core'],
+        cargo: cargoResolve,
+        sources,
+      });
+      const demoCargoLock = { externalDependencies: ['cargo-lock:packages/demo/crates/core'] };
+      const pluginNextestInput = fileHashInput(PLUGIN_NEXTEST_CONFIG_PATH);
+      const workspaceCargoReads = {
+        inputs: [...coreInputs, ...cargoProducerOutputInputs(coreInputs, 'packages/demo')],
+      };
+      const coreReads = {
+        inputs: [
+          ...new Set([
+            ...coreInputs,
+            '{workspaceRoot}/packages/demo/crates/core/Cargo.toml',
+            `{workspaceRoot}/packages/demo/${NEXTEST_REPO_CONFIG_PATH}`,
+          ]),
+          ...cargoProducerOutputInputs(coreInputs, 'packages/demo'),
+          pluginNextestInput,
+          demoCargoLock,
+        ],
+      };
+      const cargoReadPlan: CargoWorkspaceReadPlan = {
+        projectRoot: 'packages/demo',
+        rootProjectName: '@parity/demo',
+        workspaceCargoReads,
+        nextestCodeBoundInput: fileHashInput(resolve(import.meta.dir, 'nextest-code-bound.ts')),
+        packages: [
+          {
+            packageName: 'core',
+            dir: 'crates/core',
+            projectName: '@parity/demo',
+            projectRoot: 'packages/demo',
+            pieces: [{ targetName: 'cargo-test-core', selector: 'package(core)' }],
+            reads: coreReads,
+          },
+        ],
+        serialGroups: [],
+      };
+      const cargoPlan = inferCargoWorkspaceTargets({
+        projectName: '@parity/demo',
+        projectRoot: 'packages/demo',
+        isCargoWorkspaceRoot: true,
+        readPlan: cargoReadPlan,
+        hasDeclaredTestTarget: true,
+        hasTestScript: true,
+        hasExistingTestTarget: false,
+      });
       const declaredFacts = {
         test: {
           executor: BOUNDED_EXEC_EXECUTOR,
-          options: { command: 'bun test --timeout=0', cwd: '{projectRoot}' },
+          options: { command: 'bun test --timeout=0', cwd: '{projectRoot}', hasIdleTimeout: true },
         },
       };
-      const assembled = { ...tsPlan.targets, ...goPlan.targets };
+      const assembled = { ...tsPlan.targets, ...goPlan.targets, ...cargoPlan.targets };
       const lintTarget = inferLintTarget({
         projectRoot: 'packages/demo',
-        validationTargets: [...tsPlan.validationTargets, ...goPlan.validationTargets],
+        validationTargets: [...tsPlan.validationTargets, ...goPlan.validationTargets, ...cargoPlan.validationTargets],
         planned: planProjectLintCommands({
           projectRoot: 'packages/demo',
           tidyMode: 'none',
@@ -815,11 +956,24 @@ describe('@smoothbricks/nx-plugin/model and /inference contracts', () => {
         rootBunLockInput: rootBunLock,
         projectBunLockInput: demoBunLock,
         pluginInstalled: false,
-        pluginDependsOn: [],
+        pluginDependsOn: [{ projects: ['nx-plugin'], target: 'build' }],
       });
+      const demoCargoClosure = await cargoClosureInputs('packages/demo', [closureSource]);
+      const coreCrateClosure = await cargoCrateClosureInputs(
+        'packages/demo',
+        { packages: ['core'], includeDev: false },
+        [closureSource],
+        [closureSource],
+      );
       const finalized = finalizeProjectInference({
         projectName: '@parity/demo',
         projectRoot: 'packages/demo',
+        packageName: '@parity/demo',
+        packageJsonPath: 'packages/demo/package.json',
+        pluginProjectName: 'nx-plugin',
+        procinfoDependsOn: [{ projects: ['procinfo'], target: 'napi-native' }],
+        cargoWorkspaceProjectRoot: 'packages/demo',
+        pluginNextestConfigInput: pluginNextestInput,
         targets: assembled,
         declaredTargets: declaredFacts,
         hostPlatform: resolveHostPlatform('darwin', 'arm64'),
@@ -830,11 +984,11 @@ describe('@smoothbricks/nx-plugin/model and /inference contracts', () => {
         cargo: {
           projectName: '@parity/demo',
           projectRoot: 'packages/demo',
-          frozenCargoManifests: [],
-          cargoFetchedRuntimeInput: null,
-          cargoWorkspaceRootProjectName: null,
+          frozenCargoManifests: ['Cargo.toml'],
+          cargoFetchedRuntimeInput: cargoFetchedInput('packages/demo', ['Cargo.toml']),
+          cargoWorkspaceRootProjectName: '@parity/demo',
           pluginInstalled: false,
-          hasCargoSourcesUnder: () => false,
+          hasCargoSourcesUnder: (lockDir) => lockDir === 'packages/demo',
           resolveLockDirectory: (cwd) => cwd,
         },
         ttscPreloadedTests: preloadedTests,
@@ -842,7 +996,8 @@ describe('@smoothbricks/nx-plugin/model and /inference contracts', () => {
         hasGoModule: true,
         projectBunLockInput: demoBunLock,
         versionlessProjectInputs: versionlessPackageInputs,
-        cargoClosureInputs: null,
+        cargoClosureInputs: demoCargoClosure,
+        crateClosureNamedInputs: { coreClosure: coreCrateClosure },
       });
 
       // COMPLETE targets map AND COMPLETE namedInputs map must match createNodesV2 identically!
@@ -850,6 +1005,150 @@ describe('@smoothbricks/nx-plugin/model and /inference contracts', () => {
       expect(demoProject?.namedInputs).toEqual(finalized.namedInputs);
       expect(finalized.namedInputs[BUN_LOCK_SCOPE_NAMED_INPUT]).toEqual([demoBunLock]);
       expect(finalized.namedInputs[GO_TOOLCHAIN_NAMED_INPUT]).toEqual(goToolchainInputs());
+      expect(finalized.namedInputs[CARGO_CLOSURE_INPUT]).toEqual(demoCargoClosure);
+      expect(finalized.namedInputs.coreClosure).toEqual(coreCrateClosure);
+    } finally {
+      rmSync(workspaceRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('preserves real typecheck when tsc-js overrides with nx:run-commands object command entries and extra options', async () => {
+    const workspaceRoot = mkdtempSync(join(tmpdir(), 'sb-tsc-js-cmd-obj-'));
+    try {
+      mkdirSync(join(workspaceRoot, 'packages/custom/src'), { recursive: true });
+      writeFileSync(
+        join(workspaceRoot, 'package.json'),
+        JSON.stringify({ name: '@cmdobj/root', private: true, workspaces: ['packages/*'] }),
+      );
+      writeFileSync(join(workspaceRoot, 'tsconfig.base.json'), JSON.stringify({ compilerOptions: { strict: true } }));
+      writeFileSync(
+        join(workspaceRoot, 'packages/custom/tsconfig.lib.json'),
+        JSON.stringify({ extends: '../../tsconfig.base.json', compilerOptions: { outDir: 'dist' } }),
+      );
+      writeFileSync(join(workspaceRoot, 'packages/custom/src/index.ts'), 'export const x = 1;\n');
+      writeFileSync(
+        join(workspaceRoot, 'packages/custom/package.json'),
+        JSON.stringify({
+          name: '@cmdobj/custom',
+          nx: {
+            targets: {
+              'tsc-js': {
+                executor: 'nx:run-commands',
+                options: {
+                  commands: [{ command: 'custom-emit', forwardAllArgs: false }],
+                  parallel: false,
+                },
+              },
+            },
+          },
+        }),
+      );
+
+      const [, createNodes] = createNodesV2ForPlatform('darwin', 'arm64');
+      const results = await createNodes(
+        ['package.json', 'packages/custom/package.json'],
+        {},
+        { workspaceRoot, nxJsonConfiguration: {} },
+      );
+      const customProject = results.find(([file]) => file === 'packages/custom/package.json')?.[1].projects?.[
+        'packages/custom'
+      ];
+      expect(customProject?.targets?.typecheck?.executor).toBe('nx:run-commands');
+      expect(customProject?.targets?.typecheck?.options).toMatchObject({
+        command: expect.stringContaining('--noEmit'),
+      });
+    } finally {
+      rmSync(workspaceRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('preserves inferred cwd and serial parallelism=1 when declared nativeTest overrides omit them', async () => {
+    const workspaceRoot = mkdtempSync(join(tmpdir(), 'sb-native-test-merge-'));
+    try {
+      mkdirSync(join(workspaceRoot, 'packages/nested-cargo/.config'), { recursive: true });
+      mkdirSync(join(workspaceRoot, 'packages/nested-cargo/crates/normal-crate/src'), { recursive: true });
+      mkdirSync(join(workspaceRoot, 'packages/nested-cargo/crates/serial-crate/src'), { recursive: true });
+      writeFileSync(
+        join(workspaceRoot, 'package.json'),
+        JSON.stringify({ name: '@merge/root', private: true, workspaces: ['packages/*'] }),
+      );
+      writeFileSync(
+        join(workspaceRoot, 'packages/nested-cargo/Cargo.toml'),
+        '[workspace]\nresolver = "2"\nmembers = ["crates/normal-crate", "crates/serial-crate"]\n',
+      );
+      writeFileSync(
+        join(workspaceRoot, 'packages/nested-cargo/.config/nextest.toml'),
+        [
+          '[test-groups.real-apfs]',
+          'max-threads = 1',
+          '',
+          '[[profile.default.overrides]]',
+          'platform = \'cfg(target_os="macos")\'',
+          'filter = "package(serial-crate)"',
+          'test-group = "real-apfs"',
+          '',
+        ].join('\n'),
+      );
+      writeFileSync(
+        join(workspaceRoot, 'packages/nested-cargo/crates/normal-crate/Cargo.toml'),
+        '[package]\nname = "normal-crate"\nversion = "0.1.0"\nedition = "2021"\n',
+      );
+      writeFileSync(join(workspaceRoot, 'packages/nested-cargo/crates/normal-crate/src/lib.rs'), 'pub fn n() {}\n');
+      writeFileSync(
+        join(workspaceRoot, 'packages/nested-cargo/crates/serial-crate/Cargo.toml'),
+        '[package]\nname = "serial-crate"\nversion = "0.1.0"\nedition = "2021"\n',
+      );
+      writeFileSync(join(workspaceRoot, 'packages/nested-cargo/crates/serial-crate/src/lib.rs'), 'pub fn s() {}\n');
+      writeFileSync(
+        join(workspaceRoot, 'packages/nested-cargo/package.json'),
+        JSON.stringify({
+          name: '@merge/nested-cargo',
+          nx: {
+            targets: {
+              'cargo-test-normal-crate': {
+                executor: BOUNDED_EXEC_EXECUTOR,
+                options: {
+                  nativeTest: {
+                    cargoArgs: ['-p', 'normal-crate', '--all-features'],
+                  },
+                },
+              },
+              'cargo-test-group-real-apfs': {
+                executor: BOUNDED_EXEC_EXECUTOR,
+                options: {
+                  nativeTest: {
+                    cargoArgs: ['-p', 'serial-crate', '--all-features'],
+                    selectionArgs: ['-E', 'package(serial-crate)'],
+                  },
+                },
+              },
+            },
+          },
+        }),
+      );
+      await prepareCargoFixture(join(workspaceRoot, 'packages/nested-cargo'));
+
+      const [, createNodes] = createNodesV2ForPlatform('darwin', 'arm64');
+      const results = await createNodes(
+        ['package.json', 'packages/nested-cargo/package.json'],
+        {},
+        { workspaceRoot, nxJsonConfiguration: {} },
+      );
+      const nestedProject = results.find(([file]) => file === 'packages/nested-cargo/package.json')?.[1].projects?.[
+        'packages/nested-cargo'
+      ];
+      expect(nestedProject?.targets?.['cargo-test-normal-crate']?.options).toMatchObject({
+        cwd: 'packages/nested-cargo',
+        nativeTest: { cargoArgs: ['-p', 'normal-crate', '--all-features'] },
+      });
+      expect(nestedProject?.targets?.['cargo-test-group-real-apfs']?.options).toMatchObject({
+        cwd: 'packages/nested-cargo',
+        parallelism: 1,
+        nativeTest: {
+          cargoArgs: ['-p', 'serial-crate', '--all-features'],
+          selectionArgs: ['-E', 'package(serial-crate)'],
+        },
+      });
     } finally {
       rmSync(workspaceRoot, { recursive: true, force: true });
     }

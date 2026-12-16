@@ -1,6 +1,7 @@
 import { readFile, realpath } from 'node:fs/promises';
 import { dirname, join, posix, relative } from 'node:path';
 import type { TargetConfiguration } from 'nx/src/devkit-exports.js';
+import { pluginBuildDependsOnForProject } from './inference.js';
 
 /** The workspace root's link to this plugin, which every workspace that uses it has. */
 const PLUGIN_LINK = 'node_modules/@smoothbricks/nx-plugin';
@@ -117,12 +118,6 @@ export function nativeToolDependsOn(tools: NativeTools | null, tool: NativeToolP
     : [{ projects: [project], target: tool === 'procinfo' ? 'napi-native' : tools.target }];
 }
 
-/** The plugin executors its own build runs: they load from a dist an earlier build left, so none can wait for it. */
-const BOOTSTRAP_EXECUTORS: ReadonlySet<string> = new Set([
-  '@smoothbricks/nx-plugin:typescript-emit',
-  '@smoothbricks/nx-plugin:scriptc-native',
-]);
-
 /**
  * The task that leaves the plugin's executors built, for a target whose `executor` is one of them, only when this
  * workspace owns the plugin's package (an installed plugin ships its executors built). The executor is a file the
@@ -130,7 +125,5 @@ const BOOTSTRAP_EXECUTORS: ReadonlySet<string> = new Set([
  * lacks an executor the plugin gained since, or none at all.
  */
 export function pluginBuildDependsOn(tools: NativeTools | null, executor: unknown): TargetDependency[] {
-  if (tools?.plugin === undefined || typeof executor !== 'string') return [];
-  if (!executor.startsWith('@smoothbricks/nx-plugin:') || BOOTSTRAP_EXECUTORS.has(executor)) return [];
-  return [{ projects: [tools.plugin], target: 'build' }];
+  return pluginBuildDependsOnForProject(tools?.plugin, typeof executor === 'string' ? executor : undefined);
 }

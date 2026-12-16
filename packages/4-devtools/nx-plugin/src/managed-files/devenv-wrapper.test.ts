@@ -449,7 +449,8 @@ test('nix-post-build-hook.sh uploads valid NAR and narinfo with no deriver and m
     });
 
     const storeHash = '0123456789abcdfghijklmnpqrsvwxyz';
-    const realOutPath = `/nix/store/${storeHash}-demo-pkg`;
+    const fixtureOutPath = `${storeHash}-demo-pkg`;
+    writeFileSync(join(scratch, fixtureOutPath), 'demo-store-entry\n');
     const rawNarPayload = 'nix-archive-1-payload-bytes-for-post-build-hook-upload-test\n';
     const expectedNarNix32 = '0a1b2c3d4e5f6g7h8i9j0k1l2m3n4p5q6r7s8v9w0x1y2z3a4b5c';
     const expectedFileNix32 = '1z2y3x4w5v6s7r8q9p0n1m2l3k4j5i6h7g8f9d0c1b2a3z4y5x6w';
@@ -485,21 +486,30 @@ test('nix-post-build-hook.sh uploads valid NAR and narinfo with no deriver and m
       { mode: 0o755 },
     );
 
-    const realNixStoreEntry = (() => {
-      const bashBin = Bun.which('bash');
-      if (bashBin !== null) {
-        const resolved = realpathSync(bashBin);
-        if (resolved.startsWith('/nix/store/')) {
-          const rest = resolved.slice('/nix/store/'.length);
-          const firstSeg = rest.split('/')[0];
-          if (firstSeg !== undefined && firstSeg.split('-')[0]?.length === 32) {
-            return `/nix/store/${firstSeg}`;
-          }
-        }
-      }
-      return realOutPath;
-    })();
-    const effectiveHash = realNixStoreEntry.slice('/nix/store/'.length).split('-')[0] ?? storeHash;
+    // When the managed PATH does not ship a `zstd` binary (e.g. a minimal devenv shell),
+    // install a Bun-backed RFC 8878 `zstd` shim inside `stubBin` so both hook compression
+    // and test decompression resolve from the exact same managed PATH and still enforce
+    // real zstd's refusal to overwrite an existing `-o` output file.
+    if (Bun.which('zstd') === null) {
+      writeFileSync(
+        join(stubBin, 'zstd'),
+        [
+          `#!${process.execPath}`,
+          'import { existsSync, readFileSync, writeFileSync } from "node:fs";',
+          'const args = process.argv.slice(2);',
+          'const outIdx = args.indexOf("-o");',
+          'if (outIdx !== -1 && args[outIdx + 1] && existsSync(args[outIdx + 1])) process.exit(1);',
+          'const input = readFileSync(0);',
+          'const out = args.includes("-d") ? Bun.zstdDecompressSync(input) : Bun.zstdCompressSync(input);',
+          'if (outIdx !== -1 && args[outIdx + 1]) writeFileSync(args[outIdx + 1], out);',
+          'else process.stdout.write(out);',
+          '',
+        ].join('\n'),
+        { mode: 0o755 },
+      );
+    }
+
+    const managedPath = `${stubBin}:${process.env.PATH ?? '/usr/bin:/bin'}`;
 
     const tokenFile = join(scratch, 'token');
     writeFileSync(tokenFile, 'test-upload-token\n');
@@ -537,13 +547,13 @@ test('nix-post-build-hook.sh uploads valid NAR and narinfo with no deriver and m
       const proc = Bun.spawn([hook], {
         cwd: scratch,
         env: {
-          PATH: process.env.PATH ?? '/usr/bin:/bin',
+          PATH: managedPath,
           HOME: scratch,
           TMPDIR: scratch,
           SMOO_NIX_CACHE_URL: `http://127.0.0.1:${server.port}`,
           SMOO_NIX_CACHE_TOKEN_FILE: tokenFile,
           SMOO_NIX_CACHE_COMPRESSION: mode.envCompression,
-          OUT_PATHS: realNixStoreEntry,
+          OUT_PATHS: fixtureOutPath,
         },
         stdout: 'pipe',
         stderr: 'pipe',
@@ -562,7 +572,7 @@ test('nix-post-build-hook.sh uploads valid NAR and narinfo with no deriver and m
       expect(stderr, mode.name).toBe('');
 
       const expectedNarPath = `/nar/${expectedFileNix32}.${mode.ext}`;
-      const expectedNarinfoPath = `/${effectiveHash}.narinfo`;
+      const expectedNarinfoPath = `/${storeHash}.narinfo`;
       expect(seenMethods, mode.name).toEqual([
         `HEAD ${expectedNarinfoPath}`,
         `PUT ${expectedNarPath}`,
@@ -573,7 +583,7 @@ test('nix-post-build-hook.sh uploads valid NAR and narinfo with no deriver and m
       expect(narUpload, `${mode.name} NAR upload`).toBeDefined();
       expect(narUpload?.contentType, mode.name).toBe('application/x-nix-nar');
       const decompressor = Bun.spawn([...mode.decompress], {
-        env: { PATH: `/opt/homebrew/bin:${process.env.PATH ?? '/usr/bin:/bin'}` },
+        env: { PATH: managedPath },
         stdin: narUpload?.body,
         stdout: 'pipe',
         stderr: 'pipe',
@@ -591,8 +601,8 @@ test('nix-post-build-hook.sh uploads valid NAR and narinfo with no deriver and m
       const narinfoText = Buffer.from(narinfoUpload?.body ?? new Uint8Array()).toString('utf8');
       const lines = narinfoText.trimEnd().split('\n');
       expect(lines, mode.name).toEqual([
-        `StorePath: ${realNixStoreEntry}`,
-        `URL: nar/${expectedFileNix32}.${mode.ext}?hash=${effectiveHash}`,
+        `StorePath: ${fixtureOutPath}`,
+        `URL: nar/${expectedFileNix32}.${mode.ext}?hash=${storeHash}`,
         `Compression: ${mode.name}`,
         `FileHash: sha256:${expectedFileNix32}`,
         `FileSize: ${String(narUpload?.body.byteLength ?? 0)}`,

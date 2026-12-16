@@ -1,16 +1,15 @@
 #!/usr/bin/env node
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync } from 'node:fs';
-import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
-import { discoverTtscHostPlanFromFs } from '../inference.js';
-import type { WorkspaceFs } from '../model.js';
+import { existsSync, mkdirSync, realpathSync, rmSync } from 'node:fs';
+import { dirname, join, relative, resolve } from 'node:path';
+import { discoverTtscHostPlanNode } from '../ttsc-host-node.js';
 
 // Materializes every ttsc native plugin host binary a package's Bun test suite can
 // load through @smoothbricks/validation/bun/preload into TTSC_CACHE_DIR (default
 // .cache/ttsc-plugin-hosts), clearing stale host binaries first so the cached Nx
 // output directory holds only active hosts.
 //
-// Uses the exact same canonical discovery planner (`discoverTtscHostPlanFromFs`)
+// Uses the exact same canonical discovery planner (`discoverTtscHostPlanNode`)
 // as `@smoothbricks/nx-plugin` target inference so cache keys and built hosts
 // can never drift apart.
 
@@ -22,44 +21,6 @@ function findWorkspaceRoot(start: string): string {
     if (parent === current) return start;
     current = parent;
   }
-}
-
-function createWorkspaceFs(workspaceReal: string): WorkspaceFs {
-  return {
-    exists: (workspaceRelPath) => existsSync(resolve(workspaceReal, workspaceRelPath)),
-    readText: (workspaceRelPath) => readFileSync(resolve(workspaceReal, workspaceRelPath), 'utf8'),
-    readdir: (workspaceRelPath) =>
-      readdirSync(resolve(workspaceReal, workspaceRelPath), { withFileTypes: true }).map((entry) => ({
-        name: entry.name,
-        isDirectory: entry.isDirectory(),
-        isFile: entry.isFile(),
-      })),
-  };
-}
-
-function resolveWorkspaceDepRelDir(workspaceReal: string, fromRelDir: string, depName: string): string | null {
-  const fromAbs = resolve(workspaceReal, fromRelDir);
-  for (const base of [fromAbs, workspaceReal]) {
-    const candidate = join(base, 'node_modules', depName);
-    if (!existsSync(candidate)) continue;
-    try {
-      const real = realpathSync(candidate);
-      const rel = relative(workspaceReal, real).replaceAll('\\', '/');
-      if (
-        rel === '' ||
-        rel === '..' ||
-        rel.startsWith('../') ||
-        isAbsolute(rel) ||
-        rel.split('/').includes('node_modules')
-      ) {
-        return null;
-      }
-      return rel;
-    } catch {
-      continue;
-    }
-  }
-  return null;
 }
 
 const projectRoot = resolve(process.argv[2] ?? '.');
@@ -82,9 +43,7 @@ const ttscBin = (() => {
   return 'ttsc';
 })();
 
-const plan = discoverTtscHostPlanFromFs(createWorkspaceFs(workspaceReal), projectRel, (fromDir, depName) =>
-  resolveWorkspaceDepRelDir(workspaceReal, fromDir, depName),
-);
+const plan = discoverTtscHostPlanNode(workspaceReal, projectRel);
 
 for (const entry of [...plan.ownConfigs, ...plan.depConfigs]) {
   const cwd = resolve(workspaceReal, entry.cwd);

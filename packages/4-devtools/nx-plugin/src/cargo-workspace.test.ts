@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { useFixtureCargoHome } from '@smoothbricks/cargo-retain/testing/fixture-cargo-home';
 import { Glob } from 'bun';
+import { filterUsingGlobPatterns } from 'nx/src/hasher/task-hasher.js';
 import { prepareCargoFixture } from './__tests__/cargo-fixture.js';
 import { indexedCargoSources } from './cargo-closure-input.js';
 import { readCargoResolve, resolutionIndexOf } from './cargo-source-hash.js';
@@ -123,6 +124,81 @@ describe('Cargo workspace layouts', () => {
       expect(unioned).toContain('{workspaceRoot}/crates/parent/nested/**/*');
       expect(unioned).not.toContain('!{workspaceRoot}/crates/parent/nested/**');
       expect(unioned).toContain('!{workspaceRoot}/crates/parent/excluded-sample/**');
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('preserves selected grandchild A/B/C when selecting A and A/B/C without intermediate crate A/B', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'nx-cargo-deep-nested-'));
+    try {
+      await write(
+        root,
+        'Cargo.toml',
+        '[workspace]\nmembers = ["crates/a", "crates/a/b", "crates/a/b/c", "crates/a/b/d"]\n',
+      );
+      await write(root, 'crates/a/Cargo.toml', '[package]\nname = "a"\nversion = "0.1.0"\nedition = "2021"\n');
+      await write(root, 'crates/a/src/lib.rs', 'pub fn a() {}\n');
+      await write(root, 'crates/a/b/Cargo.toml', '[package]\nname = "b"\nversion = "0.1.0"\nedition = "2021"\n');
+      await write(root, 'crates/a/b/.env', 'SECRET=1\n');
+      await write(root, 'crates/a/b/src/lib.rs', 'pub fn b() {}\n');
+      await write(root, 'crates/a/b/c/Cargo.toml', '[package]\nname = "c"\nversion = "0.1.0"\nedition = "2021"\n');
+      await write(root, 'crates/a/b/c/.env', 'C_ENV=1\n');
+      await write(root, 'crates/a/b/c/src/lib.rs', 'pub fn c() {}\n');
+      await write(root, 'crates/a/b/d/Cargo.toml', '[package]\nname = "d"\nversion = "0.1.0"\nedition = "2021"\n');
+      await write(root, 'crates/a/b/d/src/lib.rs', 'pub fn d() {}\n');
+      await prepareCargoFixture(root);
+
+      const sources = await indexedCargoSources(root);
+      const cargo = await readCargoResolve(join(root, 'Cargo.toml'), root, resolutionIndexOf(root));
+
+      const inputs = await cargoPackagesTestInputs({
+        workspaceRoot: root,
+        absoluteProjectRoot: root,
+        memberDirs: ['crates/a', 'crates/a/b/c'],
+        cargo,
+        sources,
+      });
+
+      expect(inputs).not.toContain('!{workspaceRoot}/crates/a/b/**');
+      expect(matches(inputs, 'crates/a/Cargo.toml')).toBe(true);
+      expect(matches(inputs, 'crates/a/src/lib.rs')).toBe(true);
+      expect(matches(inputs, 'crates/a/b/c/Cargo.toml')).toBe(true);
+      expect(matches(inputs, 'crates/a/b/c/src/lib.rs')).toBe(true);
+      expect(matches(inputs, 'crates/a/b/c/.env')).toBe(true);
+      expect(matches(inputs, 'crates/a/b/Cargo.toml')).toBe(false);
+      expect(matches(inputs, 'crates/a/b/.env')).toBe(false);
+      expect(matches(inputs, 'crates/a/b/src/lib.rs')).toBe(false);
+      expect(matches(inputs, 'crates/a/b/d/src/lib.rs')).toBe(false);
+
+      // Verify exact Nx fileset matcher semantics directly as well.
+      const nxPatterns = inputs
+        .filter((input) => input.includes('{workspaceRoot}/'))
+        .map((input) => input.replace('{workspaceRoot}/', ''));
+      const workspaceFiles = [
+        'crates/a/Cargo.toml',
+        'crates/a/src/lib.rs',
+        'crates/a/b/Cargo.toml',
+        'crates/a/b/.env',
+        'crates/a/b/extra.txt',
+        'crates/a/b/src/lib.rs',
+        'crates/a/b/c/Cargo.toml',
+        'crates/a/b/c/extra.txt',
+        'crates/a/b/c/src/lib.rs',
+        'crates/a/b/d/Cargo.toml',
+        'crates/a/b/d/src/lib.rs',
+      ].map((file) => ({ file, hash: 'h' }));
+      expect(
+        filterUsingGlobPatterns('.', workspaceFiles, nxPatterns)
+          .map((entry) => entry.file)
+          .sort(),
+      ).toEqual([
+        'crates/a/Cargo.toml',
+        'crates/a/b/c/Cargo.toml',
+        'crates/a/b/c/extra.txt',
+        'crates/a/b/c/src/lib.rs',
+        'crates/a/src/lib.rs',
+      ]);
     } finally {
       await rm(root, { recursive: true, force: true });
     }

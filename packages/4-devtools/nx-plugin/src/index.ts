@@ -1,4 +1,4 @@
-import { existsSync, readdirSync, readFileSync, realpathSync } from 'node:fs';
+import { existsSync, realpathSync } from 'node:fs';
 import { readdir, readFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { dirname, isAbsolute, join, posix, relative, resolve, sep } from 'node:path';
@@ -77,16 +77,13 @@ import {
   eslintSources,
   type EslintSourcesCache,
 } from './eslint-sources.js';
-import { runsAsCargoLeaf } from './executors/bounded-exec/mbx-pool.js';
 import { closeRunReservations, serveRunReservations } from './executors/bounded-exec/mbx-reservations.js';
 import { closeRunCpuPool, serveRunCpuPool } from './executors/bounded-exec/run-cpu-pool.js';
 import { ffiPathProblem } from './executors/scriptc-native/ffi-paths.js';
 import {
   cargoCommandNpmPackages,
-  collectReferencedCargoLockDirectories,
   detectTtscPreloadedTestTargets,
   discoverGoModuleFromFs,
-  discoverTtscHostPlanFromFs,
   finalizeProjectInference,
   inferCargoWorkspaceTargets,
   inferGoTargets,
@@ -112,7 +109,6 @@ import {
   BOUNDED_EXEC_EXECUTOR,
   BOUNDED_TEST_IDLE_TIMEOUT_MS,
   BOUNDED_TEST_KILL_AFTER_MS,
-  boundedCommand,
   CARGO_FETCH_TARGET,
   CARGO_INPUTS,
   CARGO_OUTPUT_INPUTS,
@@ -137,6 +133,7 @@ import {
   type CargoTestReadSpec,
   cargoToolchainInputs,
   type CargoWorkspaceReadPlan,
+  type DeclaredNativeTestOptions,
   type DeclaredTargetFacts,
   type DeclaredTargetOptionFacts,
   DEPLOY_BUILD_TARGET,
@@ -145,6 +142,7 @@ import {
   ESLINT_TYPED_CONFIG_FILES,
   EXECUTABLE_PLATFORM_DIRECTORY,
   EXTERNAL_RUST_CRATES_INPUT,
+  fileHashInput,
   type InferredTargetConfig,
   isBuildOutputTargetName,
   type LintSubConfigFacts,
@@ -180,7 +178,6 @@ import {
   VERSIONLESS_PACKAGE_INPUTS,
   VERSIONLESS_PRODUCTION_INPUT,
   WORKSPACE_TSCONFIG_BASE_INPUT,
-  type WorkspaceFs,
   WRANGLER_CONFIG_FILES,
   WRANGLER_DEPLOY_EXECUTOR,
   WRANGLER_DEPLOY_INPUTS,
@@ -208,104 +205,200 @@ import {
 } from './test-timings.js';
 import { assertUpstreamBasePrecondition } from './test-walk-policy.js';
 import { readTidyHookPatterns, tidyPatternsInput } from './tidy-sources.js';
-import {
-  nativeToolCommand,
-  nativeToolDependsOn,
-  type NativeTools,
-  pluginBuildDependsOn,
-  resolveNativeTools,
-} from './tool-bins.js';
+import { nativeToolCommand, nativeToolDependsOn, type NativeTools, resolveNativeTools } from './tool-bins.js';
+import { createNodeWorkspaceFs, discoverTtscHostPlanNode } from './ttsc-host-node.js';
 import { typecheckRoute } from './typecheck-route.js';
 import { globIndexedFiles } from './workspace-index.js';
 
 export { cargoCommandNpmPackages, DEPLOY_BUILD_TARGET, DEPLOY_TARGET };
 
-function resolveWorkspaceDepRelDir(workspaceReal: string, fromRelDir: string, depName: string): string | null {
-  const fromAbs = resolve(workspaceReal, fromRelDir);
-  for (const base of [fromAbs, workspaceReal]) {
-    const candidate = join(base, 'node_modules', depName);
-    if (!existsSync(candidate)) continue;
-    try {
-      const real = realpathSync(candidate);
-      const rel = relative(workspaceReal, real).replaceAll('\\', '/');
-      if (
-        rel === '' ||
-        rel === '..' ||
-        rel.startsWith('../') ||
-        isAbsolute(rel) ||
-        rel.split('/').includes('node_modules')
-      ) {
-        return null;
-      }
-      return rel;
-    } catch {
-      continue;
-    }
-  }
-  return null;
-}
-
-interface RawDeclaredOptionShape {
-  readonly command?: string;
-  readonly commands?: readonly string[];
-  readonly args?: string | readonly string[];
-  readonly cwd?: string;
-  readonly tsConfig?: string;
-  readonly env?: Readonly<Record<string, string>>;
-  readonly nativeTest?: NativeTestOptions;
-}
+type RawRunCommandEntry = string | { readonly command: string };
 
 interface RawDepEdgeShape {
   readonly target: string;
   readonly projects?: string | readonly string[];
 }
 
-interface RawDeclaredTargetShape {
-  readonly executor?: string;
-  readonly command?: string;
-  readonly dependsOn?: readonly (string | RawDepEdgeShape)[];
-  readonly inputs?: readonly TaskInputSpec[];
-  readonly options?: RawDeclaredOptionShape;
-  readonly configurations?: Readonly<Record<string, RawDeclaredOptionShape>>;
-}
-
-interface RawBoundedNativeTestOptionsShape {
-  readonly command?: string;
-  readonly cwd?: string;
-  readonly env?: Readonly<Record<string, string>>;
-  readonly nativeTest: NativeTestOptions;
-  readonly parallelism?: number;
-  readonly idleTimeoutMs?: number;
-  readonly killAfterMs?: number;
-}
-
-interface RawBoundedNativeTestTargetShape {
-  readonly executor: typeof BOUNDED_EXEC_EXECUTOR;
-  readonly options: RawBoundedNativeTestOptionsShape;
-}
-
-interface RawNapiDebugEnvOptions {
-  readonly env: { readonly NAPI_DEBUG_ADDON: '1' };
-}
-
 interface RawExecutorHolder {
   readonly executor: string;
 }
 
-const isRawDeclaredTargetShape = typia.createIs<RawDeclaredTargetShape>();
-const isRawBoundedNativeTestTargetShape = typia.createIs<RawBoundedNativeTestTargetShape>();
-const isRawNapiDebugEnvOptions = typia.createIs<RawNapiDebugEnvOptions>();
-const isRawExecutorHolder = typia.createIs<RawExecutorHolder>();
+interface RawCommandHolder {
+  readonly command: string;
+}
 
-function toDeclaredOptionFacts(raw: RawDeclaredOptionShape): DeclaredTargetOptionFacts {
+interface RawDependsOnHolder {
+  readonly dependsOn: readonly (string | RawDepEdgeShape)[];
+}
+
+interface RawInputsHolder {
+  readonly inputs: readonly TaskInputSpec[];
+}
+
+interface RawOptionCommandHolder {
+  readonly command: string;
+}
+
+interface RawOptionCommandsHolder {
+  readonly commands: readonly RawRunCommandEntry[];
+}
+
+interface RawOptionArgsHolder {
+  readonly args: string | readonly string[];
+}
+
+interface RawOptionCwdHolder {
+  readonly cwd: string;
+}
+
+interface RawOptionTsConfigHolder {
+  readonly tsConfig: string;
+}
+
+interface RawOptionEnvHolder {
+  readonly env: Readonly<Record<string, string>>;
+}
+
+interface RawOptionNapiDebugHolder {
+  readonly env: { readonly NAPI_DEBUG_ADDON: '1' };
+}
+
+interface RawOptionNativeTestHolder {
+  readonly nativeTest: NativeTestOptions;
+}
+
+interface RawOptionIdleTimeoutHolder {
+  readonly idleTimeoutMs: number;
+}
+
+interface RawOptionTimeoutHolder {
+  readonly timeoutMs: number;
+}
+
+interface RawOptionCpuActiveTimeoutHolder {
+  readonly cpuActiveTimeoutMs: number;
+}
+
+interface RawOptionKillAfterHolder {
+  readonly killAfterMs: number;
+}
+
+interface RawOptionParallelismHolder {
+  readonly parallelism: number;
+}
+
+interface RawOptionExclusiveHolder {
+  readonly exclusive: boolean;
+}
+
+interface RawOptionForwardAllArgsHolder {
+  readonly forwardAllArgs: boolean;
+}
+
+interface RawOptionTemplateClonesHolder {
+  readonly templateClones: boolean;
+}
+
+interface RawTargetOptionWrapper {
+  readonly options:
+    | RawOptionCommandHolder
+    | RawOptionCommandsHolder
+    | RawOptionArgsHolder
+    | RawOptionCwdHolder
+    | RawOptionTsConfigHolder
+    | RawOptionEnvHolder
+    | RawOptionNapiDebugHolder
+    | RawOptionNativeTestHolder
+    | RawOptionIdleTimeoutHolder;
+}
+
+interface RawConfigOptionShape {
+  readonly command?: string;
+  readonly commands?: readonly RawRunCommandEntry[];
+  readonly args?: string | readonly string[];
+  readonly cwd?: string;
+  readonly tsConfig?: string;
+  readonly env?: Readonly<Record<string, string>>;
+  readonly nativeTest?: NativeTestOptions;
+  readonly idleTimeoutMs?: number;
+}
+
+interface RawTargetConfigurationsHolder {
+  readonly configurations: Readonly<Record<string, RawConfigOptionShape>>;
+}
+
+const isRawExecutorHolder = typia.createIs<RawExecutorHolder>();
+const isRawCommandHolder = typia.createIs<RawCommandHolder>();
+const isRawDependsOnHolder = typia.createIs<RawDependsOnHolder>();
+const isRawInputsHolder = typia.createIs<RawInputsHolder>();
+const isRawTargetOptionWrapper = typia.createIs<RawTargetOptionWrapper>();
+const isRawTargetConfigurationsHolder = typia.createIs<RawTargetConfigurationsHolder>();
+const isRawOptionCommandHolder = typia.createIs<RawOptionCommandHolder>();
+const isRawOptionCommandsHolder = typia.createIs<RawOptionCommandsHolder>();
+const isRawOptionArgsHolder = typia.createIs<RawOptionArgsHolder>();
+const isRawOptionCwdHolder = typia.createIs<RawOptionCwdHolder>();
+const isRawOptionTsConfigHolder = typia.createIs<RawOptionTsConfigHolder>();
+const isRawOptionEnvHolder = typia.createIs<RawOptionEnvHolder>();
+const isRawOptionNapiDebugHolder = typia.createIs<RawOptionNapiDebugHolder>();
+const isRawOptionNativeTestHolder = typia.createIs<RawOptionNativeTestHolder>();
+const isRawOptionIdleTimeoutHolder = typia.createIs<RawOptionIdleTimeoutHolder>();
+const isRawOptionTimeoutHolder = typia.createIs<RawOptionTimeoutHolder>();
+const isRawOptionCpuActiveTimeoutHolder = typia.createIs<RawOptionCpuActiveTimeoutHolder>();
+const isRawOptionKillAfterHolder = typia.createIs<RawOptionKillAfterHolder>();
+const isRawOptionParallelismHolder = typia.createIs<RawOptionParallelismHolder>();
+const isRawOptionExclusiveHolder = typia.createIs<RawOptionExclusiveHolder>();
+const isRawOptionForwardAllArgsHolder = typia.createIs<RawOptionForwardAllArgsHolder>();
+const isRawOptionTemplateClonesHolder = typia.createIs<RawOptionTemplateClonesHolder>();
+
+function normalizeRawCommands(commands: readonly RawRunCommandEntry[]): string[] {
+  return commands.map((entry) => (typeof entry === 'string' ? entry : entry.command));
+}
+
+function extractDeclaredOptionFacts(rawOpt: unknown): DeclaredTargetOptionFacts {
+  const command = isRawOptionCommandHolder(rawOpt) ? rawOpt.command : undefined;
+  const commands = isRawOptionCommandsHolder(rawOpt) ? normalizeRawCommands(rawOpt.commands) : undefined;
+  const args = isRawOptionArgsHolder(rawOpt)
+    ? typeof rawOpt.args === 'string'
+      ? rawOpt.args
+      : [...rawOpt.args]
+    : undefined;
+  const cwd = isRawOptionCwdHolder(rawOpt) ? rawOpt.cwd : undefined;
+  const tsConfig = isRawOptionTsConfigHolder(rawOpt) ? rawOpt.tsConfig : undefined;
+  const env = isRawOptionEnvHolder(rawOpt) ? { ...rawOpt.env } : undefined;
+  const hasNativeTest = isRawOptionNativeTestHolder(rawOpt);
+  const hasIdleTimeout = isRawOptionIdleTimeoutHolder(rawOpt);
+  const hasNapiDebugEnv = isRawOptionNapiDebugHolder(rawOpt);
   return {
-    ...(raw.command !== undefined ? { command: raw.command } : {}),
-    ...(raw.commands !== undefined ? { commands: [...raw.commands] } : {}),
-    ...(raw.args !== undefined ? { args: typeof raw.args === 'string' ? raw.args : [...raw.args] } : {}),
-    ...(raw.cwd !== undefined ? { cwd: raw.cwd } : {}),
-    ...(raw.tsConfig !== undefined ? { tsConfig: raw.tsConfig } : {}),
-    ...(raw.env !== undefined ? { env: { ...raw.env } } : {}),
-    ...(raw.nativeTest !== undefined ? { hasNativeTest: true } : {}),
+    ...(command !== undefined ? { command } : {}),
+    ...(commands !== undefined ? { commands } : {}),
+    ...(args !== undefined ? { args } : {}),
+    ...(cwd !== undefined ? { cwd } : {}),
+    ...(tsConfig !== undefined ? { tsConfig } : {}),
+    ...(env !== undefined ? { env } : {}),
+    ...(hasNativeTest ? { hasNativeTest: true } : {}),
+    ...(hasIdleTimeout ? { hasIdleTimeout: true } : {}),
+    ...(hasNapiDebugEnv ? { hasNapiDebugEnv: true } : {}),
+  };
+}
+
+function extractDeclaredNativeTestOptions(rawOpt: unknown): DeclaredNativeTestOptions | undefined {
+  if (!isRawOptionNativeTestHolder(rawOpt)) return undefined;
+  return {
+    nativeTest: rawOpt.nativeTest,
+    ...(isRawOptionCommandHolder(rawOpt) ? { command: rawOpt.command } : {}),
+    ...(isRawOptionCwdHolder(rawOpt) ? { cwd: rawOpt.cwd } : {}),
+    ...(isRawOptionEnvHolder(rawOpt) ? { env: { ...rawOpt.env } } : {}),
+    ...(isRawOptionParallelismHolder(rawOpt) ? { parallelism: rawOpt.parallelism } : {}),
+    ...(isRawOptionIdleTimeoutHolder(rawOpt) ? { idleTimeoutMs: rawOpt.idleTimeoutMs } : {}),
+    ...(isRawOptionTimeoutHolder(rawOpt) ? { timeoutMs: rawOpt.timeoutMs } : {}),
+    ...(isRawOptionCpuActiveTimeoutHolder(rawOpt) ? { cpuActiveTimeoutMs: rawOpt.cpuActiveTimeoutMs } : {}),
+    ...(isRawOptionKillAfterHolder(rawOpt) ? { killAfterMs: rawOpt.killAfterMs } : {}),
+    ...(isRawOptionExclusiveHolder(rawOpt) ? { exclusive: rawOpt.exclusive } : {}),
+    ...(isRawOptionForwardAllArgsHolder(rawOpt) ? { forwardAllArgs: rawOpt.forwardAllArgs } : {}),
+    ...(isRawOptionArgsHolder(rawOpt)
+      ? { args: typeof rawOpt.args === 'string' ? rawOpt.args : [...rawOpt.args] }
+      : {}),
+    ...(isRawOptionTemplateClonesHolder(rawOpt) ? { templateClones: rawOpt.templateClones } : {}),
   };
 }
 
@@ -314,19 +407,10 @@ function summarizeDeclaredTargets(packageJson: PackageJson): Record<string, Decl
   if (declaredTargets === undefined) return {};
   const summary: Record<string, DeclaredTargetFacts> = {};
   for (const [name, raw] of Object.entries(declaredTargets)) {
-    if (!isRawDeclaredTargetShape(raw)) {
-      summary[name] = {};
-      continue;
-    }
-    const configurations: Record<string, DeclaredTargetOptionFacts> = {};
-    if (raw.configurations !== undefined) {
-      for (const [cfgName, cfgRaw] of Object.entries(raw.configurations)) {
-        configurations[cfgName] = toDeclaredOptionFacts(cfgRaw);
-      }
-    }
-    const inputs: TaskInputSpec[] | undefined = raw.inputs === undefined ? undefined : [...raw.inputs];
+    const executor = isRawExecutorHolder(raw) ? raw.executor : undefined;
+    const command = isRawCommandHolder(raw) ? raw.command : undefined;
     let dependsOn: TaskDependencySpec[] | undefined;
-    if (raw.dependsOn !== undefined) {
+    if (isRawDependsOnHolder(raw)) {
       dependsOn = [];
       for (const entry of raw.dependsOn) {
         if (typeof entry === 'string') dependsOn.push(entry);
@@ -340,30 +424,29 @@ function summarizeDeclaredTargets(packageJson: PackageJson): Record<string, Decl
         }
       }
     }
-    const options = raw.options === undefined ? undefined : toDeclaredOptionFacts(raw.options);
+    const hasDeclaredInputs = isRawInputsHolder(raw);
+    const inputs: TaskInputSpec[] | undefined = hasDeclaredInputs ? [...raw.inputs] : undefined;
+    const rawOptions = isRawTargetOptionWrapper(raw) ? raw.options : undefined;
+    const options = rawOptions === undefined ? undefined : extractDeclaredOptionFacts(rawOptions);
+    const nativeTestOptions = rawOptions === undefined ? undefined : extractDeclaredNativeTestOptions(rawOptions);
+    const configurations: Record<string, DeclaredTargetOptionFacts> = {};
+    if (isRawTargetConfigurationsHolder(raw)) {
+      for (const [cfgName, cfgRaw] of Object.entries(raw.configurations)) {
+        configurations[cfgName] = extractDeclaredOptionFacts(cfgRaw);
+      }
+    }
     summary[name] = {
-      ...(raw.executor !== undefined ? { executor: raw.executor } : {}),
-      ...(raw.command !== undefined ? { command: raw.command } : {}),
+      ...(executor !== undefined ? { executor } : {}),
+      ...(command !== undefined ? { command } : {}),
       ...(dependsOn !== undefined ? { dependsOn } : {}),
       ...(inputs !== undefined ? { inputs } : {}),
+      ...(hasDeclaredInputs ? { hasDeclaredInputs: true } : {}),
       ...(options !== undefined ? { options } : {}),
+      ...(nativeTestOptions !== undefined ? { nativeTestOptions } : {}),
       ...(Object.keys(configurations).length > 0 ? { configurations } : {}),
     };
   }
   return summary;
-}
-
-function nodeWorkspaceFs(workspaceRoot: string): WorkspaceFs {
-  return {
-    exists: (workspaceRelPath) => existsSync(resolve(workspaceRoot, workspaceRelPath)),
-    readText: (workspaceRelPath) => readFileSync(resolve(workspaceRoot, workspaceRelPath), 'utf8'),
-    readdir: (workspaceRelPath) =>
-      readdirSync(resolve(workspaceRoot, workspaceRelPath), { withFileTypes: true }).map((entry) => ({
-        name: entry.name,
-        isDirectory: entry.isDirectory(),
-        isFile: entry.isFile(),
-      })),
-  };
 }
 
 /**
@@ -920,13 +1003,6 @@ function projectLintCommands(
 // because `smoo monorepo validate` reads the same entries to refuse a
 // declaration that drops any of them. See cargo-toolchain-policy.ts for why it
 // is the declared pin and the shell's declared programs, not the ambient environment.
-
-/** A runtime input that changes when the file's bytes do: the runtime hashes the file itself. */
-function fileHashInput(path: string): { runtime: string } {
-  return runtimeInput(
-    `bun -e 'console.log(new Bun.CryptoHasher("sha256").update(require("node:fs").readFileSync(process.argv[1])).digest("hex"))' ${shellWord(path)}`,
-  );
-}
 
 /**
  * The bytes of a file that arrives from elsewhere, as a runtime input: their SHA-256, streamed, or `absent`. A task
@@ -2034,7 +2110,7 @@ async function createProjectTargets(
   const isDeployableWranglerProject =
     packageJson.private === true && WRANGLER_CONFIG_FILES.some((file) => existsSync(join(absoluteProjectRoot, file)));
 
-  const fs = nodeWorkspaceFs(workspaceRoot);
+  const fs = createNodeWorkspaceFs(workspaceRoot);
   const tsInference = inferTypescriptTargets({
     projectRoot,
     hasLibTsconfig,
@@ -2198,29 +2274,6 @@ async function createProjectTargets(
     ),
   );
 
-  for (const [name, declaration] of Object.entries(declaredTargets)) {
-    if (!isRawBoundedNativeTestTargetShape(declaration)) continue;
-    const options = declaration.options;
-    targets[name] ??= {};
-    const target = targets[name];
-    target.executor = BOUNDED_EXEC_EXECUTOR;
-    target.cache ??= true;
-    target.metadata = { ...target.metadata, ...CARGO_PRODUCER_METADATA, smooTaskKind: 'test' };
-    target.inputs ??= [
-      'cargoClosure',
-      `{workspaceRoot}/${posix.join(cargoWorkspace?.projectRoot ?? projectRoot, NEXTEST_REPO_CONFIG_PATH)}`,
-      fileHashInput(PLUGIN_NEXTEST_CONFIG_PATH),
-    ];
-    target.options = {
-      nativeTest: options.nativeTest,
-      ...(options.command === undefined ? {} : { command: options.command }),
-      ...(options.cwd === undefined ? {} : { cwd: options.cwd }),
-      ...(options.env === undefined ? {} : { env: { ...options.env } }),
-      ...(options.parallelism === undefined ? {} : { parallelism: options.parallelism }),
-      ...(options.idleTimeoutMs === undefined ? {} : { idleTimeoutMs: options.idleTimeoutMs }),
-      ...(options.killAfterMs === undefined ? {} : { killAfterMs: options.killAfterMs }),
-    };
-  }
   const frozenCargoManifests = new Set<string>();
   if (isCargoWorkspace) {
     frozenCargoManifests.add('Cargo.toml');
@@ -2292,74 +2345,6 @@ async function createProjectTargets(
     targets.lint = inferredLint;
   }
 
-  const addonProducers = nativeToolDependsOn(nativeTools, 'procinfo');
-  if (addonProducers.length > 0) {
-    const isProcinfoProject = addonProducers.some((dep) => {
-      if (typeof dep !== 'object' || dep === null || !('projects' in dep)) return false;
-      const projects = dep.projects;
-      return Array.isArray(projects) ? projects.includes(projectName) : projects === projectName;
-    });
-    for (const name of new Set([...Object.keys(targets), ...Object.keys(declaredTargets)])) {
-      const declared = declaredTargets[name];
-      const executor =
-        isRecord(declared) && declared.executor !== undefined ? declared.executor : targets[name]?.executor;
-      if (executor !== BOUNDED_EXEC_EXECUTOR || name === 'release-check') continue;
-      if (isProcinfoProject && (name === 'cargo-napi' || name.startsWith('napi-'))) continue;
-      const inferred = targets[name];
-      const runs = [
-        ...targetOptionSets(declared),
-        ...(inferred?.options !== undefined ? [{ ...inferred.options }] : []),
-        ...(inferred?.configurations !== undefined
-          ? Object.values(inferred.configurations).map((c) => ({ ...c }))
-          : []),
-      ];
-      const needsAddon = runs.some(
-        (options) =>
-          ('nativeTest' in options && options.nativeTest !== undefined) ||
-          runsAsCargoLeaf(boundedCommandLine(options) ?? '') ||
-          ('idleTimeoutMs' in options && typeof options.idleTimeoutMs === 'number') ||
-          hostPlatform?.targetFamily === 'linux',
-      );
-      if (!needsAddon) continue;
-      if (targets[name]?.executor !== undefined && targets[name]?.executor !== executor) targets[name] = {};
-      targets[name] ??= {};
-      const target = targets[name];
-      target.dependsOn = [...(target.dependsOn ?? []), ...addonProducers];
-    }
-  }
-
-  if (targets['napi-debug'] !== undefined) {
-    for (const name of new Set([...Object.keys(targets), ...Object.keys(declaredTargets)])) {
-      const declared = declaredTargets[name];
-      const inferred = targets[name];
-      const runs = [
-        ...targetOptionSets(declared),
-        ...(inferred?.options !== undefined ? [{ ...inferred.options }] : []),
-        ...(inferred?.configurations !== undefined
-          ? Object.values(inferred.configurations).map((c) => ({ ...c }))
-          : []),
-      ];
-      if (!runs.some((options) => isRawNapiDebugEnvOptions(options))) continue;
-      const executor =
-        isRecord(declared) && declared.executor !== undefined ? declared.executor : targets[name]?.executor;
-      if (targets[name]?.executor !== undefined && targets[name]?.executor !== executor) {
-        targets[name] = {};
-      }
-      targets[name] ??= {};
-      const target = targets[name];
-      const named = [
-        ...(target.dependsOn ?? []),
-        ...(isRecord(declared) && Array.isArray(declared.dependsOn) ? declared.dependsOn : []),
-      ];
-      if (!named.includes('napi-debug')) {
-        target.dependsOn = [...(target.dependsOn ?? []), 'napi-debug'];
-      }
-      const inputs =
-        target.inputs ?? (isRecord(declared) && Array.isArray(declared.inputs) ? [] : ['default', '^production']);
-      target.inputs = [...inputs, { dependentTasksOutputFiles: '**/*.node', transitive: false }];
-    }
-  }
-
   const resolveTaskCwd = (rawCwd: string, targetName: string): string =>
     resolveNxTokensInOptions({ cwd: rawCwd }, { root: projectRoot, name: projectName }, targetName).cwd || '.';
   const ttscPreloadedTests = detectTtscPreloadedTestTargets(
@@ -2371,10 +2356,7 @@ async function createProjectTargets(
   );
   let ttscHostTarget: InferredTargetConfig | null = null;
   if (ttscPreloadedTests.length > 0 && declaredTargetFacts['ttsc-plugin-hosts']?.executor !== 'nx:noop') {
-    const workspaceReal = realpathSync(workspaceRoot);
-    const hostPlan = discoverTtscHostPlanFromFs(fs, projectRoot, (fromDir, depName) =>
-      resolveWorkspaceDepRelDir(workspaceReal, fromDir, depName),
-    );
+    const hostPlan = discoverTtscHostPlanNode(workspaceRoot, projectRoot);
     const hostChain: TypescriptConfigChainParts = { inputs: new Set(), extendsLoads: [], transformLoads: [] };
     const hostWalked = new Set<string>();
     for (const pkgPath of hostPlan.liveDepPackageJsons) {
@@ -2409,10 +2391,33 @@ async function createProjectTargets(
   const closureSources = cargoSourcesUnder(projectRoot, cargoWorkspaces);
   const cargoClosureInputsList =
     closureSources.length > 0 ? await cargoClosureInputs(projectRoot, closureSources) : null;
+  const crateClosureNamedInputs: Record<string, readonly TaskInputSpec[]> = {};
+  const rawCrateClosures = isRecord(packageJson.nx?.metadata) ? packageJson.nx.metadata.cargoCrateClosures : undefined;
+  if (rawCrateClosures !== undefined) {
+    const parsedClosures = parseCargoCrateClosures(rawCrateClosures, packageJsonPath);
+    if (!parsedClosures.ok) {
+      throw new Error(parsedClosures.reason);
+    }
+    const allCargoSources = cargoWorkspaces.map((workspace) => workspace.closureSource);
+    for (const [inputName, spec] of Object.entries(parsedClosures.value)) {
+      crateClosureNamedInputs[inputName] = await cargoCrateClosureInputs(
+        projectRoot,
+        spec,
+        allCargoSources,
+        closureSources,
+      );
+    }
+  }
   const sortedFrozenManifests = [...frozenCargoManifests].sort();
   const finalized = finalizeProjectInference({
     projectName,
     projectRoot,
+    packageName: packageJson.name,
+    packageJsonPath,
+    pluginProjectName: nativeTools?.plugin,
+    procinfoDependsOn: nativeToolDependsOn(nativeTools, 'procinfo'),
+    cargoWorkspaceProjectRoot: cargoWorkspace?.projectRoot ?? null,
+    pluginNextestConfigInput: fileHashInput(PLUGIN_NEXTEST_CONFIG_PATH),
     targets,
     declaredTargets: declaredTargetFacts,
     hostPlatform,
@@ -2437,58 +2442,17 @@ async function createProjectTargets(
     projectBunLockInput: bunLockInput(projectRoot),
     versionlessProjectInputs: versionless === null ? null : versionlessProjectInputs,
     cargoClosureInputs: cargoClosureInputsList,
+    ...(Object.keys(crateClosureNamedInputs).length > 0 ? { crateClosureNamedInputs } : {}),
   });
 
-  if (packageJson.name !== '@smoothbricks/nx-plugin') {
-    for (const name of new Set([...Object.keys(finalized.targets), ...Object.keys(declaredTargets)])) {
-      if (name === 'release-check') continue;
-      const declared = declaredTargets[name];
-      const executor = isRawExecutorHolder(declared) ? declared.executor : finalized.targets[name]?.executor;
-      const edge = pluginBuildDependsOn(nativeTools, executor);
-      if (edge.length === 0) continue;
-      if (finalized.targets[name]?.executor !== undefined && finalized.targets[name]?.executor !== executor) {
-        finalized.targets[name] = {};
-      }
-      finalized.targets[name] ??= {};
-      const target = finalized.targets[name];
-      const present = new Set((target.dependsOn ?? []).map((dependency) => JSON.stringify(dependency)));
-      target.dependsOn = [
-        ...(target.dependsOn ?? []),
-        ...edge.filter((dependency) => !present.has(JSON.stringify(dependency))),
-      ];
-    }
-  }
-
-  const namedInputs = finalized.namedInputs;
-  const extraCargoLockDirs = new Set(finalized.referencedCargoLockDirectories);
-  const rawCrateClosures = isRecord(packageJson.nx?.metadata) ? packageJson.nx.metadata.cargoCrateClosures : undefined;
-  if (rawCrateClosures !== undefined) {
-    const parsedClosures = parseCargoCrateClosures(rawCrateClosures, packageJsonPath);
-    if (!parsedClosures.ok) {
-      throw new Error(parsedClosures.reason);
-    }
-    const allCargoSources = cargoWorkspaces.map((workspace) => workspace.closureSource);
-    for (const [inputName, spec] of Object.entries(parsedClosures.value)) {
-      if (inputName in namedInputs) {
-        throw new Error(
-          `${packageJsonPath}: cargoCrateClosures key "${inputName}" collides with an inferred namedInput`,
-        );
-      }
-      const crateInputsList = await cargoCrateClosureInputs(projectRoot, spec, allCargoSources, closureSources);
-      namedInputs[inputName] = crateInputsList;
-      for (const dir of collectReferencedCargoLockDirectories([crateInputsList])) {
-        extraCargoLockDirs.add(dir);
-      }
-    }
-  }
-  const externalNodes = await lockScopeNodes(projectRoot, [...extraCargoLockDirs], cargoWorkspaces);
+  const externalNodes = await lockScopeNodes(projectRoot, finalized.referencedCargoLockDirectories, cargoWorkspaces);
   return {
     ...(Object.keys(externalNodes).length === 0 ? {} : { externalNodes }),
     projects: {
       [projectRoot]: {
         name: projectName,
         targets: finalized.targets,
-        ...(Object.keys(namedInputs).length === 0 ? {} : { namedInputs }),
+        ...(Object.keys(finalized.namedInputs).length === 0 ? {} : { namedInputs: finalized.namedInputs }),
       },
     },
   };
@@ -2882,28 +2846,6 @@ function createNapiTargets(
     };
   }
   return targets;
-}
-
-/** A target's own options and each of its configurations' options, as one declaration or inference states them. */
-function targetOptionSets(target: unknown): Record<string, unknown>[] {
-  if (!isRecord(target)) return [];
-  const configurations = isRecord(target.configurations) ? Object.values(target.configurations) : [];
-  return [target.options, ...configurations].filter(isRecord);
-}
-
-/** The command line a bounded-exec run with `options` starts (`boundedCommand`), or null when they name no command. */
-function boundedCommandLine(options: Record<string, unknown>): string | null {
-  const { command, args } = options;
-  if (typeof command !== 'string') return null;
-  return boundedCommand({
-    command,
-    args:
-      typeof args === 'string'
-        ? args
-        : Array.isArray(args)
-          ? args.filter((arg): arg is string => typeof arg === 'string')
-          : undefined,
-  });
 }
 
 function createNapiTestTarget(projectRoot: string, hasDedicatedBunfig: boolean): InferredTargetConfig {

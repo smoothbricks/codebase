@@ -541,6 +541,48 @@ async function deriveCargoPackagesTestInputs(
   // node, the lock entries its closure reaches (cargo-closure-input.ts).
   const inputs = new Set<string>([`${inputRoot}/Cargo.toml`]);
   const exclusions = new Set<string>();
+  const hasSelectedDescendant = (relDir: string): boolean => {
+    const prefix = relDir === '.' ? '' : `${relDir}/`;
+    for (const selected of dirs) {
+      if (selected !== relDir && (prefix === '' || selected.startsWith(prefix))) {
+        return true;
+      }
+    }
+    return false;
+  };
+  const excludeUnselectedSubtree = (absoluteSubtree: string, relSubtree: string): void => {
+    if (!hasSelectedDescendant(relSubtree)) {
+      exclusions.add(`!${inputPath(absoluteSubtree)}/**`);
+      return;
+    }
+    // An unselected intermediate crate (e.g. `A/B`) with a selected descendant (`A/B/C`) must
+    // not emit `!A/B/**` because Nx negative globs override positive globs for all descendants.
+    // Exclude direct files (including dotfiles) and every non-ancestor child directory,
+    // recursing only along prefixes leading to selected descendants.
+    exclusions.add(`!${inputPath(absoluteSubtree)}/*`);
+    exclusions.add(`!${inputPath(absoluteSubtree)}/.*`);
+    const childDirs = new Set<string>();
+    if (existsSync(absoluteSubtree)) {
+      for (const entry of readdirSync(absoluteSubtree, { withFileTypes: true })) {
+        if (!entry.isDirectory() || NESTED_CRATE_SKIPPED.has(entry.name)) continue;
+        childDirs.add(entry.name);
+      }
+    }
+    const prefix = `${absoluteSubtree}${sep}`;
+    for (const pkgDir of sources.packageDirectories) {
+      if (!pkgDir.startsWith(prefix)) continue;
+      const firstSeg = pkgDir.slice(prefix.length).split(sep)[0];
+      if (firstSeg && !NESTED_CRATE_SKIPPED.has(firstSeg)) {
+        childDirs.add(firstSeg);
+      }
+    }
+    for (const childName of [...childDirs].sort()) {
+      const childAbs = join(absoluteSubtree, childName);
+      const childRel = relative(cargoRoot, childAbs).split(sep).join('/');
+      if (dirs.has(childRel)) continue;
+      excludeUnselectedSubtree(childAbs, childRel);
+    }
+  };
   for (const dir of [...dirs].sort()) {
     const absoluteDir = resolve(cargoRoot, dir);
     // Cargo packages can compile include_bytes!, headers, schemas and build.rs,
@@ -548,7 +590,7 @@ async function deriveCargoPackagesTestInputs(
     inputs.add(`${inputPath(absoluteDir)}/**/*`);
     for (const child of nestedCrateDirs(absoluteDir, sources, cache)) {
       const childDir = relative(cargoRoot, child).split(sep).join('/');
-      if (!dirs.has(childDir)) exclusions.add(`!${inputPath(child)}/**`);
+      if (!dirs.has(childDir)) excludeUnselectedSubtree(child, childDir);
     }
     // `include_str!("../../../skills/SKILL.md")` compiles a file the package's own
     // fileset does not reach; a target that does not hash it serves a binary
