@@ -8,6 +8,7 @@ import {
   validateCargoCachePolicy,
   validateCargoToolchainInputs,
   validateCrossCompiledTestGating,
+  validateGoToolchainInputs,
 } from './cargo-policy.js';
 import {
   formatCommitMessage,
@@ -235,6 +236,7 @@ export async function checkPolicyFailures(root: string, projectTargets: ProjectT
     validateDevenvReleaseLock(root) +
     validateCargoCachePolicy(root) +
     validateCargoToolchainInputs(root, projectTargets) +
+    validateGoToolchainInputs(root, projectTargets) +
     validateCrossCompiledTestGating(root, projectTargets) +
     validateArchitecturePolicy(root)
   );

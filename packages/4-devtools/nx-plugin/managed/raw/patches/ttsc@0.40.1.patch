@@ -2672,32 +2672,77 @@ index dd71e6b..91df173 100644
  //# sourceMappingURL=collectPluginSourceFiles.js.map
 \ No newline at end of file
 diff --git a/lib/plugin/internal/source/hashPluginBuildEnvironment.js b/lib/plugin/internal/source/hashPluginBuildEnvironment.js
-index 9aa954c..7e66cf4 100644
+index 9aa954c..1fa7cd2 100644
 --- a/lib/plugin/internal/source/hashPluginBuildEnvironment.js
 +++ b/lib/plugin/internal/source/hashPluginBuildEnvironment.js
-@@ -127,6 +127,21 @@ const GO_BUILD_ENV_KEYS = [
+@@ -77,8 +77,10 @@ function hashPluginBuildEnvironment(hash, goBinary, directory, env, filesystem,
+             resolveGoCompilerIdentity(goBinary, env, directory, witness, identities),
+         ]));
+     }
+-    const local = hashGoBuildEnvironment(hash, goBinary, directory, env, filesystem, witness, identities, projectRoot);
+-    hashExternalGoBuildEnvironment(hash, env);
++    const { local, cgoEnabled } = hashGoBuildEnvironment(hash, goBinary, directory, env, filesystem, witness, identities, projectRoot);
++    if (cgoEnabled) {
++        hashExternalGoBuildEnvironment(hash, env);
++    }
+     return local;
+ }
+ // Go build environment values that can change the produced binary or decide
+@@ -127,6 +129,39 @@ const GO_BUILD_ENV_KEYS = [
      "GOVERSION",
      "GOROOT",
  ];
-+// Go's `src/cmd/go/internal/envcmd/env.go` `needCostly` switch runs
-+// `ExtraEnvVarsCostly` (which probes the C compiler) when any of these keys is
-+// requested. Skip them only when `CGO_ENABLED` is `"0"` (fail safe toward
-+// hashing more when `CGO_ENABLED` is absent): with cgo off they cannot affect
-+// the binary, while with cgo on the hashed values remain identical to stock ttsc.
-+const GO_BUILD_COSTLY_CGO_ENV_KEYS = [
++// With `CGO_ENABLED="0"`, pure-Go compilation ignores C/Fortran/gccgo toolchain
++// commands, cgo flags, and external pkg-config / SDK / library path variables,
++// while Go's `needCostly` switch also probes the C compiler if the six costly
++// cgo keys are queried. Gate all cgo-only Go env keys and external cgo env keys
++// on `cgoEnabled` (fail safe toward hashing everything when `CGO_ENABLED` is
++// not `"0"`), keeping `CGO_ENABLED=1` digests identical to stock ttsc while
++// keeping `CGO_ENABLED=0` plugin keys invariant across workstation/CI C toolchains.
++const GO_BUILD_CGO_ENV_KEYS = [
++    "GCCGO",
++    "GCCGOTOOLDIR",
++    "AR",
++    "CC",
++    "CXX",
++    "FC",
 +    "PKG_CONFIG",
 +    "CGO_CFLAGS",
++    "CGO_CFLAGS_ALLOW",
++    "CGO_CFLAGS_DISALLOW",
 +    "CGO_CPPFLAGS",
++    "CGO_CPPFLAGS_ALLOW",
++    "CGO_CPPFLAGS_DISALLOW",
 +    "CGO_CXXFLAGS",
++    "CGO_CXXFLAGS_ALLOW",
++    "CGO_CXXFLAGS_DISALLOW",
 +    "CGO_FFLAGS",
++    "CGO_FFLAGS_ALLOW",
++    "CGO_FFLAGS_DISALLOW",
 +    "CGO_LDFLAGS",
++    "CGO_LDFLAGS_ALLOW",
++    "CGO_LDFLAGS_DISALLOW",
 +];
-+const GO_BUILD_COSTLY_CGO_ENV_KEY_SET = new Set(GO_BUILD_COSTLY_CGO_ENV_KEYS);
-+const GO_BUILD_BASE_ENV_KEYS = GO_BUILD_ENV_KEYS.filter((key) => !GO_BUILD_COSTLY_CGO_ENV_KEY_SET.has(key));
++const GO_BUILD_CGO_ENV_KEY_SET = new Set(GO_BUILD_CGO_ENV_KEYS);
++const GO_BUILD_BASE_ENV_KEYS = GO_BUILD_ENV_KEYS.filter((key) => !GO_BUILD_CGO_ENV_KEY_SET.has(key));
  const GO_BUILD_COMMAND_ENV_KEYS = new Set([
      "AR",
      "CC",
-@@ -279,6 +294,7 @@ function hashGoBuildEnvironment(hash, goBinary, cwd, env, filesystem, witness, i
+@@ -267,18 +302,19 @@ function hashFile(file) {
+     return hash.digest("hex");
+ }
+ function hashGoBuildEnvironment(hash, goBinary, cwd, env, filesystem, witness, identities, projectRoot) {
+-    const { values, local } = resolveGoBuildEnvironment(goBinary, cwd, env, filesystem, witness, identities, projectRoot);
++    const { values, local, cgoEnabled } = resolveGoBuildEnvironment(goBinary, cwd, env, filesystem, witness, identities, projectRoot);
+     for (const key of GO_BUILD_ENV_KEYS) {
+         const value = values.get(key);
+         if (value !== undefined && value !== "") {
+             hash.update(JSON.stringify([key, value]));
+         }
+     }
+-    return local;
++    return { local, cgoEnabled };
+ }
  function resolveGoBuildEnvironment(goBinary, cwd, env, filesystem, witness, identities, projectRoot) {
      const values = new Map();
      let local = false;
@@ -2705,7 +2750,7 @@ index 9aa954c..7e66cf4 100644
      if (goBinary !== undefined) {
          const compiler = SidecarEnvironment_1.SidecarEnvironment.read(env, "GOROOT")
              ? undefined
-@@ -286,20 +302,34 @@ function resolveGoBuildEnvironment(goBinary, cwd, env, filesystem, witness, iden
+@@ -286,20 +322,34 @@ function resolveGoBuildEnvironment(goBinary, cwd, env, filesystem, witness, iden
          const packageManifest = compiler?.binary === goBinary ? compiler.packageManifest : undefined;
          if (packageManifest !== undefined)
              PluginBuildEnvironmentWitness_1.PluginBuildEnvironmentWitness.add(witness, packageManifest);
@@ -2721,7 +2766,7 @@ index 9aa954c..7e66cf4 100644
 +            // Keep the cgo-on path's hashed values identical to stock ttsc:
 +            // skip the six costly keys only when Go reports CGO_ENABLED="0".
 +            const cgoReading = cgoEnabled
-+                ? GoEnvironmentReading_1.GoEnvironmentReading.read(goBinary, cwd, env, GO_BUILD_COSTLY_CGO_ENV_KEYS, witness, identities, projectRoot)
++                ? GoEnvironmentReading_1.GoEnvironmentReading.read(goBinary, cwd, env, GO_BUILD_CGO_ENV_KEYS, witness, identities, projectRoot)
 +                : undefined;
              try {
 -                for (const key of GO_BUILD_ENV_KEYS) {
@@ -2732,7 +2777,7 @@ index 9aa954c..7e66cf4 100644
                      }
                  }
 +                if (cgoReading !== undefined) {
-+                    for (const key of GO_BUILD_COSTLY_CGO_ENV_KEYS) {
++                    for (const key of GO_BUILD_CGO_ENV_KEYS) {
 +                        const raw = cgoReading.values[key];
 +                        if (typeof raw === "string" && raw !== "") {
 +                            values.set(key, normalizeGoBuildEnvValue(key, raw, env, filesystem, witness, identities, cgoReading.local ? packageManifest : undefined));
@@ -2742,7 +2787,7 @@ index 9aa954c..7e66cf4 100644
              }
              catch {
                  // Fall back to the effective env below; a cache key is still better
-@@ -307,7 +337,8 @@ function resolveGoBuildEnvironment(goBinary, cwd, env, filesystem, witness, iden
+@@ -307,7 +357,8 @@ function resolveGoBuildEnvironment(goBinary, cwd, env, filesystem, witness, iden
              }
          }
      }
@@ -2752,6 +2797,15 @@ index 9aa954c..7e66cf4 100644
          if (values.has(key))
              continue;
          const value = env[key];
+@@ -315,7 +366,7 @@ function resolveGoBuildEnvironment(goBinary, cwd, env, filesystem, witness, iden
+             values.set(key, normalizeGoBuildEnvValue(key, value, env, filesystem, witness, identities));
+         }
+     }
+-    return { values, local };
++    return { values, local, cgoEnabled };
+ }
+ function normalizeGoBuildEnvValue(key, value, env, filesystem, witness, identities, packageManifest) {
+     if (key === "GOROOT") {
 diff --git a/lib/plugin/internal/source/inspectPluginBuildLock.js b/lib/plugin/internal/source/inspectPluginBuildLock.js
 index d432b6a..1fa67ea 100644
 --- a/lib/plugin/internal/source/inspectPluginBuildLock.js
@@ -2797,6 +2851,21 @@ index d432b6a..1fa67ea 100644
  /**
   * Whether a path lookup proves absence. Permission and sharing failures are
   * inconclusive, never evidence of a released or old abandoned generation.
+diff --git a/lib/plugin/internal/source/readPluginBuildEnvironment.js b/lib/plugin/internal/source/readPluginBuildEnvironment.js
+index dbcd63c..c7e7ce9 100644
+--- a/lib/plugin/internal/source/readPluginBuildEnvironment.js
++++ b/lib/plugin/internal/source/readPluginBuildEnvironment.js
+@@ -46,8 +46,8 @@ const readSourceBuildFile_1 = require("./readSourceBuildFile");
+  */
+ function readPluginBuildEnvironment(goBinary, directory, env, witness, identities, currentReadings, projectRoot) {
+     const identity = [
+-        // Older answers could witness a relative GOENV from the caller's cwd.
+-        8,
++        // 9: pure-Go builds (CGO_ENABLED=0) omit C toolchain commands and external cgo variables.
++        9,
+         goBinary ?? null,
+         directory,
+         node_path_1.default.isAbsolute(directory) ? null : process.cwd(),
 diff --git a/lib/plugin/internal/source/waitForPluginBinary.js b/lib/plugin/internal/source/waitForPluginBinary.js
 index ab53ea6..9d2149c 100644
 --- a/lib/plugin/internal/source/waitForPluginBinary.js

@@ -438,8 +438,31 @@ describe("ttsc's plugin build environment hash", () => {
       }
 
       // Changing any costly cgo flag must not move the digest when cgo is off.
+      for (const cgoOnlyKey of [
+        'CC',
+        'CXX',
+        'AR',
+        'FC',
+        'GCCGO',
+        'PKG_CONFIG_PATH',
+        'SDKROOT',
+        'LD_LIBRARY_PATH',
+        'CPATH',
+      ]) {
+        expect(keys.has(cgoOnlyKey)).toBe(false);
+      }
+      // Changing C compilers, pkg-config paths, SDKROOT, or library search paths must not move the pure-Go digest.
       const second = runHash(root, {
         CGO_ENABLED: '0',
+        CC: '/opt/workstation-clang/bin/clang',
+        CXX: '/opt/workstation-clang/bin/clang++',
+        AR: '/opt/workstation-bintools/bin/ar',
+        PKG_CONFIG_PATH: '/opt/workstation-openssl/lib/pkgconfig',
+        SDKROOT: '/Library/Developer/CommandLineTools/SDKs/MacOSX15.sdk',
+        LD_LIBRARY_PATH: '/opt/workstation-lib/lib',
+        CPATH: '/opt/workstation-headers/include',
+        LIBRARY_PATH: '/opt/workstation-lib/lib',
+        MACOSX_DEPLOYMENT_TARGET: '15.0',
         CGO_CFLAGS: '-DIGNORED_C_TWO',
         CGO_CPPFLAGS: '-DIGNORED_CPP_TWO',
         CGO_CXXFLAGS: '-DIGNORED_CXX_TWO',

@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { renderCargoDevProfiles } from '@smoothbricks/nx-plugin/cargo-dev-profile';
 import { CARGO_TOOLCHAIN_NAMED_INPUT, cargoToolchainPathsInput } from '@smoothbricks/nx-plugin/cargo-toolchain-policy';
+import { GO_TOOLCHAIN_NAMED_INPUT, goToolchainRuntimeInput } from '@smoothbricks/nx-plugin/go-toolchain-policy';
 import { type ProjectTargets, projectTargetsFromNxProjects } from '../nx/index.js';
 import {
   applyCargoFeatureUnification,
@@ -12,6 +13,7 @@ import {
   validateCargoCachePolicy,
   validateCargoToolchainInputs,
   validateCrossCompiledTestGating,
+  validateGoToolchainInputs,
 } from './cargo-policy.js';
 
 async function withFixture<T>(files: Record<string, string>, callback: (root: string) => T): Promise<T> {
@@ -758,5 +760,55 @@ describe('cross-compiled macOS test gating policy', () => {
     } finally {
       await rm(root, { recursive: true, force: true });
     }
+  });
+});
+
+describe('validateGoToolchainInputs', () => {
+  it('refuses a cached Go or ttsc-prepare target that omits goToolchain and passes when carried', async () => {
+    await withFixture({ 'nx.json': JSON.stringify({}) }, (root) => {
+      const missing = projectTargetsFromNxProjects({
+        'go-pkg': {
+          root: 'packages/go-pkg',
+          targets: {
+            'go-test': {
+              cache: true,
+              inputs: ['{projectRoot}/**/*.go'],
+              options: { command: 'go test ./...' },
+            },
+          },
+        },
+      });
+      const captured = captureErrors();
+      try {
+        expect(validateGoToolchainInputs(root, missing)).toBe(1);
+        expect(captured.messages[0]).toContain(GO_TOOLCHAIN_NAMED_INPUT);
+      } finally {
+        captured.restore();
+      }
+
+      const named = projectTargetsFromNxProjects({
+        'go-pkg': {
+          root: 'packages/go-pkg',
+          namedInputs: {
+            [GO_TOOLCHAIN_NAMED_INPUT]: ['{workspaceRoot}/devenv.lock', goToolchainRuntimeInput()],
+          },
+          targets: {
+            'go-test': {
+              cache: true,
+              inputs: ['{projectRoot}/**/*.go', GO_TOOLCHAIN_NAMED_INPUT],
+              options: { command: 'go test ./...' },
+            },
+            'ttsc-plugin-hosts': {
+              cache: true,
+              inputs: [GO_TOOLCHAIN_NAMED_INPUT],
+              options: {
+                command: 'node node_modules/@smoothbricks/nx-plugin/dist/bin/smoo-nx-prepare-ttsc-hosts.js .',
+              },
+            },
+          },
+        },
+      });
+      expect(validateGoToolchainInputs(root, named)).toBe(0);
+    });
   });
 });

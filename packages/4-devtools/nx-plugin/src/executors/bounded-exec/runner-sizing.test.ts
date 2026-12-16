@@ -145,7 +145,14 @@ describe('runner sizing', () => {
     });
     expect(runnerDemand('go test -p 3 -parallel 8 ./...', undefined, 18, {})).toEqual({ kind: 'go-test', want: 3 });
     // A shell word that is no count leaves the runner's default; it is still sized by the grant.
-    expect(runnerDemand('bun ../scripts/gen-go-work.mjs && go test ./... -p="$(nproc)"', undefined, 18, {})).toEqual({
+    expect(
+      runnerDemand(
+        'node ../../../../node_modules/@smoothbricks/nx-plugin/dist/bin/smoo-nx-ttsc-go-work.js . && go test ./... -p="$(nproc)"',
+        undefined,
+        18,
+        {},
+      ),
+    ).toEqual({
       kind: 'go-test',
       want: 18,
     });
@@ -161,7 +168,7 @@ describe('runner sizing', () => {
     // Cross-compiling Go test binaries via smoo-nx-go-test-build or go build is multicore and sizes via GOMAXPROCS.
     expect(
       runnerDemand(
-        'bun ../scripts/gen-go-work.mjs && node "$PWD/../../../../node_modules/@smoothbricks/nx-plugin/dist/bin/smoo-nx-go-test-build.js" ../.cache/go-tests-aarch64-apple-darwin ./...',
+        'node ../../../../node_modules/@smoothbricks/nx-plugin/dist/bin/smoo-nx-ttsc-go-work.js . && node "$PWD/../../../../node_modules/@smoothbricks/nx-plugin/dist/bin/smoo-nx-go-test-build.js" ../.cache/go-tests-aarch64-apple-darwin ./...',
         undefined,
         32,
         {},
@@ -297,9 +304,14 @@ describe('runner sizing', () => {
       'bun vitest run --maxWorkers=2',
     );
     expect(
-      sizeRunner({ kind: 'go-test', want: 18 }, 'bun ../scripts/gen-go-work.mjs && go test ./... -p="$(nproc)"', 4)
-        .command,
-    ).toBe('bun ../scripts/gen-go-work.mjs && go test ./... -p=4');
+      sizeRunner(
+        { kind: 'go-test', want: 18 },
+        'node ../../../../node_modules/@smoothbricks/nx-plugin/dist/bin/smoo-nx-ttsc-go-work.js . && go test ./... -p="$(nproc)"',
+        4,
+      ).command,
+    ).toBe(
+      'node ../../../../node_modules/@smoothbricks/nx-plugin/dist/bin/smoo-nx-ttsc-go-work.js . && go test ./... -p=4',
+    );
     expect(sizeRunner({ kind: 'go-test', want: 18 }, 'cd go/ttscwire && go test ./...', 2).command).toBe(
       'cd go/ttscwire && go test -p=2 ./...',
     );

@@ -352,7 +352,13 @@ export function checkBoundedTestTargetPolicy(
 ): boolean {
   const testTarget = options.projectJson ? options.projectJson.targets?.test : packageJson.nx?.targets?.test;
   if (!isRecord(testTarget)) {
-    return false;
+    const testScript = packageJson.scripts?.test;
+    if (testScript !== undefined && testScript !== boundedTestScriptAlias(options.projectName)) {
+      return false;
+    }
+    return (
+      options.resolvedProject?.targets.has('test') === true && resolvedAggregateTestIsBounded(options.resolvedProject)
+    );
   }
   // `<root>/src` is equally bounded: bun-test targets run from src/ so bun's
   // test-discovery scan never walks generated trees (a Rust package's cargo

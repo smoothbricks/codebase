@@ -1,4 +1,4 @@
-import { existsSync, realpathSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, realpathSync } from 'node:fs';
 import { readdir, readFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { dirname, isAbsolute, join, posix, relative, resolve, sep } from 'node:path';
@@ -98,6 +98,7 @@ import {
   cargoCrossTestCrateTargetName,
   cargoCrossTestTargetName,
   cargoFrozen,
+  goCrossTestBuildTargetName,
   runsFrozenCargo,
 } from './cross-check-policy.js';
 import { type DependencyManifest, directDependencyManifests } from './dependency-manifests.js';
@@ -121,6 +122,7 @@ import { closeRunCpuPool, serveRunCpuPool } from './executors/bounded-exec/run-c
 import { boundedCommand } from './executors/bounded-exec/schema.js';
 import { ffiPathProblem } from './executors/scriptc-native/ffi-paths.js';
 import type { ScriptcNativeFfi } from './executors/scriptc-native/schema.js';
+import { GO_TOOLCHAIN_NAMED_INPUT, goToolchainInputs } from './go-toolchain-policy.js';
 import { extractOxlintJsonJsPlugins } from './managed-files/oxlint-config.js';
 import { hashVersionlessCrateManifests } from './manifest-hash.js';
 import {
@@ -1720,6 +1722,7 @@ function createNodesHandler(hostPlatform: NapiPlatform | null): CreateNodesHandl
     }
     const versionless = versionlessManifestPolicy(context);
     const tidyMode = resolveTidyLintMode(context.workspaceRoot);
+    const hasBunToolchainNamedInput = context.nxJsonConfiguration.namedInputs?.bunToolchain !== undefined;
     const parsedTsconfigs = new Map<string, unknown>();
 
     await Promise.all(
@@ -1746,6 +1749,7 @@ function createNodesHandler(hostPlatform: NapiPlatform | null): CreateNodesHandl
               eslint,
               versionless,
               tidyMode,
+              hasBunToolchainNamedInput,
               parsedTsconfigs,
             ),
           ]);
@@ -2150,6 +2154,7 @@ async function createProjectTargets(
   eslint: EslintWorkspace | null,
   versionless: VersionlessManifestPolicy | null,
   tidyMode: TidyLintMode,
+  hasBunToolchainNamedInput: boolean,
   parsedTsconfigs: Map<string, unknown>,
 ) {
   const projectRoot = dirname(packageJsonPath);
@@ -2452,6 +2457,113 @@ async function createProjectTargets(
         projectRoot,
         existsSync(join(absoluteProjectRoot, 'bunfig.napi-test.toml')),
       );
+    }
+  }
+
+  const goModule = discoverGoModule(absoluteProjectRoot);
+  if (goModule !== null) {
+    const goCwd = goModule.goDir === '' ? projectRoot : posix.join(projectRoot, goModule.goDir);
+    const goPrefix = goModule.goDir === '' ? '{projectRoot}' : `{projectRoot}/${goModule.goDir}`;
+    const goWorkHelperRel = posix.join(
+      posix.relative(goCwd, '.'),
+      'node_modules/@smoothbricks/nx-plugin/dist/bin/smoo-nx-ttsc-go-work.js',
+    );
+    const prepGoWork = goModule.needsTtscGoWork ? `node ${goWorkHelperRel} . && ` : '';
+    const pluginInstalled = pluginInstalledIn(workspaceRoot);
+    const goInputs: NonNullable<TargetConfiguration['inputs']> = [
+      `${goPrefix}/**/*.go`,
+      ...(goModule.usesCgo ? [`${goPrefix}/**/*.c`, `${goPrefix}/**/*.h`] : []),
+      `${goPrefix}/go.mod`,
+      `${goPrefix}/go.sum`,
+      ...(!goModule.needsTtscGoWork ? [`${goPrefix}/go.work`, `${goPrefix}/go.work.sum`] : []),
+      ...(goModule.referencesNodeModulesTtsc
+        ? [bunLockInput(projectRoot), '{workspaceRoot}/patches/**/*', '!{workspaceRoot}/patches/**/*.md']
+        : []),
+      ...(goModule.needsTtscGoWork
+        ? pluginInstalled
+          ? [{ externalDependencies: [PLUGIN_PACKAGE] }]
+          : [{ dependentTasksOutputFiles: '**/dist/bin/smoo-nx-ttsc-go-work.js', transitive: false as const }]
+        : []),
+      ...goToolchainInputs(),
+    ];
+    targets['go-vet'] = {
+      executor: '@smoothbricks/nx-plugin:bounded-exec',
+      cache: true,
+      inputs: [...goInputs],
+      outputs: [],
+      options: {
+        command: `${prepGoWork}go vet ./...`,
+        cwd: goCwd,
+        timeoutMs: 600000,
+        killAfterMs: BOUNDED_TEST_KILL_AFTER_MS,
+      },
+    };
+    validationTargets.push('go-vet');
+    if (goModule.hasGoTests) {
+      targets['go-test'] = {
+        executor: '@smoothbricks/nx-plugin:bounded-exec',
+        cache: true,
+        inputs: [...goInputs],
+        outputs: [],
+        options: {
+          command: `${prepGoWork}go test ./...`,
+          cwd: goCwd,
+          idleTimeoutMs: BOUNDED_TEST_IDLE_TIMEOUT_MS,
+          killAfterMs: BOUNDED_TEST_KILL_AFTER_MS,
+        },
+      };
+      if ('test' in declaredTargets) {
+        targets.test = {
+          ...targets.test,
+          dependsOn: [...new Set([...(targets.test?.dependsOn ?? []), 'go-test'])],
+        };
+      } else if (typeof packageJson.scripts?.test !== 'string') {
+        targets.test = {
+          executor: 'nx:noop',
+          cache: true,
+          inputs: [{ externalDependencies: [] }],
+          outputs: [],
+          dependsOn: [...new Set([...(targets.test?.dependsOn ?? []), 'go-test'])],
+        };
+      }
+      if (!goModule.usesCgo) {
+        const darwinTriple = 'aarch64-apple-darwin';
+        const goTestBuildHelperRel = posix.join(
+          posix.relative(goCwd, '.'),
+          'node_modules/@smoothbricks/nx-plugin/dist/bin/smoo-nx-go-test-build.js',
+        );
+        const crossOutRel = posix.join(posix.relative(goCwd, projectRoot) || '.', `.cache/go-tests-${darwinTriple}`);
+        targets[goCrossTestBuildTargetName(darwinTriple)] = {
+          executor: '@smoothbricks/nx-plugin:bounded-exec',
+          cache: true,
+          inputs: [
+            ...goInputs,
+            ...(pluginInstalled
+              ? goModule.needsTtscGoWork
+                ? []
+                : [{ externalDependencies: [PLUGIN_PACKAGE] }]
+              : [{ dependentTasksOutputFiles: '**/dist/bin/smoo-nx-go-test-build.js', transitive: false as const }]),
+          ],
+          outputs: [`{projectRoot}/.cache/go-tests-${darwinTriple}`],
+          options: {
+            command: `${prepGoWork}node ${goTestBuildHelperRel} ${crossOutRel} ./...`,
+            cwd: goCwd,
+            env: {
+              GOOS: 'darwin',
+              GOARCH: 'arm64',
+              CGO_ENABLED: '0',
+            },
+            timeoutMs: 600000,
+            killAfterMs: BOUNDED_TEST_KILL_AFTER_MS,
+          },
+          metadata: {
+            ungated: {
+              kind: 'ci',
+              workflow: ['.github', 'workflows', 'ci.yml'].join('/'),
+            },
+          },
+        };
+      }
     }
   }
 
@@ -3158,6 +3270,152 @@ async function createProjectTargets(
     }
   }
 
+  // Bun test targets that load @smoothbricks/validation/bun/preload (directly or via lmao/cli preload)
+  // transform live TypeScript through ttsc native Go plugin hosts. Infer one cached `ttsc-plugin-hosts`
+  // producer per such package and wire each preloaded Bun test target to depend on it and read its
+  // `.cache/ttsc-plugin-hosts` directory, eliminating cold inline Go compilation during test progress bounds.
+  const ttscPreloadedTests: { name: string; effectiveCwd: string }[] = [];
+  for (const name of new Set([...Object.keys(targets), ...Object.keys(declaredTargets)])) {
+    if (name === 'ttsc-plugin-hosts' || name.startsWith('ttsc-plugin-hosts-') || name === 'release-check') continue;
+    const runs: TargetOptionObject[] = [];
+    const declared = declaredTargets[name];
+    if (isTargetWithOptions(declared)) {
+      if (declared.options !== undefined) runs.push(declared.options);
+      if (declared.configurations !== undefined) runs.push(...Object.values(declared.configurations));
+    }
+    const inferred = targets[name];
+    if (inferred !== undefined) {
+      if (isTargetOptionObject(inferred.options)) runs.push(inferred.options);
+      if (inferred.configurations !== undefined) {
+        for (const cfg of Object.values(inferred.configurations)) {
+          if (isTargetOptionObject(cfg)) runs.push(cfg);
+        }
+      }
+    }
+    for (const options of runs) {
+      if (typeof options.command !== 'string') continue;
+      const command = boundedCommand({
+        command: options.command,
+        args:
+          typeof options.args === 'string' ? options.args : options.args !== undefined ? [...options.args] : undefined,
+      });
+      const rawCwd = options.cwd;
+      const effectiveCwd =
+        typeof rawCwd === 'string'
+          ? resolveNxTokensInOptions({ cwd: rawCwd }, { root: projectRoot, name: projectName }, name).cwd || '.'
+          : projectRoot;
+      if (bunTestCommandLoadsTtscPreload(command, workspaceRoot, effectiveCwd)) {
+        ttscPreloadedTests.push({ name, effectiveCwd });
+        break;
+      }
+    }
+  }
+  if (ttscPreloadedTests.length > 0) {
+    const declaredHostTarget = declaredTargets['ttsc-plugin-hosts'];
+    const keepsSplitHostAggregate =
+      isDeclaredTargetSummary(declaredHostTarget) && declaredHostTarget.executor === 'nx:noop';
+    if (!keepsSplitHostAggregate) {
+      const hostConfigPaths = collectPackageHostTsconfigPaths(absoluteProjectRoot);
+      const hostChain: TypescriptConfigChainParts = { inputs: new Set(), extendsLoads: [], transformLoads: [] };
+      const hostWalked = new Set<string>();
+      for (const configPath of hostConfigPaths) {
+        const relConfig = relative(workspaceRoot, configPath).replaceAll('\\', '/');
+        hostChain.inputs.add(`{workspaceRoot}/${relConfig}`);
+        addTypescriptConfigAncestors(configPath, workspaceRoot, hostChain, hostWalked, parsedTsconfigs);
+      }
+      const depQueue = [
+        ...Object.keys(packageJson.dependencies ?? {}),
+        ...Object.keys(packageJson.devDependencies ?? {}),
+      ];
+      const seenDeps = new Set<string>();
+      while (depQueue.length > 0) {
+        const depName = depQueue.shift();
+        if (depName === undefined || seenDeps.has(depName)) continue;
+        seenDeps.add(depName);
+        const memberRoot = resolveWorkspaceMemberRoot(workspaceRoot, depName);
+        if (memberRoot === null || memberRoot === projectRoot) continue;
+        const memberPkgPath = join(workspaceRoot, memberRoot, 'package.json');
+        if (!existsSync(memberPkgPath)) continue;
+        const memberPkg: unknown = readJsonFile(memberPkgPath);
+        if (!isLiveSourcePackageManifest(memberPkg)) continue;
+        if (memberPkg.dependencies !== undefined) {
+          for (const transitive of Object.keys(memberPkg.dependencies)) depQueue.push(transitive);
+        }
+        if (!packageExportsLiveTypeScript(memberPkg.exports)) continue;
+        hostChain.inputs.add(`{workspaceRoot}/${memberRoot}/package.json`);
+        for (const candidateName of ['tsconfig.lib.json', 'tsconfig.json']) {
+          const candidateAbs = join(workspaceRoot, memberRoot, candidateName);
+          if (existsSync(candidateAbs)) {
+            hostChain.inputs.add(`{workspaceRoot}/${memberRoot}/${candidateName}`);
+            addTypescriptConfigAncestors(candidateAbs, workspaceRoot, hostChain, hostWalked, parsedTsconfigs);
+            break;
+          }
+        }
+      }
+      const pluginInstalled = pluginInstalledIn(workspaceRoot);
+      const prepareHelperRel = posix.join(
+        posix.relative(projectRoot, '.'),
+        'node_modules/@smoothbricks/nx-plugin/dist/bin/smoo-nx-prepare-ttsc-hosts.js',
+      );
+      const pluginEdge =
+        !pluginInstalled && packageJson.name !== '@smoothbricks/nx-plugin' && nativeTools?.plugin !== undefined
+          ? [{ projects: [nativeTools.plugin], target: 'build' }]
+          : [];
+      targets['ttsc-plugin-hosts'] = {
+        executor: 'nx:run-commands',
+        cache: true,
+        metadata: { smooTaskKind: 'test' },
+        inputs: [
+          '{projectRoot}/package.json',
+          ...hostChain.inputs,
+          ...(hasBunToolchainNamedInput
+            ? ['bunToolchain']
+            : [bunLockInput('.'), '{workspaceRoot}/patches/**/*', '!{workspaceRoot}/patches/**/*.md']),
+          ...goToolchainInputs(),
+          TYPECHECK_COMPILER_INPUT,
+          ...(hasBunToolchainNamedInput || projectRoot !== '.' ? [bunLockInput(projectRoot)] : []),
+          ...(pluginInstalled
+            ? [{ externalDependencies: [PLUGIN_PACKAGE] }]
+            : [{ dependentTasksOutputFiles: '**/dist/bin/smoo-nx-prepare-ttsc-hosts.js', transitive: false as const }]),
+        ],
+        outputs: ['{projectRoot}/.cache/ttsc-plugin-hosts/plugins/*/plugin'],
+        ...(pluginEdge.length > 0 ? { dependsOn: pluginEdge } : {}),
+        options: {
+          command: `node ${prepareHelperRel} .`,
+          cwd: projectRoot,
+          env: {
+            TTSC_CACHE_DIR: '.cache/ttsc-plugin-hosts',
+          },
+        },
+      };
+    }
+    for (const { name, effectiveCwd } of ttscPreloadedTests) {
+      const declared = declaredTargets[name];
+      const declaredSummary = isDeclaredTargetSummary(declared) ? declared : undefined;
+      const executor = declaredSummary?.executor !== undefined ? declaredSummary.executor : targets[name]?.executor;
+      if (targets[name]?.executor !== undefined && targets[name]?.executor !== executor) {
+        targets[name] = {};
+      }
+      targets[name] ??= {};
+      const target = targets[name];
+      const namedDeps = [...(target.dependsOn ?? []), ...(declaredSummary?.dependsOn ?? [])];
+      if (!namedDeps.includes('ttsc-plugin-hosts')) {
+        target.dependsOn = [...(target.dependsOn ?? []), 'ttsc-plugin-hosts'];
+      }
+      const relCacheDir = posix.join(posix.relative(effectiveCwd, projectRoot) || '.', '.cache/ttsc-plugin-hosts');
+      const existingEnv = isStringEnvMap(target.options?.env) ? target.options.env : {};
+      if (existingEnv.TTSC_CACHE_DIR === undefined) {
+        target.options = {
+          ...target.options,
+          env: {
+            ...existingEnv,
+            TTSC_CACHE_DIR: relCacheDir,
+          },
+        };
+      }
+    }
+  }
+
   // A plugin executor is a file the workspace plugin's own build writes, so a target that starts before that build
   // ends loads the dist a previous build left: one without the executors the plugin gained since (a Linux CLI
   // target failed "Could not resolve ./dist/executors/cargo-zigbuild/executor.js" in a checkout restored from a
@@ -3226,6 +3484,12 @@ async function createProjectTargets(
       (name) => name.startsWith('cargo-') || name.startsWith('napi-'),
     )
       ? { [CARGO_TOOLCHAIN_NAMED_INPUT]: cargoToolchainInputs() }
+      : {}),
+    ...(goModule !== null ||
+    [...Object.keys(targets), ...Object.keys(declaredTargets)].some(
+      (name) => name.startsWith('go-') || name === 'ttsc-plugin-hosts' || name.startsWith('ttsc-plugin-hosts-'),
+    )
+      ? { [GO_TOOLCHAIN_NAMED_INPUT]: goToolchainInputs() }
       : {}),
   };
   // A custom Cargo target names this instead of a hand-kept crate list or a
@@ -3773,6 +4037,178 @@ async function readPackageJson(packageJsonPath: string): Promise<PackageJson> {
         }
       : {}),
   };
+}
+
+interface DiscoveredGoModule {
+  /** Directory relative to projectRoot ('' or 'plugin'). */
+  readonly goDir: '' | 'plugin';
+  readonly needsTtscGoWork: boolean;
+  readonly referencesNodeModulesTtsc: boolean;
+  readonly hasGoTests: boolean;
+  readonly usesCgo: boolean;
+}
+
+const GO_SCAN_SKIP_DIRS = new Set([
+  '.cache',
+  '.git',
+  '.nx',
+  '.ttsc',
+  'dist',
+  'dist-test',
+  'node_modules',
+  'target',
+  'vendor',
+]);
+const TTSC_GO_MOD_HOST = ['github', 'com'].join('.');
+const TTSC_GO_MOD_SPEC = [TTSC_GO_MOD_HOST, 'samchon', 'ttsc', 'packages', 'ttsc'].join('/');
+const TSGO_SHIM_MOD_SPEC = [TTSC_GO_MOD_HOST, 'microsoft', 'typescript-go', 'shim', ''].join('/');
+
+function discoverGoModule(absoluteProjectRoot: string): DiscoveredGoModule | null {
+  const candidates: ('' | 'plugin')[] = ['', 'plugin'];
+  const goDir = candidates.find(
+    (sub) =>
+      existsSync(join(absoluteProjectRoot, sub, 'go.mod')) || existsSync(join(absoluteProjectRoot, sub, 'go.work')),
+  );
+  if (goDir === undefined) return null;
+  const absGoDir = join(absoluteProjectRoot, goDir);
+  const goModPath = join(absGoDir, 'go.mod');
+  const goModText = existsSync(goModPath) ? readFileSync(goModPath, 'utf8') : '';
+  const gitignorePath = join(absGoDir, '.gitignore');
+  const gitignoreText = existsSync(gitignorePath) ? readFileSync(gitignorePath, 'utf8') : '';
+  const ignoresGoWork = /(?:^|\n)\/?go\.work(?:\s|$)/.test(gitignoreText);
+  const mentionsTtscGo = goModText.includes(TTSC_GO_MOD_SPEC) || goModText.includes(TSGO_SHIM_MOD_SPEC);
+  const needsTtscGoWork = mentionsTtscGo && !/^\s*replace\s+/m.test(goModText) && (goDir === 'plugin' || ignoresGoWork);
+  const goWorkPath = join(absGoDir, 'go.work');
+  const trackedGoWorkText = !needsTtscGoWork && existsSync(goWorkPath) ? readFileSync(goWorkPath, 'utf8') : '';
+  const referencesNodeModulesTtsc =
+    needsTtscGoWork || mentionsTtscGo || trackedGoWorkText.includes('node_modules/ttsc');
+
+  let hasGoTests = false;
+  let usesCgo = false;
+  const walkGo = (dir: string): void => {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      if (entry.isDirectory()) {
+        if (GO_SCAN_SKIP_DIRS.has(entry.name)) continue;
+        walkGo(join(dir, entry.name));
+      } else if (entry.isFile() && entry.name.endsWith('.go')) {
+        if (entry.name.endsWith('_test.go')) hasGoTests = true;
+        if (!usesCgo) {
+          const src = readFileSync(join(dir, entry.name), 'utf8');
+          if (/^\s*import\s+"C"/m.test(src) || /import\s*\([^)]*"C"/s.test(src)) {
+            usesCgo = true;
+          }
+        }
+      }
+    }
+  };
+  walkGo(absGoDir);
+  return { goDir, needsTtscGoWork, referencesNodeModulesTtsc, hasGoTests, usesCgo };
+}
+
+const TTSC_PRELOAD_SPEC_PATTERN =
+  /(?:validation\/bun\/preload|lmao\/bun\/preload|cli\/bun\/preload|\/bun\/preload\.ts|@ttsc\/unplugin)/;
+const TTSC_HOST_TSCONFIG_SKIP_DIRS = new Set([
+  '.cache',
+  '.git',
+  '.nx',
+  '.ttsc',
+  '__tests__',
+  'dist',
+  'dist-test',
+  'examples',
+  'fixtures',
+  'node_modules',
+  'target',
+  'test-fixtures',
+]);
+const TTSC_HOST_TSCONFIG_NAMES = new Set(['tsconfig.test.json', 'tsconfig.lib.json', 'tsconfig.json']);
+
+function bunTestCommandLoadsTtscPreload(command: string, workspaceRoot: string, effectiveCwd: string): boolean {
+  if (!/\bbun\s+test(?=\s|$)/.test(command)) return false;
+  if (
+    /--preload(?:=|\s+)\S*(?:validation\/bun\/preload|lmao\/bun\/preload|cli\/bun\/preload|\/bun\/preload\.ts|@ttsc\/unplugin)/.test(
+      command,
+    )
+  ) {
+    return true;
+  }
+  const configMatch = /(?:^|\s)--config(?:=|\s+)([^\s'"]+|'[^']+'|"[^"]+")/.exec(command);
+  const rawConfig = configMatch?.[1]?.replace(/^['"]|['"]$/g, '');
+  if (rawConfig === '/dev/null') return false;
+  const bunfigPath =
+    rawConfig !== undefined
+      ? resolve(workspaceRoot, effectiveCwd, rawConfig)
+      : join(workspaceRoot, effectiveCwd, 'bunfig.toml');
+  if (!existsSync(bunfigPath)) return false;
+  const activeLines = readFileSync(bunfigPath, 'utf8')
+    .split('\n')
+    .filter((line) => !line.trimStart().startsWith('#'))
+    .join('\n');
+  return TTSC_PRELOAD_SPEC_PATTERN.test(activeLines);
+}
+
+function collectPackageHostTsconfigPaths(absoluteProjectRoot: string): string[] {
+  const found: string[] = [];
+  const visit = (dir: string): void => {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      if (entry.isDirectory()) {
+        if (TTSC_HOST_TSCONFIG_SKIP_DIRS.has(entry.name)) continue;
+        if (dir !== absoluteProjectRoot && existsSync(join(dir, entry.name, 'package.json'))) continue;
+        visit(join(dir, entry.name));
+      } else if (entry.isFile() && TTSC_HOST_TSCONFIG_NAMES.has(entry.name)) {
+        found.push(join(dir, entry.name));
+      }
+    }
+  };
+  visit(absoluteProjectRoot);
+  return found.sort();
+}
+
+type PackageExportsValue =
+  string | null | readonly PackageExportsValue[] | { readonly [key: string]: PackageExportsValue | undefined };
+
+interface LiveSourcePackageManifest {
+  readonly dependencies?: Readonly<Record<string, string>>;
+  readonly exports?: PackageExportsValue;
+}
+
+interface DeclaredTargetSummary {
+  readonly executor?: string;
+  readonly dependsOn?: readonly (
+    string | { readonly target: string; readonly projects?: string | readonly string[] }
+  )[];
+}
+
+interface TargetOptionObject {
+  readonly command?: string;
+  readonly args?: string | readonly string[];
+  readonly cwd?: string;
+}
+
+interface TargetWithOptions {
+  readonly options?: TargetOptionObject;
+  readonly configurations?: Readonly<Record<string, TargetOptionObject>>;
+}
+
+const isLiveSourcePackageManifest = typia.createIs<LiveSourcePackageManifest>();
+const isDeclaredTargetSummary = typia.createIs<DeclaredTargetSummary>();
+const isStringEnvMap = typia.createIs<Record<string, string>>();
+const isTargetOptionObject = typia.createIs<TargetOptionObject>();
+const isTargetWithOptions = typia.createIs<TargetWithOptions>();
+
+function packageExportsLiveTypeScript(exportsField: PackageExportsValue | undefined): boolean {
+  if (exportsField === undefined || exportsField === null) return false;
+  if (typeof exportsField === 'string') {
+    return /\.(?:[mc]?ts|tsx)$/.test(exportsField) && !/\.d\.[mc]?ts$/.test(exportsField);
+  }
+  if (Array.isArray(exportsField)) {
+    return exportsField.some((entry) => packageExportsLiveTypeScript(entry));
+  }
+  for (const [key, value] of Object.entries(exportsField)) {
+    if (key === 'types') continue;
+    if (packageExportsLiveTypeScript(value)) return true;
+  }
+  return false;
 }
 
 function inferTestWatchCommand(packageJson: PackageJson): string | null {

@@ -17,6 +17,7 @@ import {
   cargoCrossTestArchiveTargetName,
   goCrossTestBuildTargetName,
 } from '@smoothbricks/nx-plugin/cross-check-policy';
+import { carriesGoToolchain, GO_TOOLCHAIN_NAMED_INPUT } from '@smoothbricks/nx-plugin/go-toolchain-policy';
 import typia from 'typia';
 import { type NxJson, type NxTargetOptions, parseNxJsonText, parsePackageJsonText } from '../lib/json.js';
 import type { ProjectTargets } from '../nx/index.js';
@@ -1092,6 +1093,38 @@ const DARWIN_CROSS_TRIPLE = 'aarch64-apple-darwin';
  *      (running `bun test` or `node --test` without a compiler preload) so macOS exercises the
  *      compiled executable against real inputs.
  */
+
+const RUNS_GO =
+  /(?:^|[\s;&|()])go\s+(?:build|test|vet|run|install|generate|list|tool|mod|work|env)\b|\bsmoo-nx-go-test-build(?:\.js)?\b|\bsmoo-nx-prepare-ttsc-hosts(?:\.js)?\b|\bprepare-ttsc-plugin-hosts\.ts\b|\bttsc\s+prepare\b/;
+
+const GO_TOOLCHAIN_FIX = `Add "${GO_TOOLCHAIN_NAMED_INPUT}" to its inputs, or to the named input it uses`;
+
+/**
+ * Every cached target that compiles or vets Go code (including `ttsc` native plugin host preparation)
+ * must carry the Go toolchain identity (`devenv.lock` + pure-value Go version and target flags).
+ */
+export function validateGoToolchainInputs(root: string, projects: readonly ProjectTargets[]): number {
+  const nxJsonPath = join(resolve(root), 'nx.json');
+  const namedInputs = existsSync(nxJsonPath)
+    ? (parseNxJsonText(readFileSync(nxJsonPath, 'utf8'))?.namedInputs ?? {})
+    : {};
+  let failures = 0;
+  for (const project of projects) {
+    for (const target of [...project.targets].sort()) {
+      if (project.targetCache?.get(target) !== true) continue;
+      if (!RUNS_GO.test(commandsOf(project.targetOptions?.get(target)))) continue;
+      const declared = project.targetInputs?.get(target) ?? [];
+      const reached = resolveReachedInputs(declared, namedInputs, project.namedInputs);
+      if (carriesGoToolchain(reached)) continue;
+      failures += report(
+        `${project.project}:${target}`,
+        `cached Go target does not name the Go toolchain identity, so a Go compiler or target-flag change cannot invalidate it. ${GO_TOOLCHAIN_FIX}.`,
+      );
+    }
+  }
+  return failures;
+}
+
 export function validateCrossCompiledTestGating(root: string, projects: readonly ProjectTargets[]): number {
   const rootPkgPath = join(resolve(root), 'package.json');
   if (!existsSync(rootPkgPath)) return 0;

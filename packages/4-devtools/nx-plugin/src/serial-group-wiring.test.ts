@@ -117,7 +117,7 @@ describe('the real-APFS serial groups of this repository', () => {
     ];
     for (const target of targets) {
       expect(target.dependsOn).toContainEqual(CHECKOUT_COWSHED_BUILD);
-      expect(child(child(target, 'options'), 'env')).toEqual({
+      expect(child(child(target, 'options'), 'env')).toMatchObject({
         [COWSHED_EXECUTABLE_ENV]: '{workspaceRoot}/packages/6-platform/cowshed/bin/cowshed',
       });
     }

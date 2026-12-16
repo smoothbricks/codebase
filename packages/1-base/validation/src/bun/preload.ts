@@ -26,9 +26,9 @@
  * `plugins` and get its own cache, so they keep ttsc's `fs.watch` fallback.
  */
 
-import { existsSync } from 'node:fs';
+import { chmodSync, copyFileSync, existsSync, linkSync, mkdirSync, readdirSync, renameSync, rmSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
-import { dirname, join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import {
   beginTtscTransformBuild,
   createTtscTransformCache,
@@ -83,6 +83,61 @@ const TRANSFORM_HOOKS: TtscTransformHooks = {
   watching: false,
   markVolatile: () => undefined,
 };
+/**
+ * Resolve a relative `TTSC_CACHE_DIR` (such as Nx task option `.cache/ttsc-plugin-hosts`)
+ * against the process startup directory before any fixture test changes cwd or
+ * `resolveOptions` snapshots environment state. When sibling split-archive parts
+ * exist under `ttsc-plugin-hosts-parts/*`, link their host binaries into
+ * `<TTSC_CACHE_DIR>/plugins/<hash>/plugin` and prune stale hashes.
+ */
+function initializeProcessTtscCacheDir(): void {
+  const configured = process.env.TTSC_CACHE_DIR;
+  if (configured === undefined || configured === '') return;
+  const resolvedCache = resolve(configured);
+  process.env.TTSC_CACHE_DIR = resolvedCache;
+  const partsRoot = join(dirname(resolvedCache), 'ttsc-plugin-hosts-parts');
+  if (!existsSync(partsRoot)) return;
+  const destPlugins = join(resolvedCache, 'plugins');
+  mkdirSync(destPlugins, { recursive: true });
+  const activeHashes = new Set<string>();
+  for (const group of readdirSync(partsRoot, { withFileTypes: true })) {
+    if (!group.isDirectory()) continue;
+    const partPlugins = join(partsRoot, group.name, 'plugins');
+    if (!existsSync(partPlugins)) continue;
+    for (const entry of readdirSync(partPlugins, { withFileTypes: true })) {
+      if (!entry.isDirectory()) continue;
+      const srcBin = join(partPlugins, entry.name, 'plugin');
+      if (!existsSync(srcBin)) continue;
+      activeHashes.add(entry.name);
+      const dstDir = join(destPlugins, entry.name);
+      const dstBin = join(dstDir, 'plugin');
+      if (existsSync(dstBin)) continue;
+      mkdirSync(dstDir, { recursive: true });
+      const tmpBin = join(dstDir, `.plugin.${String(process.pid)}.${Math.random().toString(36).slice(2)}`);
+      try {
+        linkSync(srcBin, tmpBin);
+      } catch {
+        copyFileSync(srcBin, tmpBin);
+        chmodSync(tmpBin, 0o755);
+      }
+      try {
+        renameSync(tmpBin, dstBin);
+      } catch {
+        rmSync(tmpBin, { force: true });
+      }
+    }
+  }
+  if (activeHashes.size > 0) {
+    for (const entry of readdirSync(destPlugins, { withFileTypes: true })) {
+      if (entry.isDirectory() && !activeHashes.has(entry.name)) {
+        rmSync(join(destPlugins, entry.name), { recursive: true, force: true });
+      }
+    }
+  }
+}
+
+initializeProcessTtscCacheDir();
+
 const cache = createTtscTransformCache({ watch: pollingDirectoryWatch(WATCH_POLL_INTERVAL_MS) });
 /**
  * Resolved options per candidate project. `ResolvedTtscUnpluginOptions` is

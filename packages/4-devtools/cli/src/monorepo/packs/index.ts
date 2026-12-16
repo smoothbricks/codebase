@@ -8,6 +8,7 @@ import {
   validateCargoCachePolicy,
   validateCargoToolchainInputs,
   validateCrossCompiledTestGating,
+  validateGoToolchainInputs,
 } from '../cargo-policy.js';
 import { validateConsumedScopedDependenciesExist, validateNoMachineLocalSpecifiers } from '../consumed-scope.js';
 import { validateDevenvReleaseLock } from '../devenv-release.js';
@@ -164,7 +165,11 @@ const packs: MonorepoPack[] = [
     // means running the inference plugin, which means its dist has to exist.
     async validatePostBuild(ctx) {
       const projects = await (ctx.readProjectTargets ?? readProjectTargets)(ctx.root);
-      return validateCargoToolchainInputs(ctx.root, projects) + validateCrossCompiledTestGating(ctx.root, projects);
+      return (
+        validateCargoToolchainInputs(ctx.root, projects) +
+        validateGoToolchainInputs(ctx.root, projects) +
+        validateCrossCompiledTestGating(ctx.root, projects)
+      );
     },
   },
   {

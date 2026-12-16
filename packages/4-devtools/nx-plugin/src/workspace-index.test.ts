@@ -246,6 +246,7 @@ console.log(JSON.stringify({
       'project-graph.js',
       'bounded-test-policy.js',
       'cargo-test-generated-inputs.js',
+      'go-toolchain-policy.js',
       'workspace-config-policy.js',
     ].map((file) => join(distDir, file));
     const script = `

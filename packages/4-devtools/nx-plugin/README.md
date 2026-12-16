@@ -2983,11 +2983,12 @@ Bun preload transforms the suite through) and those of the TypeScript emit execu
 in `src/__tests__/typescript-emit-fixtures.ts`: typia alone, `@smoothbricks/lmao-ttsc` on the utility host, and the
 side-output and dialect fixture plugins on the utility and typia hosts). It builds them into its own `TTSC_CACHE_DIR`,
 `.cache/ttsc-plugin-hosts`, whose host binaries (`plugins/*/plugin`) are its Nx output. The shards depend on it and name
-the same directory, which the `src/__tests__/ttsc-cache-dir.ts` preload resolves against the package before any ttsc the
-suite runs in a fixture reads it, so those tests load built hosts and never compile one inside the progress interval.
-The checkout's shared `.cache/ttsc-plugins` cannot be that output: it is cowshed build state, which no Nx output may
-cover (`src/build-state-output-policy.ts`), and every plugin build of the checkout writes into it. Test ownership and
-readiness follow [`specs/cowshed/08_testing.md`](../../specs/cowshed/08_testing.md), “Unit tests” and “Fixtures”.
+the same directory, which `@smoothbricks/validation/bun/preload` (`packages/1-base/validation/src/bun/preload.ts`)
+resolves against the package before any ttsc the suite runs in a fixture reads it, so those tests load built hosts and
+never compile one inside the progress interval. The checkout's shared `.cache/ttsc-plugins` cannot be that output: it is
+cowshed build state, which no Nx output may cover (`src/build-state-output-policy.ts`), and every plugin build of the
+checkout writes into it. Test ownership and readiness follow
+[`specs/cowshed/08_testing.md`](../../specs/cowshed/08_testing.md), “Unit tests” and “Fixtures”.
 `smoo-nx-bound-failures` reads the workspace's last Nx run (`run.json` in Nx's `cacheDir`, the directory
 `StoreRunInformationLifeCycle` writes: the checkout's own `.nx/cache` under smoo's workspace policy) against those
 records and prints one line per failed task. It exits 0 only when the run failed and every failed task's record, for

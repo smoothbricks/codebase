@@ -1241,12 +1241,10 @@
             "env": "SMOO_TYPECHECK_TSC"
           }
         ],
-        "//": "The public declaration IR runs its source lint before the real admission oracle, using the actual prebuilt owner generator and one Typia world. It needs no N-API wire corpus or native runtime fixture. Its typia plugin warmth is the fixture segment below, shared with wire-test.",
+        "//": "The public declaration IR runs its source lint before the real admission oracle, using the actual prebuilt owner generator and one Typia world. It needs no N-API wire corpus or native runtime fixture.",
         "options": {
           "command": "\"${SMOO_TIDY:?is unset, enter the devenv shell (devenv.smoo.nix fetches tidy)}\" check --skip-unknown declaration-model.test.ts && smoo lint declaration-model.test.ts && bun test --config=../bunfig.toml --timeout=0 declaration-model.test.ts",
           "cwd": "{projectRoot}/src",
-          "fixtureCommand": "bun --preload @smoothbricks/lmao/bun/preload ../scripts/warm-ttsc-plugins.mjs",
-          "fixtureTimeoutMs": 600000,
           "idleTimeoutMs": 180000,
           "killAfterMs": 10000
         }
@@ -1274,12 +1272,10 @@
           "typecheck-tests",
           "wire-fixtures"
         ],
-        "//": "Runs from source under the typia transform because the validators under test are the point. Depends on wire-fixtures (the corpus is a generated output, current by construction) and not on cargo-test: the Rust half proves the same corpus through include_str!, and cowshed:test already joins both legs; a cargo-test edge here only meant an unrelated Rust failure deleted this target from the run. Its typia plugin warmth is the fixture segment below: the first load through the compiler preload compiles the native plugin for minutes on a cold Go cache, in a cache outside Nx outputs, so it runs as this task's build interval under a 600s budget, where a cache hit restores the verdict without warming anything.",
+        "//": "Runs from source under the typia transform because the validators under test are the point. Depends on wire-fixtures (the corpus is a generated output, current by construction) and not on cargo-test: the Rust half proves the same corpus through include_str!, and cowshed:test already joins both legs; a cargo-test edge here only meant an unrelated Rust failure deleted this target from the run.",
         "options": {
           "command": "bun test --config=../bunfig.toml --timeout=0 wire-contract.test.ts exec.test.ts",
           "cwd": "{projectRoot}/src",
-          "fixtureCommand": "bun --preload @smoothbricks/lmao/bun/preload ../scripts/warm-ttsc-plugins.mjs",
-          "fixtureTimeoutMs": 600000,
           "idleTimeoutMs": 180000,
           "killAfterMs": 10000
         }

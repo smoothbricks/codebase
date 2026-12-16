@@ -62,7 +62,7 @@ the transform as Go source inside the npm package; the consumer's ttsc builds it
 - **Source and build**: `plugin/driver/` holds the Go transform and `plugin/host/` the standalone sidecar; `plugin/` is
   the Go module root. The consumer's ttsc compiles the library from source, cache-keyed by
   ttsc/tsgo/platform/Go-toolchain/source hash; the `go.work` it builds against is generated
-  (`packages/3-compiler/lmao-ttsc/scripts/gen-go-work.mjs`).
+  (`packages/4-devtools/nx-plugin/src/bin/smoo-nx-ttsc-go-work.ts`).
 - **Checker access**: the plugin reads resolved types through the typescript-go shims — `GetTypeAtLocation` and
   `GetResolvedSignature` provenance checks (`packages/3-compiler/lmao-ttsc/plugin/driver/optimization.go:814-843`) — so
   every proof below is a checker proof, not a syntactic heuristic.

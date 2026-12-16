@@ -10,12 +10,13 @@
  * archive stays well under Cloudflare's 90 MiB / 100 MB single-PUT ceiling. `--assemble` links or copies those cached
  * parts into `TTSC_CACHE_DIR` (`.cache/ttsc-plugin-hosts`).
  */
-import './ttsc-cache-dir.js';
 import { spawnSync } from 'node:child_process';
 import { chmodSync, copyFileSync, existsSync, linkSync, mkdirSync, readdirSync, rmSync } from 'node:fs';
 import { rm } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { PLUGIN_HOST_FIXTURES } from './typescript-emit-fixtures.js';
+
+if (process.env.TTSC_CACHE_DIR) process.env.TTSC_CACHE_DIR = resolve(process.env.TTSC_CACHE_DIR);
 
 const PARTS_ROOT = '.cache/ttsc-plugin-hosts-parts';
 const GROUPS = ['own', 'typia', 'side-output', 'dialect'] as const;
@@ -41,7 +42,12 @@ async function prepareFixture(host: keyof typeof PLUGIN_HOST_FIXTURES): Promise<
 async function runGroup(group: GroupName): Promise<void> {
   switch (group) {
     case 'own':
-      for (const tsconfig of ['tsconfig.test.json', 'tsconfig.lib.json', 'tsconfig.json']) {
+      for (const tsconfig of [
+        'tsconfig.test.json',
+        'tsconfig.lib.json',
+        'tsconfig.json',
+        'managed/raw/tsconfig.lib.json',
+      ]) {
         prepare(`this package's ${tsconfig}`, process.cwd(), tsconfig);
       }
       return;

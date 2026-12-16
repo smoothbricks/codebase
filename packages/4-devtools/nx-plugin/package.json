@@ -167,6 +167,12 @@
       "import": "./dist/cargo-toolchain-policy.js",
       "default": "./dist/cargo-toolchain-policy.js"
     },
+    "./go-toolchain-policy": {
+      "types": "./dist/go-toolchain-policy.d.ts",
+      "development": "./src/go-toolchain-policy.ts",
+      "import": "./dist/go-toolchain-policy.js",
+      "default": "./dist/go-toolchain-policy.js"
+    },
     "./runtime-input-policy": {
       "types": "./dist/runtime-input-policy.d.ts",
       "development": "./src/runtime-input-policy.ts",
@@ -456,7 +462,9 @@
     "smoo-nx-tidy-patterns": "./dist/bin/smoo-nx-tidy-patterns.js",
     "smoo-nx-tsconfig-inputs": "./dist/bin/smoo-nx-tsconfig-inputs.js",
     "smoo-nx-cross-test-archive": "./dist/bin/smoo-nx-cross-test-archive.js",
-    "smoo-nx-platform-test-runner": "./dist/bin/smoo-nx-platform-test-runner.js"
+    "smoo-nx-platform-test-runner": "./dist/bin/smoo-nx-platform-test-runner.js",
+    "smoo-nx-ttsc-go-work": "./dist/bin/smoo-nx-ttsc-go-work.js",
+    "smoo-nx-prepare-ttsc-hosts": "./dist/bin/smoo-nx-prepare-ttsc-hosts.js"
   },
   "generators": "./generators.json",
   "executors": "./executors.json",
@@ -699,15 +707,12 @@
         },
         "inputs": [
           "{projectRoot}/src/__tests__/prepare-ttsc-plugin-hosts.ts",
-          "{projectRoot}/src/__tests__/ttsc-cache-dir.ts",
           "{projectRoot}/package.json",
           "{projectRoot}/tsconfig.lib.json",
           "{projectRoot}/tsconfig.test.json",
           "{workspaceRoot}/tsconfig.base.json",
           "bunToolchain",
-          {
-            "runtime": "sh node_modules/@smoothbricks/nx-plugin/runtime-input.sh go version"
-          },
+          "goToolchain",
           {
             "env": "SMOO_TYPECHECK_TSC"
           },
@@ -722,7 +727,8 @@
             "externalDependencies": [
               "bun-lock:packages/4-devtools/nx-plugin"
             ]
-          }
+          },
+          "{projectRoot}/managed/raw/tsconfig.lib.json"
         ],
         "outputs": [
           "{projectRoot}/.cache/ttsc-plugin-hosts-parts/own/plugins/*/plugin"
@@ -743,7 +749,6 @@
         },
         "inputs": [
           "{projectRoot}/src/__tests__/prepare-ttsc-plugin-hosts.ts",
-          "{projectRoot}/src/__tests__/ttsc-cache-dir.ts",
           "{projectRoot}/package.json",
           "{workspaceRoot}/tsconfig.base.json",
           "{projectRoot}/src/__tests__/typescript-emit-fixtures.ts",
@@ -751,9 +756,7 @@
           "{workspaceRoot}/packages/3-compiler/lmao-ttsc/plugin.cjs",
           "{workspaceRoot}/packages/3-compiler/lmao-ttsc/plugin/**/*",
           "bunToolchain",
-          {
-            "runtime": "sh node_modules/@smoothbricks/nx-plugin/runtime-input.sh go version"
-          },
+          "goToolchain",
           {
             "env": "SMOO_TYPECHECK_TSC"
           },
@@ -785,15 +788,12 @@
         },
         "inputs": [
           "{projectRoot}/src/__tests__/prepare-ttsc-plugin-hosts.ts",
-          "{projectRoot}/src/__tests__/ttsc-cache-dir.ts",
           "{projectRoot}/package.json",
           "{workspaceRoot}/tsconfig.base.json",
           "{projectRoot}/src/__tests__/typescript-emit-fixtures.ts",
           "{projectRoot}/src/__tests__/side-output-plugin/**/*",
           "bunToolchain",
-          {
-            "runtime": "sh node_modules/@smoothbricks/nx-plugin/runtime-input.sh go version"
-          },
+          "goToolchain",
           {
             "env": "SMOO_TYPECHECK_TSC"
           },
@@ -825,15 +825,12 @@
         },
         "inputs": [
           "{projectRoot}/src/__tests__/prepare-ttsc-plugin-hosts.ts",
-          "{projectRoot}/src/__tests__/ttsc-cache-dir.ts",
           "{projectRoot}/package.json",
           "{workspaceRoot}/tsconfig.base.json",
           "{projectRoot}/src/__tests__/typescript-emit-fixtures.ts",
           "{projectRoot}/src/__tests__/dialect-plugin/**/*",
           "bunToolchain",
-          {
-            "runtime": "sh node_modules/@smoothbricks/nx-plugin/runtime-input.sh go version"
-          },
+          "goToolchain",
           {
             "env": "SMOO_TYPECHECK_TSC"
           },
@@ -877,9 +874,7 @@
         },
         "inputs": [
           "{projectRoot}/src/executors/bounded-exec/__tests__/go-link-barrier-toolexec.cjs",
-          {
-            "runtime": "sh node_modules/@smoothbricks/nx-plugin/runtime-input.sh sh -c 'go version && go env CGO_ENABLED GOFLAGS GOARM64 GOAMD64'"
-          },
+          "goToolchain",
           {
             "externalDependencies": []
           }
@@ -914,15 +909,11 @@
           "...",
           "^build",
           "build",
-          "cargo-stream-archive",
-          "ttsc-plugin-hosts"
+          "cargo-stream-archive"
         ],
         "options": {
           "command": "bun test --timeout=0 --timings=test-timings.json --shard=1/4 --path-ignore-patterns='**/*-host.test.ts'",
           "cwd": "{projectRoot}",
-          "env": {
-            "TTSC_CACHE_DIR": ".cache/ttsc-plugin-hosts"
-          },
           "idleTimeoutMs": 180000,
           "killAfterMs": 10000
         }
@@ -949,15 +940,11 @@
           "...",
           "^build",
           "build",
-          "cargo-stream-archive",
-          "ttsc-plugin-hosts"
+          "cargo-stream-archive"
         ],
         "options": {
           "command": "bun test --timeout=0 --timings=test-timings.json --shard=2/4 --path-ignore-patterns='**/*-host.test.ts'",
           "cwd": "{projectRoot}",
-          "env": {
-            "TTSC_CACHE_DIR": ".cache/ttsc-plugin-hosts"
-          },
           "idleTimeoutMs": 180000,
           "killAfterMs": 10000
         }
@@ -984,15 +971,11 @@
           "...",
           "^build",
           "build",
-          "cargo-stream-archive",
-          "ttsc-plugin-hosts"
+          "cargo-stream-archive"
         ],
         "options": {
           "command": "bun test --timeout=0 --timings=test-timings.json --shard=3/4 --path-ignore-patterns='**/*-host.test.ts'",
           "cwd": "{projectRoot}",
-          "env": {
-            "TTSC_CACHE_DIR": ".cache/ttsc-plugin-hosts"
-          },
           "idleTimeoutMs": 180000,
           "killAfterMs": 10000
         }
@@ -1019,15 +1002,11 @@
           "...",
           "^build",
           "build",
-          "cargo-stream-archive",
-          "ttsc-plugin-hosts"
+          "cargo-stream-archive"
         ],
         "options": {
           "command": "bun test --timeout=0 --timings=test-timings.json --shard=4/4 --path-ignore-patterns='**/*-host.test.ts'",
           "cwd": "{projectRoot}",
-          "env": {
-            "TTSC_CACHE_DIR": ".cache/ttsc-plugin-hosts"
-          },
           "idleTimeoutMs": 180000,
           "killAfterMs": 10000
         }
@@ -1069,7 +1048,8 @@
           "command": "bun test --timeout=0 ./src/executors/bounded-exec/ram-temp-host.test.ts ./src/executors/bounded-exec/executor-host.test.ts ./src/executors/bounded-exec/go-progress-host.test.ts ./src/executors/bounded-exec/cargo-progress-host.test.ts ./src/nx-daemon-stop-host.test.ts ./src/nx-daemon-watch-stream-host.test.ts ./src/executors/bounded-exec/hang-diagnostics-host.test.ts",
           "cwd": "{projectRoot}",
           "env": {
-            "COWSHED_EXECUTABLE": "{workspaceRoot}/packages/6-platform/cowshed/bin/cowshed"
+            "COWSHED_EXECUTABLE": "{workspaceRoot}/packages/6-platform/cowshed/bin/cowshed",
+            "TTSC_CACHE_DIR": ".cache/ttsc-plugin-hosts"
           },
           "idleTimeoutMs": 180000,
           "killAfterMs": 10000
