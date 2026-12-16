@@ -1,5 +1,6 @@
 import { writeSync } from 'node:fs';
 import { connect, type Socket } from 'node:net';
+import { decide_lock_retirement, merge_observation_gap } from '@smoothbricks/exec-schedule';
 import { DEADLINE_PATIENCE } from '../../process-group.js';
 import { HOST_MEMORY } from './host-memory.js';
 import {
@@ -214,6 +215,7 @@ let childExited = false;
 void child.exited.then(() => {
   childExited = true;
 });
+let observationGap = false;
 let observationFailure: string | null = null;
 const retainOwnedBirths = (): void => {
   if (ownerGuard === null) return;
@@ -224,6 +226,7 @@ const retainOwnedBirths = (): void => {
     rootBirthUs,
     knownBirths,
   });
+  observationGap = merge_observation_gap(observationGap, retained.stepDecision, retained.probeFailed);
   if (!retained.ok) {
     observationFailure ??= retained.reason;
   }
@@ -270,21 +273,26 @@ const retireOwnedSubtree = (): Promise<string | null> => {
       rootBirthUs,
       knownBirths,
     });
+    observationGap = merge_observation_gap(observationGap, postExit.stepDecision, postExit.probeFailed);
     if (!postExit.ok) {
       report({ retireFailed: postExit.reason });
       await ownerGuard?.sendRetired(false, postExit.reason);
       return postExit.reason;
     }
-    if (postExit.members.length > 0) {
-      const msg = `members-left in group ${process.pid}: [${postExit.members.map((m) => m.pid).join(', ')}]`;
+    const verdict = decide_lock_retirement(
+      postExit.inGroupSurvivors,
+      postExit.outsideGroupSurvivors,
+      observationGap,
+      false,
+    );
+    if (verdict.$ === 'TaintLocks') {
+      const msg =
+        postExit.members.length > 0
+          ? `members-left in group ${process.pid}: [${postExit.members.map((m) => m.pid).join(', ')}]`
+          : (observationFailure ?? 'unresolved observation gap during owned subtree retirement');
       report({ retireFailed: msg });
       await ownerGuard?.sendRetired(false, msg);
       return msg;
-    }
-    if (observationFailure !== null) {
-      report({ retireFailed: observationFailure });
-      await ownerGuard?.sendRetired(false, observationFailure);
-      return observationFailure;
     }
     await ownerGuard?.sendRetired(true);
     return null;
@@ -343,12 +351,6 @@ if (usage === undefined) {
   report({ peakBytes, source });
 }
 if (ownerGuard !== null) {
-  if (observationFailure !== null) {
-    report({ retireFailed: observationFailure });
-    await ownerGuard.sendRetired(false, observationFailure);
-    writeSync(2, `bounded-exec: owner membership observation failed (${observationFailure}); tainting locks\n`);
-    process.exit(1);
-  }
   const inspected = collectOwnedMembers({
     selfPid: process.pid,
     rootPid: root,
@@ -356,13 +358,30 @@ if (ownerGuard !== null) {
     rootBirthUs,
     knownBirths,
   });
-  if (!inspected.ok || inspected.members.length > 0) {
-    // Either membership inspection failed or known live descendants remain (in-group OR outside
-    // the original process group via `knownBirths`): explicitly retire and verify them BEFORE
-    // exiting or allowing `clear-owner`!
-    const failedReason = await retireOwnedSubtree();
-    if (failedReason !== null) {
-      writeSync(2, `bounded-exec: owner retirement check failed (${failedReason}); tainting locks\n`);
+  observationGap = merge_observation_gap(observationGap, inspected.stepDecision, inspected.probeFailed);
+  if (!inspected.ok) {
+    observationFailure ??= inspected.reason;
+  }
+  const verdict = decide_lock_retirement(
+    inspected.inGroupSurvivors,
+    inspected.outsideGroupSurvivors,
+    observationGap,
+    false,
+  );
+  if (verdict.$ === 'TaintLocks') {
+    if (inspected.ok && inspected.members.length > 0) {
+      // Known live descendants remain (in-group OR outside the original process group via
+      // `knownBirths`): explicitly retire and verify them BEFORE exiting or allowing `clear-owner`!
+      const failedReason = await retireOwnedSubtree();
+      if (failedReason !== null) {
+        writeSync(2, `bounded-exec: owner retirement check failed (${failedReason}); tainting locks\n`);
+        process.exit(1);
+      }
+    } else {
+      const reason = observationFailure ?? 'unresolved observation gap during owned subtree retirement';
+      report({ retireFailed: reason });
+      await ownerGuard.sendRetired(false, reason);
+      writeSync(2, `bounded-exec: owner retirement check failed (${reason}); tainting locks\n`);
       process.exit(1);
     }
   } else {

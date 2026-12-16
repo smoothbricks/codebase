@@ -5,6 +5,15 @@ import { chmod, rm } from 'node:fs/promises';
 import { connect, createServer, type Server, Socket } from 'node:net';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
+import {
+  flight_complete_step,
+  flight_join_action,
+  flight_release_reader_step,
+  type FlightPhase,
+  pool_begin_shutdown,
+  pool_can_delete_dir,
+  type PoolLifecycleState,
+} from '@smoothbricks/exec-schedule';
 import typia from 'typia';
 import { ownedSocketDirectory } from '../../testing.js';
 import type { CaseCore } from './case-gate.js';
@@ -1208,7 +1217,6 @@ export async function createCpuPool(
   const idle = new IdleBesideStarved(lending.now());
   let settle: NodeJS.Timeout | undefined;
   let watch: FifoWatch | undefined;
-  let closing = false;
   let listening = false;
   let shut: Promise<CloseOutcome> | undefined;
   const failures: string[] = [];
@@ -1221,11 +1229,16 @@ export async function createCpuPool(
   // Pool-owned flight storage root inside `directory` (never trusting client-supplied paths).
   const flightsRoot = join(directory, 'flights');
   const pendingFlightCleanups = new Set<Promise<void>>();
-  let runningFlights = 0;
-  let activeFlightReaders = 0;
+  // Singleflight & shutdown lifecycle governed by the Bend2-proven `singleflight_drain` kernel.
+  let poolLifecycle: PoolLifecycleState = {
+    $: 'PoolLifecycleState',
+    closing: false,
+    runningFlights: 0,
+    activeReaders: 0,
+  };
   const flightDrainWaiters: (() => void)[] = [];
   const notifyFlightDrained = (): void => {
-    if (runningFlights > 0 || activeFlightReaders > 0) return;
+    if (!pool_can_delete_dir(poolLifecycle)) return;
     while (flightDrainWaiters.length > 0) {
       flightDrainWaiters.shift()?.();
     }
@@ -1301,7 +1314,7 @@ export async function createCpuPool(
       }
       if (phase.alone) aloneHolder = false;
       if (phase.oversized) oversizedHolder = false;
-      if (!closing && !phase.lend && lending.settleMs > 0) {
+      if (!poolLifecycle.closing && !phase.lend && lending.settleMs > 0) {
         clearTimeout(settle);
         settle = setTimeout(() => {
           settle = undefined;
@@ -1309,7 +1322,7 @@ export async function createCpuPool(
         }, lending.settleMs);
         settle.unref();
       }
-      if (!closing) returnTokens(phase.bytes);
+      if (!poolLifecycle.closing) returnTokens(phase.bytes);
     }
   };
   let progress = 0;
@@ -1350,7 +1363,7 @@ export async function createCpuPool(
   };
 
   const syncCapacity = (): boolean => {
-    if (closing || refreshCapacity === undefined) return false;
+    if (poolLifecycle.closing || refreshCapacity === undefined) return false;
     const next = refreshCapacity();
     if (!Number.isSafeInteger(next) || next <= capacity) return false;
     const added = next - capacity;
@@ -1379,7 +1392,7 @@ export async function createCpuPool(
     }
   };
 
-  const finishFlight = (flightKey: string, result: FlightOutcome): void => {
+  const finishFlight = (flightKey: string, result: FlightOutcome, completingLeader?: Child): void => {
     const existing = flights.get(flightKey);
     if (existing === undefined || existing.kind === 'done') return;
     flights.set(flightKey, { kind: 'done', flightDir: existing.flightDir, result });
@@ -1388,12 +1401,13 @@ export async function createCpuPool(
         ? { ok: true, flight: 'result', status: 'succeeded', flightDir: existing.flightDir }
         : { ok: true, flight: 'result', status: 'failed', exitCode: result.exitCode, error: result.error };
     const encoded = frame(reply);
+    let followerReaders = 0;
     for (const follower of existing.followers) {
       if (result.status === 'succeeded' && follower.socket.writable) {
-        // Transition every live follower to an explicit `flight-reader` lease BEFORE decrementing
-        // `runningFlights` so `shutdown()` cannot delete `flightDir` before followers materialize!
+        // Transition every live follower to an explicit `flight-reader` lease; `flight_complete_step`
+        // atomically transfers `runningFlights -> activeReaders` so `pool_can_delete_dir` stays false!
         follower.phase = { kind: 'flight-reader', flightKey };
-        activeFlightReaders += 1;
+        followerReaders += 1;
         follower.socket.write(encoded);
       } else {
         follower.phase = { kind: 'done' };
@@ -1402,7 +1416,25 @@ export async function createCpuPool(
       }
     }
     existing.followers.clear();
-    if (result.status === 'failed') {
+    if (result.status === 'succeeded') {
+      const leaderIsReader = completingLeader !== undefined && completingLeader.socket.writable;
+      if (leaderIsReader) {
+        completingLeader.phase = { kind: 'flight-reader', flightKey };
+        completingLeader.socket.write(frame({ ok: true, flight: 'recorded' }));
+      } else if (completingLeader !== undefined) {
+        completingLeader.phase = { kind: 'done' };
+        completingLeader.socket.destroy();
+      }
+      poolLifecycle = flight_complete_step(poolLifecycle, true, followerReaders);
+      if (!leaderIsReader) {
+        poolLifecycle = flight_release_reader_step(poolLifecycle);
+      }
+    } else {
+      if (completingLeader !== undefined) {
+        completingLeader.phase = { kind: 'done' };
+        if (completingLeader.socket.writable) completingLeader.socket.end(frame({ ok: true, flight: 'recorded' }));
+        else completingLeader.socket.destroy();
+      }
       const cleanup = rm(existing.flightDir, { recursive: true, force: true })
         .catch((error) => {
           failures.push(`failed flight directory ${existing.flightDir} was not removed: ${describe(error)}`);
@@ -1411,13 +1443,13 @@ export async function createCpuPool(
           pendingFlightCleanups.delete(cleanup);
         });
       pendingFlightCleanups.add(cleanup);
+      poolLifecycle = flight_complete_step(poolLifecycle, false, 0);
     }
-    runningFlights = Math.max(0, runningFlights - 1);
     notifyFlightDrained();
   };
 
   function drain(arrived: number): void {
-    if (closing) {
+    if (poolLifecycle.closing) {
       stopWatching();
       return;
     }
@@ -1579,7 +1611,7 @@ export async function createCpuPool(
         break;
       }
       case 'flight-reader': {
-        activeFlightReaders = Math.max(0, activeFlightReaders - 1);
+        poolLifecycle = flight_release_reader_step(poolLifecycle);
         notifyFlightDrained();
         break;
       }
@@ -1589,12 +1621,12 @@ export async function createCpuPool(
           holder.ownerGuard = null;
         }
         if (holder.awaitingGuardRetire && !holder.ownerRetired) {
-          if (!closing) {
+          if (!poolLifecycle.closing) {
             taintPhaseLocks(holder, `owner guard protocol error: ${error}`);
           }
           releaseHoldingPhase(holder);
           settleRetirement(holder);
-          if (!closing) drain(0);
+          if (!poolLifecycle.closing) drain(0);
         }
         break;
       }
@@ -1607,7 +1639,7 @@ export async function createCpuPool(
   };
 
   const serve = (socket: Socket): void => {
-    if (closing) {
+    if (poolLifecycle.closing) {
       socket.destroy();
       return;
     }
@@ -1635,7 +1667,7 @@ export async function createCpuPool(
             ownerGrants.delete(phase.ownerToken);
           }
           // Clean pool accounting shutdown (`closing === true`) ends accounting, NEVER work (`05_gateway.md`).
-          if (closing) {
+          if (poolLifecycle.closing) {
             releaseHoldingPhase(phase);
             break;
           }
@@ -1666,13 +1698,13 @@ export async function createCpuPool(
             holder.ownerGuard = null;
           }
           if (holder.awaitingGuardRetire && !holder.ownerRetired) {
-            if (!closing) {
+            if (!poolLifecycle.closing) {
               // Holder died unexpectedly and the surviving parent guard closed WITHOUT confirming `owner-retired: ok`!
               taintPhaseLocks(holder, 'owner guard closed before confirming retirement');
             }
             releaseHoldingPhase(holder);
             settleRetirement(holder);
-            if (!closing) drain(0);
+            if (!poolLifecycle.closing) drain(0);
           }
           break;
         }
@@ -1695,7 +1727,7 @@ export async function createCpuPool(
           break;
         }
         case 'flight-reader': {
-          activeFlightReaders = Math.max(0, activeFlightReaders - 1);
+          poolLifecycle = flight_release_reader_step(poolLifecycle);
           notifyFlightDrained();
           break;
         }
@@ -1798,7 +1830,7 @@ export async function createCpuPool(
         if (holder.awaitingGuardRetire) {
           releaseHoldingPhase(holder);
           settleRetirement(holder);
-          if (!closing) drain(0);
+          if (!poolLifecycle.closing) drain(0);
         }
         child.phase = { kind: 'done' };
         return;
@@ -1819,7 +1851,7 @@ export async function createCpuPool(
           return;
         }
         child.phase = { kind: 'done' };
-        activeFlightReaders = Math.max(0, activeFlightReaders - 1);
+        poolLifecycle = flight_release_reader_step(poolLifecycle);
         socket.end(frame({ ok: true, flight: 'released' }));
         notifyFlightDrained();
         return;
@@ -1847,18 +1879,7 @@ export async function createCpuPool(
           parsed.status === 'succeeded'
             ? { status: 'succeeded' }
             : { status: 'failed', exitCode: failedExitCode, error: parsed.error ?? 'precompile failed' };
-        if (outcome.status === 'succeeded' && socket.writable) {
-          // Hold the leader as an active `flight-reader` BEFORE `finishFlight` decrements
-          // `runningFlights` so `flightDir` stays live until the leader finishes materializing!
-          child.phase = { kind: 'flight-reader', flightKey: parsed.flightKey };
-          activeFlightReaders += 1;
-          socket.write(frame({ ok: true, flight: 'recorded' }));
-          finishFlight(parsed.flightKey, outcome);
-        } else {
-          child.phase = { kind: 'done' };
-          finishFlight(parsed.flightKey, outcome);
-          socket.end(frame({ ok: true, flight: 'recorded' }));
-        }
+        finishFlight(parsed.flightKey, outcome, child);
         return;
       }
 
@@ -1872,7 +1893,7 @@ export async function createCpuPool(
           return;
         }
         const holder = ownerGrants.get(parsed.ownerToken);
-        if (holder === undefined || holder.ownerAttached || closing) {
+        if (holder === undefined || holder.ownerAttached || poolLifecycle.closing) {
           refuse(child, 'owner grant is no longer active or already attached');
           return;
         }
@@ -1884,10 +1905,6 @@ export async function createCpuPool(
       }
 
       if (isJoinFlightRequest(parsed)) {
-        if (closing) {
-          refuse(child, 'cpu-pool is shutting down');
-          return;
-        }
         if (parsed.version !== CPU_POOL_PROTOCOL_VERSION) {
           refuse(
             child,
@@ -1896,39 +1913,63 @@ export async function createCpuPool(
           return;
         }
         const existing = flights.get(parsed.flightKey);
-        if (existing === undefined) {
-          let flightDir: string;
-          try {
-            flightDir = allocateFlightDir(parsed.flightKey);
-          } catch (error) {
-            refuse(child, `could not allocate pool-owned flight directory: ${describe(error)}`);
+        const phase: FlightPhase =
+          existing === undefined
+            ? { $: 'FlightAbsent' }
+            : existing.kind === 'running'
+              ? { $: 'FlightRunning' }
+              : existing.result.status === 'succeeded'
+                ? { $: 'FlightSucceeded' }
+                : { $: 'FlightFailed' };
+        const action = flight_join_action(poolLifecycle.closing, phase);
+        switch (action.$) {
+          case 'JoinRejectClosing': {
+            refuse(child, 'cpu-pool is shutting down');
             return;
           }
-          flights.set(parsed.flightKey, { kind: 'running', flightDir, leader: child, followers: new Set() });
-          runningFlights += 1;
-          child.phase = { kind: 'flight-leader', flightKey: parsed.flightKey };
-          socket.write(frame({ ok: true, flight: 'leader', server: process.pid, flightDir }));
-        } else if (existing.kind === 'running') {
-          existing.followers.add(child);
-          child.phase = { kind: 'flight-follower', flightKey: parsed.flightKey };
-          socket.write(frame({ ok: true, flight: 'follower', server: process.pid }));
-        } else if (existing.result.status === 'succeeded') {
-          child.phase = { kind: 'flight-reader', flightKey: parsed.flightKey };
-          activeFlightReaders += 1;
-          socket.write(frame({ ok: true, flight: 'result', status: 'succeeded', flightDir: existing.flightDir }));
-        } else {
-          child.phase = { kind: 'done' };
-          socket.end(
-            frame({
-              ok: true,
-              flight: 'result',
-              status: 'failed',
-              exitCode: existing.result.exitCode,
-              error: existing.result.error,
-            }),
-          );
+          case 'JoinAsLeader': {
+            let flightDir: string;
+            try {
+              flightDir = allocateFlightDir(parsed.flightKey);
+            } catch (error) {
+              refuse(child, `could not allocate pool-owned flight directory: ${describe(error)}`);
+              return;
+            }
+            flights.set(parsed.flightKey, { kind: 'running', flightDir, leader: child, followers: new Set() });
+            poolLifecycle = { ...poolLifecycle, runningFlights: poolLifecycle.runningFlights + 1 };
+            child.phase = { kind: 'flight-leader', flightKey: parsed.flightKey };
+            socket.write(frame({ ok: true, flight: 'leader', server: process.pid, flightDir }));
+            return;
+          }
+          case 'JoinAsFollower': {
+            if (existing?.kind !== 'running') return;
+            existing.followers.add(child);
+            child.phase = { kind: 'flight-follower', flightKey: parsed.flightKey };
+            socket.write(frame({ ok: true, flight: 'follower', server: process.pid }));
+            return;
+          }
+          case 'JoinCacheHitReader': {
+            if (existing?.kind !== 'done') return;
+            child.phase = { kind: 'flight-reader', flightKey: parsed.flightKey };
+            poolLifecycle = { ...poolLifecycle, activeReaders: poolLifecycle.activeReaders + 1 };
+            socket.write(frame({ ok: true, flight: 'result', status: 'succeeded', flightDir: existing.flightDir }));
+            return;
+          }
+          case 'JoinCacheHitFailed': {
+            if (existing?.kind !== 'done' || existing.result.status !== 'failed') return;
+            child.phase = { kind: 'done' };
+            socket.end(
+              frame({
+                ok: true,
+                flight: 'result',
+                status: 'failed',
+                exitCode: existing.result.exitCode,
+                error: existing.result.error,
+              }),
+            );
+            return;
+          }
         }
-        return;
       }
 
       if (!isCpuPoolRequest(parsed)) {
@@ -2006,7 +2047,7 @@ export async function createCpuPool(
     shut ??= (async (): Promise<CloseOutcome> => {
       // Stop admitting new connections/grants while draining any active in-flight compilations to
       // their single terminal result (`specs/cowshed/05_gateway.md:2881-2889`).
-      closing = true;
+      poolLifecycle = pool_begin_shutdown(poolLifecycle);
       clearTimeout(settle);
       idle.observe(lending.now(), 0, false);
       stopWatching();
@@ -2055,7 +2096,7 @@ export async function createCpuPool(
           socket.destroy();
         }
       }
-      if (runningFlights > 0 || activeFlightReaders > 0) {
+      if (!pool_can_delete_dir(poolLifecycle)) {
         // eslint-disable-next-line deadline/no-unbounded-wait -- WHY unbounded: active flights and artifact readers end when callers complete/release or their sockets close on process exit
         await new Promise<void>((done) => {
           flightDrainWaiters.push(done);
@@ -2086,11 +2127,17 @@ export async function createCpuPool(
       } catch (error) {
         failures.push(`its jobserver fifo did not close: ${describe(error)}`);
       }
-      // Removing the pool-owned `directory` retires `flightsRoot` too and surfaces any failure cleanly.
-      try {
-        await rm(directory, { recursive: true, force: true });
-      } catch (error) {
-        failures.push(`its directory was not removed: ${describe(error)}`);
+      // Removing the pool-owned `directory` is strictly gated by the proven `pool_can_delete_dir` kernel.
+      if (pool_can_delete_dir(poolLifecycle)) {
+        try {
+          await rm(directory, { recursive: true, force: true });
+        } catch (error) {
+          failures.push(`its directory was not removed: ${describe(error)}`);
+        }
+      } else {
+        failures.push(
+          `pool directory deletion refused by lifecycle invariant (runningFlights=${poolLifecycle.runningFlights}, activeReaders=${poolLifecycle.activeReaders})`,
+        );
       }
       return failures.length === 0
         ? { ok: true }
@@ -2133,7 +2180,7 @@ export async function createCpuPool(
   if (failure !== null) {
     return abort(`the CPU pool could not listen at ${socketPath}: ${failure.message}`);
   }
-  if (closing) {
+  if (poolLifecycle.closing) {
     return abort(CLOSED_WHILE_MADE);
   }
   try {
@@ -2141,7 +2188,7 @@ export async function createCpuPool(
   } catch (error) {
     return abort(`the CPU pool's socket could not be made private: ${describe(error)}`);
   }
-  if (closing) {
+  if (poolLifecycle.closing) {
     return abort(CLOSED_WHILE_MADE);
   }
   return {

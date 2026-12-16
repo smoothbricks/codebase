@@ -1350,7 +1350,7 @@ describe('protocol v2, lock-set exclusivity, exclusive oversize, and socket sing
         startedUs: (pid) => (pid === 200 ? 9_999_999 : pid === 999 ? 9_999_999 : 2_000_000),
       },
     });
-    expect(reused).toEqual({ ok: true, members: [{ pid: 300, birthUs: 2_000_000 }] });
+    expect(reused).toMatchObject({ ok: true, members: [{ pid: 300, birthUs: 2_000_000 }] });
     expect(knownBirths.has(200)).toBe(false);
     expect(knownBirths.has(999)).toBe(false);
 
@@ -1372,7 +1372,7 @@ describe('protocol v2, lock-set exclusivity, exclusive oversize, and socket sing
         startedUs: (pid) => (pid === 502 ? 5_100_000 : null),
       },
     });
-    expect(evictRes).toEqual({ ok: true, members: [{ pid: 502, birthUs: 5_100_000 }] });
+    expect(evictRes).toMatchObject({ ok: true, members: [{ pid: 502, birthUs: 5_100_000 }] });
     expect(deadEvict.has(501)).toBe(false);
     expect(deadEvict.has(502)).toBe(true);
 

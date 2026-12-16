@@ -1,6 +1,13 @@
 import { execFileSync } from 'node:child_process';
 import { readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import {
+  type ChildExpansionDecision,
+  decide_lock_retirement,
+  evaluate_parent_expansion,
+  merge_observation_gap,
+  type ParentBirthStatus,
+} from '@smoothbricks/exec-schedule';
 import { childPids, processGroups, startedUs } from '@smoothbricks/procinfo';
 
 /**
@@ -321,8 +328,22 @@ export interface VerifiedOwnedMember {
 }
 
 export type OwnedMembersOutcome =
-  | { readonly ok: true; readonly members: readonly VerifiedOwnedMember[] }
-  | { readonly ok: false; readonly reason: string };
+  | {
+      readonly ok: true;
+      readonly members: readonly VerifiedOwnedMember[];
+      readonly inGroupSurvivors: number;
+      readonly outsideGroupSurvivors: number;
+      readonly stepDecision: ChildExpansionDecision;
+      readonly probeFailed: boolean;
+    }
+  | {
+      readonly ok: false;
+      readonly reason: string;
+      readonly inGroupSurvivors: number;
+      readonly outsideGroupSurvivors: number;
+      readonly stepDecision: ChildExpansionDecision;
+      readonly probeFailed: boolean;
+    };
 
 export interface CollectOwnedMembersInput {
   readonly selfPid: number;
@@ -344,7 +365,9 @@ function walkOwnedMembers(
 ): OwnedMembersOutcome {
   const verifiedByPid = new Map<number, VerifiedOwnedMember>();
   const visited = new Set<number>([input.selfPid]);
+  const inGroupSet = new Set<number>(group);
   const stack: VerifiedOwnedMember[] = [];
+  let lastDecision: ChildExpansionDecision = { $: 'AdmitChildren' };
 
   // Validate a candidate PID's birth identity BEFORE admitting it or walking its children!
   // Evict dead or recycled PIDs from `knownBirths` so the map never grows monotonically and
@@ -365,17 +388,16 @@ function walkOwnedMembers(
       input.knownBirths.delete(pid);
       return { ok: true };
     }
-    if (pid === input.rootPid && input.rootBirthUs !== null && birth !== input.rootBirthUs) {
+    const prior = input.knownBirths.get(pid);
+    const rootMismatch = pid === input.rootPid && input.rootBirthUs !== null && birth !== input.rootBirthUs;
+    const priorMismatch = prior !== undefined && prior !== birth;
+    if (rootMismatch || priorMismatch) {
+      // Proven law (`invalid_prebirth_never_admits`): reject recycled PID before expanding children.
+      lastDecision = evaluate_parent_expansion(false, { $: 'BirthRecycled' }, false);
       input.knownBirths.delete(pid);
       return { ok: true };
     }
-    const prior = input.knownBirths.get(pid);
-    if (prior !== undefined) {
-      if (prior !== birth) {
-        input.knownBirths.delete(pid);
-        return { ok: true };
-      }
-    } else {
+    if (prior === undefined) {
       input.knownBirths.set(pid, birth);
     }
     const member: VerifiedOwnedMember = { pid, birthUs: birth };
@@ -395,7 +417,16 @@ function walkOwnedMembers(
   }
   for (const pid of initialSeeds) {
     const admitted = admitIfOwned(pid);
-    if (!admitted.ok) return admitted;
+    if (!admitted.ok) {
+      return {
+        ok: false,
+        reason: admitted.reason,
+        inGroupSurvivors: 0,
+        outsideGroupSurvivors: 0,
+        stepDecision: lastDecision,
+        probeFailed: true,
+      };
+    }
   }
 
   while (stack.length > 0) {
@@ -413,20 +444,28 @@ function walkOwnedMembers(
         return {
           ok: false,
           reason: `membership-unreadable: could not inspect child processes of ${cur.pid}: ${describeError(error)} (birth check failed: ${describeError(birthError)})`,
+          inGroupSurvivors: 0,
+          outsideGroupSurvivors: 0,
+          stepDecision: lastDecision,
+          probeFailed: true,
         };
       }
       if ((cur.pid === input.rootPid && input.childAlive) || aliveBirth === cur.birthUs) {
         return {
           ok: false,
           reason: `membership-unreadable: could not read child processes of ${cur.pid}: ${describeError(error)}`,
+          inGroupSurvivors: 0,
+          outsideGroupSurvivors: 0,
+          stepDecision: lastDecision,
+          probeFailed: true,
         };
       }
       verifiedByPid.delete(cur.pid);
       input.knownBirths.delete(cur.pid);
       continue;
     }
-    // Re-check parent birth identity after reading `childPids` so a mid-read exit or PID recycle
-    // NEVER blindly admits unverified children!
+    // Re-check parent birth identity after reading `childPids` via the Bend2-proven
+    // `evaluate_parent_expansion` kernel so a recycled or disappeared parent NEVER admits unverified children!
     let postBirth: number | null;
     try {
       postBirth = probes.startedUs(cur.pid);
@@ -434,28 +473,72 @@ function walkOwnedMembers(
       return {
         ok: false,
         reason: `membership-unreadable: could not re-verify birth identity for pid ${cur.pid}: ${describeError(error)}`,
+        inGroupSurvivors: 0,
+        outsideGroupSurvivors: 0,
+        stepDecision: lastDecision,
+        probeFailed: true,
       };
     }
-    if (postBirth === null) {
-      verifiedByPid.delete(cur.pid);
-      input.knownBirths.delete(cur.pid);
-      return {
-        ok: false,
-        reason: `unresolved-observation-gap: parent pid ${cur.pid} exited mid-enumeration while reading children`,
-      };
-    }
-    if (postBirth !== cur.birthUs) {
-      verifiedByPid.delete(cur.pid);
-      input.knownBirths.delete(cur.pid);
-      continue;
-    }
-    for (const descendant of children) {
-      const admitted = admitIfOwned(descendant);
-      if (!admitted.ok) return admitted;
+    const postStatus: ParentBirthStatus =
+      postBirth === null
+        ? { $: 'BirthDisappeared' }
+        : postBirth !== cur.birthUs
+          ? { $: 'BirthRecycled' }
+          : { $: 'BirthUnchanged' };
+    const decision = evaluate_parent_expansion(true, postStatus, children.length > 0);
+    lastDecision = decision;
+    switch (decision.$) {
+      case 'RecordUnresolvedGap': {
+        verifiedByPid.delete(cur.pid);
+        input.knownBirths.delete(cur.pid);
+        return {
+          ok: false,
+          reason: `unresolved-observation-gap: parent pid ${cur.pid} exited mid-enumeration while reading children`,
+          inGroupSurvivors: 0,
+          outsideGroupSurvivors: 0,
+          stepDecision: decision,
+          probeFailed: false,
+        };
+      }
+      case 'DiscardRecycled': {
+        verifiedByPid.delete(cur.pid);
+        input.knownBirths.delete(cur.pid);
+        continue;
+      }
+      case 'AdmitChildren': {
+        for (const descendant of children) {
+          const admitted = admitIfOwned(descendant);
+          if (!admitted.ok) {
+            return {
+              ok: false,
+              reason: admitted.reason,
+              inGroupSurvivors: 0,
+              outsideGroupSurvivors: 0,
+              stepDecision: decision,
+              probeFailed: true,
+            };
+          }
+        }
+        break;
+      }
     }
   }
 
-  return { ok: true, members: [...verifiedByPid.values()] };
+  const members = [...verifiedByPid.values()];
+  let inGroupSurvivors = 0;
+  let outsideGroupSurvivors = 0;
+  for (const member of members) {
+    if (inGroupSet.has(member.pid)) inGroupSurvivors += 1;
+    else outsideGroupSurvivors += 1;
+  }
+  return {
+    ok: true,
+    members,
+    inGroupSurvivors,
+    outsideGroupSurvivors,
+    stepDecision: lastDecision,
+    probeFailed: false,
+  };
 }
 
 /**
@@ -482,6 +565,10 @@ export function collectOwnedMembers(input: CollectOwnedMembersInput): OwnedMembe
     return {
       ok: false,
       reason: `membership-unreadable: process group membership probe is unavailable on ${probes.platform}`,
+      inGroupSurvivors: 0,
+      outsideGroupSurvivors: 0,
+      stepDecision: { $: 'AdmitChildren' },
+      probeFailed: true,
     };
   }
   let group: number[];
@@ -491,6 +578,10 @@ export function collectOwnedMembers(input: CollectOwnedMembersInput): OwnedMembe
     return {
       ok: false,
       reason: `membership-unreadable: could not read process group ${input.selfPid}: ${describeError(error)}`,
+      inGroupSurvivors: 0,
+      outsideGroupSurvivors: 0,
+      stepDecision: { $: 'AdmitChildren' },
+      probeFailed: true,
     };
   }
 
@@ -514,15 +605,17 @@ export type RetireOwnedMembersResult = { readonly ok: true } | { readonly ok: fa
 
 /**
  * Kill and verify retirement of every in-group AND outside-group (`knownBirths`) descendant of an
- * owned command. Fails closed immediately on ANY membership probe failure or unresolved observation
- * gap (never signalling unverified children or turning an empty retry after a disappearing parent
- * into clean success), and reports failure if any member survives.
+ * owned command, governed by the Bend2-proven `evaluate_parent_expansion`, `merge_observation_gap`,
+ * and `decide_lock_retirement` kernels. Fails closed immediately on ANY membership probe failure or
+ * unresolved observation gap (never signalling unverified children or turning an empty retry after a
+ * disappearing parent into clean success), and reports failure if any member survives.
  */
 export async function retireOwnedMembers(input: RetireOwnedMembersInput): Promise<RetireOwnedMembersResult> {
   const probes = input.probes ?? HOST_OWNED_MEMBER_PROBES;
   const doSignal =
     input.signalMember ??
     ((member: VerifiedOwnedMember, sig: NodeJS.Signals) => signalVerifiedMember(member, sig, probes.startedUs));
+  let observationGap = false;
   for (let round = 0; round <= input.maxRounds; round += 1) {
     const childAlive = input.isChildAlive();
     const inspected = collectOwnedMembers({
@@ -533,6 +626,7 @@ export async function retireOwnedMembers(input: RetireOwnedMembersInput): Promis
       knownBirths: input.knownBirths,
       probes,
     });
+    observationGap = merge_observation_gap(observationGap, inspected.stepDecision, inspected.probeFailed);
     if (!inspected.ok) {
       if (childAlive) {
         if (input.signalRoot !== undefined) {
@@ -543,7 +637,9 @@ export async function retireOwnedMembers(input: RetireOwnedMembersInput): Promis
       }
       return { ok: false, reason: inspected.reason };
     }
-    if (!childAlive && inspected.members.length === 0) {
+    const inGroupCount = inspected.inGroupSurvivors + (childAlive ? 1 : 0);
+    const verdict = decide_lock_retirement(inGroupCount, inspected.outsideGroupSurvivors, observationGap, false);
+    if (verdict.$ === 'ClearOwner') {
       return { ok: true };
     }
     for (const member of inspected.members) {
