@@ -75,7 +75,7 @@ export interface Holding {
   readonly holders: number;
   readonly alone: boolean;
   /** Canonical lock IDs currently held by active grants. */
-  readonly locks?: ReadonlySet<string> | readonly string[] | undefined;
+  readonly locks?: Set<string> | readonly string[] | undefined;
 }
 
 const NOTHING_HELD: Holding = { holders: 0, alone: false };
@@ -309,7 +309,7 @@ function toNatList(values: readonly number[]): List<number> {
 
 function encodeLocks(
   queue: readonly PoolAsk[],
-  heldLocks: ReadonlySet<string> | readonly string[] | undefined,
+  heldLocks: Set<string> | readonly string[] | undefined,
 ): { readonly held: List<number>; readonly perAsk: readonly List<number>[] } {
   const intern = new Map<string, number>();
   const idOf = (lock: string): number => {
@@ -321,14 +321,14 @@ function encodeLocks(
   };
   const heldIds: number[] = [];
   if (heldLocks !== undefined) {
-    if (Array.isArray(heldLocks)) {
+    if (heldLocks instanceof Set) {
+      for (const lock of heldLocks) {
+        heldIds.push(idOf(lock));
+      }
+    } else {
       for (let i = 0; i < heldLocks.length; i += 1) {
         const lock = heldLocks[i];
         if (lock !== undefined) heldIds.push(idOf(lock));
-      }
-    } else {
-      for (const lock of heldLocks) {
-        heldIds.push(idOf(lock));
       }
     }
   }

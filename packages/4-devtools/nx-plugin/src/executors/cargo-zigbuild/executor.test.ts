@@ -6,6 +6,7 @@ import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { BUILD_INPUTS_FILE, type BuildInputRecord, cargoBuildInputs } from '@smoothbricks/build-inputs';
 import { outsideTreesTmpdir } from '@smoothbricks/cargo-retain/testing/outside-trees';
+import { ownedSocketDirectory } from '../../testing.js';
 import { createCpuPool } from '../bounded-exec/cpu-pool.js';
 import { holdLease } from '../bounded-exec/gateway-lease.js';
 import { CpuLeaseWait } from '../bounded-exec/lease-wait.js';
@@ -384,7 +385,8 @@ describe('cargo-zigbuild executor', () => {
       // waits until the test queues the competing writer on the same lock, then exits so `onBeforeRelease` snapshots
       // BOTH the artifact AND the `.d` file BEFORE the competing writer mutates BOTH files!
       await writeFile(join(root, 'crates/cli/src/alt.rs'), 'pub const ALT: u32 = 1;\n');
-      const syncSock = join(root, 'sync.sock');
+      const syncDir = await ownedSocketDirectory('zig-sync-', 's.sock');
+      const syncSock = join(syncDir, 's.sock');
       const producerReady = Promise.withResolvers<void>();
       const releaseProducer = Promise.withResolvers<void>();
       const syncServer = createServer((conn) => {
@@ -585,6 +587,7 @@ describe('cargo-zigbuild executor', () => {
         expect(missingDepRes.success).toBe(false);
       } finally {
         syncServer.close();
+        await rm(syncDir, { recursive: true, force: true });
         for (const [k, v] of Object.entries(savedEnv)) {
           if (v === undefined) delete process.env[k];
           else process.env[k] = v;
