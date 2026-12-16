@@ -118,11 +118,6 @@ export interface ReleaseGrantResult {
 const toNonNegInt = (value: number | undefined): number =>
   value === undefined || !Number.isFinite(value) || value <= 0 ? 0 : Math.floor(value);
 
-const ceilUnits = (value: number | undefined, unit: number): number => {
-  if (value === undefined || !Number.isFinite(value) || value <= 0) return 0;
-  return unit === 1 ? Math.floor(value) : Math.ceil(value / unit);
-};
-
 /** Normalize a `PoolAsk`'s `memory` (and optional legacy `parallelism`) into the explicit tagged `MemoryModel`. */
 export function resolveMemoryModel(ask: Pick<PoolAsk, 'memory' | 'parallelism'>): MemoryModel {
   if (typeof ask.memory === 'object') {
@@ -226,51 +221,6 @@ function fitsKernelExact(queue: readonly PoolAsk[], memory: MemoryLedger | null,
   return true;
 }
 
-/**
- * Choose `1` whenever all operands and intermediate products fit inside Bend2's 48-bit Nat bounds
- * (zero byte normalization and zero rounding for all representable values up to 16 PiB). Only when
- * an input genuinely exceeds 48-bit Nat bounds, grow a power-of-2 scale so the SAME proven Bend2
- * `admit_queue` kernel stays the sole queue-policy authority without overflowing.
- */
-function chooseSafeQueueUnit(queue: readonly PoolAsk[], memory: MemoryLedger | null, maxJobs: number): number {
-  if (fitsKernelExact(queue, memory, maxJobs)) return 1;
-  const cap = memory === null ? 0 : toNonNegInt(memory.capacity);
-  const held = memory === null ? 0 : toNonNegInt(memory.held);
-  let maxVal = Math.max(cap, held);
-  let maxFactor = Math.max(1, Math.min(maxJobs, MAX_KERNEL_NAT));
-  for (const req of queue) {
-    maxVal = Math.max(maxVal, toNonNegInt(req.floor));
-    const model = resolveMemoryModel(req);
-    switch (model.kind) {
-      case 'flat':
-        maxVal = Math.max(maxVal, toNonNegInt(model.bytes));
-        break;
-      case 'proportional': {
-        maxVal = Math.max(maxVal, toNonNegInt(model.peakBytes));
-        const effJobs = Math.max(1, Math.min(toNonNegInt(req.want) || 1, maxJobs));
-        const measured = Math.max(1, toNonNegInt(model.measuredJobs));
-        if (measured < effJobs) {
-          maxFactor = Math.max(maxFactor, effJobs, measured);
-        }
-        break;
-      }
-      case 'affine':
-        maxVal = Math.max(maxVal, toNonNegInt(model.baseBytes), toNonNegInt(model.perJobBytes));
-        break;
-    }
-  }
-  const factorBig = BigInt(maxFactor);
-  let unit = 2;
-  while (unit < Number.MAX_SAFE_INTEGER / 2) {
-    const scaled = BigInt(Math.ceil(maxVal / unit));
-    if (scaled <= MAX_KERNEL_NAT_BIG / 2n && scaled * factorBig <= MAX_KERNEL_PRODUCT_BIG) {
-      return unit;
-    }
-    unit *= 2;
-  }
-  return unit;
-}
-
 /** Exact arbitrary-precision `charge_at` mirroring `specs/cowshed/laws/bounded_exec_schedule.bend`. */
 function chargeAtBig(model: MemoryModel, floor: bigint, tokens: bigint): bigint {
   if (tokens <= 0n) return 0n;
@@ -320,12 +270,12 @@ function tokensFittingBig(model: MemoryModel, floor: bigint, most: bigint, room:
   }
 }
 
-function toKernelMemory(model: MemoryModel, unit: number, maxEffectiveJobs: number): KernelMemoryModel {
+function toKernelMemory(model: MemoryModel, maxEffectiveJobs: number): KernelMemoryModel {
   switch (model.kind) {
     case 'flat':
-      return { $: 'MemFlat', kib: Math.min(ceilUnits(model.bytes, unit), MAX_KERNEL_NAT) };
+      return { $: 'MemFlat', kib: Math.min(toNonNegInt(model.bytes), MAX_KERNEL_NAT) };
     case 'proportional': {
-      const peak = Math.min(ceilUnits(model.peakBytes, unit), MAX_KERNEL_NAT);
+      const peak = Math.min(toNonNegInt(model.peakBytes), MAX_KERNEL_NAT);
       const measured = Math.max(1, toNonNegInt(model.measuredJobs));
       // Mathematically exact reduction: for all `1 <= k <= maxEffectiveJobs <= measured`,
       // `max(peak, ceil(peak * k / measured)) == peak`, eliminating unbounded `measured` overflows.
@@ -341,8 +291,8 @@ function toKernelMemory(model: MemoryModel, unit: number, maxEffectiveJobs: numb
     case 'affine':
       return {
         $: 'MemAffine',
-        base_kib: Math.min(ceilUnits(model.baseBytes, unit), MAX_KERNEL_NAT),
-        per_job_kib: Math.min(ceilUnits(model.perJobBytes, unit), MAX_KERNEL_NAT),
+        base_kib: Math.min(toNonNegInt(model.baseBytes), MAX_KERNEL_NAT),
+        per_job_kib: Math.min(toNonNegInt(model.perJobBytes), MAX_KERNEL_NAT),
       };
   }
 }
@@ -388,7 +338,6 @@ function encodeLocks(
 
 function toKernelList<Ask extends PoolAsk>(
   queue: readonly Ask[],
-  unit: number,
   maxEffectiveJobs: number,
   perAskLocks?: readonly List<number>[],
 ): List<KernelAsk> {
@@ -404,8 +353,8 @@ function toKernelList<Ask extends PoolAsk>(
         $: 'Ask',
         id: i,
         want: boundedWant,
-        memory: toKernelMemory(resolveMemoryModel(req), unit, Math.max(1, boundedWant)),
-        floor_kib: Math.min(ceilUnits(req.floor, unit), MAX_KERNEL_NAT),
+        memory: toKernelMemory(resolveMemoryModel(req), Math.max(1, boundedWant)),
+        floor_kib: Math.min(toNonNegInt(req.floor), MAX_KERNEL_NAT),
         lock_set: perAskLocks?.[i] ?? NIL,
         alone: req.alone === true,
         gated: req.gated === true,
@@ -441,7 +390,7 @@ export function chargeAtKib(ask: PoolAsk, tokens: number): number {
   if (k <= 0) return 0;
   const model = resolveMemoryModel(ask);
   if (fitsKernelExactScalar(model, ask.floor, k)) {
-    return charge_at(toKernelMemory(model, 1, k), toNonNegInt(ask.floor), k);
+    return charge_at(toKernelMemory(model, k), toNonNegInt(ask.floor), k);
   }
   return clampBigToNumber(chargeAtBig(model, toNonNegBigInt(ask.floor), BigInt(k)));
 }
@@ -453,15 +402,139 @@ export function tokensFittingKib(ask: PoolAsk, most: number, roomKib: number): n
   if (m <= 0) return 0;
   const model = resolveMemoryModel(ask);
   if (fitsKernelExactScalar(model, ask.floor, m, room)) {
-    return tokens_fitting(toKernelMemory(model, 1, m), toNonNegInt(ask.floor), m, room);
+    return tokens_fitting(toKernelMemory(model, m), toNonNegInt(ask.floor), m, room);
   }
   return clampBigToNumber(tokensFittingBig(model, toNonNegBigInt(ask.floor), BigInt(m), BigInt(room)));
 }
 
 /**
+ * Exact step-wise projection into the SAME proven Bend2 `admit_queue` kernel when an input exceeds
+ * 48-bit Nat bounds (`> 16 PiB`). Each iteration projects every remaining ask's exact BigInt
+ * `(oversized, mem_blocked, fit)` into a lossless 2-bit memory surrogate (`cap=2, held=0|1`) so
+ * `admit_queue` remains the sole queue-policy authority (locks, alone, settle, lending barrier,
+ * backfill, `first_wait`, `needs_cpu`) with zero rounding error on `tokens`, `charge`, or `oversized`.
+ */
+function admitWideViaKernel<Ask extends PoolAsk>(
+  queue: readonly Ask[],
+  available: number,
+  memory: MemoryLedger | null,
+  holding: Holding,
+  lendable: boolean,
+  allowBackfill: boolean,
+): Admission<Ask> {
+  const hasMem = memory !== null;
+  const capBig = memory === null ? 0n : toNonNegBigInt(memory.capacity);
+  let heldBig = memory === null ? 0n : toNonNegBigInt(memory.held);
+  let free = Math.min(toNonNegInt(available), MAX_KERNEL_NAT);
+  let holders = Math.min(toNonNegInt(holding.holders), MAX_KERNEL_NAT);
+  let alone = holding.alone;
+  const activeLocks = new Set<string>(holding.locks ?? []);
+  const remaining = queue.map((request, index) => ({ index, request }));
+  const grants: PoolGrant<Ask>[] = [];
+
+  for (;;) {
+    const { held: heldLocksList, perAsk } = encodeLocks(
+      remaining.map((entry) => entry.request),
+      activeLocks,
+    );
+    const surrogateCap = hasMem ? 2 : 0;
+    const surrogateHeld = hasMem && heldBig > 0n ? 1 : 0;
+    const roomBig = capBig > heldBig ? capBig - heldBig : 0n;
+    const freeBig = BigInt(free);
+
+    let list: List<KernelAsk> = NIL;
+    for (let i = remaining.length - 1; i >= 0; i -= 1) {
+      const entry = remaining[i];
+      if (entry === undefined) continue;
+      const req = entry.request;
+      const rawWant = toNonNegInt(req.want);
+      const boundedWant = Math.min(rawWant, MAX_KERNEL_NAT);
+      let surrogateMem: KernelMemoryModel = { $: 'MemFlat', kib: 0 };
+      let surrogateWant = boundedWant;
+      if (hasMem) {
+        const model = resolveMemoryModel(req);
+        const floorBig = toNonNegBigInt(req.floor);
+        const c1 = chargeAtBig(model, floorBig, 1n);
+        if (c1 > capBig) {
+          // Exact oversized: `3 > cap(2)` triggers `admit_queue`'s exclusive empty-pool rule.
+          surrogateMem = { $: 'MemFlat', kib: 3 };
+        } else if (c1 + heldBig > capBig) {
+          // Exact memory-blocked (not oversized -> `heldBig > 0` so `2 + held(1) = 3 > cap(2)`).
+          surrogateMem = { $: 'MemFlat', kib: 2 };
+        } else if (free > 0 && rawWant > 0) {
+          const mostBig = BigInt(Math.min(boundedWant, free));
+          const fitBig = tokensFittingBig(model, floorBig, mostBig, roomBig);
+          surrogateWant = Number(fitBig < freeBig ? fitBig : freeBig);
+        }
+      }
+      list = {
+        $: 'Con',
+        head: {
+          $: 'Ask',
+          id: i,
+          want: surrogateWant,
+          memory: surrogateMem,
+          floor_kib: 0,
+          lock_set: perAsk[i] ?? NIL,
+          alone: req.alone === true,
+          gated: req.gated === true,
+          lend: req.lend === true,
+          left: Math.min(toNonNegInt(req.left), MAX_KERNEL_NAT),
+        },
+        tail: list,
+      };
+    }
+
+    const result = admit_queue(
+      list,
+      free,
+      hasMem,
+      surrogateCap,
+      surrogateHeld,
+      holders,
+      alone,
+      heldLocksList,
+      lendable,
+      allowBackfill,
+    );
+    if (result.grants.$ !== 'Con') {
+      return { grants, waiting: mapWaitReason(result.waiting), needsCpu: result.needs_cpu };
+    }
+    const first = result.grants.head;
+    const picked = remaining[first.id];
+    if (picked === undefined) {
+      return { grants, waiting: mapWaitReason(result.waiting), needsCpu: result.needs_cpu };
+    }
+    const chargeBig = hasMem
+      ? chargeAtBig(resolveMemoryModel(picked.request), toNonNegBigInt(picked.request.floor), BigInt(first.tokens))
+      : 0n;
+    grants.push({
+      index: picked.index,
+      request: picked.request,
+      tokens: first.tokens,
+      charge: clampBigToNumber(chargeBig),
+      oversized: first.oversized,
+    });
+    if (picked.request.alone === true || first.oversized) {
+      // `admit_queue` sets `stop_after = true` after an alone or oversized grant, so its own
+      // `waiting` and `needs_cpu` are already the exact terminal result for this batch.
+      return { grants, waiting: mapWaitReason(result.waiting), needsCpu: result.needs_cpu };
+    }
+    free = Math.max(0, free - first.tokens);
+    heldBig += chargeBig;
+    holders += 1;
+    if (picked.request.lockIds !== undefined) {
+      for (const lock of picked.request.lockIds) activeLocks.add(lock);
+    }
+    remaining.splice(first.id, 1);
+  }
+}
+
+/**
  * Direct KiB-native pool admission backed exclusively by the proven Bend2 `admit_queue` kernel
- * (single queue-policy authority). Runs at exact `unit = 1` for all values within 48-bit Nat bounds
- * (up to 16 PiB, zero byte normalization); scales by a power-of-2 unit ONLY above 48-bit Nat bounds.
+ * (single queue-policy authority). Runs directly at exact `unit = 1` for all values within 48-bit
+ * Nat bounds (up to 16 PiB), and projects exact BigInt fits into the same proven `admit_queue`
+ * kernel above 48-bit Nat bounds so `tokens`, `charge`, and `oversized` are 100% exact everywhere.
  */
 export function admitKib<Ask extends PoolAsk>(
   queue: readonly Ask[],
@@ -473,21 +546,18 @@ export function admitKib<Ask extends PoolAsk>(
 ): Admission<Ask> {
   const avail = Math.min(toNonNegInt(available), MAX_KERNEL_NAT);
   const maxJobs = Math.max(1, avail);
-  const unit = chooseSafeQueueUnit(queue, memory, maxJobs);
+  if (!fitsKernelExact(queue, memory, maxJobs)) {
+    return admitWideViaKernel(queue, avail, memory, holding, lendable, allowBackfill);
+  }
   const { held: heldLocks, perAsk } = encodeLocks(queue, holding.locks);
-  const capScaled =
-    memory === null
-      ? 0
-      : unit === 1
-        ? toNonNegInt(memory.capacity)
-        : Math.min(Math.floor(toNonNegInt(memory.capacity) / unit), MAX_KERNEL_NAT);
-  const heldScaled = memory === null ? 0 : Math.min(ceilUnits(memory.held, unit), MAX_KERNEL_NAT);
+  const capExact = memory === null ? 0 : toNonNegInt(memory.capacity);
+  const heldExact = memory === null ? 0 : toNonNegInt(memory.held);
   const result = admit_queue(
-    toKernelList(queue, unit, maxJobs, perAsk),
+    toKernelList(queue, maxJobs, perAsk),
     avail,
     memory !== null,
-    capScaled,
-    heldScaled,
+    capExact,
+    heldExact,
     Math.min(toNonNegInt(holding.holders), MAX_KERNEL_NAT),
     holding.alone,
     heldLocks,
@@ -498,19 +568,11 @@ export function admitKib<Ask extends PoolAsk>(
   for (let node = result.grants; node.$ === 'Con'; node = node.tail) {
     const request = queue[node.head.id];
     if (request === undefined) continue;
-    const rawCharge =
-      memory === null
-        ? 0
-        : unit === 1
-          ? node.head.charge_kib
-          : clampBigToNumber(
-              chargeAtBig(resolveMemoryModel(request), toNonNegBigInt(request.floor), BigInt(node.head.tokens)),
-            );
     grants.push({
       index: node.head.id,
       request,
       tokens: node.head.tokens,
-      charge: rawCharge,
+      charge: memory === null ? 0 : node.head.charge_kib,
       oversized: node.head.oversized,
     });
   }
@@ -631,7 +693,7 @@ export function releaseHeldGrant(
 /** Queue insertion position via the proven `place_index` kernel. */
 export function place(queue: readonly PoolAsk[], ask: PoolAsk): number {
   return place_index(
-    toKernelList(queue, 1, 1),
+    toKernelList(queue, 1),
     ask.alone === true,
     ask.lend === true,
     Math.min(toNonNegInt(ask.left), MAX_KERNEL_NAT),

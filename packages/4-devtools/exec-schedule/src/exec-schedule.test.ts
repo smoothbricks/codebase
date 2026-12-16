@@ -708,14 +708,43 @@ describe('KiB APIs exact fit vs unrounded BigInt oracle and non-credible provena
       }
     }
 
-    // Extreme > 2^44 inputs scale cleanly through the single proven Bend2 kernel without throwing or overflowing!
+    // Extreme > 2^44 inputs match the exact BigInt oracle on tokens, charge, AND oversized via the single proven Bend2 kernel!
     const extremeScalar = { want: 4, memory: flatMemory(Number.MAX_SAFE_INTEGER) };
     expect(tokensFittingKib(extremeScalar, 4, Number.MAX_SAFE_INTEGER)).toBe(4);
     expect(tokensFittingKib(extremeScalar, 4, Number.MAX_SAFE_INTEGER - 1)).toBe(0);
     expect(chargeAtKib(extremeScalar, 4)).toBe(Number.MAX_SAFE_INTEGER);
     const extremeAdm = admitKib([extremeScalar], 4, { capacity: Number.MAX_SAFE_INTEGER, held: 0 });
     expect(extremeAdm.grants).toHaveLength(1);
-    expect(extremeAdm.grants[0]?.tokens).toBeGreaterThanOrEqual(1);
+    expect(extremeAdm.grants[0]?.tokens).toBe(4);
+    expect(extremeAdm.grants[0]?.oversized).toBe(false);
+    expect(extremeAdm.grants[0]?.charge).toBe(Number.MAX_SAFE_INTEGER);
+    const extremeOver = admitKib([extremeScalar], 4, { capacity: Number.MAX_SAFE_INTEGER - 1, held: 0 });
+    expect(extremeOver.grants).toHaveLength(1);
+    expect(extremeOver.grants[0]?.tokens).toBe(1);
+    expect(extremeOver.grants[0]?.oversized).toBe(true);
+    expect(extremeOver.grants[0]?.charge).toBe(Number.MAX_SAFE_INTEGER);
+
+    // Multi-request wide batch: lock-blocked head + two concurrent huge grants + lending barrier stay exact!
+    const hugeHalf = Math.floor(Number.MAX_SAFE_INTEGER / 2);
+    const wideBatch = admitKib(
+      [
+        { want: 2, memory: flatMemory(hugeHalf), lockIds: ['L'] },
+        { want: 3, memory: flatMemory(hugeHalf), lockIds: ['A'] },
+        { want: 3, memory: flatMemory(hugeHalf), lockIds: ['B'] },
+        { want: 1, memory: flatMemory(0), lend: true, left: 100 },
+      ],
+      8,
+      { capacity: hugeHalf * 2, held: 0 },
+      { holders: 1, alone: false, locks: ['L'] },
+      true,
+    );
+    expect(
+      wideBatch.grants.map((g) => ({ idx: g.index, tokens: g.tokens, charge: g.charge, over: g.oversized })),
+    ).toEqual([
+      { idx: 1, tokens: 3, charge: hugeHalf, over: false },
+      { idx: 2, tokens: 3, charge: hugeHalf, over: false },
+    ]);
+    expect(wideBatch.waiting).toBe('lock');
 
     const exactScaleArb = fc.integer({ min: 0, max: 5_000_000 });
     const exactModelArb = fc.oneof(
@@ -769,9 +798,25 @@ describe('KiB APIs exact fit vs unrounded BigInt oracle and non-credible provena
           const expCharge = oracleCharge(ask, BigInt(most));
           expect(tokensFittingKib(ask, most, room)).toBe(Number(expFit > maxSafe ? maxSafe : expFit));
           expect(chargeAtKib(ask, most)).toBe(Number(expCharge > maxSafe ? maxSafe : expCharge));
-          // Also prove `admitKib` never throws at extreme > 2^44 values.
+          // Prove `admitKib` matches the exact unrounded BigInt oracle on tokens, charge, AND oversized across 2^44..2^52!
           const adm = admitKib([ask], most, { capacity: room, held: 0 });
-          expect(adm.grants.length).toBeLessThanOrEqual(1);
+          const effMost = BigInt(Math.min(want, most));
+          const admFit = oracleFit(ask, effMost, BigInt(room));
+          const c1 = oracleCharge(ask, 1n);
+          if (admFit > 0n) {
+            expect(adm.grants).toHaveLength(1);
+            expect(adm.grants[0]?.tokens).toBe(Number(admFit));
+            expect(adm.grants[0]?.oversized).toBe(false);
+            const admCharge = oracleCharge(ask, admFit);
+            expect(adm.grants[0]?.charge).toBe(Number(admCharge > maxSafe ? maxSafe : admCharge));
+          } else if (c1 > BigInt(room)) {
+            expect(adm.grants).toHaveLength(1);
+            expect(adm.grants[0]?.tokens).toBe(1);
+            expect(adm.grants[0]?.oversized).toBe(true);
+            expect(adm.grants[0]?.charge).toBe(Number(c1 > maxSafe ? maxSafe : c1));
+          } else {
+            expect(adm.grants).toHaveLength(0);
+          }
         },
       ),
       { seed: 20261217, numRuns: 100 },
