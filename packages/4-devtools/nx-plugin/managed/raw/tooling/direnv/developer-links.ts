@@ -2831,8 +2831,7 @@ if (
   process.env.SMOO_SKIP_GIT_SOURCES !== '1' &&
   (process.env.GITHUB_ACTIONS !== 'true' || hasDeclaredGitSources(process.cwd()))
 ) {
-  const root = process.cwd();
-  applyDeclaredLinks(root, await planDeclaredLinks(root));
+  await linkGitSources(process.cwd());
 }
 
 /** Where `at` physically resolves, or null when nothing is there. */
