@@ -888,19 +888,39 @@ describe('smoo-nx-exec with a fresh daemon', () => {
   afterAll(() => installation.retire());
 
   /**
+   * Give a fixture workspace a managed shell runtime (`DEVENV_RUNTIME`) whose short alias lives in the sandbox-admitted
+   * socket namespace while resolving physically outside every Nx workspace (including the enclosing cowshed shed whose
+   * `.cowshed/run` would otherwise trip Nx's foreign-workspace environment guard).
+   */
+  const openFixtureRuntime = async (
+    fixtureRoot: string,
+  ): Promise<{ readonly runtime: string; readonly holder: string } | null> => {
+    const inherited = process.env.DEVENV_RUNTIME;
+    if (inherited === undefined || inherited === '') return null;
+    expect(isAbsolute(inherited), `DEVENV_RUNTIME=${inherited} must name the managed shell runtime directory`).toBe(
+      true,
+    );
+    const holder = await ownedSocketDirectory('eb-rt-', `r/nx-4294967295/${NX_LONGEST_SOCKET_NAME}`);
+    const target = join(fixtureRoot, 'devenv-runtime');
+    await mkdir(target, { recursive: true });
+    const runtime = join(holder, 'r');
+    await symlink(target, runtime, 'dir');
+    return { runtime, holder };
+  };
+
+  /**
    * The socket directory a call entered from another workspace's shell is given for `workspace`, or null where the
    * packaged socket owner has no managed shell runtime to bind in (`DEVENV_RUNTIME` unset), and Nx keeps its own
    * defaults. Found by running that same packaged script in the workspace, as the call does, with none of the
    * caller's Nx state: neither the directory nor how it is named is restated here.
    */
-  const providerSocketDirectory = (workspace: string): string | null => {
-    const runtime = process.env.DEVENV_RUNTIME;
-    if (runtime === undefined || runtime === '') return null;
+  const providerSocketDirectory = (workspace: string, runtime: string | null): string | null => {
+    if (runtime === null) return null;
     expect(isAbsolute(runtime), `DEVENV_RUNTIME=${runtime} must name the managed shell runtime directory`).toBe(true);
     const script = join(managedAssetsRoot, 'raw/tooling/direnv/nx-socket-dir.sh');
     const owner = spawnSync('/bin/sh', ['-c', '. "$1" && printf %s "$NX_SOCKET_DIR"', 'sh', script], {
       cwd: workspace,
-      env: { ...childEnvironment({}), PWD: workspace },
+      env: { ...childEnvironment({ DEVENV_RUNTIME: runtime }), PWD: workspace },
       encoding: 'utf8',
     });
     expect(owner.status, `${script} in ${workspace}\n${owner.error?.message ?? ''}${owner.stderr}`).toBe(0);
@@ -916,6 +936,7 @@ describe('smoo-nx-exec with a fresh daemon', () => {
     let workspace = '';
     let fixtureSocketDir = '';
     let builds = '';
+    let fixtureRuntime: { readonly runtime: string; readonly holder: string } | null = null;
     let providerSockets: string | null = null;
     let ownEnv: Record<string, string> = {};
     let failedPhase: { readonly name: string; readonly error: unknown } | null = null;
@@ -938,6 +959,7 @@ describe('smoo-nx-exec with a fresh daemon', () => {
         root = fixture.root;
         workspace = fixture.workspace;
         fixtureSocketDir = fixture.socketDirectory;
+        fixtureRuntime = await openFixtureRuntime(root);
         builds = join(root, 'lib-builds.log');
         await writeTwoProjectWorkspace(workspace, builds, true);
       } catch (error) {
@@ -956,6 +978,7 @@ describe('smoo-nx-exec with a fresh daemon', () => {
         retireFailure = { error };
       } finally {
         if (providerSockets !== null) await rm(providerSockets, { recursive: true, force: true });
+        if (fixtureRuntime !== null) await rm(fixtureRuntime.holder, { recursive: true, force: true });
       }
       if (retireFailure !== null) {
         if (failedPhase !== null) {
@@ -1012,8 +1035,14 @@ await new Promise<void>((resolve, reject) => process.stdout.write(JSON.stringify
       await runPhase('daemonless seed build', async () => {
         // Real-process boundary: seeds a cached build with daemonless Nx so the publish step below records a real
         // cache-backed producer receipt without re-running lib:build.
-        providerSockets = providerSocketDirectory(workspace);
-        ownEnv = providerSockets === null ? {} : { NX_SOCKET_DIR: providerSockets };
+        providerSockets = providerSocketDirectory(workspace, fixtureRuntime?.runtime ?? null);
+        ownEnv =
+          providerSockets === null
+            ? {}
+            : {
+                ...(fixtureRuntime === null ? {} : { DEVENV_RUNTIME: fixtureRuntime.runtime }),
+                NX_SOCKET_DIR: providerSockets,
+              };
         const built = await run(
           'node',
           nxEntry(workspace),
@@ -1157,8 +1186,10 @@ await new Promise<void>((resolve, reject) => process.stdout.write(JSON.stringify
     let socketDir = '';
     let builds = '';
     let caller = '';
+    let fixtureRuntime: { readonly runtime: string; readonly holder: string } | null = null;
     let providerSockets: string | null = null;
     let ownEnv: Record<string, string> = {};
+    let runtimeEnv: Record<string, string> = {};
     let raceEntry = '';
     const providerDirectories: string[] = [];
     let failedPhase: { readonly name: string; readonly error: unknown } | null = null;
@@ -1189,12 +1220,15 @@ await new Promise<void>((resolve, reject) => process.stdout.write(JSON.stringify
         root = fixture.root;
         workspace = fixture.workspace;
         fixtureSocketDir = fixture.socketDirectory;
+        fixtureRuntime = await openFixtureRuntime(root);
         builds = join(root, 'lib-builds.log');
         await writeTwoProjectWorkspace(workspace, builds);
         // What the provider binds for this workspace when the call is entered from another one's shell.
-        providerSockets = providerSocketDirectory(workspace);
+        providerSockets = providerSocketDirectory(workspace, fixtureRuntime?.runtime ?? null);
         if (providerSockets !== null) providerDirectories.push(providerSockets);
-        ownEnv = providerSockets === null ? {} : { NX_SOCKET_DIR: providerSockets };
+        if (fixtureRuntime !== null) providerDirectories.push(fixtureRuntime.holder);
+        runtimeEnv = fixtureRuntime === null ? {} : { DEVENV_RUNTIME: fixtureRuntime.runtime };
+        ownEnv = providerSockets === null ? { ...runtimeEnv } : { ...runtimeEnv, NX_SOCKET_DIR: providerSockets };
         caller = join(root, 'caller');
         await mkdir(caller);
       } catch (error) {
@@ -1269,7 +1303,7 @@ await new Promise<void>((resolve, reject) => process.stdout.write(JSON.stringify
           binEntry,
           caller,
           ['app:build', '--workspace-root', workspace, '--', join(workspace, 'report')],
-          { NX_DAEMON: 'true', NX_USE_LOCAL: 'true', NX_SOCKET_DIR: socketDir },
+          { NX_DAEMON: 'true', NX_USE_LOCAL: 'true', ...runtimeEnv, NX_SOCKET_DIR: socketDir },
         );
         expect(hit.code, hit.stdout + hit.stderr).toBe(0);
         expect(hit.stderr).toBe('');
@@ -1316,6 +1350,7 @@ console.log(JSON.stringify({ result, bound }));
         const workerSockets = await run('bun', workerSocketsEntry, caller, [workspace], {
           NX_DAEMON: 'true',
           NX_USE_LOCAL: 'true',
+          ...runtimeEnv,
           NX_SOCKET_DIR: socketDir,
         });
         expect(workerSockets.code, workerSockets.stdout + workerSockets.stderr).toBe(0);
