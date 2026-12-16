@@ -4,14 +4,14 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
-  readdirSync,
+  readFileSync,
   realpathSync,
   rmSync,
   symlinkSync,
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createCpuPool, takeParentCpuTokens } from './cpu-pool.js';
 import { createProcessTreeKiller, runBoundedExec } from './executor.js';
@@ -20,6 +20,7 @@ import { CpuLeaseWait } from './lease-wait.js';
 import {
   compileEnvFingerprint,
   deriveCargoLockIds,
+  materializePrivateFixtureDir,
   nativeCompileBudget,
   parseCargoBuildLayout,
   precompileNativeTestOnce,
@@ -30,8 +31,9 @@ import {
   stableCompileCostKey,
 } from './native-fixture-compile.js';
 import { readLastPeak } from './peak-charge.js';
+import { recordPeakObservation } from './pool-admission.js';
 import { readInheritedCpuPool } from './pool-environment.js';
-import { VERDICT_FILE } from './verdict.js';
+import { updateRecord, VERDICT_FILE } from './verdict.js';
 
 const GIB = 1024 * 1024 * 1024;
 
@@ -170,6 +172,11 @@ describe('native-fixture-compile singleflight precompilation', () => {
       const later = await runOne(5);
       expect(later.kind).toBe('cached');
       expect(compiles).toBe(1);
+      for (const out of [...outcomes, later]) {
+        if (out.kind === 'compiled' || out.kind === 'waited' || out.kind === 'cached') {
+          await out.releaseArtifacts();
+        }
+      }
 
       // Verify build-script env hygiene end-to-end: stripped per-task vars (`NX_TASK_HASH`, `NO_COLOR`)
       // MUST NOT reach the compiler child, while changing a custom build-script env var MUST run a separate compile!
@@ -208,6 +215,11 @@ describe('native-fixture-compile singleflight precompilation', () => {
       expect(envA1.kind).toBe('compiled');
       expect(envA2.kind).toBe('cached');
       expect(envB1.kind).toBe('compiled');
+      for (const out of [envA1, envA2, envB1]) {
+        if (out.kind === 'compiled' || out.kind === 'waited' || out.kind === 'cached') {
+          await out.releaseArtifacts();
+        }
+      }
       expect(envObserved).toHaveLength(2);
       expect(envObserved[0]?.NX_TASK_HASH).toBeUndefined();
       expect(envObserved[0]?.NO_COLOR).toBeUndefined();
@@ -439,6 +451,9 @@ describe('native-fixture-compile singleflight precompilation', () => {
         },
       });
       expect(splitOk.kind).toBe('compiled');
+      if (splitOk.kind === 'compiled') {
+        await splitOk.releaseArtifacts();
+      }
 
       // Mismatched `layout.toml` `build-dir` vs `cargo-metadata.json` `build_directory` MUST fail closed!
       const splitMismatch = await precompileNativeTestOnce({
@@ -1189,36 +1204,12 @@ describe('native-fixture-compile singleflight precompilation', () => {
       const f1Sub = Promise.withResolvers<void>();
       const f2Sub = Promise.withResolvers<void>();
 
-      const leader1 = precompileNativeTestOnce({
-        cwd: store,
-        workspaceRoot: store,
-        workspaceDataDir: store,
-        cargoArgs: ['-p', 'cowshed-orderly-pass'],
-        fixtureCommand: 'true',
-        fixtureTimeoutMs: 60_000,
-        storeDir: store,
-        inherited: inherited1,
-        cores: 4,
-        taskId: 'cowshed:leader1',
-        env: {},
-        appendStderr: () => {},
-        readMemoryBytes: async () => 32 * GIB,
-        runCompileMeasured: async (_env, fixtureDir) => {
-          passCompiles += 1;
-          leader1Entered.resolve();
-          await releaseLeader1.promise;
-          writeBundle(fixtureDir);
-          return { exitCode: 0, peakBytes: 2 * GIB };
-        },
-      });
-      await Promise.race([
-        leader1Entered.promise,
-        leader1.then((o) => {
-          throw new Error(`leader1 settled early: ${JSON.stringify(o)}`);
-        }),
-      ]);
-      const mkPassFollower = (idx: number, onSub: () => void) =>
-        precompileNativeTestOnce({
+      const pool1Dir = dirname(inherited1.socket);
+      const unrelatedSibling = join(dirname(pool1Dir), `smoo-keep-sibling-${process.pid}-${Date.now()}`);
+      mkdirSync(unrelatedSibling, { recursive: true });
+      writeFileSync(join(unrelatedSibling, 'sentinel.txt'), 'untouched\n');
+      try {
+        const leader1 = precompileNativeTestOnce({
           cwd: store,
           workspaceRoot: store,
           workspaceDataDir: store,
@@ -1228,30 +1219,118 @@ describe('native-fixture-compile singleflight precompilation', () => {
           storeDir: store,
           inherited: inherited1,
           cores: 4,
-          taskId: `cowshed:follower-${idx}`,
+          taskId: 'cowshed:leader1',
           env: {},
           appendStderr: () => {},
           readMemoryBytes: async () => 32 * GIB,
-          onFollowerSubscribed: onSub,
-          runCompileMeasured: async () => {
+          runCompileMeasured: async (_env, fixtureDir) => {
             passCompiles += 1;
+            leader1Entered.resolve();
+            await releaseLeader1.promise;
+            writeBundle(fixtureDir);
             return { exitCode: 0, peakBytes: 2 * GIB };
           },
         });
-      const follower1a = mkPassFollower(1, () => f1Sub.resolve());
-      const follower1b = mkPassFollower(2, () => f2Sub.resolve());
-      await Promise.all([f1Sub.promise, f2Sub.promise]);
+        await Promise.race([
+          leader1Entered.promise,
+          leader1.then((o) => {
+            throw new Error(`leader1 settled early: ${JSON.stringify(o)}`);
+          }),
+        ]);
+        const mkPassFollower = (idx: number, onSub: () => void) =>
+          precompileNativeTestOnce({
+            cwd: store,
+            workspaceRoot: store,
+            workspaceDataDir: store,
+            cargoArgs: ['-p', 'cowshed-orderly-pass'],
+            fixtureCommand: 'true',
+            fixtureTimeoutMs: 60_000,
+            storeDir: store,
+            inherited: inherited1,
+            cores: 4,
+            taskId: `cowshed:follower-${idx}`,
+            env: {},
+            appendStderr: () => {},
+            readMemoryBytes: async () => 32 * GIB,
+            onFollowerSubscribed: onSub,
+            runCompileMeasured: async () => {
+              passCompiles += 1;
+              return { exitCode: 0, peakBytes: 2 * GIB };
+            },
+          });
+        const follower1a = mkPassFollower(1, () => f1Sub.resolve());
+        const follower1b = mkPassFollower(2, () => f2Sub.resolve());
+        await Promise.all([
+          Promise.race([
+            f1Sub.promise,
+            follower1a.then((o) => {
+              throw new Error(`follower1a settled before subscribing: ${JSON.stringify(o)}`);
+            }),
+          ]),
+          Promise.race([
+            f2Sub.promise,
+            follower1b.then((o) => {
+              throw new Error(`follower1b settled before subscribing: ${JSON.stringify(o)}`);
+            }),
+          ]),
+        ]);
 
-      const close1 = made1.pool.close();
-      releaseLeader1.resolve();
-      const [outL1, outF1a, outF1b] = await Promise.all([leader1, follower1a, follower1b]);
-      expect(await close1).toEqual({ ok: true });
-      expect(passCompiles).toBe(1);
-      expect(outL1.kind).toBe('compiled');
-      expect(outF1a.kind).toBe('waited');
-      expect(outF1b.kind).toBe('waited');
-      const flightsRoot = join(store, 'flights');
-      expect(existsSync(flightsRoot) ? readdirSync(flightsRoot) : []).toEqual([]);
+        // Start orderly `pool.close()` while leader is still compiling; followers MUST receive the
+        // terminal result AND keep `flightDir` intact across `pool.close()` until they finish
+        // materializing into their own private fixture directories and release their reader leases!
+        let close1Settled = false;
+        const close1 = made1.pool.close().then((res) => {
+          close1Settled = true;
+          return res;
+        });
+        releaseLeader1.resolve();
+        const [outL1, outF1a, outF1b] = await Promise.all([leader1, follower1a, follower1b]);
+        expect(passCompiles).toBe(1);
+        expect(outL1.kind).toBe('compiled');
+        expect(outF1a.kind).toBe('waited');
+        expect(outF1b.kind).toBe('waited');
+        if (outL1.kind !== 'compiled' || outF1a.kind !== 'waited' || outF1b.kind !== 'waited') return;
+
+        // Release leader + second follower; pause first follower BEFORE materializing to prove
+        // `pool.close()` waits for active reader handoff instead of deleting `flightDir` early!
+        await outL1.releaseArtifacts();
+        await outF1b.releaseArtifacts();
+        // Synchronize deterministically on `closing === true`: a new request against `inherited1`
+        // is refused immediately while `close1` is still waiting on `outF1a`'s reader lease!
+        const probeAfterClose = await precompileNativeTestOnce({
+          cwd: store,
+          workspaceRoot: store,
+          workspaceDataDir: store,
+          cargoArgs: ['-p', 'cowshed-after-close-probe'],
+          fixtureCommand: 'true',
+          fixtureTimeoutMs: 60_000,
+          storeDir: store,
+          inherited: inherited1,
+          cores: 4,
+          taskId: 'cowshed:probe',
+          env: {},
+          appendStderr: () => {},
+          readMemoryBytes: async () => 32 * GIB,
+        });
+        expect(probeAfterClose.kind === 'failed' || probeAfterClose.kind === 'absent').toBe(true);
+        expect(close1Settled).toBe(false);
+
+        const privateMatDir = join(store, 'materialized-follower-1a');
+        mkdirSync(privateMatDir, { recursive: true });
+        await materializePrivateFixtureDir(outF1a.fixtureArtifactsDir, privateMatDir);
+        expect(existsSync(join(privateMatDir, 'binaries-metadata.json'))).toBe(true);
+        expect(existsSync(join(privateMatDir, 'cargo-metadata.json'))).toBe(true);
+        await outF1a.releaseArtifacts();
+
+        expect(await close1).toEqual({ ok: true });
+        expect(existsSync(outL1.fixtureArtifactsDir)).toBe(false);
+        expect(existsSync(pool1Dir)).toBe(false);
+        expect(readFileSync(join(unrelatedSibling, 'sentinel.txt'), 'utf8')).toBe('untouched\n');
+      } finally {
+        releaseLeader1.resolve();
+        await made1.pool.close();
+        rmSync(unrelatedSibling, { recursive: true, force: true });
+      }
 
       // 2) Failing flight across orderly `pool.close()` against the SAME `storeDir` with 1 leader + 2 followers:
       //    compileCount === 1, ALL 3 callers receive the EXACT same failure (exitCode 101), and 0 leftovers!
@@ -1266,35 +1345,8 @@ describe('native-fixture-compile singleflight precompilation', () => {
       const f2aSub = Promise.withResolvers<void>();
       const f2bSub = Promise.withResolvers<void>();
 
-      const leader2 = precompileNativeTestOnce({
-        cwd: store,
-        workspaceRoot: store,
-        workspaceDataDir: store,
-        cargoArgs: ['-p', 'cowshed-orderly-fail'],
-        fixtureCommand: 'false',
-        fixtureTimeoutMs: 60_000,
-        storeDir: store,
-        inherited: inherited2,
-        cores: 4,
-        taskId: 'cowshed:leader2',
-        env: {},
-        appendStderr: () => {},
-        readMemoryBytes: async () => 32 * GIB,
-        runCompileMeasured: async () => {
-          failCompiles += 1;
-          leader2Entered.resolve();
-          await releaseLeader2.promise;
-          return { exitCode: 101, peakBytes: 2 * GIB };
-        },
-      });
-      await Promise.race([
-        leader2Entered.promise,
-        leader2.then((o) => {
-          throw new Error(`leader2 settled early: ${JSON.stringify(o)}`);
-        }),
-      ]);
-      const mkFailFollower = (idx: number, onSub: () => void) =>
-        precompileNativeTestOnce({
+      try {
+        const leader2 = precompileNativeTestOnce({
           cwd: store,
           workspaceRoot: store,
           workspaceDataDir: store,
@@ -1304,29 +1356,74 @@ describe('native-fixture-compile singleflight precompilation', () => {
           storeDir: store,
           inherited: inherited2,
           cores: 4,
-          taskId: `cowshed:fail-follower-${idx}`,
+          taskId: 'cowshed:leader2',
           env: {},
           appendStderr: () => {},
           readMemoryBytes: async () => 32 * GIB,
-          onFollowerSubscribed: onSub,
           runCompileMeasured: async () => {
             failCompiles += 1;
-            return { exitCode: 0, peakBytes: 2 * GIB };
+            leader2Entered.resolve();
+            await releaseLeader2.promise;
+            return { exitCode: 101, peakBytes: 2 * GIB };
           },
         });
-      const follower2a = mkFailFollower(1, () => f2aSub.resolve());
-      const follower2b = mkFailFollower(2, () => f2bSub.resolve());
-      await Promise.all([f2aSub.promise, f2bSub.promise]);
+        await Promise.race([
+          leader2Entered.promise,
+          leader2.then((o) => {
+            throw new Error(`leader2 settled early: ${JSON.stringify(o)}`);
+          }),
+        ]);
+        const mkFailFollower = (idx: number, onSub: () => void) =>
+          precompileNativeTestOnce({
+            cwd: store,
+            workspaceRoot: store,
+            workspaceDataDir: store,
+            cargoArgs: ['-p', 'cowshed-orderly-fail'],
+            fixtureCommand: 'false',
+            fixtureTimeoutMs: 60_000,
+            storeDir: store,
+            inherited: inherited2,
+            cores: 4,
+            taskId: `cowshed:fail-follower-${idx}`,
+            env: {},
+            appendStderr: () => {},
+            readMemoryBytes: async () => 32 * GIB,
+            onFollowerSubscribed: onSub,
+            runCompileMeasured: async () => {
+              failCompiles += 1;
+              return { exitCode: 0, peakBytes: 2 * GIB };
+            },
+          });
+        const follower2a = mkFailFollower(1, () => f2aSub.resolve());
+        const follower2b = mkFailFollower(2, () => f2bSub.resolve());
+        await Promise.all([
+          Promise.race([
+            f2aSub.promise,
+            follower2a.then((o) => {
+              throw new Error(`follower2a settled before subscribing: ${JSON.stringify(o)}`);
+            }),
+          ]),
+          Promise.race([
+            f2bSub.promise,
+            follower2b.then((o) => {
+              throw new Error(`follower2b settled before subscribing: ${JSON.stringify(o)}`);
+            }),
+          ]),
+        ]);
 
-      const close2 = made2.pool.close();
-      releaseLeader2.resolve();
-      const [outL2, outF2a, outF2b] = await Promise.all([leader2, follower2a, follower2b]);
-      expect(await close2).toEqual({ ok: true });
-      expect(failCompiles).toBe(1);
-      expect(outL2).toMatchObject({ kind: 'failed', exitCode: 101 });
-      expect(outF2a).toMatchObject({ kind: 'failed', exitCode: 101 });
-      expect(outF2b).toMatchObject({ kind: 'failed', exitCode: 101 });
-      expect(existsSync(flightsRoot) ? readdirSync(flightsRoot) : []).toEqual([]);
+        const close2 = made2.pool.close();
+        releaseLeader2.resolve();
+        const [outL2, outF2a, outF2b] = await Promise.all([leader2, follower2a, follower2b]);
+        expect(await close2).toEqual({ ok: true });
+        expect(failCompiles).toBe(1);
+        expect(outL2).toMatchObject({ kind: 'failed', exitCode: 101 });
+        expect(outF2a).toMatchObject({ kind: 'failed', exitCode: 101 });
+        expect(outF2b).toMatchObject({ kind: 'failed', exitCode: 101 });
+        expect(existsSync(dirname(inherited2.socket))).toBe(false);
+      } finally {
+        releaseLeader2.resolve();
+        await made2.pool.close();
+      }
 
       // 3) Contrast: explicit `AbortSignal` withdrawal MUST cancel cleanly instead of succeeding!
       const made3 = await createCpuPool(4, new Promise<void>(() => {}), { bytes: 32 * GIB, source: 'test' });
@@ -1358,13 +1455,13 @@ describe('native-fixture-compile singleflight precompilation', () => {
       } finally {
         await made3.pool.close();
       }
-      expect(existsSync(flightsRoot) ? readdirSync(flightsRoot) : []).toEqual([]);
+      expect(existsSync(dirname(inherited3.socket))).toBe(false);
     } finally {
       rmSync(store, { recursive: true, force: true });
     }
   });
 
-  it('preserves BOTH peak widths when two concurrent flights sharing a cost key complete in reversed order', async () => {
+  it('preserves BOTH peak widths across reversed flights, concurrent symlink aliases, and concurrent child processes', async () => {
     const store = mkdtempSync(join(tmpdir(), 'smoo-history-merge-'));
     const verdictDir = join(store, 'verdict');
     const made = await createCpuPool(12, new Promise<void>(() => {}), { bytes: 64 * GIB, source: 'test' });
@@ -1372,11 +1469,10 @@ describe('native-fixture-compile singleflight precompilation', () => {
     if (!made.ok) return;
     const inherited = readInheritedCpuPool(made.pool.environment);
     if (inherited === null) throw new Error('expected inherited pool');
+    const firstEntered = Promise.withResolvers<void>();
+    const releaseFirst = Promise.withResolvers<void>();
+    const secondEntered = Promise.withResolvers<void>();
     try {
-      const firstEntered = Promise.withResolvers<void>();
-      const releaseFirst = Promise.withResolvers<void>();
-      const secondEntered = Promise.withResolvers<void>();
-
       const flightA = runMeasuredCompile({
         label: 'shared-cost:A',
         workload: 'rust-precompile',
@@ -1396,7 +1492,12 @@ describe('native-fixture-compile singleflight precompilation', () => {
           return { exitCode: 0, peakBytes: 4 * GIB, peakSource: 'tree' };
         },
       });
-      await firstEntered.promise;
+      await Promise.race([
+        firstEntered.promise,
+        flightA.then((r) => {
+          throw new Error(`flightA settled before entering runCustom: ${JSON.stringify(r)}`);
+        }),
+      ]);
 
       const flightB = runMeasuredCompile({
         label: 'shared-cost:B',
@@ -1416,7 +1517,12 @@ describe('native-fixture-compile singleflight precompilation', () => {
           return { exitCode: 0, peakBytes: 7 * GIB, peakSource: 'tree' };
         },
       });
-      await secondEntered.promise;
+      await Promise.race([
+        secondEntered.promise,
+        flightB.then((r) => {
+          throw new Error(`flightB settled before entering runCustom: ${JSON.stringify(r)}`);
+        }),
+      ]);
       const resB = await flightB;
       expect(resB.ok).toBe(true);
 
@@ -1434,7 +1540,110 @@ describe('native-fixture-compile singleflight precompilation', () => {
           { jobs: 4, peakBytes: 4 * GIB },
         ]);
       }
+
+      // (a) Concurrent in-process updates via two symlink aliases of the same verdict directory MUST
+      //     canonicalize to ONE physical queue (zero deadlock, both widths preserved!).
+      const aliasDir = join(store, 'verdict-real');
+      const linkA = join(store, 'verdict-link-a');
+      const linkB = join(store, 'verdict-link-b');
+      mkdirSync(aliasDir, { recursive: true });
+      symlinkSync(aliasDir, linkA);
+      symlinkSync(aliasDir, linkB);
+      await Promise.all([
+        updateRecord(linkA, (current) => ({
+          task: 'alias:test',
+          hash: null,
+          verdict: { outcome: 'passed', tests: [] },
+          peakBytes: 2 * GIB,
+          peakParallelism: 2,
+          peakHistory: recordPeakObservation(
+            current?.peakHistory ?? [],
+            {
+              jobs: 2,
+              peakBytes: 2 * GIB,
+              source: 'tree',
+              enforcedJobs: true,
+            },
+            true,
+          ),
+        })),
+        updateRecord(linkB, (current) => ({
+          task: 'alias:test',
+          hash: null,
+          verdict: { outcome: 'passed', tests: [] },
+          peakBytes: 6 * GIB,
+          peakParallelism: 6,
+          peakHistory: recordPeakObservation(
+            current?.peakHistory ?? [],
+            {
+              jobs: 6,
+              peakBytes: 6 * GIB,
+              source: 'tree',
+              enforcedJobs: true,
+            },
+            true,
+          ),
+        })),
+      ]);
+      const aliasPeak = await readLastPeak(aliasDir);
+      expect(aliasPeak.ok).toBe(true);
+      if (aliasPeak.ok) {
+        expect(aliasPeak.history.map((o) => o.jobs).sort((a, b) => a - b)).toEqual([2, 6]);
+      }
+
+      // (b) Concurrent cross-process updates to the same verdict directory via `FileLock` MUST
+      //     preserve all widths without lost updates!
+      const crossDir = join(store, 'verdict-cross-proc');
+      mkdirSync(crossDir, { recursive: true });
+      const verdictMod = fileURLToPath(new URL('../../../dist/executors/bounded-exec/verdict.js', import.meta.url));
+      const poolAdmMod = fileURLToPath(
+        new URL('../../../dist/executors/bounded-exec/pool-admission.js', import.meta.url),
+      );
+      const runChildUpdate = (jobs: number, peakBytes: number): Promise<number> =>
+        new Promise((done, reject) => {
+          const code = `
+            import { updateRecord } from ${JSON.stringify(verdictMod)};
+            import { recordPeakObservation } from ${JSON.stringify(poolAdmMod)};
+            for (let i = 0; i < 4; i += 1) {
+              await updateRecord(${JSON.stringify(crossDir)}, (cur) => ({
+                task: 'cross:test',
+                hash: null,
+                verdict: { outcome: 'passed', tests: [] },
+                peakBytes: ${peakBytes},
+                peakParallelism: ${jobs},
+                peakHistory: recordPeakObservation(
+                  cur?.peakHistory ?? [],
+                  {
+                    jobs: ${jobs},
+                    peakBytes: ${peakBytes},
+                    source: 'tree',
+                    enforcedJobs: true,
+                  },
+                  true,
+                ),
+              }));
+            }
+          `;
+          const child = spawn(process.execPath, ['-e', code], { cwd: store, stdio: ['ignore', 'ignore', 'pipe'] });
+          let errText = '';
+          child.stderr?.setEncoding('utf8');
+          child.stderr?.on('data', (c: string) => {
+            errText += c;
+          });
+          child.on('error', reject);
+          child.on('close', (status) => {
+            if (status !== 0) reject(new Error(`child update failed (${status}): ${errText}`));
+            else done(status);
+          });
+        });
+      await Promise.all([runChildUpdate(3, 3 * GIB), runChildUpdate(5, 5 * GIB)]);
+      const crossPeak = await readLastPeak(crossDir);
+      expect(crossPeak.ok).toBe(true);
+      if (crossPeak.ok) {
+        expect(crossPeak.history.map((o) => o.jobs).sort((a, b) => a - b)).toEqual([3, 5]);
+      }
     } finally {
+      releaseFirst.resolve();
       await made.pool.close();
       rmSync(store, { recursive: true, force: true });
     }
@@ -1553,7 +1762,8 @@ describe('native-fixture-compile singleflight precompilation', () => {
       holderProc.stderr?.setEncoding('utf8');
       holderProc.stderr?.on('data', (chunk: string) => {
         stderrBuf += chunk;
-        if (stderrBuf.includes('Timed out after') || stderrBuf.includes('timeout')) {
+        // Wait specifically for timeout expiry to begin the `killAfterMs` grace period.
+        if (stderrBuf.includes('Command timed out after ')) {
           timeoutStarted.resolve();
         }
       });
@@ -1591,16 +1801,20 @@ describe('native-fixture-compile singleflight precompilation', () => {
         }),
       ]);
 
-      await Promise.race([timeoutStarted.promise, holderExited]);
-      if (holderProc.exitCode === null) {
-        holderProc.kill('SIGTERM');
-      }
+      await Promise.race([
+        timeoutStarted.promise,
+        holderExited.then(() => {
+          throw new Error(`holder exited before timeout expiry was observed: ${stderrBuf}`);
+        }),
+      ]);
+      expect(holderProc.exitCode).toBeNull();
+      holderProc.kill('SIGTERM');
       await holderExited;
       const next = await conflictingGrant;
       expect(next.granted).toBe(true);
       expect(descendantAliveWhenConflictingGranted).toBe(false);
       const forceKillLogs = stderrBuf.match(/Force-killing/g) ?? [];
-      expect(forceKillLogs.length).toBeLessThanOrEqual(1);
+      expect(forceKillLogs.length).toBe(1);
     } finally {
       try {
         if (holderProc !== null && holderProc.exitCode === null) holderProc.kill('SIGKILL');

@@ -1,9 +1,9 @@
 import { execFile } from 'node:child_process';
-import { randomBytes } from 'node:crypto';
-import { closeSync, constants, openSync, readSync, writeSync } from 'node:fs';
-import { chmod, rm, rmdir } from 'node:fs/promises';
+import { createHash, randomBytes } from 'node:crypto';
+import { closeSync, constants, mkdirSync, openSync, readSync, writeSync } from 'node:fs';
+import { chmod, rm } from 'node:fs/promises';
 import { connect, createServer, type Server, Socket } from 'node:net';
-import { dirname, join } from 'node:path';
+import { join } from 'node:path';
 import { promisify } from 'node:util';
 import typia from 'typia';
 import { ownedSocketDirectory } from '../../testing.js';
@@ -127,8 +127,13 @@ interface JoinFlightRequest {
   version: number & typia.tags.Type<'uint32'> & typia.tags.Minimum<1>;
   flightKey: string & typia.tags.MinLength<1> & typia.tags.MaxLength<256>;
   task?: string & typia.tags.MaxLength<256>;
-  /** Run-scoped artifact directory owned and retired by this cpu-pool once flights drain and pool closes. */
-  artifactDir?: string & typia.tags.MinLength<1> & typia.tags.MaxLength<1024>;
+}
+
+/** Reader release message sent on the open flight socket after materializing flight artifacts. */
+interface ReleaseFlightRequest {
+  op: 'release-flight';
+  version: number & typia.tags.Type<'uint32'> & typia.tags.Minimum<1>;
+  flightKey: string & typia.tags.MinLength<1> & typia.tags.MaxLength<256>;
 }
 
 /** Leader completion message sent on the same open `join-flight` socket. */
@@ -186,16 +191,18 @@ type CpuPoolReply =
   | { ok: true; owner: 'attached' | 'retired' | 'cleared' | 'tainted' }
   | { ok: true; shutdown: true }
   | { op: 'retire' }
-  | { ok: true; flight: 'leader'; server: number }
+  | { ok: true; flight: 'leader'; server: number; flightDir: string }
   | { ok: true; flight: 'follower'; server: number }
   | { ok: true; flight: 'recorded' }
-  | { ok: true; flight: 'result'; status: 'succeeded' }
+  | { ok: true; flight: 'released' }
+  | { ok: true; flight: 'result'; status: 'succeeded'; flightDir: string }
   | { ok: true; flight: 'result'; status: 'failed'; exitCode: number; error: string }
   | { ok: false; code: 'invalid-request' | 'lock-tainted'; error: string };
 
 const isCpuPoolRequest = typia.createEquals<CpuPoolRequest>();
 const isJoinFlightRequest = typia.createEquals<JoinFlightRequest>();
 const isCompleteFlightRequest = typia.createEquals<CompleteFlightRequest>();
+const isReleaseFlightRequest = typia.createEquals<ReleaseFlightRequest>();
 const isAttachOwnerRequest = typia.createEquals<AttachOwnerRequest>();
 const isOwnerRetiredRequest = typia.createEquals<OwnerRetiredRequest>();
 const isClearOwnerRequest = typia.createEquals<ClearOwnerRequest>();
@@ -203,10 +210,11 @@ const isTaintLocksRequest = typia.createEquals<TaintLocksRequest>();
 const isFlightReply = typia.createEquals<
   | CpuLeaseProgress
   | { ok: true; shutdown: true }
-  | { ok: true; flight: 'leader'; server: number }
+  | { ok: true; flight: 'leader'; server: number; flightDir: string }
   | { ok: true; flight: 'follower'; server: number }
   | { ok: true; flight: 'recorded' }
-  | { ok: true; flight: 'result'; status: 'succeeded' }
+  | { ok: true; flight: 'released' }
+  | { ok: true; flight: 'result'; status: 'succeeded'; flightDir: string }
   | { ok: true; flight: 'result'; status: 'failed'; exitCode: number; error: string }
   | { ok: false; code: 'invalid-request' | 'lock-tainted'; error: string }
 >();
@@ -260,6 +268,7 @@ type Phase =
     }
   | { readonly kind: 'flight-leader'; readonly flightKey: string }
   | { readonly kind: 'flight-follower'; readonly flightKey: string }
+  | { readonly kind: 'flight-reader'; readonly flightKey: string }
   | { readonly kind: 'done' };
 
 interface Child {
@@ -282,8 +291,13 @@ interface Waiter {
 }
 
 type FlightState =
-  | { readonly kind: 'running'; readonly leader: Child; readonly followers: Set<Child> }
-  | { readonly kind: 'done'; readonly result: FlightOutcome };
+  | {
+      readonly kind: 'running';
+      readonly flightDir: string;
+      readonly leader: Child;
+      readonly followers: Set<Child>;
+    }
+  | { readonly kind: 'done'; readonly flightDir: string; readonly result: FlightOutcome };
 
 const frame = (reply: CpuPoolReply): string => `${stringifyReply(reply)}\n`;
 
@@ -500,8 +514,12 @@ export type FlightCompleteAck =
 export type FlightJoin =
   | {
       readonly kind: 'leader';
+      /** Pool-owned run-scoped artifact directory allocated exclusively by `cpu-pool` for this flight. */
+      readonly flightDir: string;
       /** Notify the pool and all subscribed followers of the terminal compile outcome and await explicit ack. */
       readonly complete: (outcome: FlightOutcome) => Promise<FlightCompleteAck>;
+      /** Release this caller's reader lease on `flightDir` once artifacts are materialized (idempotent). */
+      readonly releaseArtifacts: () => Promise<void>;
       /** Resolves when the leader socket closes (e.g. parent pool shutdown or crash). */
       readonly closed: Promise<void>;
       /** True when the pool closed via orderly accounting shutdown (never cancels an in-flight compile). */
@@ -509,7 +527,22 @@ export type FlightJoin =
       /** Close the leader socket without completing (triggers immediate leader-death notification). */
       readonly abort: () => void;
     }
-  | { readonly kind: 'result'; readonly outcome: FlightOutcome; readonly waited: boolean }
+  | {
+      readonly kind: 'result';
+      readonly outcome: { readonly status: 'succeeded' };
+      readonly waited: boolean;
+      /** Pool-owned run-scoped artifact directory held live until `releaseArtifacts()` is called. */
+      readonly flightDir: string;
+      /** Release this caller's reader lease on `flightDir` once artifacts are materialized (idempotent). */
+      readonly releaseArtifacts: () => Promise<void>;
+    }
+  | {
+      readonly kind: 'result';
+      readonly outcome: { readonly status: 'failed'; readonly exitCode: number; readonly error: string };
+      readonly waited: boolean;
+      readonly flightDir?: undefined;
+      readonly releaseArtifacts?: undefined;
+    }
   | { readonly kind: 'shutdown' }
   | { readonly kind: 'absent'; readonly reason: string }
   | { readonly kind: 'refused'; readonly reason: string; readonly wait?: CpuWaitRow };
@@ -586,7 +619,6 @@ export function joinCpuPoolFlight(
   withdrawn?: AbortSignal,
   completeAckTimeoutMs: number = FLIGHT_COMPLETE_ACK_MS,
   onFollowerSubscribed?: () => void,
-  artifactDir?: string,
 ): Promise<FlightJoin> {
   if (parent.socket.length === 0 || parent.socket.includes('\0')) {
     return Promise.resolve({
@@ -594,7 +626,13 @@ export function joinCpuPoolFlight(
       reason: `the parent CPU pool's endpoint ${JSON.stringify(parent.socket)} is not a socket path`,
     });
   }
-  const key = flightKey.slice(0, MAX_TASK_LENGTH);
+  if (flightKey.length === 0 || flightKey.length > MAX_TASK_LENGTH) {
+    return Promise.resolve({
+      kind: 'refused',
+      reason: `cpu-pool flight key must be 1..${MAX_TASK_LENGTH} characters, got ${flightKey.length}`,
+    });
+  }
+  const key = flightKey;
   let resolve!: (join: FlightJoin) => void;
   const promise = new Promise<FlightJoin>((done) => {
     resolve = done;
@@ -606,12 +644,46 @@ export function joinCpuPoolFlight(
   const wait = new CpuLeaseWait();
   // eslint-disable-next-line deadline/no-unbounded-wait -- WHY unbounded: control-bounded connect/send and heartbeat-silence-bounded follower wait via armWait()
   const connection = connect(parent.socket);
-  let state: 'connecting' | 'asked' | 'follower' | 'leader' | 'settled' = 'connecting';
+  let state: 'connecting' | 'asked' | 'follower' | 'leader' | 'reader' | 'settled' = 'connecting';
   let buffered = '';
   let timer: NodeJS.Timeout | undefined;
   let settleComplete: ((ack: FlightCompleteAck) => void) | null = null;
+  let pendingOutcomeStatus: 'succeeded' | 'failed' | null = null;
   let leaderCompleted = false;
   let shutdownReceived = false;
+  let releasePromise: Promise<void> | null = null;
+
+  const releaseArtifacts = (): Promise<void> => {
+    releasePromise ??= new Promise<void>((done) => {
+      if (connection.destroyed || !connection.writable) {
+        done();
+        return;
+      }
+      state = 'settled';
+      let finished = false;
+      const finish = (): void => {
+        if (finished) return;
+        finished = true;
+        clearTimeout(releaseTimer);
+        done();
+      };
+      const releaseTimer = setTimeout(() => {
+        connection.destroy();
+        finish();
+      }, 2_000);
+      releaseTimer.unref();
+      connection.once('close', finish);
+      const msg: ReleaseFlightRequest = {
+        op: 'release-flight',
+        version: CPU_POOL_PROTOCOL_VERSION,
+        flightKey: key,
+      };
+      connection.end(`${JSON.stringify(msg)}\n`, () => {
+        // Wait for server close or releaseTimer.
+      });
+    });
+    return releasePromise;
+  };
 
   const finishComplete = (ack: FlightCompleteAck): void => {
     const cb = settleComplete;
@@ -619,18 +691,18 @@ export function joinCpuPoolFlight(
     cb?.(ack);
   };
 
-  const settle = (outcome: FlightJoin): void => {
-    if (state === 'settled') return;
-    state = 'settled';
+  const settle = (outcome: FlightJoin, keepReaderOpen = false): void => {
+    if (state === 'settled' || state === 'reader') return;
+    state = keepReaderOpen ? 'reader' : 'settled';
     clearTimeout(timer);
-    if (outcome.kind !== 'leader') {
+    if (outcome.kind !== 'leader' && !keepReaderOpen) {
       connection.destroy();
     }
     resolve(outcome);
   };
 
   const armWait = (): void => {
-    if (state === 'settled' || state === 'leader') return;
+    if (state === 'settled' || state === 'leader' || state === 'reader') return;
     clearTimeout(timer);
     timer = setTimeout(() => {
       wait.look();
@@ -651,7 +723,7 @@ export function joinCpuPoolFlight(
   armWait();
 
   const onLine = (line: string): void => {
-    if (state === 'settled') return;
+    if (state === 'settled' || state === 'reader') return;
     let parsed: unknown;
     try {
       parsed = JSON.parse(line);
@@ -723,13 +795,19 @@ export function joinCpuPoolFlight(
       return;
     }
     if (parsed.flight === 'recorded') {
+      const keepReader = pendingOutcomeStatus === 'succeeded';
+      if (keepReader) {
+        state = 'reader';
+      } else {
+        connection.destroy();
+      }
       finishComplete({ ok: true });
-      connection.destroy();
       return;
     }
     if (state === 'asked' && parsed.flight === 'leader') {
       state = 'leader';
       clearTimeout(timer);
+      const flightDir = parsed.flightDir;
       const complete = async (outcome: FlightOutcome): Promise<FlightCompleteAck> => {
         if (leaderCompleted) {
           return { ok: false, reason: 'complete-flight was already sent for this leader' };
@@ -750,6 +828,7 @@ export function joinCpuPoolFlight(
           return { ok: false, reason: `the cpu-pool flight socket at ${parent.socket} closed before completion` };
         }
         leaderCompleted = true;
+        pendingOutcomeStatus = outcome.status;
         const encoded = encodeCompleteFlightLine(key, outcome);
         return await new Promise<FlightCompleteAck>((done) => {
           let ackTimer: NodeJS.Timeout | undefined;
@@ -777,7 +856,9 @@ export function joinCpuPoolFlight(
       };
       resolve({
         kind: 'leader',
+        flightDir,
         complete,
+        releaseArtifacts,
         closed,
         isShutdown: () => shutdownReceived,
         abort: () => {
@@ -797,11 +878,24 @@ export function joinCpuPoolFlight(
     }
     if ((state === 'asked' || state === 'follower') && parsed.flight === 'result') {
       const waited = state === 'follower';
-      const outcome: FlightOutcome =
-        parsed.status === 'succeeded'
-          ? { status: 'succeeded' }
-          : { status: 'failed', exitCode: parsed.exitCode, error: parsed.error };
-      settle({ kind: 'result', outcome, waited });
+      if (parsed.status === 'succeeded') {
+        settle(
+          {
+            kind: 'result',
+            outcome: { status: 'succeeded' },
+            waited,
+            flightDir: parsed.flightDir,
+            releaseArtifacts,
+          },
+          true,
+        );
+      } else {
+        settle({
+          kind: 'result',
+          outcome: { status: 'failed', exitCode: parsed.exitCode, error: parsed.error },
+          waited,
+        });
+      }
       return;
     }
     settle({ kind: 'refused', reason: `the cpu-pool flight endpoint answered out of turn: ${line}` });
@@ -814,7 +908,6 @@ export function joinCpuPoolFlight(
       version: CPU_POOL_PROTOCOL_VERSION,
       flightKey: key,
       ...(task === undefined ? {} : { task: task.slice(0, MAX_TASK_LENGTH) }),
-      ...(artifactDir === undefined || artifactDir.length === 0 ? {} : { artifactDir: artifactDir.slice(0, 1024) }),
     };
     connection.write(`${JSON.stringify(req)}\n`, () => {
       wait.sent();
@@ -836,7 +929,7 @@ export function joinCpuPoolFlight(
       settle({ kind: 'absent', reason: `nothing answers for cpu-pool flight at ${parent.socket} (${error.message})` });
     } else if (state === 'leader') {
       finishComplete({ ok: false, reason: `the cpu-pool flight socket errored before ack: ${error.message}` });
-    } else {
+    } else if (state !== 'reader') {
       settle({ kind: 'refused', reason: error.message });
     }
   });
@@ -847,7 +940,7 @@ export function joinCpuPoolFlight(
       ok: false,
       reason: `the cpu-pool flight connection at ${parent.socket} closed before recording completion`,
     });
-    if (state !== 'leader' && state !== 'settled') {
+    if (state !== 'leader' && state !== 'reader' && state !== 'settled') {
       settle({
         kind: 'refused',
         reason: `the cpu-pool flight connection at ${parent.socket} closed before completing`,
@@ -857,7 +950,7 @@ export function joinCpuPoolFlight(
 
   if (withdrawn !== undefined) {
     const onAbort = (): void => {
-      if (state !== 'leader' && state !== 'settled') {
+      if (state !== 'leader' && state !== 'reader' && state !== 'settled') {
         settle({ kind: 'refused', reason: 'the cpu-pool flight wait was cancelled' });
       }
     };
@@ -1125,14 +1218,22 @@ export async function createCpuPool(
   const taintedLocks = new Map<string, string>();
   const activeRetirements = new Map<Extract<Phase, { kind: 'holding' }>, () => void>();
   const pendingRetirements = new Set<Promise<void>>();
-  const flightArtifactDirs = new Set<string>();
+  // Pool-owned flight storage root inside `directory` (never trusting client-supplied paths).
+  const flightsRoot = join(directory, 'flights');
   let runningFlights = 0;
+  let activeFlightReaders = 0;
   const flightDrainWaiters: (() => void)[] = [];
   const notifyFlightDrained = (): void => {
-    if (runningFlights > 0) return;
+    if (runningFlights > 0 || activeFlightReaders > 0) return;
     while (flightDrainWaiters.length > 0) {
       flightDrainWaiters.shift()?.();
     }
+  };
+  const allocateFlightDir = (flightKey: string): string => {
+    const digest = createHash('sha256').update(flightKey).digest('hex').slice(0, 32);
+    const dir = join(flightsRoot, digest);
+    mkdirSync(dir, { recursive: true });
+    return dir;
   };
   const findTaintedLock = (lockIds: readonly string[]): { readonly lock: string; readonly reason: string } | null => {
     for (const lock of lockIds) {
@@ -1280,19 +1381,30 @@ export async function createCpuPool(
   const finishFlight = (flightKey: string, result: FlightOutcome): void => {
     const existing = flights.get(flightKey);
     if (existing === undefined || existing.kind === 'done') return;
-    flights.set(flightKey, { kind: 'done', result });
-    runningFlights = Math.max(0, runningFlights - 1);
+    flights.set(flightKey, { kind: 'done', flightDir: existing.flightDir, result });
     const reply: CpuPoolReply =
       result.status === 'succeeded'
-        ? { ok: true, flight: 'result', status: 'succeeded' }
+        ? { ok: true, flight: 'result', status: 'succeeded', flightDir: existing.flightDir }
         : { ok: true, flight: 'result', status: 'failed', exitCode: result.exitCode, error: result.error };
     const encoded = frame(reply);
     for (const follower of existing.followers) {
-      follower.phase = { kind: 'done' };
-      if (follower.socket.writable) follower.socket.end(encoded);
-      else follower.socket.destroy();
+      if (result.status === 'succeeded' && follower.socket.writable) {
+        // Transition every live follower to an explicit `flight-reader` lease BEFORE decrementing
+        // `runningFlights` so `shutdown()` cannot delete `flightDir` before followers materialize!
+        follower.phase = { kind: 'flight-reader', flightKey };
+        activeFlightReaders += 1;
+        follower.socket.write(encoded);
+      } else {
+        follower.phase = { kind: 'done' };
+        if (follower.socket.writable) follower.socket.end(encoded);
+        else follower.socket.destroy();
+      }
     }
     existing.followers.clear();
+    if (result.status === 'failed') {
+      void rm(existing.flightDir, { recursive: true, force: true }).catch(() => {});
+    }
+    runningFlights = Math.max(0, runningFlights - 1);
     notifyFlightDrained();
   };
 
@@ -1458,6 +1570,11 @@ export async function createCpuPool(
         }
         break;
       }
+      case 'flight-reader': {
+        activeFlightReaders = Math.max(0, activeFlightReaders - 1);
+        notifyFlightDrained();
+        break;
+      }
       case 'owner-guard': {
         const holder = phase.holderPhase;
         if (holder.ownerGuard === child.socket) {
@@ -1569,6 +1686,11 @@ export async function createCpuPool(
           }
           break;
         }
+        case 'flight-reader': {
+          activeFlightReaders = Math.max(0, activeFlightReaders - 1);
+          notifyFlightDrained();
+          break;
+        }
       }
       drain(0);
     });
@@ -1586,6 +1708,7 @@ export async function createCpuPool(
       if (
         child.phase.kind !== 'reading' &&
         child.phase.kind !== 'flight-leader' &&
+        child.phase.kind !== 'flight-reader' &&
         child.phase.kind !== 'holding' &&
         child.phase.kind !== 'owner-guard'
       ) {
@@ -1673,6 +1796,27 @@ export async function createCpuPool(
         return;
       }
 
+      // Explicit reader release frame after a consumer finishes materializing flight artifacts.
+      if (child.phase.kind === 'flight-reader') {
+        if (!isReleaseFlightRequest(parsed)) {
+          refuse(child, 'a flight reader releases with {"op":"release-flight","version":2,"flightKey":...}');
+          return;
+        }
+        if (parsed.version !== CPU_POOL_PROTOCOL_VERSION) {
+          refuse(child, `unsupported cpu-pool flight protocol version ${parsed.version}`);
+          return;
+        }
+        if (parsed.flightKey !== child.phase.flightKey) {
+          refuse(child, `release-flight key ${parsed.flightKey} does not match ${child.phase.flightKey}`);
+          return;
+        }
+        child.phase = { kind: 'done' };
+        activeFlightReaders = Math.max(0, activeFlightReaders - 1);
+        socket.end(frame({ ok: true, flight: 'released' }));
+        notifyFlightDrained();
+        return;
+      }
+
       // Second line from an active singleflight leader: `complete-flight`.
       if (child.phase.kind === 'flight-leader') {
         if (!isCompleteFlightRequest(parsed)) {
@@ -1695,9 +1839,18 @@ export async function createCpuPool(
           parsed.status === 'succeeded'
             ? { status: 'succeeded' }
             : { status: 'failed', exitCode: failedExitCode, error: parsed.error ?? 'precompile failed' };
-        child.phase = { kind: 'done' };
-        finishFlight(parsed.flightKey, outcome);
-        socket.end(frame({ ok: true, flight: 'recorded' }));
+        if (outcome.status === 'succeeded' && socket.writable) {
+          // Hold the leader as an active `flight-reader` BEFORE `finishFlight` decrements
+          // `runningFlights` so `flightDir` stays live until the leader finishes materializing!
+          child.phase = { kind: 'flight-reader', flightKey: parsed.flightKey };
+          activeFlightReaders += 1;
+          socket.write(frame({ ok: true, flight: 'recorded' }));
+          finishFlight(parsed.flightKey, outcome);
+        } else {
+          child.phase = { kind: 'done' };
+          finishFlight(parsed.flightKey, outcome);
+          socket.end(frame({ ok: true, flight: 'recorded' }));
+        }
         return;
       }
 
@@ -1723,6 +1876,10 @@ export async function createCpuPool(
       }
 
       if (isJoinFlightRequest(parsed)) {
+        if (closing) {
+          refuse(child, 'cpu-pool is shutting down');
+          return;
+        }
         if (parsed.version !== CPU_POOL_PROTOCOL_VERSION) {
           refuse(
             child,
@@ -1730,32 +1887,38 @@ export async function createCpuPool(
           );
           return;
         }
-        if (parsed.artifactDir !== undefined && parsed.artifactDir.length > 0) {
-          flightArtifactDirs.add(parsed.artifactDir);
-        }
         const existing = flights.get(parsed.flightKey);
         if (existing === undefined) {
-          flights.set(parsed.flightKey, { kind: 'running', leader: child, followers: new Set() });
+          let flightDir: string;
+          try {
+            flightDir = allocateFlightDir(parsed.flightKey);
+          } catch (error) {
+            refuse(child, `could not allocate pool-owned flight directory: ${describe(error)}`);
+            return;
+          }
+          flights.set(parsed.flightKey, { kind: 'running', flightDir, leader: child, followers: new Set() });
           runningFlights += 1;
           child.phase = { kind: 'flight-leader', flightKey: parsed.flightKey };
-          socket.write(frame({ ok: true, flight: 'leader', server: process.pid }));
+          socket.write(frame({ ok: true, flight: 'leader', server: process.pid, flightDir }));
         } else if (existing.kind === 'running') {
           existing.followers.add(child);
           child.phase = { kind: 'flight-follower', flightKey: parsed.flightKey };
           socket.write(frame({ ok: true, flight: 'follower', server: process.pid }));
+        } else if (existing.result.status === 'succeeded') {
+          child.phase = { kind: 'flight-reader', flightKey: parsed.flightKey };
+          activeFlightReaders += 1;
+          socket.write(frame({ ok: true, flight: 'result', status: 'succeeded', flightDir: existing.flightDir }));
         } else {
           child.phase = { kind: 'done' };
-          const reply: CpuPoolReply =
-            existing.result.status === 'succeeded'
-              ? { ok: true, flight: 'result', status: 'succeeded' }
-              : {
-                  ok: true,
-                  flight: 'result',
-                  status: 'failed',
-                  exitCode: existing.result.exitCode,
-                  error: existing.result.error,
-                };
-          socket.end(frame(reply));
+          socket.end(
+            frame({
+              ok: true,
+              flight: 'result',
+              status: 'failed',
+              exitCode: existing.result.exitCode,
+              error: existing.result.error,
+            }),
+          );
         }
         return;
       }
@@ -1846,8 +2009,9 @@ export async function createCpuPool(
         settleRetirement(holder);
       }
       // Announce orderly accounting shutdown to active CPU grant holders (`05_gateway.md`),
-      // destroy idle/queued sockets, and KEEP active `flight-leader` & `flight-follower` sockets
-      // open until every running flight delivers its single terminal result!
+      // destroy idle/queued sockets, and KEEP active `flight-leader`, `flight-follower`, and
+      // `flight-reader` sockets open until every running flight delivers its single terminal result
+      // AND every admitted reader finishes materializing from pool-owned `flightsRoot`!
       const shutdownNotice = frame({ ok: true, shutdown: true });
       for (const [socket, child] of children) {
         if (child.phase.kind === 'holding' && socket.writable) {
@@ -1856,14 +2020,18 @@ export async function createCpuPool(
             if (!socket.destroyed) socket.destroy();
           }, 25);
           destroyFallback.unref();
-        } else if (child.phase.kind === 'flight-leader' || child.phase.kind === 'flight-follower') {
-          // Keep open while active flights drain to one terminal outcome.
+        } else if (
+          child.phase.kind === 'flight-leader' ||
+          child.phase.kind === 'flight-follower' ||
+          child.phase.kind === 'flight-reader'
+        ) {
+          // Keep open while active flights drain and readers materialize artifacts.
         } else {
           socket.destroy();
         }
       }
-      if (runningFlights > 0) {
-        // eslint-disable-next-line deadline/no-unbounded-wait -- WHY unbounded: active flights end when their leader completes or its socket closes on process exit
+      if (runningFlights > 0 || activeFlightReaders > 0) {
+        // eslint-disable-next-line deadline/no-unbounded-wait -- WHY unbounded: active flights and artifact readers end when callers complete/release or their sockets close on process exit
         await new Promise<void>((done) => {
           flightDrainWaiters.push(done);
         });
@@ -1898,20 +2066,11 @@ export async function createCpuPool(
       } catch (error) {
         failures.push(`its jobserver fifo did not close: ${describe(error)}`);
       }
+      // Removing the pool-owned `directory` retires `flightsRoot` too and surfaces any failure cleanly.
       try {
         await rm(directory, { recursive: true, force: true });
       } catch (error) {
         failures.push(`its directory was not removed: ${describe(error)}`);
-      }
-      // Retire every flight artifact directory owned by this pool run after active flights drained.
-      const parentDirs = new Set<string>();
-      for (const artifactDir of flightArtifactDirs) {
-        parentDirs.add(dirname(artifactDir));
-        await rm(artifactDir, { recursive: true, force: true }).catch(() => {});
-      }
-      flightArtifactDirs.clear();
-      for (const parentDir of parentDirs) {
-        await rmdir(parentDir).catch(() => {});
       }
       return failures.length === 0
         ? { ok: true }

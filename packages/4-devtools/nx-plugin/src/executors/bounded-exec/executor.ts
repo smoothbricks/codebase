@@ -696,8 +696,17 @@ async function runCommand(
   let lifecycleFailure: OperationalCause | null = null;
   // Failed scratch remains evidence: RAM leases are archived; host-lease task dirs get `<5>.failed`; ordinary scratch stays at its reported path.
   let tempReleased: Promise<void> | null = null;
+  let releasePrecompileArtifacts: (() => Promise<void>) | null = null;
+  const finishPrecompileArtifacts = async (): Promise<void> => {
+    const release = releasePrecompileArtifacts;
+    releasePrecompileArtifacts = null;
+    if (release !== null) {
+      await release();
+    }
+  };
   const releaseLease = (keep: boolean, failureVerdict: HostTaskFailureVerdict = 'failed'): Promise<void> => {
     tempReleased ??= (async () => {
+      await finishPrecompileArtifacts();
       await retireSubtree();
       if (mutationCapture !== undefined) {
         const capture = mutationCapture;
@@ -907,6 +916,7 @@ async function runCommand(
       }
       if (precompiled.kind === 'compiled' || precompiled.kind === 'waited' || precompiled.kind === 'cached') {
         reusedFixtureArtifactsDir = precompiled.fixtureArtifactsDir;
+        releasePrecompileArtifacts = precompiled.releaseArtifacts;
       }
     }
     const demand = runnerDemand(requested, options.parallelism, cores, process.env, options.env);
@@ -1411,7 +1421,11 @@ async function runCommand(
           resolvePath(lease?.directory ?? hostTaskDir?.directory ?? ordinaryTemp ?? tmpdir(), 'smoo-fixture-'),
         );
         if (reusedFixtureArtifactsDir !== null) {
-          await materializePrivateFixtureDir(reusedFixtureArtifactsDir, fixtureDirectory);
+          try {
+            await materializePrivateFixtureDir(reusedFixtureArtifactsDir, fixtureDirectory);
+          } finally {
+            await finishPrecompileArtifacts();
+          }
         }
         env[FIXTURE_DIRECTORY_ENV] = fixtureDirectory;
         env[FIXTURE_STORE_ENV] = join(workspaceDataDirectoryForWorkspace(context.root), 'native-fixture-metadata');

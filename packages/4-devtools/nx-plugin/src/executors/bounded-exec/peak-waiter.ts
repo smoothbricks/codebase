@@ -1,9 +1,14 @@
 import { writeSync } from 'node:fs';
 import { connect, type Socket } from 'node:net';
 import { startedUs } from '@smoothbricks/procinfo';
-import { DEADLINE_PATIENCE, judgeReap } from '../../process-group.js';
+import { DEADLINE_PATIENCE } from '../../process-group.js';
 import { HOST_MEMORY } from './host-memory.js';
-import { collectOwnedMembers, signalVerifiedMember } from './owned-members.js';
+import {
+  collectOwnedMembers,
+  retainDescendantBirths,
+  retireOwnedMembers,
+  signalVerifiedMember,
+} from './owned-members.js';
 
 /**
  * The waiter a leaf's command runs under (`leaf-peak.ts`; specs/cowshed/13_telemetry.md, "Job resource peaks"). Started
@@ -209,98 +214,75 @@ let childExited = false;
 void child.exited.then(() => {
   childExited = true;
 });
+let observationFailure: string | null = null;
 const retainOwnedBirths = (): void => {
   if (ownerGuard === null) return;
-  collectOwnedMembers({
+  const retained = retainDescendantBirths({
     selfPid: process.pid,
     rootPid: root,
     childAlive: !childExited,
     rootBirthUs,
     knownBirths,
   });
+  if (!retained.ok && retained.transient !== true) {
+    observationFailure ??= retained.reason;
+  }
 };
-// Retain initial descendant births right at launch (not just at shutdown) so descendants that
+// Retain initial descendant births right at launch (not just at shutdown) via lightweight O(tree)
+// `childPids` traversal (no full Linux `/proc` table scan on the 250ms tick) so descendants that
 // later leave the process group stay tracked in `knownBirths` (`11_shell.md`).
 retainOwnedBirths();
 
-let retirePromise: Promise<void> | null = null;
-const retireOwnedSubtree = (): Promise<void> => {
+let retirePromise: Promise<string | null> | null = null;
+const retireOwnedSubtree = (): Promise<string | null> => {
   if (retirePromise !== null) return retirePromise;
-  retirePromise = (async (): Promise<void> => {
-    // Kill the direct unreaped child AND every birth-verified process in our owned group/tree
-    // (except ourselves) before reaping; fail closed if membership inspection fails!
-    for (let round = 0; ; round += 1) {
-      const inspected = collectOwnedMembers({
-        selfPid: process.pid,
-        rootPid: root,
-        childAlive: !childExited,
-        rootBirthUs,
-        knownBirths,
-      });
-      if (!inspected.ok) {
-        if (!childExited) {
-          if (rootBirthUs !== null) {
-            signalVerifiedMember({ pid: root, birthUs: rootBirthUs }, 'SIGKILL');
-          } else {
-            try {
-              process.kill(root, 'SIGKILL');
-            } catch {
-              // Direct unreaped child already exited.
-            }
-          }
-        }
-        report({ retireFailed: inspected.reason });
-        await ownerGuard?.sendRetired(false, inspected.reason);
-        return;
-      }
-      for (const member of inspected.members) {
-        signalVerifiedMember(member, 'SIGKILL');
-      }
-      if (!childExited) {
+  retirePromise = (async (): Promise<string | null> => {
+    const result = await retireOwnedMembers({
+      selfPid: process.pid,
+      rootPid: root,
+      isChildAlive: () => !childExited,
+      rootBirthUs,
+      knownBirths,
+      maxRounds: DEADLINE_PATIENCE.rounds,
+      pauseMs: DEADLINE_PATIENCE.pauseMs,
+      signalRoot: () => {
         if (rootBirthUs !== null) {
           signalVerifiedMember({ pid: root, birthUs: rootBirthUs }, 'SIGKILL');
         } else {
           try {
             process.kill(root, 'SIGKILL');
           } catch {
-            // Child already exited.
+            // Direct unreaped child already exited.
           }
         }
-      }
-      const verdict = judgeReap({
-        round,
-        patience: DEADLINE_PATIENCE,
-        members: !childExited || inspected.members.length > 0,
-      });
-      if (verdict.kind === 'empty') {
-        await child.exited;
-        const postExit = collectOwnedMembers({
-          selfPid: process.pid,
-          rootPid: root,
-          childAlive: false,
-          rootBirthUs,
-          knownBirths,
-        });
-        if (!postExit.ok) {
-          report({ retireFailed: postExit.reason });
-          await ownerGuard?.sendRetired(false, postExit.reason);
-        } else if (postExit.members.length > 0) {
-          const msg = `members-left in group ${process.pid}: [${postExit.members.map((m) => m.pid).join(', ')}]`;
-          report({ retireFailed: msg });
-          await ownerGuard?.sendRetired(false, msg);
-        } else {
-          await ownerGuard?.sendRetired(true);
-        }
-        return;
-      }
-      if (verdict.kind === 'members-left') {
-        const msg = `members-left in group ${process.pid}: [${inspected.members.map((m) => m.pid).join(', ')}]`;
-        report({ retireFailed: msg });
-        await ownerGuard?.sendRetired(false, msg);
-        return;
-      }
-      await new Promise<void>((done) => setTimeout(done, DEADLINE_PATIENCE.pauseMs));
+      },
+    });
+    if (!result.ok) {
+      report({ retireFailed: result.reason });
+      await ownerGuard?.sendRetired(false, result.reason);
+      return result.reason;
     }
+    await child.exited;
+    const postExit = collectOwnedMembers({
+      selfPid: process.pid,
+      rootPid: root,
+      childAlive: false,
+      rootBirthUs,
+      knownBirths,
+    });
+    if (!postExit.ok) {
+      report({ retireFailed: postExit.reason });
+      await ownerGuard?.sendRetired(false, postExit.reason);
+      return postExit.reason;
+    }
+    if (postExit.members.length > 0) {
+      const msg = `members-left in group ${process.pid}: [${postExit.members.map((m) => m.pid).join(', ')}]`;
+      report({ retireFailed: msg });
+      await ownerGuard?.sendRetired(false, msg);
+      return msg;
+    }
+    await ownerGuard?.sendRetired(true);
+    return null;
   })();
   return retirePromise;
 };
@@ -356,6 +338,12 @@ if (usage === undefined) {
   report({ peakBytes, source });
 }
 if (ownerGuard !== null) {
+  if (observationFailure !== null) {
+    report({ retireFailed: observationFailure });
+    await ownerGuard.sendRetired(false, observationFailure);
+    writeSync(2, `bounded-exec: owner membership observation failed (${observationFailure}); tainting locks\n`);
+    process.exit(1);
+  }
   const inspected = collectOwnedMembers({
     selfPid: process.pid,
     rootPid: root,
@@ -363,16 +351,18 @@ if (ownerGuard !== null) {
     rootBirthUs,
     knownBirths,
   });
-  if (!inspected.ok) {
-    report({ retireFailed: inspected.reason });
-    await ownerGuard.sendRetired(false, inspected.reason);
-    writeSync(2, `bounded-exec: owner retirement check failed (${inspected.reason}); tainting locks\n`);
-    process.exit(1);
-  }
-  if (inspected.members.length === 0) {
+  if (!inspected.ok || inspected.members.length > 0) {
+    // Either membership inspection failed or known live descendants remain (in-group OR outside
+    // the original process group via `knownBirths`): explicitly retire and verify them BEFORE
+    // exiting or allowing `clear-owner`!
+    const failedReason = await retireOwnedSubtree();
+    if (failedReason !== null) {
+      writeSync(2, `bounded-exec: owner retirement check failed (${failedReason}); tainting locks\n`);
+      process.exit(1);
+    }
+  } else {
     await ownerGuard.sendRetired(true);
   }
-  // If leftovers remain, leave retirement verification to the live executor (which sends `clear-owner` or `taint-locks`).
 }
 if (child.signalCode !== null) {
   for (const signal of IGNORED) process.removeListener(signal, ignore);

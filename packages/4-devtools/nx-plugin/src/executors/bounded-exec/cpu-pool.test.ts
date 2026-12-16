@@ -20,7 +20,7 @@ import typia from 'typia';
 import { ownedSocketDirectory, socketNamespace } from '../../testing.js';
 import { type CpuPool, createCpuPool, joinCpuPoolFlight, takeParentCpuTokens, type TokenGrant } from './cpu-pool.js';
 import { type CpuLeaseProgress, type CpuLeaseQueued, HEARTBEAT_MS } from './lease-wait.js';
-import { collectOwnedMembers, readLinuxProcGroupPids } from './owned-members.js';
+import { collectOwnedMembers, readLinuxProcGroupPids, retireOwnedMembers } from './owned-members.js';
 import { flatMemory } from './pool-admission.js';
 import { CPU_POOL_ENV, type InheritedCpuPool, readInheritedCpuPool } from './pool-environment.js';
 import { CPU_TOKENS_ENV } from './runner-sizing.js';
@@ -33,10 +33,11 @@ type PoolReply =
   | { ok: true; owner: 'attached' | 'retired' | 'cleared' | 'tainted' }
   | { ok: true; shutdown: true }
   | { op: 'retire' }
-  | { ok: true; flight: 'leader'; server: number }
+  | { ok: true; flight: 'leader'; server: number; flightDir: string }
   | { ok: true; flight: 'follower'; server: number }
   | { ok: true; flight: 'recorded' }
-  | { ok: true; flight: 'result'; status: 'succeeded' }
+  | { ok: true; flight: 'released' }
+  | { ok: true; flight: 'result'; status: 'succeeded'; flightDir: string }
   | { ok: true; flight: 'result'; status: 'failed'; exitCode: number; error: string }
   | { ok: false; code: 'invalid-request' | 'lock-tainted'; error: string };
 
@@ -907,10 +908,27 @@ describe('protocol v2, lock-set exclusivity, exclusive oversize, and socket sing
     expect(cancelled.kind).toBe('refused');
 
     await leader1.complete({ status: 'succeeded' });
-    expect(await rawFollower.next()).toEqual({ ok: true, flight: 'result', status: 'succeeded' });
+    expect(await rawFollower.next()).toEqual({
+      ok: true,
+      flight: 'result',
+      status: 'succeeded',
+      flightDir: leader1.flightDir,
+    });
 
     const late1 = await joinCpuPoolFlight(parent, 'flight:ok', 'shard3');
-    expect(late1).toEqual({ kind: 'result', outcome: { status: 'succeeded' }, waited: false });
+    expect(late1).toMatchObject({
+      kind: 'result',
+      outcome: { status: 'succeeded' },
+      waited: false,
+      flightDir: leader1.flightDir,
+    });
+    // Release all reader leases on flight:ok so pool shutdown drains cleanly.
+    await leader1.releaseArtifacts();
+    if (late1.kind === 'result' && late1.releaseArtifacts !== undefined) {
+      await late1.releaseArtifacts();
+    }
+    rawFollower.socket.write(`${JSON.stringify({ op: 'release-flight', version: 2, flightKey: 'flight:ok' })}\n`);
+    expect(await rawFollower.next()).toEqual({ ok: true, flight: 'released' });
 
     // 2. Leader fails -> waiting follower and late caller both receive retained failure.
     const leader2 = await joinCpuPoolFlight(parent, 'flight:fail', 'shard1');
@@ -1018,7 +1036,9 @@ describe('protocol v2, lock-set exclusivity, exclusive oversize, and socket sing
       sock.on('data', () => {
         if (!sentLeader) {
           sentLeader = true;
-          sock.write(`${JSON.stringify({ ok: true, flight: 'leader', server: process.pid })}\n`);
+          sock.write(
+            `${JSON.stringify({ ok: true, flight: 'leader', server: process.pid, flightDir: join(dropDir, 'f') })}\n`,
+          );
         } else {
           // Close without sending `{"ok":true,"flight":"recorded"}`!
           sock.destroy();
@@ -1309,7 +1329,8 @@ describe('protocol v2, lock-set exclusivity, exclusive oversize, and socket sing
       expect(failedGroup.reason).toContain('EPERM');
     }
 
-    // Reused PID (different birth timestamp) MUST NOT be returned OR have its unrelated children expanded!
+    // Reused PID (different birth timestamp) MUST NOT be returned OR have its unrelated children expanded,
+    // and its stale identity MUST be evicted from `knownBirths`!
     const reused = collectOwnedMembers({
       selfPid: 100,
       rootPid: 200,
@@ -1324,7 +1345,112 @@ describe('protocol v2, lock-set exclusivity, exclusive oversize, and socket sing
       },
     });
     expect(reused).toEqual({ ok: true, members: [{ pid: 300, birthUs: 2_000_000 }] });
+    expect(knownBirths.has(200)).toBe(false);
     expect(knownBirths.has(999)).toBe(false);
+
+    // Dead PID (`startedUs === null`) MUST be evicted from `knownBirths` so it never grows monotonically.
+    const deadEvict = new Map<number, number>([
+      [501, 5_000_000],
+      [502, 5_100_000],
+    ]);
+    const evictRes = collectOwnedMembers({
+      selfPid: 100,
+      rootPid: 200,
+      childAlive: false,
+      rootBirthUs: 1_000_000,
+      knownBirths: deadEvict,
+      probes: {
+        platform: 'darwin',
+        groupPids: () => [],
+        childPids: () => [],
+        startedUs: (pid) => (pid === 502 ? 5_100_000 : null),
+      },
+    });
+    expect(evictRes).toEqual({ ok: true, members: [{ pid: 502, birthUs: 5_100_000 }] });
+    expect(deadEvict.has(501)).toBe(false);
+    expect(deadEvict.has(502)).toBe(true);
+
+    // Parent disappearing mid-enumeration (`startedUs` valid before `childPids`, `null` after) MUST
+    // fail closed as a transient observation gap (`parent-disappeared`) and NOT admit unverified children!
+    let parentReads = 0;
+    const gapBirths = new Map<number, number>();
+    const gapRes = collectOwnedMembers({
+      selfPid: 100,
+      rootPid: 200,
+      childAlive: true,
+      rootBirthUs: 1_000_000,
+      knownBirths: gapBirths,
+      probes: {
+        platform: 'darwin',
+        groupPids: () => [200],
+        childPids: (pid) => (pid === 200 ? [888] : []),
+        startedUs: (pid) => {
+          if (pid === 200) {
+            parentReads += 1;
+            return parentReads === 1 ? 1_000_000 : null;
+          }
+          return pid === 888 ? 8_000_000 : null;
+        },
+      },
+    });
+    expect(gapRes.ok).toBe(false);
+    if (!gapRes.ok) {
+      expect(gapRes.transient).toBe(true);
+      expect(gapRes.reason).toContain('parent-disappeared');
+    }
+    expect(gapBirths.has(888)).toBe(false);
+
+    // Known live descendant outside an otherwise empty process group (`groupPids` returns `[]`) MUST
+    // be signalled & retired by `retireOwnedMembers`, and MUST fail closed if it survives!
+    let outsideAlive = true;
+    const signalledOutside: number[] = [];
+    const outsideBirths = new Map<number, number>([[600, 6_000_000]]);
+    const retiredOutside = await retireOwnedMembers({
+      selfPid: 100,
+      rootPid: 200,
+      isChildAlive: () => false,
+      rootBirthUs: 1_000_000,
+      knownBirths: outsideBirths,
+      maxRounds: 3,
+      pauseMs: 1,
+      probes: {
+        platform: 'linux',
+        groupPids: () => [],
+        childPids: () => [],
+        startedUs: (pid) => (pid === 600 && outsideAlive ? 6_000_000 : null),
+      },
+      signalMember: (member) => {
+        signalledOutside.push(member.pid);
+        if (member.pid === 600) outsideAlive = false;
+      },
+    });
+    expect(retiredOutside).toEqual({ ok: true });
+    expect(signalledOutside).toEqual([600]);
+    expect(outsideBirths.has(600)).toBe(false);
+
+    // If the outside-group descendant refuses to die, `retireOwnedMembers` fails closed with `members-left`.
+    const stubbornBirths = new Map<number, number>([[700, 7_000_000]]);
+    const stubbornRes = await retireOwnedMembers({
+      selfPid: 100,
+      rootPid: 200,
+      isChildAlive: () => false,
+      rootBirthUs: 1_000_000,
+      knownBirths: stubbornBirths,
+      maxRounds: 2,
+      pauseMs: 1,
+      probes: {
+        platform: 'linux',
+        groupPids: () => [],
+        childPids: () => [],
+        startedUs: (pid) => (pid === 700 ? 7_000_000 : null),
+      },
+      signalMember: () => {},
+    });
+    expect(stubbornRes.ok).toBe(false);
+    if (!stubbornRes.ok) {
+      expect(stubbornRes.reason).toContain('members-left');
+      expect(stubbornRes.reason).toContain('700');
+    }
 
     // Unavailable group enumeration on Linux MUST fail closed (`ok: false`), never assuming empty!
     const linuxNoGroup = collectOwnedMembers({
@@ -1438,5 +1564,81 @@ describe('protocol v2, lock-set exclusivity, exclusive oversize, and socket sing
       exitCode: 1,
       error: 'validation failed',
     });
+  });
+
+  it('owns flight storage inside the pool directory, rejects overlong keys or client-supplied paths, keeps unrelated siblings untouched, and waits for reader release on close()', async () => {
+    const made = await createCpuPool(2, NEVER, { bytes: 8 * 1024 ** 3, source: 'test' });
+    if (!made.ok) throw new Error(made.error);
+    const parent = readInheritedCpuPool(made.pool.environment);
+    if (parent === null) throw new Error('expected inherited pool');
+    const poolDir = dirname(parent.socket);
+    // Create an unrelated sibling directory beside the pool directory to verify shutdown NEVER touches it.
+    const unrelatedSibling = join(dirname(poolDir), `unrelated-sibling-${process.pid}-${Date.now()}`);
+    mkdirSync(unrelatedSibling, { recursive: true });
+    await writeFile(join(unrelatedSibling, 'keep.txt'), 'must-stay\n');
+    try {
+      // 1) Overlong flightKey (> 256 chars) is refused explicitly, never truncated.
+      const overlong = await joinCpuPoolFlight(parent, 'k'.repeat(257), 'overlong');
+      expect(overlong.kind).toBe('refused');
+
+      // 2) Client-supplied extra `artifactDir` field is rejected by strict wire schema.
+      const rawBad = childOf(
+        parent.socket,
+        JSON.stringify({
+          op: 'join-flight',
+          version: 2,
+          flightKey: 'flight:reject-client-dir',
+          artifactDir: unrelatedSibling,
+        }),
+      );
+      expect(await rawBad.next()).toMatchObject({ ok: false, code: 'invalid-request' });
+
+      // 3) Pool allocates its own flightDir under poolDir/flights and keeps it intact across `close()`
+      //    until BOTH leader and paused follower explicitly release their reader leases!
+      const leader = await joinCpuPoolFlight(parent, 'flight:reader-handoff', 'leader');
+      expect(leader.kind).toBe('leader');
+      if (leader.kind !== 'leader') return;
+      expect(leader.flightDir.startsWith(join(poolDir, 'flights'))).toBe(true);
+      await writeFile(join(leader.flightDir, 'artifact.bin'), 'payload-v1');
+
+      const followerSub = Promise.withResolvers<void>();
+      const followerPromise = joinCpuPoolFlight(parent, 'flight:reader-handoff', 'follower', undefined, undefined, () =>
+        followerSub.resolve(),
+      );
+      await followerSub.promise;
+      expect(await leader.complete({ status: 'succeeded' })).toEqual({ ok: true });
+      const follower = await followerPromise;
+      expect(follower.kind).toBe('result');
+      if (follower.kind !== 'result' || follower.flightDir === undefined || follower.releaseArtifacts === undefined) {
+        return;
+      }
+      expect(follower.flightDir).toBe(leader.flightDir);
+
+      // Leader releases early; follower holds its reader lease across `pool.close()`.
+      await leader.releaseArtifacts();
+      let closeSettled = false;
+      const closePromise = made.pool.close().then((res) => {
+        closeSettled = true;
+        return res;
+      });
+      // Synchronize deterministically on `closing === true`: a new join request is immediately refused
+      // while `close()` is still waiting on the paused follower's reader lease!
+      const afterClose = await joinCpuPoolFlight(parent, 'flight:after-close-probe', 'probe');
+      expect(afterClose.kind === 'refused' || afterClose.kind === 'absent').toBe(true);
+      expect(closeSettled).toBe(false);
+      // Follower can still read its intact artifact while `close()` waits!
+      expect(existsSync(join(follower.flightDir, 'artifact.bin'))).toBe(true);
+
+      // Once follower finishes materializing and releases its lease, `close()` completes cleanly and
+      // removes ONLY the pool's own directory, leaving `unrelatedSibling` completely intact!
+      await follower.releaseArtifacts();
+      expect(await closePromise).toEqual({ ok: true });
+      expect(existsSync(leader.flightDir)).toBe(false);
+      expect(existsSync(poolDir)).toBe(false);
+      expect(existsSync(join(unrelatedSibling, 'keep.txt'))).toBe(true);
+    } finally {
+      await made.pool.close();
+      rmSync(unrelatedSibling, { recursive: true, force: true });
+    }
   });
 });

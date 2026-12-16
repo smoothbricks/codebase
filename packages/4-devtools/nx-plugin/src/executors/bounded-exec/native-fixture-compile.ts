@@ -8,7 +8,7 @@ import { Readable } from 'node:stream';
 import { compile_budget } from '@smoothbricks/exec-schedule/pool-kernel';
 import { parse as parseToml } from 'smol-toml';
 import typia from 'typia';
-import { listCargoWorkspacePackages } from '../../cargo-workspace.js';
+import { classifyCargoWorkspaceMember } from '../../cargo-workspace.js';
 import { DEADLINE_PATIENCE, describeMembersLeft, killProcessGroup, signalProcessGroup } from '../../process-group.js';
 import { createCpuPool, type FlightOutcome, joinCpuPoolFlight } from './cpu-pool.js';
 import { readRunMemory } from './host-memory.js';
@@ -179,36 +179,6 @@ interface CargoManifestDoc {
 }
 
 const isCargoManifestDoc = typia.createIs<CargoManifestDoc>();
-
-function matchesCargoExcludePattern(relPath: string, pattern: string): boolean {
-  const normRel = relPath
-    .split('\\')
-    .join('/')
-    .replace(/^\/+|\/+$/g, '');
-  const normPat = pattern
-    .split('\\')
-    .join('/')
-    .replace(/^\.\//, '')
-    .replace(/^\/+|\/+$/g, '');
-  if (normPat === '' || normPat === '.') return normRel === '';
-  const relSegments = normRel.split('/');
-  const patSegments = normPat.split('/');
-  if (relSegments.length < patSegments.length) return false;
-  for (let i = 0; i < patSegments.length; i += 1) {
-    const patSeg = patSegments[i];
-    const relSeg = relSegments[i];
-    if (patSeg === undefined || relSeg === undefined) return false;
-    if (!patSeg.includes('*') && !patSeg.includes('?')) {
-      if (relSeg !== patSeg) return false;
-      continue;
-    }
-    const regexStr = [...patSeg]
-      .map((ch) => (ch === '*' ? '[^/]*' : ch === '?' ? '[^/]' : ch.replace(/[.+^${}()|[\]\\]/g, '\\$&')))
-      .join('');
-    if (!new RegExp(`^${regexStr}$`).test(relSeg)) return false;
-  }
-  return true;
-}
 
 function readCargoManifest(manifestPath: string): CargoManifestDoc {
   let text: string;
@@ -444,19 +414,15 @@ export function findCargoWorkspaceRoot(startDir: string, workspaceRoot: string):
         }
       } else if (doc.workspace !== undefined) {
         const relCrate = relative(cur, foundManifestDir).split(path.sep).join('/');
-        const excluded = doc.workspace.exclude ?? [];
-        if (excluded.some((pat) => matchesCargoExcludePattern(relCrate, pat))) {
+        // Single authority in `cargo-workspace.ts` (`classifyCargoWorkspaceMember`): handles
+        // `[workspace] exclude` (rejecting unsupported `**` globs consistently), explicit
+        // `[workspace] members` globs, and implicit in-workspace path dependencies.
+        const membership = classifyCargoWorkspaceMember(cur, relCrate);
+        if (membership === 'excluded') {
           // Excluded crates own their own target directory rather than the outer workspace's.
           return foundManifestDir;
         }
-        // Reuse `cargo-workspace.ts` (`listCargoWorkspacePackages`) as the single authority for
-        // Cargo workspace membership — covering BOTH explicit `[workspace] members` globs AND
-        // implicit in-workspace path dependencies!
-        const packages = listCargoWorkspacePackages(cur);
-        if (packages.some((pkg) => pkg.dir === relCrate)) {
-          return cur;
-        }
-        if (doc.workspace.members === undefined) {
+        if (membership === 'member') {
           return cur;
         }
         throw new Error(
@@ -1561,9 +1527,22 @@ export interface PrecompileNativeTestOptions {
 }
 
 export type PrecompileOutcome =
-  | { readonly kind: 'cached'; readonly fixtureArtifactsDir: string }
-  | { readonly kind: 'compiled'; readonly peakBytes: number | null; readonly fixtureArtifactsDir: string }
-  | { readonly kind: 'waited'; readonly fixtureArtifactsDir: string }
+  | {
+      readonly kind: 'cached';
+      readonly fixtureArtifactsDir: string;
+      readonly releaseArtifacts: () => Promise<void>;
+    }
+  | {
+      readonly kind: 'compiled';
+      readonly peakBytes: number | null;
+      readonly fixtureArtifactsDir: string;
+      readonly releaseArtifacts: () => Promise<void>;
+    }
+  | {
+      readonly kind: 'waited';
+      readonly fixtureArtifactsDir: string;
+      readonly releaseArtifacts: () => Promise<void>;
+    }
   | { readonly kind: 'absent'; readonly reason: string }
   | { readonly kind: 'failed'; readonly exitCode: number; readonly error: string; readonly timedOut?: boolean };
 
@@ -1886,10 +1865,6 @@ export async function precompileNativeTestOnce(options: PrecompileNativeTestOpti
     compileEnvHash: compileEnvFingerprint(sanitizedEnv),
     fixtureCommand: options.fixtureCommand,
   });
-  // Store run-scoped flight artifacts under `storeDir/flights/<pool-id>-<flightKey>` and register
-  // the directory with `cpu-pool` so the pool retires it cleanly after active flights drain on close!
-  const poolRunId = path.basename(path.dirname(options.inherited.socket)).replace(/[^a-zA-Z0-9_-]/g, '_');
-  const flightDir = join(options.storeDir, 'flights', `${poolRunId}-${flightKey.replace(/[^a-zA-Z0-9_-]/g, '_')}`);
   const label =
     options.taskId !== undefined ? `${options.taskId}:precompile` : `native-test:${options.cargoArgs.join(' ')}`;
 
@@ -1900,7 +1875,6 @@ export async function precompileNativeTestOnce(options: PrecompileNativeTestOpti
     options.withdrawn,
     undefined,
     options.onFollowerSubscribed,
-    flightDir,
   );
   if (joined.kind === 'absent') {
     return { kind: 'absent', reason: joined.reason };
@@ -1912,19 +1886,25 @@ export async function precompileNativeTestOnce(options: PrecompileNativeTestOpti
     return { kind: 'failed', exitCode: 1, error: 'cpu-pool shut down before flight completed' };
   }
   if (joined.kind === 'result') {
-    if (joined.outcome.status === 'succeeded') {
-      const validated = validateReusableFixtureArtifacts(flightDir);
+    if (joined.flightDir !== undefined && joined.releaseArtifacts !== undefined) {
+      const validated = validateReusableFixtureArtifacts(joined.flightDir);
       if (!validated.ok) {
+        await joined.releaseArtifacts();
         return { kind: 'failed', exitCode: 1, error: validated.reason };
       }
       return joined.waited
-        ? { kind: 'waited', fixtureArtifactsDir: flightDir }
-        : { kind: 'cached', fixtureArtifactsDir: flightDir };
+        ? { kind: 'waited', fixtureArtifactsDir: joined.flightDir, releaseArtifacts: joined.releaseArtifacts }
+        : { kind: 'cached', fixtureArtifactsDir: joined.flightDir, releaseArtifacts: joined.releaseArtifacts };
     }
-    return { kind: 'failed', exitCode: joined.outcome.exitCode, error: joined.outcome.error };
+    if (joined.outcome.status === 'failed') {
+      return { kind: 'failed', exitCode: joined.outcome.exitCode, error: joined.outcome.error };
+    }
+    return { kind: 'failed', exitCode: 1, error: 'precompile flight succeeded without a pool-owned artifact dir' };
   }
 
-  // Elected leader: execute the measured compile, tear down & release grants BEFORE notifying followers!
+  // Elected leader: execute the measured compile into the pool-owned `joined.flightDir`, tear down
+  // and release CPU/lock grants BEFORE notifying followers!
+  const flightDir = joined.flightDir;
   const lockIds = deriveCargoLockIds({
     buildDirectory: dirs.buildDirectory,
     targetDirectory: dirs.targetDirectory,
@@ -2033,6 +2013,7 @@ export async function precompileNativeTestOnce(options: PrecompileNativeTestOpti
 
   const ack = await joined.complete(terminal);
   if (!ack.ok && ack.shutdown !== true) {
+    await joined.releaseArtifacts();
     return {
       kind: 'failed',
       exitCode: terminal.status === 'failed' ? terminal.exitCode : 1,
@@ -2044,9 +2025,16 @@ export async function precompileNativeTestOnce(options: PrecompileNativeTestOpti
   if (terminal.status === 'succeeded') {
     const validated = validateReusableFixtureArtifacts(flightDir);
     if (!validated.ok) {
+      await joined.releaseArtifacts();
       return { kind: 'failed', exitCode: 1, error: validated.reason, timedOut };
     }
-    return { kind: 'compiled', peakBytes: compiledPeakBytes, fixtureArtifactsDir: flightDir };
+    return {
+      kind: 'compiled',
+      peakBytes: compiledPeakBytes,
+      fixtureArtifactsDir: flightDir,
+      releaseArtifacts: joined.releaseArtifacts,
+    };
   }
+  await joined.releaseArtifacts();
   return { kind: 'failed', exitCode: terminal.exitCode, error: terminal.error, timedOut };
 }

@@ -32,13 +32,91 @@ export interface AttributedCargoWorkspacePackage extends CargoWorkspacePackage {
   projectRoot: string;
 }
 
+interface CargoDepSpec {
+  readonly path?: string;
+  readonly workspace?: boolean;
+}
+
+interface CargoDepTable {
+  readonly dependencies?: Readonly<Record<string, string | CargoDepSpec>>;
+  readonly 'dev-dependencies'?: Readonly<Record<string, string | CargoDepSpec>>;
+  readonly 'build-dependencies'?: Readonly<Record<string, string | CargoDepSpec>>;
+}
+
+interface CargoPackageTable {
+  readonly name?: string;
+  readonly metadata?: {
+    readonly smoothbricks?: {
+      readonly test?: {
+        readonly shards?: number | string | boolean | readonly (string | number | boolean)[];
+      };
+    };
+  };
+}
+
+interface CargoCrossTargetEntry {
+  readonly target?: string;
+  readonly cargo?: string;
+}
+
+interface CargoWorkspaceTable {
+  readonly members?: readonly string[];
+  readonly exclude?: readonly string[];
+  readonly dependencies?: Readonly<Record<string, string | CargoDepSpec>>;
+  readonly metadata?: {
+    readonly smoothbricks?: {
+      readonly test?: {
+        readonly 'cross-targets'?:
+          string | number | boolean | readonly (string | number | boolean | CargoCrossTargetEntry)[];
+      };
+    };
+  };
+}
+
+interface CargoManifestTable extends CargoDepTable {
+  readonly workspace?: CargoWorkspaceTable;
+  readonly package?: CargoPackageTable;
+  readonly target?: Readonly<Record<string, CargoDepTable>>;
+}
+
+interface CargoConfigTable {
+  readonly build?: {
+    readonly 'target-dir'?: string;
+  };
+}
+
+interface NextestGroupTable {
+  readonly 'max-threads'?: number | string;
+}
+
+interface NextestOverrideTable {
+  readonly filter?: string;
+  readonly 'test-group'?: string;
+  readonly platform?: string;
+}
+
+interface NextestProfileTable {
+  readonly overrides?: readonly NextestOverrideTable[];
+}
+
+interface NextestConfigTable {
+  readonly 'test-groups'?: Readonly<Record<string, NextestGroupTable>>;
+  readonly profile?: Readonly<Record<string, NextestProfileTable>>;
+}
+
+const isCargoManifestTable = typia.createIs<CargoManifestTable>();
+const isCargoConfigTable = typia.createIs<CargoConfigTable>();
+const isCargoDepSpec = typia.createIs<CargoDepSpec>();
+const isCargoCrossTargetEntry = typia.createIs<CargoCrossTargetEntry>();
+const isNextestConfigTable = typia.createIs<NextestConfigTable>();
+
 export function listCargoWorkspacePackages(absoluteProjectRoot: string): CargoWorkspacePackage[] {
   const workspaceTomlPath = join(absoluteProjectRoot, 'Cargo.toml');
   if (!existsSync(workspaceTomlPath)) {
     return [];
   }
   const parsed: unknown = parseToml(readFileSync(workspaceTomlPath, 'utf-8'));
-  if (!isRecord(parsed) || !isRecord(parsed.workspace)) {
+  if (!isCargoManifestTable(parsed) || parsed.workspace === undefined) {
     return [];
   }
   const excludedDirs = new Set<string>();
@@ -52,7 +130,7 @@ export function listCargoWorkspacePackages(absoluteProjectRoot: string): CargoWo
     }
   }
   const packageDirs = new Set<string>();
-  if (isRecord(parsed.package)) packageDirs.add('.');
+  if (parsed.package !== undefined) packageDirs.add('.');
   const members = Array.isArray(parsed.workspace.members) ? parsed.workspace.members : [];
   for (const member of members) {
     if (typeof member !== 'string' || member.length === 0) {
@@ -73,7 +151,11 @@ export function listCargoWorkspacePackages(absoluteProjectRoot: string): CargoWo
       continue;
     }
     const crateParsed: unknown = memberDir === '.' ? parsed : parseToml(readFileSync(crateTomlPath, 'utf-8'));
-    if (!isRecord(crateParsed) || !isRecord(crateParsed.package) || typeof crateParsed.package.name !== 'string') {
+    if (
+      !isCargoManifestTable(crateParsed) ||
+      crateParsed.package === undefined ||
+      typeof crateParsed.package.name !== 'string'
+    ) {
       continue;
     }
     packages.push({
@@ -93,19 +175,17 @@ export function listCargoWorkspacePackages(absoluteProjectRoot: string): CargoWo
       absoluteProjectRoot,
       absoluteProjectRoot,
     );
-    if (isRecord(crateParsed.target)) {
+    if (crateParsed.target !== undefined) {
       for (const target of Object.values(crateParsed.target)) {
-        if (isRecord(target)) {
-          enqueuePathDependencies(
-            target,
-            memberDir,
-            workspacePathDeps,
-            dependencies,
-            external,
-            absoluteProjectRoot,
-            absoluteProjectRoot,
-          );
-        }
+        enqueuePathDependencies(
+          target,
+          memberDir,
+          workspacePathDeps,
+          dependencies,
+          external,
+          absoluteProjectRoot,
+          absoluteProjectRoot,
+        );
       }
     }
     for (const dependency of dependencies) {
@@ -123,6 +203,50 @@ function isExcludedCargoMember(memberDir: string, excludedDirs: ReadonlySet<stri
     }
   }
   return false;
+}
+
+export type CargoWorkspaceMembership = 'member' | 'excluded' | 'outside';
+
+/**
+ * Single authority for classifying whether `relativeCrateDir` belongs to the Cargo workspace rooted
+ * at `absoluteWorkspaceRoot`, reusing `expandCargoMemberDirs` (which rejects unsupported glob syntax
+ * consistently) and `listCargoWorkspacePackages` (covering both explicit `[workspace] members` and
+ * implicit in-workspace path dependencies).
+ */
+export function classifyCargoWorkspaceMember(
+  absoluteWorkspaceRoot: string,
+  relativeCrateDir: string,
+): CargoWorkspaceMembership {
+  const workspaceTomlPath = join(absoluteWorkspaceRoot, 'Cargo.toml');
+  const parsed: unknown = parseToml(readFileSync(workspaceTomlPath, 'utf-8'));
+  if (!isCargoManifestTable(parsed) || parsed.workspace === undefined) {
+    return 'outside';
+  }
+  const normalizedRel = relativeCrateDir
+    .split('\\')
+    .join('/')
+    .replace(/^\/+|\/+$/g, '');
+  const excludedDirs = new Set<string>();
+  if (Array.isArray(parsed.workspace.exclude)) {
+    for (const excluded of parsed.workspace.exclude) {
+      if (typeof excluded === 'string' && excluded.length > 0) {
+        for (const excludedDir of expandCargoMemberDirs(absoluteWorkspaceRoot, excluded, false)) {
+          excludedDirs.add(excludedDir);
+        }
+      }
+    }
+  }
+  if (isExcludedCargoMember(normalizedRel, excludedDirs)) {
+    return 'excluded';
+  }
+  const packages = listCargoWorkspacePackages(absoluteWorkspaceRoot);
+  if (packages.some((pkg) => pkg.dir === normalizedRel)) {
+    return 'member';
+  }
+  if (parsed.workspace.members === undefined) {
+    return 'member';
+  }
+  return 'outside';
 }
 
 /**
@@ -401,8 +525,8 @@ async function deriveCargoPackageTestInputs(
       if (config === '.cargo/config' || config === '.cargo/config.toml') {
         const configPath = join(current, config);
         if (existsSync(configPath)) {
-          const cargoConfig = await loadManifest(configPath);
-          if (isRecord(cargoConfig.build) && typeof cargoConfig.build['target-dir'] === 'string') {
+          const cargoConfig: unknown = await loadManifest(configPath);
+          if (isCargoConfigTable(cargoConfig) && typeof cargoConfig.build?.['target-dir'] === 'string') {
             const targetDir = resolve(current, cargoConfig.build['target-dir']);
             if (!isOutsideRoot(relative(nxRoot, targetDir))) {
               exclusions.add(`!${inputPath(targetDir)}/**`);
@@ -478,7 +602,7 @@ function nestedCrateDirs(root: string, sources: CargoSourceIndex, cache: CargoIn
 }
 
 function enqueuePathDependencies(
-  scope: Record<string, unknown>,
+  scope: CargoDepTable,
   memberDir: string,
   workspacePathDeps: Map<string, string>,
   pending: string[],
@@ -488,7 +612,7 @@ function enqueuePathDependencies(
 ): void {
   for (const tableName of ['dependencies', 'dev-dependencies', 'build-dependencies'] as const) {
     const table = scope[tableName];
-    if (!isRecord(table)) {
+    if (table === undefined) {
       continue;
     }
     for (const [depName, spec] of Object.entries(table)) {
@@ -514,11 +638,11 @@ function enqueuePathDependencies(
 
 function workspacePathDependencies(parsed: unknown, root: string): Map<string, string> {
   const deps = new Map<string, string>();
-  if (!isRecord(parsed) || !isRecord(parsed.workspace) || !isRecord(parsed.workspace.dependencies)) {
+  if (!isCargoManifestTable(parsed) || parsed.workspace?.dependencies === undefined) {
     return deps;
   }
   for (const [name, spec] of Object.entries(parsed.workspace.dependencies)) {
-    if (isRecord(spec) && typeof spec.path === 'string') {
+    if (isCargoDepSpec(spec) && typeof spec.path === 'string') {
       const path = spec.path.split('\\').join('/');
       deps.set(name, resolve(root, path));
     }
@@ -542,12 +666,12 @@ interface PathDependencyDir {
 function pathDependencyDir(
   memberDir: string,
   depName: string,
-  spec: unknown,
+  spec: string | CargoDepSpec,
   workspacePathDeps: Map<string, string>,
   absoluteProjectRoot: string,
   workspaceRoot: string,
 ): PathDependencyDir | null {
-  if (!isRecord(spec)) {
+  if (!isCargoDepSpec(spec)) {
     return null;
   }
   let raw: string;
@@ -575,10 +699,6 @@ function isOutsideRoot(path: string): boolean {
   return path === '..' || path.startsWith(`..${sep}`) || isAbsolute(path);
 }
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-
 /**
  * `[package.metadata.smoothbricks.test] shards = N` splits a crate's tests
  * across N bounded targets, each running `--partition hash:i/N`.
@@ -595,11 +715,8 @@ function isRecord(value: unknown): value is Record<string, unknown> {
  * them (nextest-timings.ts). Defaulting to 1 keeps
  * small crates on a single target without paying another Cargo freshness check.
  */
-function readTestShards(cratePackage: Record<string, unknown>, crateTomlPath: string): number {
-  const metadata = isRecord(cratePackage.metadata) ? cratePackage.metadata : null;
-  const smoothbricks = metadata && isRecord(metadata.smoothbricks) ? metadata.smoothbricks : null;
-  const test = smoothbricks && isRecord(smoothbricks.test) ? smoothbricks.test : null;
-  const shards = test?.shards;
+function readTestShards(cratePackage: CargoPackageTable, crateTomlPath: string): number {
+  const shards = cratePackage.metadata?.smoothbricks?.test?.shards;
   if (shards === undefined) {
     return 1;
   }
@@ -775,13 +892,10 @@ export function listCargoCrossTestTargets(absoluteProjectRoot: string): CargoCro
     return [];
   }
   const parsed: unknown = parseToml(readFileSync(workspaceTomlPath, 'utf-8'));
-  if (!isRecord(parsed) || !isRecord(parsed.workspace)) {
+  if (!isCargoManifestTable(parsed) || parsed.workspace === undefined) {
     return [];
   }
-  const metadata = isRecord(parsed.workspace.metadata) ? parsed.workspace.metadata : null;
-  const smoothbricks = metadata && isRecord(metadata.smoothbricks) ? metadata.smoothbricks : null;
-  const test = smoothbricks && isRecord(smoothbricks.test) ? smoothbricks.test : null;
-  const declared = test?.['cross-targets'];
+  const declared = parsed.workspace.metadata?.smoothbricks?.test?.['cross-targets'];
   if (declared === undefined) {
     return [];
   }
@@ -790,7 +904,7 @@ export function listCargoCrossTestTargets(absoluteProjectRoot: string): CargoCro
   }
   const crossTargets: CargoCrossTestTarget[] = [];
   for (const entry of declared) {
-    const target = typeof entry === 'string' ? entry : isRecord(entry) ? entry.target : undefined;
+    const target = typeof entry === 'string' ? entry : isCargoCrossTargetEntry(entry) ? entry.target : undefined;
     // A triple becomes an Nx target NAME and an archive FILE name, so anything
     // a shell or Nx would have to quote is refused where it is declared rather
     // than emitted into a command.
@@ -800,7 +914,7 @@ export function listCargoCrossTestTargets(absoluteProjectRoot: string): CargoCro
           `"aarch64-apple-darwin", got ${JSON.stringify(entry)}`,
       );
     }
-    const cargo = isRecord(entry) ? entry.cargo : undefined;
+    const cargo = isCargoCrossTargetEntry(entry) ? entry.cargo : undefined;
     // The driver is an input of every archive built through it, so it has to be
     // a path inside this workspace rather than a command line: `{projectRoot}/`
     // plus this string is what makes editing it invalidate the archive.
@@ -889,18 +1003,18 @@ export function packageNameFromCargoTestTarget(targetName: string): string | nul
  */
 export function exceptionalTestFilter(nextestConfigPath: string): string | null {
   const parsed: unknown = parseToml(readFileSync(nextestConfigPath, 'utf-8'));
-  if (!isRecord(parsed)) {
+  if (!isNextestConfigTable(parsed)) {
     return null;
   }
-  const profiles = isRecord(parsed.profile) ? parsed.profile : {};
+  const profiles = parsed.profile ?? {};
   const filters: string[] = [];
   for (const profile of Object.values(profiles)) {
-    const overrides = isRecord(profile) ? profile.overrides : undefined;
+    const overrides = profile.overrides;
     if (!Array.isArray(overrides)) {
       continue;
     }
     for (const override of overrides) {
-      if (isRecord(override) && typeof override.filter === 'string' && override.filter.length > 0) {
+      if (typeof override.filter === 'string' && override.filter.length > 0) {
         filters.push(override.filter);
       }
     }
@@ -967,25 +1081,18 @@ export function serialTestGroups(nextestConfigPath: string): SerialTestGroup[] {
     return [];
   }
   const parsed: unknown = parseToml(readFileSync(nextestConfigPath, 'utf-8'));
-  if (!isRecord(parsed)) {
+  if (!isNextestConfigTable(parsed)) {
     return [];
   }
-  const declaredValue = parsed['test-groups'];
-  const declaredGroups: Record<string, unknown> = isRecord(declaredValue) ? declaredValue : {};
+  const declaredGroups = parsed['test-groups'] ?? {};
   const serial = Object.keys(declaredGroups)
-    .filter((name) => {
-      const declared = declaredGroups[name];
-      return isRecord(declared) && declared['max-threads'] === 1;
-    })
+    .filter((name) => declaredGroups[name]?.['max-threads'] === 1)
     .sort((left, right) => left.localeCompare(right));
-  const profiles: Record<string, unknown> = isRecord(parsed.profile) ? parsed.profile : {};
-  const defaults: Record<string, unknown> = isRecord(profiles.default) ? profiles.default : {};
-  const overridesValue: unknown = defaults.overrides;
-  const overrides: unknown[] = Array.isArray(overridesValue) ? overridesValue : [];
+  const overrides = parsed.profile?.default?.overrides ?? [];
   return serial.flatMap((group) => {
     const filters: string[] = [];
     for (const override of overrides) {
-      if (!isRecord(override) || override['test-group'] !== group) {
+      if (override['test-group'] !== group) {
         continue;
       }
       if (override.platform !== SERIAL_TEST_GROUP_PLATFORM) {
