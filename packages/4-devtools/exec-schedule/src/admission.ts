@@ -24,6 +24,10 @@ const MIB = 1024 * 1024;
 const GIB = 1024 * 1024 * 1024;
 const BYTE_NORMALIZATION_THRESHOLD = 1024 * 1024;
 const MAX_OBSERVED_WIDTHS = 8;
+/** Safe upper bound for any single operand passed into Bend2's 48-bit Nat kernel (`2^44 - 1`). */
+const MAX_KERNEL_NAT = 0x0000_0fff_ffff_ffff;
+/** Safe upper bound for `val * jobs` products inside `charge_at` / `tokens_fitting` (`2^45`). */
+const MAX_KERNEL_PRODUCT = 0x0000_2000_0000_0000;
 
 /** Explicit tagged memory model for pool admission (replaces the old `per_token === 0` overload). */
 export type MemoryModel =
@@ -93,6 +97,8 @@ export interface PoolGrant<Ask extends PoolAsk> {
 export interface Admission<Ask extends PoolAsk> {
   readonly grants: readonly PoolGrant<Ask>[];
   readonly waiting: 'cpu' | 'memory' | 'alone' | 'settle' | 'lock' | null;
+  /** True whenever at least one runnable queued waiter stopped on CPU availability (needs FIFO wakeup). */
+  readonly needsCpu: boolean;
 }
 
 export interface HeldGrant {
@@ -143,29 +149,54 @@ function modelMaxValue(model: MemoryModel): number {
   }
 }
 
-function chooseByteUnit(queue: readonly PoolAsk[], memory: MemoryLedger | null): number {
-  let maxVal = memory === null ? 0 : Math.max(memory.capacity, memory.held);
+function chooseSafeUnit(
+  queue: readonly PoolAsk[],
+  memory: MemoryLedger | null,
+  maxJobs: number,
+  initialUnit: number,
+): number {
+  let maxVal = memory === null ? 0 : Math.max(toNonNegInt(memory.capacity), toNonNegInt(memory.held));
   for (const req of queue) {
-    maxVal = Math.max(maxVal, modelMaxValue(resolveMemoryModel(req)), req.floor ?? 0);
+    maxVal = Math.max(maxVal, modelMaxValue(resolveMemoryModel(req)), toNonNegInt(req.floor));
   }
-  return maxVal >= BYTE_NORMALIZATION_THRESHOLD ? KIB : 1;
+  const jobFactor = Math.max(1, Math.min(toNonNegInt(maxJobs), MAX_KERNEL_NAT));
+  let unit = initialUnit;
+  if (unit === 1 && maxVal >= BYTE_NORMALIZATION_THRESHOLD) {
+    unit = KIB;
+  }
+  // Grow `unit` by powers of 2 until every operand and `val * jobFactor` product fits comfortably below 2^48.
+  while (
+    unit < Number.MAX_SAFE_INTEGER / 2 &&
+    (Math.ceil(maxVal / unit) > MAX_KERNEL_NAT || Math.ceil(maxVal / unit) * jobFactor > MAX_KERNEL_PRODUCT)
+  ) {
+    unit *= 2;
+  }
+  return unit;
 }
 
-function toKernelMemory(model: MemoryModel, unit: number): KernelMemoryModel {
+function toKernelMemory(model: MemoryModel, unit: number, maxEffectiveJobs: number): KernelMemoryModel {
   switch (model.kind) {
     case 'flat':
-      return { $: 'MemFlat', kib: ceilUnits(model.bytes, unit) };
-    case 'proportional':
+      return { $: 'MemFlat', kib: Math.min(ceilUnits(model.bytes, unit), MAX_KERNEL_NAT) };
+    case 'proportional': {
+      const peak = Math.min(ceilUnits(model.peakBytes, unit), MAX_KERNEL_NAT);
+      const measured = Math.max(1, toNonNegInt(model.measuredJobs));
+      // Mathematically exact reduction: for all `1 <= k <= maxEffectiveJobs <= measured`,
+      // `max(peak, ceil(peak * k / measured)) == peak`, eliminating unbounded `measured` overflows.
+      if (measured >= maxEffectiveJobs) {
+        return { $: 'MemFlat', kib: peak };
+      }
       return {
         $: 'MemProportional',
-        peak_kib: ceilUnits(model.peakBytes, unit),
-        measured: Math.max(1, toNonNegInt(model.measuredJobs)),
+        peak_kib: peak,
+        measured,
       };
+    }
     case 'affine':
       return {
         $: 'MemAffine',
-        base_kib: ceilUnits(model.baseBytes, unit),
-        per_job_kib: ceilUnits(model.perJobBytes, unit),
+        base_kib: Math.min(ceilUnits(model.baseBytes, unit), MAX_KERNEL_NAT),
+        per_job_kib: Math.min(ceilUnits(model.perJobBytes, unit), MAX_KERNEL_NAT),
       };
   }
 }
@@ -212,25 +243,28 @@ function encodeLocks(
 function toKernelList<Ask extends PoolAsk>(
   queue: readonly Ask[],
   unit: number,
+  maxEffectiveJobs: number,
   perAskLocks?: readonly List<number>[],
 ): List<KernelAsk> {
   let list: List<KernelAsk> = NIL;
   for (let i = queue.length - 1; i >= 0; i -= 1) {
     const req = queue[i];
     if (req === undefined) continue;
+    const rawWant = toNonNegInt(req.want);
+    const boundedWant = rawWant === 0 ? 0 : Math.min(rawWant, Math.max(1, maxEffectiveJobs));
     list = {
       $: 'Con',
       head: {
         $: 'Ask',
         id: i,
-        want: toNonNegInt(req.want),
-        memory: toKernelMemory(resolveMemoryModel(req), unit),
-        floor_kib: ceilUnits(req.floor, unit),
+        want: boundedWant,
+        memory: toKernelMemory(resolveMemoryModel(req), unit, Math.max(1, boundedWant)),
+        floor_kib: Math.min(ceilUnits(req.floor, unit), MAX_KERNEL_NAT),
         lock_set: perAskLocks?.[i] ?? NIL,
         alone: req.alone === true,
         gated: req.gated === true,
         lend: req.lend === true,
-        left: toNonNegInt(req.left),
+        left: Math.min(toNonNegInt(req.left), MAX_KERNEL_NAT),
       },
       tail: list,
     };
@@ -257,16 +291,27 @@ function mapWaitReason(reason: WaitReason): Admission<PoolAsk>['waiting'] {
 
 /** Memory charged in KiB when `ask` (fields interpreted in KiB) is lent `tokens`. */
 export function chargeAtKib(ask: PoolAsk, tokens: number): number {
-  return charge_at(toKernelMemory(resolveMemoryModel(ask), 1), toNonNegInt(ask.floor), toNonNegInt(tokens));
+  const k = Math.min(toNonNegInt(tokens), MAX_KERNEL_NAT);
+  const unit = chooseSafeUnit([ask], null, Math.max(1, k), 1);
+  return (
+    charge_at(
+      toKernelMemory(resolveMemoryModel(ask), unit, Math.max(1, k)),
+      Math.min(ceilUnits(ask.floor, unit), MAX_KERNEL_NAT),
+      k,
+    ) * unit
+  );
 }
 
 /** Maximum tokens up to `most` fitting in `roomKib` KiB (ask fields in KiB). */
 export function tokensFittingKib(ask: PoolAsk, most: number, roomKib: number): number {
+  const m = Math.min(toNonNegInt(most), MAX_KERNEL_NAT);
+  const room = toNonNegInt(roomKib);
+  const unit = chooseSafeUnit([ask], { capacity: room, held: 0 }, Math.max(1, m), 1);
   return tokens_fitting(
-    toKernelMemory(resolveMemoryModel(ask), 1),
-    toNonNegInt(ask.floor),
-    toNonNegInt(most),
-    toNonNegInt(roomKib),
+    toKernelMemory(resolveMemoryModel(ask), unit, Math.max(1, m)),
+    Math.min(ceilUnits(ask.floor, unit), MAX_KERNEL_NAT),
+    m,
+    Math.min(floorUnits(room, unit), MAX_KERNEL_NAT),
   );
 }
 
@@ -279,67 +324,17 @@ export function admitKib<Ask extends PoolAsk>(
   lendable = true,
   allowBackfill = false,
 ): Admission<Ask> {
+  const avail = Math.min(toNonNegInt(available), MAX_KERNEL_NAT);
+  const maxJobs = Math.max(1, avail);
+  const unit = chooseSafeUnit(queue, memory, maxJobs, 1);
   const { held: heldLocks, perAsk } = encodeLocks(queue, holding.locks);
   const result = admit_queue(
-    toKernelList(queue, 1, perAsk),
-    toNonNegInt(available),
+    toKernelList(queue, unit, maxJobs, perAsk),
+    avail,
     memory !== null,
-    memory === null ? 0 : toNonNegInt(memory.capacity),
-    memory === null ? 0 : toNonNegInt(memory.held),
-    toNonNegInt(holding.holders),
-    holding.alone,
-    heldLocks,
-    lendable,
-    allowBackfill,
-  );
-  const grants: PoolGrant<Ask>[] = [];
-  for (let node = result.grants; node.$ === 'Con'; node = node.tail) {
-    const request = queue[node.head.id];
-    if (request === undefined) continue;
-    grants.push({
-      index: node.head.id,
-      request,
-      tokens: node.head.tokens,
-      charge: node.head.charge_kib,
-      oversized: node.head.oversized,
-    });
-  }
-  return { grants, waiting: mapWaitReason(result.waiting) };
-}
-
-/**
- * The bytes `ask` is charged when it is lent `tokens`. Normalizes multi-MiB byte quantities to KiB
- * before invoking the proven `charge_at` kernel so products never overflow 48-bit Nat arithmetic.
- */
-export function chargeAt(ask: PoolAsk, tokens: number): number {
-  const unit = chooseByteUnit([ask], null);
-  return (
-    charge_at(toKernelMemory(resolveMemoryModel(ask), unit), ceilUnits(ask.floor, unit), toNonNegInt(tokens)) * unit
-  );
-}
-
-/**
- * CPU + memory + lock-set pool admission via the proven `admit_queue` kernel. Lock-blocked waiters
- * are skipped while holding 0 CPU and 0 RAM so runnable disjoint peers can proceed; defaults to
- * strict FIFO on `WaitMemory` (`allowBackfill = false`). Normalizes byte ledgers >= 1 MiB to KiB.
- */
-export function admit<Ask extends PoolAsk>(
-  queue: readonly Ask[],
-  available: number,
-  memory: MemoryLedger | null,
-  holding: Holding = NOTHING_HELD,
-  lendable = true,
-  allowBackfill = false,
-): Admission<Ask> {
-  const unit = chooseByteUnit(queue, memory);
-  const { held: heldLocks, perAsk } = encodeLocks(queue, holding.locks);
-  const result = admit_queue(
-    toKernelList(queue, unit, perAsk),
-    toNonNegInt(available),
-    memory !== null,
-    memory === null ? 0 : floorUnits(memory.capacity, unit),
-    memory === null ? 0 : ceilUnits(memory.held, unit),
-    toNonNegInt(holding.holders),
+    memory === null ? 0 : Math.min(floorUnits(memory.capacity, unit), MAX_KERNEL_NAT),
+    memory === null ? 0 : Math.min(ceilUnits(memory.held, unit), MAX_KERNEL_NAT),
+    Math.min(toNonNegInt(holding.holders), MAX_KERNEL_NAT),
     holding.alone,
     heldLocks,
     lendable,
@@ -357,7 +352,68 @@ export function admit<Ask extends PoolAsk>(
       oversized: node.head.oversized,
     });
   }
-  return { grants, waiting: mapWaitReason(result.waiting) };
+  return { grants, waiting: mapWaitReason(result.waiting), needsCpu: result.needs_cpu };
+}
+
+/**
+ * The bytes `ask` is charged when it is lent `tokens`. Dynamically scales large byte quantities
+ * before invoking the proven `charge_at` kernel so products never overflow 48-bit Nat arithmetic.
+ */
+export function chargeAt(ask: PoolAsk, tokens: number): number {
+  const k = Math.min(toNonNegInt(tokens), MAX_KERNEL_NAT);
+  const unit = chooseSafeUnit([ask], null, Math.max(1, k), 1);
+  return (
+    charge_at(
+      toKernelMemory(resolveMemoryModel(ask), unit, Math.max(1, k)),
+      Math.min(ceilUnits(ask.floor, unit), MAX_KERNEL_NAT),
+      k,
+    ) * unit
+  );
+}
+
+/**
+ * CPU + memory + lock-set pool admission via the proven `admit_queue` kernel. Lock-blocked waiters
+ * are skipped while holding 0 CPU and 0 RAM so runnable disjoint peers can proceed; defaults to
+ * strict FIFO on `WaitMemory` (`allowBackfill = false`). Dynamically scales large byte quantities
+ * so no valid finite input can overflow 48-bit Nat arithmetic.
+ */
+export function admit<Ask extends PoolAsk>(
+  queue: readonly Ask[],
+  available: number,
+  memory: MemoryLedger | null,
+  holding: Holding = NOTHING_HELD,
+  lendable = true,
+  allowBackfill = false,
+): Admission<Ask> {
+  const avail = Math.min(toNonNegInt(available), MAX_KERNEL_NAT);
+  const maxJobs = Math.max(1, avail);
+  const unit = chooseSafeUnit(queue, memory, maxJobs, 1);
+  const { held: heldLocks, perAsk } = encodeLocks(queue, holding.locks);
+  const result = admit_queue(
+    toKernelList(queue, unit, maxJobs, perAsk),
+    avail,
+    memory !== null,
+    memory === null ? 0 : Math.min(floorUnits(memory.capacity, unit), MAX_KERNEL_NAT),
+    memory === null ? 0 : Math.min(ceilUnits(memory.held, unit), MAX_KERNEL_NAT),
+    Math.min(toNonNegInt(holding.holders), MAX_KERNEL_NAT),
+    holding.alone,
+    heldLocks,
+    lendable,
+    allowBackfill,
+  );
+  const grants: PoolGrant<Ask>[] = [];
+  for (let node = result.grants; node.$ === 'Con'; node = node.tail) {
+    const request = queue[node.head.id];
+    if (request === undefined) continue;
+    grants.push({
+      index: node.head.id,
+      request,
+      tokens: node.head.tokens,
+      charge: node.head.charge_kib * unit,
+      oversized: node.head.oversized,
+    });
+  }
+  return { grants, waiting: mapWaitReason(result.waiting), needsCpu: result.needs_cpu };
 }
 
 /** Work-conserving `WaitMemory` backfill admission (`allowBackfill = true`; `WaitAlone` remains exclusive). */
@@ -371,14 +427,29 @@ export function admitBackfill<Ask extends PoolAsk>(
   return admit(queue, available, memory, holding, lendable, true);
 }
 
-/** Release a single holder at most once via the proven `release_holder` kernel. */
+/**
+ * Release a single holder at most once via the proven `release_holder` kernel.
+ * Preserves exact byte counts with zero rounding when the released ID is absent or while all byte
+ * values fit within 44-bit kernel Nat range (up to 16 TiB).
+ */
 export function releaseHeldGrant(
   id: number,
   free: number,
   held: number,
   holders: readonly HeldGrant[],
 ): ReleaseGrantResult {
-  const unit = Math.max(held, ...holders.map((h) => h.charge)) >= BYTE_NORMALIZATION_THRESHOLD ? KIB : 1;
+  const targetId = toNonNegInt(id);
+  if (!holders.some((h) => toNonNegInt(h.id) === targetId)) {
+    return { released: false, free, held, holders };
+  }
+  let maxCharge = toNonNegInt(held);
+  for (const h of holders) {
+    maxCharge = Math.max(maxCharge, toNonNegInt(h.charge));
+  }
+  let unit = 1;
+  while (unit < Number.MAX_SAFE_INTEGER / 2 && Math.ceil(maxCharge / unit) > MAX_KERNEL_NAT) {
+    unit *= 2;
+  }
   let list: List<KernelHolder> = NIL;
   for (let i = holders.length - 1; i >= 0; i -= 1) {
     const h = holders[i];
@@ -388,14 +459,19 @@ export function releaseHeldGrant(
       head: {
         $: 'Holder',
         id: toNonNegInt(h.id),
-        tokens: toNonNegInt(h.tokens),
-        charge_kib: ceilUnits(h.charge, unit),
+        tokens: Math.min(toNonNegInt(h.tokens), MAX_KERNEL_NAT),
+        charge_kib: Math.min(ceilUnits(h.charge, unit), MAX_KERNEL_NAT),
         exclusive: h.exclusive,
       },
       tail: list,
     };
   }
-  const res = release_holder(toNonNegInt(id), toNonNegInt(free), ceilUnits(held, unit), list);
+  const res = release_holder(
+    targetId,
+    Math.min(toNonNegInt(free), MAX_KERNEL_NAT),
+    Math.min(ceilUnits(held, unit), MAX_KERNEL_NAT),
+    list,
+  );
   const remaining: HeldGrant[] = [];
   for (let node = res.holders; node.$ === 'Con'; node = node.tail) {
     remaining.push({
@@ -415,12 +491,17 @@ export function releaseHeldGrant(
 
 /** Queue insertion position via the proven `place_index` kernel. */
 export function place(queue: readonly PoolAsk[], ask: PoolAsk): number {
-  return place_index(toKernelList(queue, 1), ask.alone === true, ask.lend === true, toNonNegInt(ask.left));
+  return place_index(
+    toKernelList(queue, 1, 1),
+    ask.alone === true,
+    ask.lend === true,
+    Math.min(toNonNegInt(ask.left), MAX_KERNEL_NAT),
+  );
 }
 
 // --- Cold -> Learned Workload Memory Estimator -------------------------------------------
 
-export type PeakObservationSource = 'tree' | 'rusage';
+export type PeakObservationSource = 'tree' | 'rusage' | 'rusage-fallback';
 
 export interface PeakObservation {
   readonly jobs: number;
@@ -457,7 +538,7 @@ export function recordPeakObservation(
   sample: PeakObservation | null,
   credible: boolean,
 ): readonly PeakObservation[] {
-  if (!credible || sample === null) {
+  if (!credible || sample === null || sample.source === 'rusage-fallback') {
     return history;
   }
   const jobs = Math.floor(sample.jobs);
@@ -505,11 +586,13 @@ export function estimateMemoryRequest(input: EstimateMemoryInput): EstimatedMemo
       ? Math.floor(input.capacityBytes)
       : null;
 
-  // Keep only credible width-enforced points, deduplicated by width (most recent wins).
+  // Keep only credible width-enforced points (never `rusage-fallback` or borrowed/unenforced runs),
+  // deduplicated by width (most recent wins).
   const byWidth = new Map<number, PeakObservation>();
   for (const obs of input.observations) {
     if (
       obs.enforcedJobs &&
+      obs.source !== 'rusage-fallback' &&
       Number.isSafeInteger(obs.jobs) &&
       obs.jobs >= 1 &&
       Number.isSafeInteger(obs.peakBytes) &&
@@ -577,7 +660,16 @@ export function estimateMemoryRequest(input: EstimateMemoryInput): EstimatedMemo
 
   // Cold priors (0 credible points).
   if (input.workload === 'rust-precompile' || input.workload === 'rust-build') {
-    const memMib = capacity === null ? 0 : Math.floor(capacity / MIB);
+    if (capacity === null) {
+      // Fail closed conservatively if memory capacity was not provided rather than charging 0 bytes.
+      return {
+        wantJobs: Math.max(1, Math.min(demand, 4)),
+        memory: flatMemory(18 * GIB),
+        floorBytes: 0,
+        basis: 'cold-rust',
+      };
+    }
+    const memMib = Math.floor(capacity / MIB);
     const budget = compile_budget(demand, memMib);
     return {
       wantJobs: Math.max(1, Math.min(demand, budget.want)),

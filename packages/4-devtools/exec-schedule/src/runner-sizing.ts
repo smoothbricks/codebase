@@ -54,7 +54,7 @@ export const GRANTED_CPUS_ENV = 'MBX_RESERVE_CPUS';
 export const WANT_ENV = 'BOUNDED_EXEC_CPU_WANT';
 
 const CARGO_BUILD =
-  /(?<=^|[\s;&|()])(?:cargo(?:\s+-\S+)*\s+(?:build|test|check|clippy|rustc|doc|run|nextest\s+archive)|napi\s+build)(?=\s|$)/;
+  /(?<=^|[\s;&|()])(?:(?:[^\s;&|()<>'"`\\=]*\/)?cargo(?:\s+-\S+)*\s+(?:build|test|check|clippy|rustc|doc|run|nextest\s+archive)|(?:[^\s;&|()<>'"`\\=]*\/)?napi\s+build)(?=\s|$)/;
 const GO_BUILD = /(?<=^|[\s;&|()])go\s+build(?=\s|$)|(?<=^|[\s;&|()'"`/])smoo-nx-go-test-build(?:\.js)?(?=[\s'"`]|$)/;
 const TTSC_CMD = /(?<=^|[\s;&|()'"`/])ttsc(?=\s|$)/;
 const SCRIPTC_CMD = /(?<=^|[\s;&|()'"`/])scriptc(?=\s|$)/;

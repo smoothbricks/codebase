@@ -227,7 +227,7 @@ type Ask is Data:
   }
 
 type Grant is Data:
-  Grant{id: Nat, tokens: Nat, charge_kib: Nat, oversized: Bool}
+  Grant{id: Nat, tokens: Nat, charge_kib: Nat, oversized: Bool, locks: +List<Nat>}
 
 type WaitReason is Data:
   WaitNone{}
@@ -238,32 +238,52 @@ type WaitReason is Data:
   WaitLock{}
 
 type AdmitResult is Data:
-  AdmitResult{grants: +List<Grant>, waiting: WaitReason, free: Nat, held_kib: Nat}
+  AdmitResult{grants: +List<Grant>, waiting: WaitReason, needs_cpu: Bool, free: Nat, held_kib: Nat}
 
 type Step is Data:
   Stop{reason: WaitReason}
-  Skip{reason: WaitReason}
-  Take{grant: Grant, locks: +List<Nat>, stop_after: Bool, stop_reason: WaitReason}
+  Skip{reason: WaitReason, is_lend: Bool}
+  Take{grant: Grant, stop_after: Bool, stop_reason: WaitReason}
 
 def ar_grants(r: AdmitResult) -> +List<Grant>:
   match r:
-    case AdmitResult{g, w, f, hm}:
+    case AdmitResult{g, w, nc, f, hm}:
       g
+
+def ar_needs_cpu(r: AdmitResult) -> Bool:
+  match r:
+    case AdmitResult{g, w, nc, f, hm}:
+      nc
 
 def ar_free(r: AdmitResult) -> Nat:
   match r:
-    case AdmitResult{g, w, f, hm}:
+    case AdmitResult{g, w, nc, f, hm}:
       f
 
 def ar_held(r: AdmitResult) -> Nat:
   match r:
-    case AdmitResult{g, w, f, hm}:
+    case AdmitResult{g, w, nc, f, hm}:
       hm
 
 def ar_cons(+g: Grant, r: AdmitResult) -> AdmitResult:
   match r:
-    case AdmitResult{gs, w, f, hm}:
-      AdmitResult{g <> gs, w, f, hm}
+    case AdmitResult{gs, w, nc, f, hm}:
+      AdmitResult{g <> gs, w, nc, f, hm}
+
+def reason_needs_cpu(r: WaitReason) -> Bool:
+  match r:
+    case WaitNone{}:
+      False{}
+    case WaitCpu{}:
+      True{}
+    case WaitMemory{}:
+      False{}
+    case WaitAlone{}:
+      False{}
+    case WaitSettle{}:
+      False{}
+    case WaitLock{}:
+      False{}
 
 def first_wait(prev: WaitReason, +next: WaitReason) -> WaitReason:
   match prev:
@@ -344,8 +364,7 @@ def make_take(
   +toks: Nat,
 ) -> Step:
   Take{
-    Grant{id, toks, decide_charge(mem, floor_kib, toks, has_mem), oversized},
-    locks,
+    Grant{id, toks, decide_charge(mem, floor_kib, toks, has_mem), oversized, locks},
     Bool.or(alone, oversized),
     stop_wait_for(alone),
   }
@@ -484,7 +503,7 @@ def step_with_lock(
 ) -> Step:
   match lock_ok:
     case False{}:
-      Skip{WaitLock{}}
+      Skip{WaitLock{}, lend}
     case True{}:
       step_with_settle(
         id,
@@ -585,25 +604,25 @@ def admit_after(
   match rest:
     case Nil{}:
       match st:
-        case Stop{reason}:
-          AdmitResult{[], first_wait(wait_acc, reason), free, held_kib}
-        case Skip{reason}:
-          AdmitResult{[], first_wait(wait_acc, reason), free, held_kib}
-        case Take{Grant{+id, +toks, +chg, +ov}, req_locks, stop_after, stop_reason}:
-          AdmitResult{[Grant{id, toks, chg, ov}], wait_acc, Nat.sub(free, toks), Nat.add(held_kib, chg)}
+        case Stop{+reason}:
+          AdmitResult{[], first_wait(wait_acc, reason), reason_needs_cpu(reason), free, held_kib}
+        case Skip{reason, is_lend}:
+          AdmitResult{[], first_wait(wait_acc, reason), False{}, free, held_kib}
+        case Take{Grant{+id, +toks, +chg, +ov, +req_locks}, stop_after, stop_reason}:
+          AdmitResult{[Grant{id, toks, chg, ov, req_locks}], wait_acc, False{}, Nat.sub(free, toks), Nat.add(held_kib, chg)}
     case Con{+next_req, +next_rest}:
       match st:
-        case Skip{+reason}:
+        case Skip{+reason, +is_lend}:
           admit_after(
             next_rest,
-            admit_step(next_req, free, has_mem, cap_kib, held_kib, holders, active_locks, lendable),
+            admit_step(next_req, free, has_mem, cap_kib, held_kib, holders, active_locks, Bool.and(lendable, is_lend)),
             free,
             has_mem,
             cap_kib,
             held_kib,
             holders,
             active_locks,
-            lendable,
+            Bool.and(lendable, is_lend),
             allow_backfill,
             first_wait(wait_acc, reason),
           )
@@ -612,36 +631,36 @@ def admit_after(
             case WaitMemory{} True{}:
               admit_after(
                 next_rest,
-                admit_step(next_req, free, has_mem, cap_kib, held_kib, holders, active_locks, lendable),
+                admit_step(next_req, free, has_mem, cap_kib, held_kib, holders, active_locks, False{}),
                 free,
                 has_mem,
                 cap_kib,
                 held_kib,
                 holders,
                 active_locks,
-                lendable,
+                False{},
                 True{},
                 first_wait(wait_acc, WaitMemory{}),
               )
             case WaitMemory{} False{}:
-              AdmitResult{[], first_wait(wait_acc, WaitMemory{}), free, held_kib}
+              AdmitResult{[], first_wait(wait_acc, WaitMemory{}), False{}, free, held_kib}
             case WaitNone{} bf0:
-              AdmitResult{[], first_wait(wait_acc, WaitNone{}), free, held_kib}
+              AdmitResult{[], first_wait(wait_acc, WaitNone{}), False{}, free, held_kib}
             case WaitCpu{} bf0:
-              AdmitResult{[], first_wait(wait_acc, WaitCpu{}), free, held_kib}
+              AdmitResult{[], first_wait(wait_acc, WaitCpu{}), True{}, free, held_kib}
             case WaitAlone{} bf0:
-              AdmitResult{[], first_wait(wait_acc, WaitAlone{}), free, held_kib}
+              AdmitResult{[], first_wait(wait_acc, WaitAlone{}), False{}, free, held_kib}
             case WaitSettle{} bf0:
-              AdmitResult{[], first_wait(wait_acc, WaitSettle{}), free, held_kib}
+              AdmitResult{[], first_wait(wait_acc, WaitSettle{}), False{}, free, held_kib}
             case WaitLock{} bf0:
-              AdmitResult{[], first_wait(wait_acc, WaitLock{}), free, held_kib}
-        case Take{Grant{+id, +toks, +chg, +ov}, +req_locks, stop_after, +stop_reason}:
+              AdmitResult{[], first_wait(wait_acc, WaitLock{}), False{}, free, held_kib}
+        case Take{Grant{+id, +toks, +chg, +ov, +req_locks}, stop_after, +stop_reason}:
           match stop_after:
             case True{}:
-              AdmitResult{[Grant{id, toks, chg, ov}], first_wait(wait_acc, stop_reason), Nat.sub(free, toks), Nat.add(held_kib, chg)}
+              AdmitResult{[Grant{id, toks, chg, ov, req_locks}], first_wait(wait_acc, stop_reason), False{}, Nat.sub(free, toks), Nat.add(held_kib, chg)}
             case False{}:
               ar_cons(
-                Grant{id, toks, chg, ov},
+                Grant{id, toks, chg, ov, req_locks},
                 admit_after(
                   next_rest,
                   admit_step(
@@ -679,7 +698,7 @@ def admit_loop(
 ) -> AdmitResult:
   match queue:
     case Nil{}:
-      AdmitResult{[], WaitNone{}, free, held_kib}
+      AdmitResult{[], WaitNone{}, False{}, free, held_kib}
     case Con{+req, +rest}:
       admit_after(
         rest,
@@ -698,9 +717,9 @@ def admit_loop(
 def admit_when_alone(queue: +List<Ask>, +free: Nat, +held_kib: Nat) -> AdmitResult:
   match queue:
     case Nil{}:
-      AdmitResult{[], WaitNone{}, free, held_kib}
+      AdmitResult{[], WaitNone{}, False{}, free, held_kib}
     case Con{h, t}:
-      AdmitResult{[], WaitAlone{}, free, held_kib}
+      AdmitResult{[], WaitAlone{}, False{}, free, held_kib}
 
 def admit_queue(
   +queue: +List<Ask>,
@@ -2937,32 +2956,32 @@ def sum_granted(gs: +List<Grant>) -> Nat:
   match gs:
     case Nil{}:
       0n
-    case Con{Grant{id, tokens, charge_kib, oversized}, t}:
+    case Con{Grant{id, tokens, charge_kib, oversized, ls}, t}:
       Nat.add(tokens, sum_granted(t))
 
 def sum_charged(gs: +List<Grant>) -> Nat:
   match gs:
     case Nil{}:
       0n
-    case Con{Grant{id, tokens, charge_kib, oversized}, t}:
+    case Con{Grant{id, tokens, charge_kib, oversized, ls}, t}:
       Nat.add(charge_kib, sum_charged(t))
 
 def step_tokens(st: Step) -> Nat:
   match st:
     case Stop{reason}:
       0n
-    case Skip{reason}:
+    case Skip{reason, is_lend}:
       0n
-    case Take{Grant{id, toks, chg, ov}, ls, stop_after, sr}:
+    case Take{Grant{id, toks, chg, ov, ls}, stop_after, sr}:
       toks
 
 def step_charge(st: Step) -> Nat:
   match st:
     case Stop{reason}:
       0n
-    case Skip{reason}:
+    case Skip{reason, is_lend}:
       0n
-    case Take{Grant{id, toks, chg, ov}, ls, stop_after, sr}:
+    case Take{Grant{id, toks, chg, ov, ls}, stop_after, sr}:
       chg
 
 def decide_tokens_le_most(+mem: MemoryModel, +floor_kib: Nat, +most: Nat, +room_kib: Nat, +has_mem: Bool, +oversized: Bool)
@@ -3042,12 +3061,12 @@ def admit_step_le_free(+req: Ask, +free: Nat, +has_mem: Bool, +cap_kib: Nat, +he
     case Ask{id, want, mem, fl, ls, alone, gated, lend, left}:
       step_with_alone_le_bound(id, want, mem, fl, ls, alone, lend, free, has_mem, cap_kib, held_kib, holders, active_locks, lendable, Bool.and(alone, Nat.is_gt(holders, 0n)), free, min_le_r(want, free))
 
-def ar_cons_conserved(+id: Nat, +toks: Nat, +ch: Nat, +ov: Bool, +r: AdmitResult, +free: Nat,
+def ar_cons_conserved(+id: Nat, +toks: Nat, +ch: Nat, +ov: Bool, +rls: +List<Nat>, +r: AdmitResult, +free: Nat,
   +le_tf: {Nat.is_le(toks, free) == True{} : Bool},
   ih: {Nat.add(sum_granted(ar_grants(r)), ar_free(r)) == Nat.sub(free, toks) : Nat})
-  -> {Nat.add(sum_granted(ar_grants(ar_cons(Grant{id, toks, ch, ov}, r))), ar_free(ar_cons(Grant{id, toks, ch, ov}, r))) == free : Nat}:
+  -> {Nat.add(sum_granted(ar_grants(ar_cons(Grant{id, toks, ch, ov, rls}, r))), ar_free(ar_cons(Grant{id, toks, ch, ov, rls}, r))) == free : Nat}:
   match r:
-    case AdmitResult{gs, w, rf, hm}:
+    case AdmitResult{gs, w, nc, rf, hm}:
       Equal.trans(Nat,
         Nat.add(Nat.add(toks, sum_granted(gs)), rf),
         Nat.add(toks, Nat.add(sum_granted(gs), rf)),
@@ -3079,9 +3098,9 @@ def admit_after_conserved(
       match st:
         case Stop{reason}:
           {==}
-        case Skip{reason}:
+        case Skip{reason, is_lend}:
           {==}
-        case Take{Grant{id, toks, chg, ov}, rls, stop_after, sr}:
+        case Take{Grant{id, toks, chg, ov, rls}, stop_after, sr}:
           Equal.trans(Nat,
             Nat.add(Nat.add(toks, 0n), Nat.sub(free, toks)),
             Nat.add(toks, Nat.sub(free, toks)),
@@ -3090,36 +3109,36 @@ def admit_after_conserved(
             add_sub_cancel(toks, free, le_sf))
     case Con{next_req, next_rest}:
       match st:
-        case Skip{reason}:
+        case Skip{reason, is_lend}:
           admit_after_conserved(
             next_rest,
-            admit_step(next_req, free, has_mem, cap_kib, held_kib, holders, active_locks, lendable),
+            admit_step(next_req, free, has_mem, cap_kib, held_kib, holders, active_locks, Bool.and(lendable, is_lend)),
             free,
             has_mem,
             cap_kib,
             held_kib,
             holders,
             active_locks,
-            lendable,
+            Bool.and(lendable, is_lend),
             allow_backfill,
             first_wait(wait_acc, reason),
-            admit_step_le_free(next_req, free, has_mem, cap_kib, held_kib, holders, active_locks, lendable))
+            admit_step_le_free(next_req, free, has_mem, cap_kib, held_kib, holders, active_locks, Bool.and(lendable, is_lend)))
         case Stop{reason}:
           match reason allow_backfill:
             case WaitMemory{} True{}:
               admit_after_conserved(
                 next_rest,
-                admit_step(next_req, free, has_mem, cap_kib, held_kib, holders, active_locks, lendable),
+                admit_step(next_req, free, has_mem, cap_kib, held_kib, holders, active_locks, False{}),
                 free,
                 has_mem,
                 cap_kib,
                 held_kib,
                 holders,
                 active_locks,
-                lendable,
+                False{},
                 True{},
                 first_wait(wait_acc, WaitMemory{}),
-                admit_step_le_free(next_req, free, has_mem, cap_kib, held_kib, holders, active_locks, lendable))
+                admit_step_le_free(next_req, free, has_mem, cap_kib, held_kib, holders, active_locks, False{}))
             case WaitMemory{} False{}:
               {==}
             case WaitNone{} bf0:
@@ -3132,7 +3151,7 @@ def admit_after_conserved(
               {==}
             case WaitLock{} bf0:
               {==}
-        case Take{Grant{id, toks, chg, ov}, rls, stop_after, sr}:
+        case Take{Grant{id, toks, chg, ov, rls}, stop_after, sr}:
           match stop_after:
             case True{}:
               Equal.trans(Nat,
@@ -3147,6 +3166,7 @@ def admit_after_conserved(
                 toks,
                 chg,
                 ov,
+                rls,
                 admit_after(
                   next_rest,
                   admit_step(next_req, Nat.sub(free, toks), has_mem, cap_kib, Nat.add(held_kib, chg), Nat.add(holders, 1n), locks_union(rls, active_locks), lendable),
@@ -3232,11 +3252,11 @@ def admit_conserves_tokens(q, free, has_mem, cap_kib, held_kib, holders, alone_h
       admit_loop_conserved(q, free, has_mem, cap_kib, held_kib, holders, held_locks, lendable, allow_backfill)
 
 # RAM conservation: `held_kib + sum_charged(grants) == ar_held(result)`
-def ar_cons_mem_conserved(+id: Nat, +toks: Nat, +chg: Nat, +ov: Bool, +r: AdmitResult, +held_kib: Nat,
+def ar_cons_mem_conserved(+id: Nat, +toks: Nat, +chg: Nat, +ov: Bool, +rls: +List<Nat>, +r: AdmitResult, +held_kib: Nat,
   ih: {Nat.add(Nat.add(held_kib, chg), sum_charged(ar_grants(r))) == ar_held(r) : Nat})
-  -> {Nat.add(held_kib, sum_charged(ar_grants(ar_cons(Grant{id, toks, chg, ov}, r)))) == ar_held(ar_cons(Grant{id, toks, chg, ov}, r)) : Nat}:
+  -> {Nat.add(held_kib, sum_charged(ar_grants(ar_cons(Grant{id, toks, chg, ov, rls}, r)))) == ar_held(ar_cons(Grant{id, toks, chg, ov, rls}, r)) : Nat}:
   match r:
-    case AdmitResult{gs, w, rf, hm}:
+    case AdmitResult{gs, w, nc, rf, hm}:
       Equal.trans(Nat,
         Nat.add(held_kib, Nat.add(chg, sum_charged(gs))),
         Nat.add(Nat.add(held_kib, chg), sum_charged(gs)),
@@ -3262,18 +3282,18 @@ def admit_after_mem_conserved(
       match st:
         case Stop{reason}:
           add_zero_r(held_kib)
-        case Skip{reason}:
+        case Skip{reason, is_lend}:
           add_zero_r(held_kib)
-        case Take{Grant{id, toks, chg, ov}, rls, stop_after, sr}:
+        case Take{Grant{id, toks, chg, ov, rls}, stop_after, sr}:
           Equal.cong(Nat, Nat, x => Nat.add(held_kib, x), Nat.add(chg, 0n), chg, add_zero_r(chg))
     case Con{next_req, next_rest}:
       match st:
-        case Skip{reason}:
-          admit_after_mem_conserved(next_rest, admit_step(next_req, free, has_mem, cap_kib, held_kib, holders, active_locks, lendable), free, has_mem, cap_kib, held_kib, holders, active_locks, lendable, allow_backfill, first_wait(wait_acc, reason))
+        case Skip{reason, is_lend}:
+          admit_after_mem_conserved(next_rest, admit_step(next_req, free, has_mem, cap_kib, held_kib, holders, active_locks, Bool.and(lendable, is_lend)), free, has_mem, cap_kib, held_kib, holders, active_locks, Bool.and(lendable, is_lend), allow_backfill, first_wait(wait_acc, reason))
         case Stop{reason}:
           match reason allow_backfill:
             case WaitMemory{} True{}:
-              admit_after_mem_conserved(next_rest, admit_step(next_req, free, has_mem, cap_kib, held_kib, holders, active_locks, lendable), free, has_mem, cap_kib, held_kib, holders, active_locks, lendable, True{}, first_wait(wait_acc, WaitMemory{}))
+              admit_after_mem_conserved(next_rest, admit_step(next_req, free, has_mem, cap_kib, held_kib, holders, active_locks, False{}), free, has_mem, cap_kib, held_kib, holders, active_locks, False{}, True{}, first_wait(wait_acc, WaitMemory{}))
             case WaitMemory{} False{}:
               add_zero_r(held_kib)
             case WaitNone{} bf0:
@@ -3286,7 +3306,7 @@ def admit_after_mem_conserved(
               add_zero_r(held_kib)
             case WaitLock{} bf0:
               add_zero_r(held_kib)
-        case Take{Grant{id, toks, chg, ov}, rls, stop_after, sr}:
+        case Take{Grant{id, toks, chg, ov, rls}, stop_after, sr}:
           match stop_after:
             case True{}:
               Equal.cong(Nat, Nat, x => Nat.add(held_kib, x), Nat.add(chg, 0n), chg, add_zero_r(chg))
@@ -3296,6 +3316,7 @@ def admit_after_mem_conserved(
                 toks,
                 chg,
                 ov,
+                rls,
                 admit_after(
                   next_rest,
                   admit_step(next_req, Nat.sub(free, toks), has_mem, cap_kib, Nat.add(held_kib, chg), Nat.add(holders, 1n), locks_union(rls, active_locks), lendable),
@@ -3433,20 +3454,20 @@ law admit_step_blocks_conflicting_lock:
   for +active_locks: +List<Nat>
   for +lendable: Bool
   for hconflict: {locks_disjoint(ls, active_locks) == False{} : Bool}
-  {admit_step(Ask{id, want, mem, fl, ls, False{}, gated, lend, left}, free, has_mem, cap_kib, held_kib, holders, active_locks, lendable) == Skip{WaitLock{}} : Step}
+  {admit_step(Ask{id, want, mem, fl, ls, False{}, gated, lend, left}, free, has_mem, cap_kib, held_kib, holders, active_locks, lendable) == Skip{WaitLock{}, lend} : Step}
 
 def admit_step_blocks_conflicting_lock(id, want, mem, fl, ls, gated, lend, left, free, has_mem, cap_kib, held_kib, holders, active_locks, lendable, hconflict):
   Equal.cong(Bool, Step, b => step_with_lock(id, want, mem, fl, ls, False{}, lend, free, has_mem, cap_kib, held_kib, holders, lendable, b), locks_disjoint(ls, active_locks), False{}, hconflict)
 
 # 2) Batch lock disjointness: every grant in a batch has locks disjoint from `held_locks`
-#    and from every earlier grant in the same admission batch.
+#    and pairwise disjoint from every earlier grant in the same admission batch.
 def step_locks_ok(st: Step, +active_locks: +List<Nat>) -> Bool:
   match st:
     case Stop{reason}:
       True{}
-    case Skip{reason}:
+    case Skip{reason, is_lend}:
       True{}
-    case Take{g, ls, sa, sr}:
+    case Take{Grant{id, toks, chg, ov, ls}, sa, sr}:
       locks_disjoint(ls, active_locks)
 
 def step_with_cpu_disjoint(+id: Nat, +mem: MemoryModel, +fl: Nat, +ls: +List<Nat>, +alone: Bool, +has_mem: Bool, +ov: Bool, +rk: Nat, +most: Nat, +active_locks: +List<Nat>, hok: {locks_disjoint(ls, active_locks) == True{} : Bool}) -> {step_locks_ok(step_with_cpu(id, mem, fl, ls, alone, has_mem, ov, rk, most), active_locks) == True{} : Bool}:
@@ -3502,6 +3523,288 @@ def admit_step_locks_disjoint(req, free, has_mem, cap_kib, held_kib, holders, ac
   match req:
     case Ask{id, want, mem, fl, ls, alone, gated, lend, left}:
       step_with_alone_disjoint(id, want, mem, fl, ls, alone, lend, free, has_mem, cap_kib, held_kib, holders, active_locks, lendable, Bool.and(alone, Nat.is_gt(holders, 0n)))
+
+def batch_locks_disjoint(gs: +List<Grant>, +active_locks: +List<Nat>) -> Bool:
+  match gs:
+    case Nil{}:
+      True{}
+    case Con{Grant{id, toks, chg, ov, +ls}, rest}:
+      Bool.and(locks_disjoint(ls, active_locks), batch_locks_disjoint(rest, locks_union(ls, active_locks)))
+
+def ar_cons_locks_disjoint(
+  +id: Nat,
+  +toks: Nat,
+  +chg: Nat,
+  +ov: Bool,
+  +ls: +List<Nat>,
+  +r: AdmitResult,
+  +active_locks: +List<Nat>,
+  hhead: {locks_disjoint(ls, active_locks) == True{} : Bool},
+  htail: {batch_locks_disjoint(ar_grants(r), locks_union(ls, active_locks)) == True{} : Bool},
+) -> {batch_locks_disjoint(ar_grants(ar_cons(Grant{id, toks, chg, ov, ls}, r)), active_locks) == True{} : Bool}:
+  match r:
+    case AdmitResult{gs, w, nc, rf, hm}:
+      Equal.trans(
+        Bool,
+        Bool.and(locks_disjoint(ls, active_locks), batch_locks_disjoint(gs, locks_union(ls, active_locks))),
+        Bool.and(True{}, batch_locks_disjoint(gs, locks_union(ls, active_locks))),
+        True{},
+        Equal.cong(Bool, Bool, b => Bool.and(b, batch_locks_disjoint(gs, locks_union(ls, active_locks))), locks_disjoint(ls, active_locks), True{}, hhead),
+        htail)
+
+def admit_after_locks_disjoint(
+  +rest: +List<Ask>,
+  +st: Step,
+  +free: Nat,
+  +has_mem: Bool,
+  +cap_kib: Nat,
+  +held_kib: Nat,
+  +holders: Nat,
+  +active_locks: +List<Nat>,
+  +lendable: Bool,
+  +allow_backfill: Bool,
+  +wait_acc: WaitReason,
+  +hst: {step_locks_ok(st, active_locks) == True{} : Bool},
+) -> {batch_locks_disjoint(ar_grants(admit_after(rest, st, free, has_mem, cap_kib, held_kib, holders, active_locks, lendable, allow_backfill, wait_acc)), active_locks) == True{} : Bool}:
+  match rest:
+    case Nil{}:
+      match st:
+        case Stop{reason}:
+          {==}
+        case Skip{reason, is_lend}:
+          {==}
+        case Take{Grant{id, toks, chg, ov, ls}, sa, sr}:
+          Equal.trans(
+            Bool,
+            Bool.and(locks_disjoint(ls, active_locks), True{}),
+            Bool.and(True{}, True{}),
+            True{},
+            Equal.cong(Bool, Bool, b => Bool.and(b, True{}), locks_disjoint(ls, active_locks), True{}, hst),
+            {==})
+    case Con{next_req, next_rest}:
+      match st:
+        case Skip{reason, is_lend}:
+          admit_after_locks_disjoint(
+            next_rest,
+            admit_step(next_req, free, has_mem, cap_kib, held_kib, holders, active_locks, Bool.and(lendable, is_lend)),
+            free,
+            has_mem,
+            cap_kib,
+            held_kib,
+            holders,
+            active_locks,
+            Bool.and(lendable, is_lend),
+            allow_backfill,
+            first_wait(wait_acc, reason),
+            admit_step_locks_disjoint(next_req, free, has_mem, cap_kib, held_kib, holders, active_locks, Bool.and(lendable, is_lend)))
+        case Stop{reason}:
+          match reason allow_backfill:
+            case WaitMemory{} True{}:
+              admit_after_locks_disjoint(
+                next_rest,
+                admit_step(next_req, free, has_mem, cap_kib, held_kib, holders, active_locks, False{}),
+                free,
+                has_mem,
+                cap_kib,
+                held_kib,
+                holders,
+                active_locks,
+                False{},
+                True{},
+                first_wait(wait_acc, WaitMemory{}),
+                admit_step_locks_disjoint(next_req, free, has_mem, cap_kib, held_kib, holders, active_locks, False{}))
+            case WaitMemory{} False{}:
+              {==}
+            case WaitNone{} bf0:
+              {==}
+            case WaitCpu{} bf0:
+              {==}
+            case WaitAlone{} bf0:
+              {==}
+            case WaitSettle{} bf0:
+              {==}
+            case WaitLock{} bf0:
+              {==}
+        case Take{Grant{id, toks, chg, ov, ls}, sa, sr}:
+          match sa:
+            case True{}:
+              Equal.trans(
+                Bool,
+                Bool.and(locks_disjoint(ls, active_locks), True{}),
+                Bool.and(True{}, True{}),
+                True{},
+                Equal.cong(Bool, Bool, b => Bool.and(b, True{}), locks_disjoint(ls, active_locks), True{}, hst),
+                {==})
+            case False{}:
+              ar_cons_locks_disjoint(
+                id,
+                toks,
+                chg,
+                ov,
+                ls,
+                admit_after(
+                  next_rest,
+                  admit_step(next_req, Nat.sub(free, toks), has_mem, cap_kib, Nat.add(held_kib, chg), Nat.add(holders, 1n), locks_union(ls, active_locks), lendable),
+                  Nat.sub(free, toks),
+                  has_mem,
+                  cap_kib,
+                  Nat.add(held_kib, chg),
+                  Nat.add(holders, 1n),
+                  locks_union(ls, active_locks),
+                  lendable,
+                  allow_backfill,
+                  wait_acc),
+                active_locks,
+                hst,
+                admit_after_locks_disjoint(
+                  next_rest,
+                  admit_step(next_req, Nat.sub(free, toks), has_mem, cap_kib, Nat.add(held_kib, chg), Nat.add(holders, 1n), locks_union(ls, active_locks), lendable),
+                  Nat.sub(free, toks),
+                  has_mem,
+                  cap_kib,
+                  Nat.add(held_kib, chg),
+                  Nat.add(holders, 1n),
+                  locks_union(ls, active_locks),
+                  lendable,
+                  allow_backfill,
+                  wait_acc,
+                  admit_step_locks_disjoint(next_req, Nat.sub(free, toks), has_mem, cap_kib, Nat.add(held_kib, chg), Nat.add(holders, 1n), locks_union(ls, active_locks), lendable)))
+
+def admit_loop_locks_disjoint(
+  +queue: +List<Ask>,
+  +free: Nat,
+  +has_mem: Bool,
+  +cap_kib: Nat,
+  +held_kib: Nat,
+  +holders: Nat,
+  +active_locks: +List<Nat>,
+  +lendable: Bool,
+  +allow_backfill: Bool,
+) -> {batch_locks_disjoint(ar_grants(admit_loop(queue, free, has_mem, cap_kib, held_kib, holders, active_locks, lendable, allow_backfill)), active_locks) == True{} : Bool}:
+  match queue:
+    case Nil{}:
+      {==}
+    case Con{req, rest}:
+      admit_after_locks_disjoint(
+        rest,
+        admit_step(req, free, has_mem, cap_kib, held_kib, holders, active_locks, lendable),
+        free,
+        has_mem,
+        cap_kib,
+        held_kib,
+        holders,
+        active_locks,
+        lendable,
+        allow_backfill,
+        WaitNone{},
+        admit_step_locks_disjoint(req, free, has_mem, cap_kib, held_kib, holders, active_locks, lendable))
+
+def admit_when_alone_locks_disjoint(+q: +List<Ask>, +free: Nat, +held_kib: Nat, +active_locks: +List<Nat>) -> {batch_locks_disjoint(ar_grants(admit_when_alone(q, free, held_kib)), active_locks) == True{} : Bool}:
+  match q:
+    case Nil{}:
+      {==}
+    case Con{h, t}:
+      {==}
+
+law admit_queue_locks_disjoint:
+  for +q: +List<Ask>
+  for +free: Nat
+  for +has_mem: Bool
+  for +cap_kib: Nat
+  for +held_kib: Nat
+  for +holders: Nat
+  for +alone_held: Bool
+  for +held_locks: +List<Nat>
+  for +lendable: Bool
+  for +allow_backfill: Bool
+  {batch_locks_disjoint(ar_grants(admit_queue(q, free, has_mem, cap_kib, held_kib, holders, alone_held, held_locks, lendable, allow_backfill)), held_locks) == True{} : Bool}
+
+def admit_queue_locks_disjoint(q, free, has_mem, cap_kib, held_kib, holders, alone_held, held_locks, lendable, allow_backfill):
+  match alone_held:
+    case True{}:
+      admit_when_alone_locks_disjoint(q, free, held_kib, held_locks)
+    case False{}:
+      admit_loop_locks_disjoint(q, free, has_mem, cap_kib, held_kib, holders, held_locks, lendable, allow_backfill)
+
+# 3) A lock-skipped waiter never masks a runnable CPU-starved peer's FIFO wakeup (`needs_cpu`).
+def min_zero_r(a: Nat) -> {min_nat(a, 0n) == 0n : Nat}:
+  match a:
+    case 0n:
+      {==}
+    case 1n+ap:
+      {==}
+
+law admit_lock_skip_keeps_cpu_wake:
+  for +id1: Nat
+  for +w1: Nat
+  for +m1: MemoryModel
+  for +f1: Nat
+  for +ls1: +List<Nat>
+  for +id2: Nat
+  for +w2: Nat
+  for +m2: MemoryModel
+  for +f2: Nat
+  for +ls2: +List<Nat>
+  for +held_locks: +List<Nat>
+  for +holders: Nat
+  for +lendable: Bool
+  for +bf: Bool
+  for h1: {locks_disjoint(ls1, held_locks) == False{} : Bool}
+  for h2: {locks_disjoint(ls2, held_locks) == True{} : Bool}
+  {ar_needs_cpu(admit_queue([Ask{id1, w1, m1, f1, ls1, False{}, False{}, False{}, 0n}, Ask{id2, w2, m2, f2, ls2, False{}, False{}, False{}, 0n}], 0n, False{}, 0n, 0n, holders, False{}, held_locks, lendable, bf)) == True{} : Bool}
+
+def admit_lock_skip_keeps_cpu_wake(id1, w1, m1, f1, ls1, id2, w2, m2, f2, ls2, held_locks, holders, lendable, bf, h1, h2):
+  +req2 : Ask = Ask{id2, w2, m2, f2, ls2, False{}, False{}, False{}, 0n}
+  +e1 = Equal.cong(Bool, Step, b => step_with_lock(id1, w1, m1, f1, ls1, False{}, False{}, 0n, False{}, 0n, 0n, holders, lendable, b), locks_disjoint(ls1, held_locks), False{}, h1)
+  +e2a = Equal.cong(Bool, Step, b => step_with_lock(id2, w2, m2, f2, ls2, False{}, False{}, 0n, False{}, 0n, 0n, holders, Bool.and(lendable, False{}), b), locks_disjoint(ls2, held_locks), True{}, h2)
+  +e2b = Equal.cong(Nat, Step, m => step_with_cpu(id2, m2, f2, ls2, False{}, False{}, False{}, 0n, m), min_nat(w2, 0n), 0n, min_zero_r(w2))
+  +e2 = Equal.trans(Step, admit_step(req2, 0n, False{}, 0n, 0n, holders, held_locks, Bool.and(lendable, False{})), step_with_cpu(id2, m2, f2, ls2, False{}, False{}, False{}, 0n, min_nat(w2, 0n)), Stop{WaitCpu{}}, e2a, e2b)
+  Equal.trans(
+    Bool,
+    ar_needs_cpu(admit_after([req2], admit_step(Ask{id1, w1, m1, f1, ls1, False{}, False{}, False{}, 0n}, 0n, False{}, 0n, 0n, holders, held_locks, lendable), 0n, False{}, 0n, 0n, holders, held_locks, lendable, bf, WaitNone{})),
+    ar_needs_cpu(admit_after([req2], Skip{WaitLock{}, False{}}, 0n, False{}, 0n, 0n, holders, held_locks, lendable, bf, WaitNone{})),
+    True{},
+    Equal.cong(Step, Bool, st => ar_needs_cpu(admit_after([req2], st, 0n, False{}, 0n, 0n, holders, held_locks, lendable, bf, WaitNone{})), admit_step(Ask{id1, w1, m1, f1, ls1, False{}, False{}, False{}, 0n}, 0n, False{}, 0n, 0n, holders, held_locks, lendable), Skip{WaitLock{}, False{}}, e1),
+    Equal.cong(Step, Bool, st => ar_needs_cpu(admit_after([], st, 0n, False{}, 0n, 0n, holders, held_locks, Bool.and(lendable, False{}), bf, WaitLock{})), admit_step(req2, 0n, False{}, 0n, 0n, holders, held_locks, Bool.and(lendable, False{})), Stop{WaitCpu{}}, e2))
+
+# 4) A lock-skipped ordinary leaf preserves the lending barrier: no lent case behind it is granted.
+def and_false_r_early(b: Bool) -> {Bool.and(b, False{}) == False{} : Bool}:
+  match b:
+    case True{}:
+      {==}
+    case False{}:
+      {==}
+
+law admit_lock_skip_blocks_lend:
+  for +id1: Nat
+  for +w1: Nat
+  for +m1: MemoryModel
+  for +f1: Nat
+  for +ls1: +List<Nat>
+  for +id2: Nat
+  for +left2: Nat
+  for +free: Nat
+  for +has_mem: Bool
+  for +cap_kib: Nat
+  for +held_kib: Nat
+  for +holders: Nat
+  for +held_locks: +List<Nat>
+  for +lendable: Bool
+  for +bf: Bool
+  for h1: {locks_disjoint(ls1, held_locks) == False{} : Bool}
+  {ar_grants(admit_queue([Ask{id1, w1, m1, f1, ls1, False{}, False{}, False{}, 0n}, Ask{id2, 1n, MemFlat{0n}, 0n, [], False{}, False{}, True{}, left2}], free, has_mem, cap_kib, held_kib, holders, False{}, held_locks, lendable, bf)) == [] : +List<Grant>}
+
+def admit_lock_skip_blocks_lend(id1, w1, m1, f1, ls1, id2, left2, free, has_mem, cap_kib, held_kib, holders, held_locks, lendable, bf, h1):
+  +req2 : Ask = Ask{id2, 1n, MemFlat{0n}, 0n, [], False{}, False{}, True{}, left2}
+  +e1 = Equal.cong(Bool, Step, b => step_with_lock(id1, w1, m1, f1, ls1, False{}, False{}, free, has_mem, cap_kib, held_kib, holders, lendable, b), locks_disjoint(ls1, held_locks), False{}, h1)
+  +e2 = Equal.cong(Bool, Step, b => step_with_settle(id2, 1n, MemFlat{0n}, 0n, [], False{}, free, has_mem, cap_kib, held_kib, holders, Bool.not(b)), Bool.and(lendable, False{}), False{}, and_false_r_early(lendable))
+  Equal.trans(
+    +List<Grant>,
+    ar_grants(admit_after([req2], admit_step(Ask{id1, w1, m1, f1, ls1, False{}, False{}, False{}, 0n}, free, has_mem, cap_kib, held_kib, holders, held_locks, lendable), free, has_mem, cap_kib, held_kib, holders, held_locks, lendable, bf, WaitNone{})),
+    ar_grants(admit_after([req2], Skip{WaitLock{}, False{}}, free, has_mem, cap_kib, held_kib, holders, held_locks, lendable, bf, WaitNone{})),
+    [],
+    Equal.cong(Step, +List<Grant>, st => ar_grants(admit_after([req2], st, free, has_mem, cap_kib, held_kib, holders, held_locks, lendable, bf, WaitNone{})), admit_step(Ask{id1, w1, m1, f1, ls1, False{}, False{}, False{}, 0n}, free, has_mem, cap_kib, held_kib, holders, held_locks, lendable), Skip{WaitLock{}, False{}}, e1),
+    Equal.cong(Step, +List<Grant>, st => ar_grants(admit_after([], st, free, has_mem, cap_kib, held_kib, holders, held_locks, Bool.and(lendable, False{}), bf, WaitLock{})), admit_step(req2, free, has_mem, cap_kib, held_kib, holders, held_locks, Bool.and(lendable, False{})), Stop{WaitSettle{}}, e2))
 
 # Exclusive oversize laws:
 # 1) When `C(1) > cap_kib` and `holders >= 1` (non-empty holder set), `admit_step` grants 0 tokens.
@@ -3595,49 +3898,49 @@ def min_pos_is_succ.go(+a: Nat, +b: Nat, f: Bool) -> {if_nat(f, 1n+a, 1n+b) == 1
 def min_pos_is_succ(+a: Nat, +b: Nat) -> {min_nat(1n+a, 1n+b) == 1n+min_nat(a, b) : Nat}:
   min_pos_is_succ.go(a, b, Nat.is_le(a, b))
 
-def admit_after_take_stop(+rest: +List<Ask>, +g: Grant, +ls: +List<Nat>, +sr: WaitReason, +free: Nat, +has_mem: Bool, +cap_kib: Nat, +held_kib: Nat, +holders: Nat, +al: +List<Nat>, +lendable: Bool, +bf: Bool, +wa: WaitReason) -> {ar_grants(admit_after(rest, Take{g, ls, True{}, sr}, free, has_mem, cap_kib, held_kib, holders, al, lendable, bf, wa)) == [g] : +List<Grant>}:
+def admit_after_take_stop(+rest: +List<Ask>, +g: Grant, +sr: WaitReason, +free: Nat, +has_mem: Bool, +cap_kib: Nat, +held_kib: Nat, +holders: Nat, +al: +List<Nat>, +lendable: Bool, +bf: Bool, +wa: WaitReason) -> {ar_grants(admit_after(rest, Take{g, True{}, sr}, free, has_mem, cap_kib, held_kib, holders, al, lendable, bf, wa)) == [g] : +List<Grant>}:
   match rest:
     case Nil{}:
       match g:
-        case Grant{id, t, c, o}:
+        case Grant{id, t, c, o, l}:
           {==}
     case Con{nr, nrest}:
       match g:
-        case Grant{id, t, c, o}:
+        case Grant{id, t, c, o, l}:
           {==}
 
-def step_ov_empty_take(+id: Nat, +w1: Nat, +mem: MemoryModel, +fl: Nat, +ls: +List<Nat>, +alone: Bool, +f1: Nat, +cap_kib: Nat, +al: +List<Nat>, +lendable: Bool, hlock: {locks_disjoint(ls, al) == True{} : Bool}, hov: {Nat.is_gt(charge_at(mem, fl, 1n), cap_kib) == True{} : Bool}) -> {admit_step(Ask{id, 1n+w1, mem, fl, ls, alone, False{}, False{}, 0n}, 1n+f1, True{}, cap_kib, 0n, 0n, al, lendable) == Take{Grant{id, 1n, charge_at(mem, fl, 1n), True{}}, ls, True{}, stop_wait_for(alone)} : Step}:
+def step_ov_empty_take(+id: Nat, +w1: Nat, +mem: MemoryModel, +fl: Nat, +ls: +List<Nat>, +alone: Bool, +f1: Nat, +cap_kib: Nat, +al: +List<Nat>, +lendable: Bool, hlock: {locks_disjoint(ls, al) == True{} : Bool}, hov: {Nat.is_gt(charge_at(mem, fl, 1n), cap_kib) == True{} : Bool}) -> {admit_step(Ask{id, 1n+w1, mem, fl, ls, alone, False{}, False{}, 0n}, 1n+f1, True{}, cap_kib, 0n, 0n, al, lendable) == Take{Grant{id, 1n, charge_at(mem, fl, 1n), True{}, ls}, True{}, stop_wait_for(alone)} : Step}:
   +min_kib = charge_at(mem, fl, 1n)
   +e0 = Equal.cong(Bool, Step, b => step_with_alone(id, 1n+w1, mem, fl, ls, alone, False{}, 1n+f1, True{}, cap_kib, 0n, 0n, al, lendable, b), Bool.and(alone, False{}), False{}, and_false_r(alone))
   +e1 = Equal.cong(Bool, Step, b => step_with_lock(id, 1n+w1, mem, fl, ls, alone, False{}, 1n+f1, True{}, cap_kib, 0n, 0n, lendable, b), locks_disjoint(ls, al), True{}, hlock)
   +e2 = Equal.cong(Bool, Step, b => step_with_mem(id, 1n+w1, mem, fl, ls, alone, 1n+f1, True{}, b, Nat.sub(cap_kib, 0n), Bool.and(Nat.is_gt(Nat.add(min_kib, 0n), cap_kib), Bool.not(Bool.and(b, True{})))), Nat.is_gt(min_kib, cap_kib), True{}, hov)
   +e3 = Equal.cong(Bool, Step, b => step_with_mem(id, 1n+w1, mem, fl, ls, alone, 1n+f1, True{}, True{}, Nat.sub(cap_kib, 0n), b), Bool.and(Nat.is_gt(Nat.add(min_kib, 0n), cap_kib), False{}), False{}, and_false_r(Nat.is_gt(Nat.add(min_kib, 0n), cap_kib)))
   +e4 = Equal.cong(Nat, Step, m => step_with_cpu(id, mem, fl, ls, alone, True{}, True{}, Nat.sub(cap_kib, 0n), m), min_nat(1n+w1, 1n+f1), 1n+min_nat(w1, f1), min_pos_is_succ(w1, f1))
-  +e5 = Equal.cong(Bool, Step, b => Take{Grant{id, 1n, min_kib, True{}}, ls, b, stop_wait_for(alone)}, Bool.or(alone, True{}), True{}, or_true_r(alone))
+  +e5 = Equal.cong(Bool, Step, b => Take{Grant{id, 1n, min_kib, True{}, ls}, b, stop_wait_for(alone)}, Bool.or(alone, True{}), True{}, or_true_r(alone))
   Equal.trans(Step,
     admit_step(Ask{id, 1n+w1, mem, fl, ls, alone, False{}, False{}, 0n}, 1n+f1, True{}, cap_kib, 0n, 0n, al, lendable),
     step_with_lock(id, 1n+w1, mem, fl, ls, alone, False{}, 1n+f1, True{}, cap_kib, 0n, 0n, lendable, locks_disjoint(ls, al)),
-    Take{Grant{id, 1n, min_kib, True{}}, ls, True{}, stop_wait_for(alone)},
+    Take{Grant{id, 1n, min_kib, True{}, ls}, True{}, stop_wait_for(alone)},
     e0,
     Equal.trans(Step,
       step_with_lock(id, 1n+w1, mem, fl, ls, alone, False{}, 1n+f1, True{}, cap_kib, 0n, 0n, lendable, locks_disjoint(ls, al)),
       step_with_mem(id, 1n+w1, mem, fl, ls, alone, 1n+f1, True{}, Nat.is_gt(min_kib, cap_kib), Nat.sub(cap_kib, 0n), Bool.and(Nat.is_gt(Nat.add(min_kib, 0n), cap_kib), Bool.not(Bool.and(Nat.is_gt(min_kib, cap_kib), True{})))),
-      Take{Grant{id, 1n, min_kib, True{}}, ls, True{}, stop_wait_for(alone)},
+      Take{Grant{id, 1n, min_kib, True{}, ls}, True{}, stop_wait_for(alone)},
       e1,
       Equal.trans(Step,
         step_with_mem(id, 1n+w1, mem, fl, ls, alone, 1n+f1, True{}, Nat.is_gt(min_kib, cap_kib), Nat.sub(cap_kib, 0n), Bool.and(Nat.is_gt(Nat.add(min_kib, 0n), cap_kib), Bool.not(Bool.and(Nat.is_gt(min_kib, cap_kib), True{})))),
         step_with_mem(id, 1n+w1, mem, fl, ls, alone, 1n+f1, True{}, True{}, Nat.sub(cap_kib, 0n), Bool.and(Nat.is_gt(Nat.add(min_kib, 0n), cap_kib), False{})),
-        Take{Grant{id, 1n, min_kib, True{}}, ls, True{}, stop_wait_for(alone)},
+        Take{Grant{id, 1n, min_kib, True{}, ls}, True{}, stop_wait_for(alone)},
         e2,
         Equal.trans(Step,
           step_with_mem(id, 1n+w1, mem, fl, ls, alone, 1n+f1, True{}, True{}, Nat.sub(cap_kib, 0n), Bool.and(Nat.is_gt(Nat.add(min_kib, 0n), cap_kib), False{})),
           step_with_cpu(id, mem, fl, ls, alone, True{}, True{}, Nat.sub(cap_kib, 0n), min_nat(1n+w1, 1n+f1)),
-          Take{Grant{id, 1n, min_kib, True{}}, ls, True{}, stop_wait_for(alone)},
+          Take{Grant{id, 1n, min_kib, True{}, ls}, True{}, stop_wait_for(alone)},
           e3,
           Equal.trans(Step,
             step_with_cpu(id, mem, fl, ls, alone, True{}, True{}, Nat.sub(cap_kib, 0n), min_nat(1n+w1, 1n+f1)),
-            Take{Grant{id, 1n, min_kib, True{}}, ls, Bool.or(alone, True{}), stop_wait_for(alone)},
-            Take{Grant{id, 1n, min_kib, True{}}, ls, True{}, stop_wait_for(alone)},
+            Take{Grant{id, 1n, min_kib, True{}, ls}, Bool.or(alone, True{}), stop_wait_for(alone)},
+            Take{Grant{id, 1n, min_kib, True{}, ls}, True{}, stop_wait_for(alone)},
             e4,
             e5)))))
 
@@ -3656,19 +3959,19 @@ law admit_oversized_grants_one_alone:
   for +bf: Bool
   for hlock: {locks_disjoint(ls, al) == True{} : Bool}
   for hov: {Nat.is_gt(charge_at(mem, fl, 1n), cap_kib) == True{} : Bool}
-  {ar_grants(admit_queue(Ask{id, 1n+w1, mem, fl, ls, alone, False{}, False{}, 0n} <> rest, 1n+f1, True{}, cap_kib, 0n, 0n, False{}, al, lendable, bf)) == [Grant{id, 1n, charge_at(mem, fl, 1n), True{}}] : +List<Grant>}
+  {ar_grants(admit_queue(Ask{id, 1n+w1, mem, fl, ls, alone, False{}, False{}, 0n} <> rest, 1n+f1, True{}, cap_kib, 0n, 0n, False{}, al, lendable, bf)) == [Grant{id, 1n, charge_at(mem, fl, 1n), True{}, ls}] : +List<Grant>}
 
 def admit_oversized_grants_one_alone(id, w1, mem, fl, ls, alone, rest, f1, cap_kib, al, lendable, bf, hlock, hov):
   +st_eq = step_ov_empty_take(id, w1, mem, fl, ls, alone, f1, cap_kib, al, lendable, hlock, hov)
   Equal.trans(+List<Grant>,
     ar_grants(admit_after(rest, admit_step(Ask{id, 1n+w1, mem, fl, ls, alone, False{}, False{}, 0n}, 1n+f1, True{}, cap_kib, 0n, 0n, al, lendable), 1n+f1, True{}, cap_kib, 0n, 0n, al, lendable, bf, WaitNone{})),
-    ar_grants(admit_after(rest, Take{Grant{id, 1n, charge_at(mem, fl, 1n), True{}}, ls, True{}, stop_wait_for(alone)}, 1n+f1, True{}, cap_kib, 0n, 0n, al, lendable, bf, WaitNone{})),
-    [Grant{id, 1n, charge_at(mem, fl, 1n), True{}}],
+    ar_grants(admit_after(rest, Take{Grant{id, 1n, charge_at(mem, fl, 1n), True{}, ls}, True{}, stop_wait_for(alone)}, 1n+f1, True{}, cap_kib, 0n, 0n, al, lendable, bf, WaitNone{})),
+    [Grant{id, 1n, charge_at(mem, fl, 1n), True{}, ls}],
     Equal.cong(Step, +List<Grant>, st => ar_grants(admit_after(rest, st, 1n+f1, True{}, cap_kib, 0n, 0n, al, lendable, bf, WaitNone{})),
       admit_step(Ask{id, 1n+w1, mem, fl, ls, alone, False{}, False{}, 0n}, 1n+f1, True{}, cap_kib, 0n, 0n, al, lendable),
-      Take{Grant{id, 1n, charge_at(mem, fl, 1n), True{}}, ls, True{}, stop_wait_for(alone)},
+      Take{Grant{id, 1n, charge_at(mem, fl, 1n), True{}, ls}, True{}, stop_wait_for(alone)},
       st_eq),
-    admit_after_take_stop(rest, Grant{id, 1n, charge_at(mem, fl, 1n), True{}}, ls, stop_wait_for(alone), 1n+f1, True{}, cap_kib, 0n, 0n, al, lendable, bf, WaitNone{}))
+    admit_after_take_stop(rest, Grant{id, 1n, charge_at(mem, fl, 1n), True{}, ls}, stop_wait_for(alone), 1n+f1, True{}, cap_kib, 0n, 0n, al, lendable, bf, WaitNone{}))
 
 # --- Pool Kernel Laws: release-once holder accounting ---
 

@@ -2837,48 +2837,61 @@ runners in turn, which waited 261, 473, 664 and 887 s for it, and the run took 2
   Nix build sandbox without `/sys`), the run's memory is `MemTotal`, while a mounted cgroup v2 hierarchy that omits the
   run's cgroup still fails closed. A run whose memory cannot be read does not start (`preTasksExecution` throws its
   typed error, naming the file or sysctl and the cause): like a pressure reading that cannot be taken ("Memory
-  pressure"), it is not shown to have room. A task with no recorded peak is charged nothing until it has one, as mbx's
-  omitted `--memory` is a zero-byte charge. On a host CI runner a scope starts with the records of other pushes: the
-  managed `setup-devenv` action gives a scope a copy of each task's last `verdict.json` that the scope holds no record
-  of, from the scope its starting pushes run in, so its leaves are charged the peaks those pushes last recorded, and its
-  own runs replace them; the copy is the record, never a second store. A pull request starts from the scope its base
-  branch's pushes run in, in the same workflow and job; a workflow whose tests are another workflow's (a release's are
-  CI's) names that workflow and job to the action (`records-workflow`, `records-job`) and starts from the scope the
-  pushes to its own ref run in there. The optional `cache-scope` replaces the job identity for matrix isolation: absent
-  an explicit `records-job`, a shard starts from the same identity in the starting push workflow. A scope that never
-  held a record charged every leaf nothing, and its first run admitted its leaves on CPU tokens alone. A leaf whose own
-  charge alone exceeds the run's memory is granted once nothing else holds memory, so it never starves, and its stderr
-  says so, naming its charge and the run's memory. A granted `bounded-exec`'s sub-pool charges no memory: its holder's
-  charge covers its tree.
+  pressure"), it is not shown to have room. A general task with no recorded peak is charged nothing until it has one, as
+  mbx's omitted `--memory` is a zero-byte charge (compiler workloads — Rust and Go builds — instead use their bounded
+  cold prior until their first credible measurement; "Cold-to-learned workload estimation" below). On a host CI runner a
+  scope starts with the records of other pushes: the managed `setup-devenv` action gives a scope a copy of each task's
+  last `verdict.json` that the scope holds no record of, from the scope its starting pushes run in, so its leaves are
+  charged the peaks those pushes last recorded, and its own runs replace them; the copy is the record, never a second
+  store. A pull request starts from the scope its base branch's pushes run in, in the same workflow and job; a workflow
+  whose tests are another workflow's (a release's are CI's) names that workflow and job to the action
+  (`records-workflow`, `records-job`) and starts from the scope the pushes to its own ref run in there. The optional
+  `cache-scope` replaces the job identity for matrix isolation: absent an explicit `records-job`, a shard starts from
+  the same identity in the starting push workflow. A scope that never held a record charged every leaf nothing, and its
+  first run admitted its leaves on CPU tokens alone. A leaf whose own charge alone exceeds the run's memory is granted
+  once nothing else holds memory, so it never starves, and its stderr says so, naming its charge and the run's memory. A
+  granted `bounded-exec`'s sub-pool charges no memory: its holder's charge covers its tree.
 
   **A leaf's memory grows with the parallelism it is lent, so its charge does too.** A Vitest run lent 22 tokens runs 22
   workers, each a process of its own, and a charge of the peak that same task reached on one worker would admit it
   beside leaves that fill the run's memory. The record's `cpu.tokens` is the parallelism its `peakBytes` was measured
   under, and the task's next run asks the pool using an explicit tagged memory model in protocol v2 (`version: 2`,
   rejecting unknown protocol versions; legacy v1 requests carrying `parallelism` remain decoded into the same tagged
-  models): `Flat { kiB }`, `Proportional { peakKiB, measuredJobs }`, or `Affine { baseKiB, perJobKiB }`, together with
-  an optional `floorKiB` and canonical `lockIds`. The proven admission kernel
-  (`specs/cowshed/laws/bounded_exec_schedule.bend`, emitted into `pool-kernel.ts`) computes `raw(k)` for `k > 0` as `F`
-  for `Flat`, `max(P, ceil(P × k ÷ m))` for `Proportional` (matching the prior `ceil(peak × tokens ÷ measured)` floor at
-  `peak`), and `B + S × k` for `Affine`, with final charge `C(k) = max(raw(k), floorKiB)`. A head whose whole ask does
-  not fit is lent the most tokens whose charge fits (`Flat` fits all or none; `Proportional` and `Affine` fit the exact
-  maximal width under `room`, capped by available CPU, returning `0` whenever `room < floorKiB`), and waits for memory
-  only when one token's charge does not fit; the grant carries the bytes it charged (`charged`), and the leaf's wait
-  line adds `charged=<bytes>` to `memory=<peak>` when they differ. A peak with no recorded parallelism (a record from a
-  run that was lent none) is charged `Flat`, and a leaf whose single-token charge `C(1)` alone exceeds the run's memory
-  is granted 1 token exclusively only when the holder set is empty (`holders == 0` and `held == 0`) and blocks all
-  neighbors until release. Lock-set exclusivity runs in the same admission pass: a waiter whose `lockIds` intersect any
-  active holder's lock set (or an earlier grant in the same admission batch) is not runnable and remains queued holding
-  0 CPU tokens and 0 memory while runnable disjoint peers behind it are admitted; the pool removes granted waiters by
-  request ID, never by prefix splice. The pool's protocol also coordinates run-scoped singleflight (`join-flight` /
-  `complete-flight`) for sharded native-test precompilation: one leader is elected per flight key, waiting followers
-  hold 0 CPU tokens and 0 memory and receive the terminal result (success or failure) over the socket on completion,
-  cancellation, or leader death without lock polling, PID lockfiles, or success-only done stamps; a real precompile
-  failure or timeout propagates directly instead of falling through to a test-sized grant.
+  models): wire `memory` carries `{ kind: 'flat', bytes }`, `{ kind: 'proportional', peakBytes, measuredJobs }`, or
+  `{ kind: 'affine', baseBytes, perJobBytes }`, together with optional `floorKiB` (in KiB, bounded so `floorKiB × 1024`
+  stays within safe integers) and canonical `lockIds`. The proven admission kernel
+  (`specs/cowshed/laws/bounded_exec_schedule.bend`, emitted into `pool-kernel.ts` over `Flat { kiB }`,
+  `Proportional { peakKiB, measuredJobs }`, and `Affine { baseKiB, perJobKiB }` with overflow-safe dynamic unit scaling
+  so no valid v2 frame can overflow 48-bit Nat arithmetic) computes `raw(k)` for `k > 0` as `F` for `Flat`,
+  `max(P, ceil(P × k ÷ m))` for `Proportional` (matching the prior `ceil(peak × tokens ÷ measured)` floor at `peak`),
+  and `B + S × k` for `Affine`, with final charge `C(k) = max(raw(k), floorKiB)`. A head whose whole ask does not fit is
+  lent the most tokens whose charge fits (`Flat` fits all or none; `Proportional` and `Affine` fit the exact maximal
+  width under `room`, capped by available CPU, returning `0` whenever `room < floorKiB`), and waits for memory only when
+  one token's charge does not fit; the grant carries the bytes it charged (`charged`), and the leaf's wait line adds
+  `charged=<bytes>` to `memory=<peak>` when they differ. A peak with no recorded parallelism (a record from a passed run
+  that was lent none) is charged `Flat`, and a leaf whose single-token charge `C(1)` alone exceeds the run's memory is
+  granted 1 token exclusively only when the holder set is empty (`holders == 0` and `held == 0`) and blocks all
+  neighbors until release. Lock-set exclusivity runs in the same admission pass (`admit_queue_locks_disjoint` proves
+  every grant in a batch is disjoint from active `held_locks` and pairwise disjoint from every earlier grant in the same
+  batch): a waiter whose `lockIds` intersect any active holder's lock set (or an earlier grant in the same admission
+  batch) is not runnable and remains queued holding 0 CPU tokens and 0 memory while runnable disjoint peers behind it
+  are admitted; the pool removes granted waiters by request ID, never by prefix splice. Skipping a lock-blocked waiter
+  preserves both the independent `needs_cpu` FIFO wakeup flag (`admit_lock_skip_keeps_cpu_wake`, so a runnable disjoint
+  peer stopped on CPU still arms the jobserver FIFO watcher) and the lending barrier (`admit_lock_skip_blocks_lend`, so
+  no lent case behind a waiting ordinary leaf is granted). The pool's protocol also coordinates run-scoped singleflight
+  (`join-flight` / `complete-flight`, requiring an explicit `{ ok: true, flight: 'recorded' }` acknowledgement and
+  settling the flight as failed on any leader protocol error, oversize frame, or disconnect so followers are never
+  stranded) for `nativeTest` precompilation: one leader is elected per run-local flight key (distinct from the reusable
+  cross-run cost key), waiting followers hold 0 CPU tokens and 0 memory and receive the terminal result (success or
+  failure) over the socket without lock polling, PID lockfiles, or success-only done stamps; compiled fixture artifacts
+  (including private promoted executables) live inside the run's pool directory so sibling shards reuse them directly
+  without re-invoking Cargo under their test grant, and a real precompile failure or timeout propagates directly instead
+  of falling through to a test-sized grant.
 
   **Cold-to-learned workload estimation.** Compiler and test workloads learn their memory curves from bounded recent
   observations `(jobs, peakBytes, source, enforcedJobs)` stored in the task's `verdict.json` (`peakHistory`), never
-  training on cache hits, missing samples, or cancelled/partial runs. An unmeasured Rust precompile uses its cold prior
+  training on cache hits, failed/retired-error/cancelled/partial runs, `rusage-fallback` samples where tree sampling
+  failed, or borrowed-token (`enforcedJobs: false`) runs. An unmeasured Rust precompile or build uses its cold prior
   only on the first run (`max(1, floor(capacity / 4 GiB))` jobs, `Flat` `min(52% capacity, 18 GiB)`); an unmeasured Go
   compile caps its cold prior at `<= 4` jobs at `4 GiB/job`. With one credible observation `(m, P)`, the next request
   caps width at `min(demand, max(4, 2 × m))` under `Proportional { peakKiB: P, measuredJobs: m }`, preventing

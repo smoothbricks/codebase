@@ -57,7 +57,7 @@ describe('disjoint proven kernels', () => {
     const sizing = new Set(sizingKernel.BEND_PROVEN_LAWS);
     const pool = new Set(poolKernel.BEND_PROVEN_LAWS);
     expect(sizing.size).toBe(17);
-    expect(pool.size).toBe(30);
+    expect(pool.size).toBe(33);
     for (const law of sizing) {
       expect(pool.has(law)).toBe(false);
     }
@@ -131,6 +131,95 @@ describe('KiB-normalized admission, affine scaling, and WaitMemory backfill', ()
     const batch = admit([cargoA, cargoB, disjoint], 16, { capacity: 32 * GiB, held: 0 });
     expect(batch.grants.map((g) => g.index)).toEqual([0, 2]);
     expect(batch.waiting).toBe('lock');
+
+    // A lock-skipped head NEVER masks a CPU wakeup needed by a runnable disjoint peer behind it.
+    const cpuWake = admit(
+      [cargoB, disjoint],
+      0,
+      { capacity: 32 * GiB, held: 4 * GiB },
+      { holders: 1, alone: false, locks: new Set(['cargo:/repo/target/release']) },
+    );
+    expect(cpuWake.grants).toEqual([]);
+    expect(cpuWake.waiting).toBe('lock');
+    expect(cpuWake.needsCpu).toBe(true);
+
+    // A lock-skipped ordinary leaf preserves the lending barrier: no lent case behind it is granted.
+    const lentCase: PoolAsk = { want: 1, memory: flatMemory(0), lend: true, left: 500 };
+    const lendBarrier = admit(
+      [cargoB, lentCase],
+      4,
+      { capacity: 32 * GiB, held: 4 * GiB },
+      { holders: 1, alone: false, locks: new Set(['cargo:/repo/target/release']) },
+      true,
+    );
+    expect(lendBarrier.grants).toEqual([]);
+    expect(lendBarrier.waiting).toBe('lock');
+  });
+
+  it('never overflows 48-bit Nat arithmetic on extreme valid uint32/uint64 inputs and keeps absent release exact', () => {
+    const huge = Number.MAX_SAFE_INTEGER;
+    const maxU32 = 4_294_967_295;
+    const propAsk: PoolAsk = { want: maxU32, memory: proportionalMemory(huge, maxU32), floor: huge, left: huge };
+    const affAsk: PoolAsk = { want: maxU32, memory: affineMemory(huge, huge), floor: huge, left: huge };
+    const flatAsk: PoolAsk = { want: maxU32, memory: flatMemory(huge), floor: huge, left: huge };
+    const extremeQueue: PoolAsk[] = [propAsk, affAsk, flatAsk];
+    expect(() => admit(extremeQueue, 64, { capacity: huge, held: 0 })).not.toThrow();
+    expect(() => admitKib(extremeQueue, 64, { capacity: huge, held: 0 })).not.toThrow();
+    expect(() => chargeAt(propAsk, maxU32)).not.toThrow();
+    expect(() => chargeAtKib(affAsk, maxU32)).not.toThrow();
+    expect(() => tokensFittingKib(propAsk, maxU32, huge)).not.toThrow();
+    expect(() => place(extremeQueue, propAsk)).not.toThrow();
+
+    // Absent-ID release is a true exact no-op: unrelated holder bytes are never rounded!
+    const exactHolders = [{ id: 1, tokens: 2, charge: 1_048_577, exclusive: false }];
+    const absent = releaseHeldGrant(99, 2, 1_048_577, exactHolders);
+    expect(absent).toEqual({ released: false, free: 2, held: 1_048_577, holders: exactHolders });
+    // Present release under 16 TiB is also 1-byte exact.
+    const presentHolders = [
+      { id: 1, tokens: 2, charge: 1_048_577, exclusive: false },
+      { id: 2, tokens: 2, charge: 2_000_003, exclusive: false },
+    ];
+    const released = releaseHeldGrant(1, 0, 3_048_580, presentHolders);
+    expect(released).toEqual({
+      released: true,
+      free: 2,
+      held: 2_000_003,
+      holders: [{ id: 2, tokens: 2, charge: 2_000_003, exclusive: false }],
+    });
+  });
+
+  it('excludes rusage-fallback and unenforced observations from affine fitting and fails closed on null Rust capacity', () => {
+    const withFallback = estimateMemoryRequest({
+      workload: 'rust-build',
+      demandJobs: 8,
+      capacityBytes: 32 * GiB,
+      observations: [
+        { jobs: 2, peakBytes: 4 * GiB, source: 'tree', enforcedJobs: true },
+        { jobs: 8, peakBytes: 2 * GiB, source: 'rusage-fallback', enforcedJobs: true },
+        { jobs: 6, peakBytes: 3 * GiB, source: 'tree', enforcedJobs: false },
+      ],
+    });
+    // Only the single credible enforced `tree` point survives -> single-point, NOT affine-envelope!
+    expect(withFallback.basis).toBe('single-point');
+    expect(
+      recordPeakObservation([], { jobs: 4, peakBytes: 4 * GiB, source: 'rusage-fallback', enforcedJobs: true }, true),
+    ).toEqual([]);
+
+    // Null capacity on cold Rust compile fails closed (conservative 18 GiB, never 0 bytes).
+    const noCap = estimateMemoryRequest({
+      workload: 'rust-precompile',
+      demandJobs: 8,
+      capacityBytes: null,
+      observations: [],
+    });
+    expect(noCap.basis).toBe('cold-rust');
+    expect(noCap.memory).toEqual(flatMemory(18 * GiB));
+
+    // Path-qualified napi build commands classify as cargo runners (not process).
+    expect(
+      runnerDemand('packages/native/node_modules/.bin/napi build --release --platform', undefined, 8, {}).kind,
+    ).toBe('cargo');
+    expect(runnerDemand('./node_modules/.bin/napi build --bin cowshed --release', undefined, 8, {}).kind).toBe('cargo');
   });
 
   it('enforces exclusive oversize (1 job only on empty holder set) and release-once accounting', () => {

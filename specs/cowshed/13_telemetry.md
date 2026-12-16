@@ -417,14 +417,16 @@ summed into a job peak: processes reach theirs at different instants, so the sum
 consumer that must charge a task's next run by its last one (05_gateway.md's external reservation) takes the last
 recorded terminal peak for the task identity it names (05_gateway.md owns that identity) from these job spans, in the
 field its host's accounting source selects above. A job whose terminal sample could not be taken records no peak: the
-field is null, never zero, and a reader with no recorded peak has no number to charge — it does not estimate one; a leaf
-whose peak could not be measured records `peakBytes` null the same way, and its next run is charged nothing. For
-workloads that learn an affine memory curve across distinct parallelism widths (05_gateway.md, "Cold-to-learned workload
-estimation"), the task's `bounded-exec` record (`verdict.json`) also retains a bounded `peakHistory` array of recent
-credible observations `(jobs, peakBytes, source, enforcedJobs)` keyed by width; cache hits, missing samples, and
-cancelled or partial runs are never added to `peakHistory`. These spans, the protected job records that carry the same
-terminal sample, and each task's `bounded-exec` record for its leaf are the only records of peaks, one per subject; no
-writer keeps a second, peak-only store for a reader to consult.
+field is null, never zero, and a reader with no recorded peak has no number to charge — it does not estimate one; a
+general leaf whose peak could not be measured records `peakBytes` null the same way, and its next run is charged nothing
+(compiler workloads instead apply their bounded cold prior until their first credible measurement; 05_gateway.md,
+"Cold-to-learned workload estimation"). For workloads that learn an affine memory curve across distinct parallelism
+widths, the task's `bounded-exec` record (`verdict.json`) also retains a bounded `peakHistory` array of recent credible
+observations `(jobs, peakBytes, source, enforcedJobs)` keyed by width (`source` distinguishes `tree` and `rusage` from
+`rusage-fallback`, when tree sampling failed); cache hits, missing samples, failed/retired-error/cancelled/partial runs,
+`rusage-fallback` observations, and borrowed-token (`enforcedJobs: false`) runs are never used for affine fitting. These
+spans, the protected job records that carry the same terminal sample, and each task's `bounded-exec` record for its leaf
+are the only records of peaks, one per subject; no writer keeps a second, peak-only store for a reader to consult.
 
 ## Attribution tiers
 
