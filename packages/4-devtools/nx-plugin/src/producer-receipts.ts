@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
+import type { BigIntStats } from 'node:fs';
 import {
   existsSync,
   lstatSync,
@@ -11,7 +12,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { createRequire } from 'node:module';
-import { basename, delimiter, dirname, isAbsolute, join, resolve } from 'node:path';
+import { basename, delimiter, dirname, isAbsolute, join } from 'node:path';
 import type { NxJsonConfiguration } from 'nx/src/config/nx-json';
 import type { ProjectGraph } from 'nx/src/config/project-graph';
 import type { Task, TaskGraph, TaskGraphEdge } from 'nx/src/config/task-graph';
@@ -41,6 +42,7 @@ import {
   expandPublicationSelection,
   formatNodeDeltas,
   graphInstallationCensus,
+  isUnchangedUnprovenStamp,
   mergeNodeDeltas,
   movedNodeDeltas,
   type NodeDelta,
@@ -309,37 +311,118 @@ function firstRealManifest(from: string, name: string): string | null {
   }
   return null;
 }
+function dirIdentityStamp(stats: BigIntStats): string {
+  return `${stats.dev}:${stats.ino}:${stats.mode}`;
+}
+function rawJoinPath(baseDir: string, entry: string): string {
+  const trimmedBase = baseDir.endsWith('/') && baseDir.length > 1 ? baseDir.slice(0, -1) : baseDir;
+  const trimmedEntry = entry.startsWith('/') ? entry.slice(1) : entry;
+  return trimmedBase === '/' ? `/${trimmedEntry}` : `${trimmedBase}/${trimmedEntry}`;
+}
+function walkLookupDelta(lookupPath: string, expectedTarget: string | null): NodeDelta | null {
+  try {
+    const walked = walkPathPhysically(
+      lookupPath,
+      () => {},
+      () => {},
+      () => {},
+      () => {},
+    );
+    const actual = walked.status === 'resolved' ? walked.physicalPath : null;
+    if (actual === expectedTarget) return null;
+    if (expectedTarget === null && actual !== null) {
+      return {
+        reason: 'missing',
+        roles: ['resolution'],
+        path: lookupPath,
+        transition: 'missing->resolved',
+        oldTarget: null,
+        newTarget: actual,
+      };
+    }
+    if (expectedTarget !== null && actual === null) {
+      return {
+        reason: 'missing',
+        roles: ['resolution'],
+        path: lookupPath,
+        transition: 'resolved->missing',
+        oldTarget: expectedTarget,
+        newTarget: null,
+      };
+    }
+    return {
+      reason: 'moved',
+      roles: ['resolution'],
+      path: lookupPath,
+      transition: 'alias-retargeted',
+      oldTarget: expectedTarget,
+      newTarget: actual,
+    };
+  } catch (error) {
+    if (error instanceof Error && 'code' in error && typeof error.code === 'string') {
+      return {
+        reason: 'missing',
+        roles: ['resolution'],
+        path: lookupPath,
+        code: error.code,
+        transition: 'resolved->missing',
+        oldTarget: expectedTarget,
+        newTarget: null,
+      };
+    }
+    // Fail closed on symlink cycles or unprovable physical traversal.
+    return {
+      reason: 'moved',
+      roles: ['resolution'],
+      path: lookupPath,
+      transition: 'alias-retargeted',
+      oldTarget: expectedTarget,
+      newTarget: null,
+    };
+  }
+}
 function aliasDeltas(tools: readonly EnsureBuiltProducerTool[]): NodeDelta[] {
   const deltas: NodeDelta[] = [];
   for (const tool of tools) {
-    try {
-      const actual = realpathSync(tool.path);
-      if (actual !== tool.physicalPath) {
-        deltas.push({
-          reason: 'moved',
-          roles: ['resolution'],
-          path: tool.path,
-          transition: 'alias-retargeted',
-          oldTarget: tool.physicalPath,
-          newTarget: actual,
-        });
-      }
-    } catch (error) {
-      if (error instanceof Error && 'code' in error && typeof error.code === 'string') {
-        deltas.push({
-          reason: 'missing',
-          roles: ['resolution'],
-          path: tool.path,
-          code: error.code,
-          transition: 'resolved->missing',
-          oldTarget: tool.physicalPath,
-          newTarget: null,
-        });
-      } else {
-        throw error;
-      }
-    }
+    const toolDelta = walkLookupDelta(tool.path, tool.physicalPath);
+    if (toolDelta !== null) deltas.push(toolDelta);
     for (const edge of tool.resolutions) {
+      if (edge.from === 'dir-identity') {
+        try {
+          const stats = lstatSync(edge.name, { bigint: true });
+          const actualIdentity = dirIdentityStamp(stats);
+          if (!stats.isDirectory() || actualIdentity !== edge.target) {
+            deltas.push({
+              reason: 'moved',
+              roles: ['resolution'],
+              path: edge.name,
+              transition: 'alias-retargeted',
+              oldTarget: edge.target,
+              newTarget: stats.isSymbolicLink() ? `symlink:${readlinkSync(edge.name)}` : actualIdentity,
+            });
+          }
+        } catch (error) {
+          if (error instanceof Error && 'code' in error && typeof error.code === 'string') {
+            deltas.push({
+              reason: 'missing',
+              roles: ['resolution'],
+              path: edge.name,
+              code: error.code,
+              transition: 'resolved->missing',
+              oldTarget: edge.target,
+              newTarget: null,
+            });
+          } else {
+            throw error;
+          }
+        }
+        continue;
+      }
+      if (edge.from === 'lookup') {
+        const lookupDelta = walkLookupDelta(edge.name, edge.target);
+        if (lookupDelta !== null) deltas.push(lookupDelta);
+        continue;
+      }
       const actual = firstRealManifest(edge.from, edge.name);
       if (actual === edge.target) continue;
       if (edge.target === null && actual !== null) {
@@ -384,9 +467,11 @@ function nodeEvidenceOf(node: EnsureBuiltProducerToolNode): NodeDeltaEvidence {
  * since `tools` recorded it.
  * - Fails closed on any unproven inode replacement (`moved`) and any directory mtime move outside demonstrated scratch
  *   directories (`node_modules` and filtered publication roots outside expanded output roots).
- * - On a `ctime` or `:unproven` stamp, re-reads content AND verifies the parent directory's raw stamp is unchanged:
- *   unchanged same-tick captures and same-mode chmods (Bun's shared-store bin linking) pass, while original-inode
- *   move-aside/restore swaps (which advance the parent directory's mtime/ctime on `rename`) fail closed.
+ * - On an unchanged same-tick `:unproven` capture ({@link isUnchangedUnprovenStamp} — all six stat fields including
+ *   `ctimeNs` bit-for-bit identical), re-reads content/entries and accepts when unchanged (including freshly-created
+ *   directories such as `.bin` or expanded publication subtrees).
+ * - On any actual `ctime` change (`old.ctimeNs !== cur.ctimeNs`) on a tool file or symlink, fails closed so neither an
+ *   in-place rewrite+restore nor an original-inode move-aside/restore swap can pass unobserved.
  */
 function movedToolDeltas(
   nodes: readonly NodeWitness[],
@@ -403,18 +488,16 @@ function movedToolDeltas(
     const now = receiptNode(path, path, undefined, undefined, undefined, node.roles, selections);
     return same(now, toolContent(node));
   };
-  const matchesCtimeWithoutParentRename = (path: string, witnessed: NodeWitness): boolean => {
+  const matchesUnchangedUnproven = (path: string, witnessed: NodeWitness, observed: string): boolean => {
     const node = recorded.get(path);
     if (node === undefined) return false;
-    if (node.type === 'directory') return matchesBenignDirectory(path);
-    if (witnessed.parentStamp === undefined) return false;
-    try {
-      if (nodeStamp(lstatSync(dirname(path), { bigint: true })) !== witnessed.parentStamp) return false;
-    } catch {
-      return false;
+    if (isUnchangedUnprovenStamp(witnessed.stamp, observed)) {
+      const now = receiptNode(path, path, undefined, undefined, undefined, node.roles, selections);
+      return same(now, toolContent(node));
     }
-    const now = receiptNode(path, path, undefined, undefined, undefined, node.roles, selections);
-    return same(now, toolContent(node));
+    // Actual ctime change: only benign scratch directories may keep equal witnessed membership; tool files and
+    // symlinks fail closed to prevent undetected in-place rewrite/restore or move-aside/restore substitutions.
+    return node.type === 'directory' && matchesBenignDirectory(path);
   };
   const nodeDeltas = mergeNodeDeltas(
     movedNodeDeltas(nodes, {
@@ -423,7 +506,7 @@ function movedToolDeltas(
         const node = recorded.get(path);
         return node === undefined ? undefined : nodeEvidenceOf(node);
       },
-      sameOnCtime: matchesCtimeWithoutParentRename,
+      sameOnCtime: matchesUnchangedUnproven,
       sameMembers: matchesBenignDirectory,
       currentEntries,
     }),
@@ -566,16 +649,17 @@ const MAX_SYMLINK_HOPS = 40;
 /**
  * Resolve an absolute path component by component from `/` exactly as the OS kernel walks it: calls `lstatSync` on
  * every prefix, follows every intermediate directory and leaf symlink without lexically collapsing `..` across aliases,
- * notifies `onSymlink` for every symlink hop and `onTarget` for the final resolved physical node, notifies `onMissing`
- * on `ENOENT`/`ENOTDIR`, and throws on symlink cycles or excessive indirection.
+ * notifies `onSymlink` for every symlink hop, `onDirectory` for every ordinary intermediate directory traversed,
+ * `onTarget` for the final resolved physical node, and `onMissing` on `ENOENT`/`ENOTDIR`; throws on symlink cycles.
  */
 function walkPathPhysically(
   startPath: string,
   onSymlink: (path: string) => void,
-  onTarget: (path: string, stats: ReturnType<typeof lstatSync>) => void,
+  onDirectory: (path: string, stats: BigIntStats) => void,
+  onTarget: (path: string, stats: BigIntStats) => void,
   onMissing: (path: string) => void,
 ):
-  | { readonly status: 'resolved'; readonly physicalPath: string }
+  | { readonly status: 'resolved'; readonly physicalPath: string; readonly stats: BigIntStats }
   | { readonly status: 'missing'; readonly missingPath: string } {
   if (!isAbsolute(startPath)) throw new Error(`Expected absolute path for physical resolution: ${startPath}`);
   const stack = startPath
@@ -591,9 +675,9 @@ function walkPathPhysically(
       continue;
     }
     const next = current === '/' ? `/${segment}` : `${current}/${segment}`;
-    let stats: ReturnType<typeof lstatSync>;
+    let stats: BigIntStats;
     try {
-      stats = lstatSync(next);
+      stats = lstatSync(next, { bigint: true });
     } catch (error) {
       if (error instanceof Error && 'code' in error && ['ENOENT', 'ENOTDIR'].includes(String(error.code))) {
         onMissing(next);
@@ -616,11 +700,12 @@ function walkPathPhysically(
       }
       continue;
     }
+    if (stats.isDirectory()) onDirectory(next, stats);
     current = next;
   }
-  const finalStats = lstatSync(current);
+  const finalStats = lstatSync(current, { bigint: true });
   onTarget(current, finalStats);
-  return { status: 'resolved', physicalPath: current };
+  return { status: 'resolved', physicalPath: current, stats: finalStats };
 }
 
 type CandidateExportLeaf = string | false | null | readonly (string | false | null)[];
@@ -697,20 +782,28 @@ export function installedClosureTool(
   };
   for (const path of publicationNodes) addRole(path, 'publication');
   const absent = new Set<string>();
+  const traversedDirs = new Map<string, string>();
+  const recordedLookups = new Map<string, string | null>();
   function witnessSymlinkChain(
     startPath: string,
     role: WitnessRole,
     stopAtPublishedPackageRoot = false,
+    recordLookup = false,
   ): string | null {
     const result = walkPathPhysically(
       startPath,
       (linkPath) => addRole(linkPath, role),
+      (dirPath, stats) => {
+        if (!traversedDirs.has(dirPath)) traversedDirs.set(dirPath, dirIdentityStamp(stats));
+      },
       (physicalPath) => {
         if (!stopAtPublishedPackageRoot || !publishedPackageRoots.has(physicalPath)) addRole(physicalPath, role);
       },
       (missingPath) => absent.add(missingPath),
     );
-    return result.status === 'resolved' ? result.physicalPath : null;
+    const resolved = result.status === 'resolved' ? result.physicalPath : null;
+    if (recordLookup) recordedLookups.set(startPath, resolved);
+    return resolved;
   }
   function witnessCandidateEntrypoints(packageDir: string): void {
     const manifestPath = join(packageDir, 'package.json');
@@ -755,13 +848,13 @@ export function installedClosureTool(
       for (const binPath of Object.values(parsed.bin)) addEntry(binPath);
     }
     walkExports(parsed.exports);
-    for (const targetPath of targets) witnessSymlinkChain(targetPath, 'resolution', true);
+    for (const targetPath of targets) witnessSymlinkChain(targetPath, 'resolution', true, true);
   }
   function witnessBinDir(binPath: string): void {
-    const dirPath = witnessSymlinkChain(binPath, 'resolution');
+    const dirPath = witnessSymlinkChain(binPath, 'resolution', false, true);
     if (dirPath !== null && lstatSync(dirPath).isDirectory()) {
       for (const entry of roleDirectoryMembers(dirPath, ['resolution'])) {
-        witnessSymlinkChain(join(dirPath, entry), 'resolution');
+        witnessSymlinkChain(rawJoinPath(binPath, entry), 'resolution', false, true);
       }
     }
   }
@@ -811,6 +904,12 @@ export function installedClosureTool(
       return { ok: false, detail: `Cannot prove producer module/resolution closure: ${error.message}` };
     }
     throw error;
+  }
+  for (const [dirPath, identity] of [...traversedDirs.entries()].sort(([l], [r]) => l.localeCompare(r))) {
+    resolutions.push({ from: 'dir-identity', name: dirPath, target: identity });
+  }
+  for (const [lookupPath, target] of [...recordedLookups.entries()].sort(([l], [r]) => l.localeCompare(r))) {
+    resolutions.push({ from: 'lookup', name: lookupPath, target });
   }
   const publicationSelections = new Map<string, PublicationSelection>(
     publications.map((spec) => [spec.packageRoot, expandPublicationSelection(spec, expand)] as const),
@@ -877,41 +976,58 @@ function toolsFor(
     const module = closure.value;
     const tools: EnsureBuiltProducerTool[] = [module];
     for (const name of ['nx-runtime', 'bun', 'sh', 'git', ...(needsCargo ? ['rustc', 'cargo'] : [])]) {
+      // Preserve raw unnormalized PATH entries (never calling `path.resolve` before physical traversal) so intermediate
+      // symlinks or ordinary directories followed by `..` resolve identically to the OS kernel.
       const candidates =
         name === 'nx-runtime'
           ? [process.execPath]
-          : (process.env.PATH ?? '').split(delimiter).map((directory) => resolve(directory || root, name));
+          : (process.env.PATH ?? '').split(delimiter).map((directory) => {
+              const rawBase =
+                directory.length === 0 ? root : isAbsolute(directory) ? directory : rawJoinPath(root, directory);
+              return rawJoinPath(rawBase, name);
+            });
       const skipped: string[] = [];
+      const execResolutions: ToolResolution[] = [];
+      const execDirIdentities = new Map<string, string>();
       let path: string | undefined;
+      let physicalPath: string | undefined;
+      let chain: string[] = [];
       for (const candidate of candidates) {
-        if (
-          (existsSync(candidate) && lstatSync(candidate).isFile()) ||
-          (existsSync(candidate) && lstatSync(candidate).isSymbolicLink())
-        ) {
+        const candidateChain: string[] = [];
+        const seen = new Set<string>();
+        const pushChain = (nodePath: string) => {
+          if (!seen.has(nodePath)) {
+            seen.add(nodePath);
+            candidateChain.push(nodePath);
+          }
+        };
+        const walked = walkPathPhysically(
+          candidate,
+          (linkPath) => pushChain(linkPath),
+          (dirPath, stats) => {
+            if (!execDirIdentities.has(dirPath)) execDirIdentities.set(dirPath, dirIdentityStamp(stats));
+          },
+          (finalPath) => pushChain(finalPath),
+          () => {},
+        );
+        if (walked.status === 'resolved' && walked.stats.isFile()) {
           path = candidate;
+          physicalPath = walked.physicalPath;
+          chain = candidateChain;
           break;
         }
-        skipped.push(candidate);
-      }
-      if (path === undefined) return { ok: false, detail: `Unbound producer executable ${name}` };
-      const chain: string[] = [];
-      const seen = new Set<string>();
-      const pushChain = (nodePath: string) => {
-        if (!seen.has(nodePath)) {
-          seen.add(nodePath);
-          chain.push(nodePath);
+        if (walked.status === 'missing') {
+          skipped.push(candidate);
+        } else {
+          execResolutions.push({ from: 'lookup', name: candidate, target: walked.physicalPath });
         }
-      };
-      const walked = walkPathPhysically(
-        path,
-        (linkPath) => pushChain(linkPath),
-        (finalPath) => pushChain(finalPath),
-        (missingPath) => {
-          throw new Error(`Broken producer executable symlink chain for ${name}: ${missingPath}`);
-        },
-      );
-      if (walked.status !== 'resolved') return { ok: false, detail: `Unbound producer executable ${name}` };
-      const physicalPath = walked.physicalPath;
+      }
+      if (path === undefined || physicalPath === undefined) {
+        return { ok: false, detail: `Unbound producer executable ${name}` };
+      }
+      for (const [dirPath, identity] of [...execDirIdentities.entries()].sort(([l], [r]) => l.localeCompare(r))) {
+        execResolutions.push({ from: 'dir-identity', name: dirPath, target: identity });
+      }
       const entries = chain.map((entry) => toolNode(entry, census, ['resolution']));
       tools.push({
         kind: 'executable',
@@ -921,7 +1037,7 @@ function toolsFor(
         physicalPath,
         nodes: entries,
         missing: skipped,
-        resolutions: [],
+        resolutions: execResolutions,
         sha256: sha(entries.map(toolContent)),
       });
     }
@@ -1121,20 +1237,22 @@ export async function preTasksExecution(
       runs.set(context.id, { ok: false, detail: 'No default producer roots scheduled', rootIds, selectedTargets });
       return;
     }
-    // Collect declared outputs across ALL targets (and all configurations) in the current workspace projectGraph so
-    // ownership transfers to targets outside this producer's closure are always protected from historical orphan cleanup.
+    // Collect declared outputs across ALL targets/configurations in projectGraph AND all actual scheduled task outputs
+    // in context.taskGraph. If resolving ANY owner's declared outputs fails, skip destructive cleanup completely.
     const workspaceOutputs = workspaceDeclaredOutputs(
       projectGraph,
       load('nx/src/tasks-runner/utils').getOutputsForTargetAndConfiguration,
     );
     const tracked = trackedSourcePaths(context.workspaceRoot);
-    if (tracked !== null) {
+    if (tracked !== null && workspaceOutputs !== null) {
+      const scheduledOutputs = Object.values(context.taskGraph.tasks).flatMap((scheduledTask) => scheduledTask.outputs);
       for (const [target, entry] of graphs) {
         const previous = previousTaskGraph(context.workspaceRoot, target);
         if (previous === null) continue;
         const protectedOutputs = [
           ...new Set([
             ...workspaceOutputs,
+            ...scheduledOutputs,
             ...Object.values(entry.planned.tasks).flatMap((plannedTask) => plannedTask.outputs),
           ]),
         ];
@@ -1364,31 +1482,34 @@ function latestRefusal(root: string, target: string): string | null {
     throw error;
   }
 }
-/** Resolve declared output expressions across ALL projects, targets, and configurations in `projectGraph`. */
+/**
+ * Resolve declared output expressions across ALL projects, targets, and configurations in `projectGraph`.
+ * Returns `null` if resolving ANY target's declared outputs throws, so callers fail closed and skip destructive cleanup.
+ */
 function workspaceDeclaredOutputs(
   projectGraph: ProjectGraph,
   resolveOutputs: typeof getOutputsForTargetAndConfiguration,
-): string[] {
-  const outputs = new Set<string>();
-  for (const [project, node] of Object.entries(projectGraph.nodes)) {
-    for (const [target, targetConfig] of Object.entries(node.data.targets ?? {})) {
-      const configurations = new Set<string | undefined>([
-        undefined,
-        targetConfig.defaultConfiguration,
-        ...Object.keys(targetConfig.configurations ?? {}),
-      ]);
-      for (const configuration of configurations) {
-        try {
+): string[] | null {
+  try {
+    const outputs = new Set<string>();
+    for (const [project, node] of Object.entries(projectGraph.nodes)) {
+      for (const [target, targetConfig] of Object.entries(node.data.targets ?? {})) {
+        const configurations = new Set<string | undefined>([
+          undefined,
+          targetConfig.defaultConfiguration,
+          ...Object.keys(targetConfig.configurations ?? {}),
+        ]);
+        for (const configuration of configurations) {
           for (const output of resolveOutputs({ project, target, configuration }, {}, node)) {
             if (output.length > 0 && !output.startsWith('!')) outputs.add(output);
           }
-        } catch {
-          // Skip malformed target output declarations without dropping other targets' protected outputs.
         }
       }
     }
+    return [...outputs];
+  } catch {
+    return null;
   }
-  return [...outputs];
 }
 /** Minimal validated tasks (with their recorded product manifests) from the producer's previous (v1 or v2) published receipt for orphan cleanup on upgrade. */
 function previousTaskGraph(root: string, target: string): readonly OrphanedOutputTask[] | null {

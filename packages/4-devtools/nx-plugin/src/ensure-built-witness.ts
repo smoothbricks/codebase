@@ -42,23 +42,34 @@ export function stampMode(stamp: string): string {
 
 /**
  * How an observed stamp compares with the recorded one: `same`; `ctime` when device, inode, mode, size and mtime are
- * kept and only the ctime moved (a same-mode chmod, which Bun's bin linking does to a shared store file on any
- * checkout's install) or was recorded `unproven` ({@link recordedStamp}); `members` when a directory keeps its
- * device, inode and mode and its size or mtime moved: an entry was added, removed or renamed in it since, and only its
- * listing can say whether its membership is the one recorded (the Nx daemon's watcher probe comes and goes in
- * `node_modules`, {@link directoryMembers}); otherwise `moved`. A function of the two stamps alone, so no filesystem
- * or clock decides it.
+ * kept and only the ctime moved (e.g. a same-mode chmod during read-only census) or was recorded `unproven`
+ * ({@link recordedStamp}); `members` when a directory keeps its device, inode and mode and its size or mtime moved:
+ * an entry was added, removed or renamed in it since, and only its listing can say whether its membership is the one
+ * recorded (the Nx daemon's watcher probe comes and goes in `node_modules`, {@link directoryMembers}); otherwise
+ * `moved`. A function of the two stamps alone, so no filesystem or clock decides it.
  */
 export function stampMove(recorded: string, observed: string): 'same' | 'ctime' | 'members' | 'moved' {
   if (observed === recorded) return 'same';
-  // nodeStamp ends with the ctime: everything before it is the identity a same-mode chmod keeps.
-  const kept = observed.slice(0, observed.lastIndexOf(':')) === recorded.slice(0, recorded.lastIndexOf(':'));
+  const recordedCore = recorded.endsWith(':unproven') ? recorded.slice(0, -':unproven'.length) : recorded;
+  // nodeStamp ends with the ctime (6 fields); everything before the 6th field is the 5-field identity kept across ctime moves.
+  const recordedPrefix =
+    recordedCore.split(':').length === 5 ? recordedCore : recordedCore.slice(0, recordedCore.lastIndexOf(':'));
+  const kept = observed.slice(0, observed.lastIndexOf(':')) === recordedPrefix;
   if (kept) return 'ctime';
   // nodeStamp starts with device, inode and mode: the identity a directory keeps while entries come and go in it.
   const [dev, ino, mode] = observed.split(':', 3);
-  const identity = recorded.split(':', 3);
+  const identity = recordedCore.split(':', 3);
   const directory = (BigInt(mode) & 0o170000n) === 0o040000n;
   return directory && identity[0] === dev && identity[1] === ino && identity[2] === mode ? 'members' : 'moved';
+}
+
+/**
+ * Whether `recorded` was an `:unproven` same-tick stamp whose full six stat fields (including `ctimeNs`) are
+ * bit-for-bit identical to `observed` (zero stat movement at all — only its capture fell within the node's change
+ * tick). Returns `false` if `ctimeNs` actually moved or if `recorded` lacks a captured ctime.
+ */
+export function isUnchangedUnprovenStamp(recorded: string, observed: string): boolean {
+  return recorded === `${observed}:unproven`;
 }
 
 /**
@@ -120,18 +131,30 @@ export interface PublicationSelection {
   readonly expandedRoots: ReadonlySet<string>;
 }
 
-/** Parse a recorded or observed {@link nodeStamp} into its six stat components. */
+/** Parse a recorded or observed {@link nodeStamp} (including `:unproven` stamps) into its six stat components. */
 export function parseNodeStamp(stamp: string): ParsedNodeStamp | undefined {
   const parts = stamp.split(':');
-  if (parts.length !== 6) return undefined;
-  return {
-    dev: parts[0],
-    ino: parts[1],
-    mode: parts[2],
-    size: parts[3],
-    mtime: parts[4],
-    ctime: parts[5],
-  };
+  if (parts.length === 6) {
+    return {
+      dev: parts[0],
+      ino: parts[1],
+      mode: parts[2],
+      size: parts[3],
+      mtime: parts[4],
+      ctime: parts[5],
+    };
+  }
+  if (parts.length === 7 && parts[6] === 'unproven') {
+    return {
+      dev: parts[0],
+      ino: parts[1],
+      mode: parts[2],
+      size: parts[3],
+      mtime: parts[4],
+      ctime: `${parts[5]}:unproven`,
+    };
+  }
+  return undefined;
 }
 
 /** Sorted added/removed names between two sorted directory listings. */
@@ -371,14 +394,12 @@ export function unproven(stats: StampFields, start: bigint): boolean {
 
 /**
  * The stamp a census that started at `start` records for a later reader: its {@link nodeStamp}, or, when that is
- * {@link unproven}, the same with its ctime recorded as `unproven`. No stamp read later equals that, so the reader
- * re-reads the node rather than trust the stamp, as it does a node whose ctime alone moved ({@link stampMove}), or
- * counts it moved when it holds nothing to re-read it against. Only such a node costs a re-read.
+ * {@link unproven}, `${nodeStamp(stats)}:unproven`. No stamp read later equals that, so the reader re-reads the node
+ * rather than trust the stamp, while still retaining the captured `ctimeNs` so callers can distinguish an unchanged
+ * same-tick capture ({@link isUnchangedUnprovenStamp}) from an actual `ctime` change.
  */
 export function recordedStamp(stats: StampFields, start: bigint): string {
-  return unproven(stats, start)
-    ? `${stats.dev}:${stats.ino}:${stats.mode}:${stats.size}:${stats.mtimeNs}:unproven`
-    : nodeStamp(stats);
+  return unproven(stats, start) ? `${nodeStamp(stats)}:unproven` : nodeStamp(stats);
 }
 
 /**
@@ -396,8 +417,6 @@ export interface NodeWitness {
   readonly path: string;
   readonly stamp: string;
   readonly roles?: readonly WitnessRole[];
-  /** Parent directory raw {@link nodeStamp} captured alongside this node so move-aside/restore renames are distinguishable from same-mode chmod and unchanged same-tick captures. */
-  readonly parentStamp?: string;
 }
 
 export interface WorkspaceSnapshot {
@@ -507,7 +526,7 @@ export interface NodeDeltaEvidence {
 export interface NodeDeltaCheck {
   readonly defaultRoles?: readonly WitnessRole[];
   readonly evidence?: (path: string) => NodeDeltaEvidence | undefined;
-  readonly sameOnCtime?: (path: string, node: NodeWitness) => boolean;
+  readonly sameOnCtime?: (path: string, node: NodeWitness, observed: string) => boolean;
   readonly sameMembers?: (path: string) => boolean;
   readonly currentEntries?: (path: string, roles: readonly WitnessRole[]) => readonly string[];
 }
@@ -598,7 +617,7 @@ export function movedNodeDeltas(nodes: readonly NodeWitness[], check?: NodeDelta
     if (move === 'same') continue;
     const newStamp = parseNodeStamp(observed);
     if (move === 'ctime') {
-      if (check?.sameOnCtime?.(node.path, node) === true) continue;
+      if (check?.sameOnCtime?.(node.path, node, observed) === true) continue;
       let oldSha256: string | undefined;
       let newSha256: string | undefined;
       let oldLinkText: string | undefined;
@@ -903,14 +922,7 @@ export function provenInstallationCensus(
           if (read.stats.isSymbolicLink()) return { roles: ['publication'], type: 'symlink', mode };
           return { roles: ['publication'], type: 'file', mode, sha256 };
         },
-        sameOnCtime: (path, node) => {
-          if (node.parentStamp !== undefined) {
-            try {
-              if (nodeStamp(lstatSync(dirname(path), { bigint: true })) !== node.parentStamp) return false;
-            } catch {
-              return false;
-            }
-          }
+        sameOnCtime: (path) => {
           const expected = hashes.get(path);
           return expected !== undefined && expected === sha256OfFile(path);
         },
@@ -991,10 +1003,7 @@ export function graphInstallationCensus(
   function walk(path: string, selected?: ReadonlySet<string>): void {
     const stats = lstatSync(path, { bigint: true });
     const stamp = nodeStamp(stats);
-    const parentPath = dirname(path);
-    const parentStats =
-      parentPath === path ? undefined : (reads?.get(parentPath)?.stats ?? lstatSync(parentPath, { bigint: true }));
-    nodes.push({ path, stamp, ...(parentStats === undefined ? {} : { parentStamp: nodeStamp(parentStats) }) });
+    nodes.push({ path, stamp });
     reads?.set(path, { stats, start, role: 'publication' });
     if (stats.isSymbolicLink()) {
       const physical = realpathSync(path);

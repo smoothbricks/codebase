@@ -12,6 +12,7 @@ import {
   realpathSync,
   rmdirSync,
   rmSync,
+  type Stats,
 } from 'node:fs';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import type { Task } from 'nx/src/config/task-graph';
@@ -23,7 +24,6 @@ import {
   formatNodeDeltas,
   movedNodeDeltas,
   movedNodes,
-  nodeStamp,
   type NodeWitness,
   type PublicationSelection,
   recordedStamp,
@@ -173,13 +173,10 @@ export function receiptNode(
   publications?: ReadonlyMap<string, PublicationSelection>,
 ): EnsureBuiltOutputReceipt {
   const stats = known?.stats ?? lstatSync(path, { bigint: true });
-  const parentPath = dirname(path);
-  const parentStamp = parentPath === path ? undefined : nodeStamp(lstatSync(parentPath, { bigint: true }));
   census?.observed.push({
     path,
     stamp: recordedStamp(stats, known?.start ?? census.start),
     roles,
-    ...(parentStamp === undefined ? {} : { parentStamp }),
   });
   const mode = Number(stats.mode & 0o7777n);
   if (stats.isFile())
@@ -448,6 +445,12 @@ export function trackedSourcePaths(root: string): ReadonlySet<string> | null {
 export interface RecordedOrphanedOutput {
   readonly path: string;
   readonly type: 'file' | 'symlink' | 'directory';
+  /** Mode bits (`mode & 0o7777`) recorded by the prior receipt; required to verify leaf ownership before unlinking. */
+  readonly mode?: number;
+  /** File SHA-256 digest recorded by the prior receipt; required before unlinking a recorded file leaf. */
+  readonly sha256?: string;
+  /** Symlink target text recorded by the prior receipt; required before unlinking a recorded symlink leaf. */
+  readonly linkText?: string;
 }
 
 /** Minimal validated task fields needed to prune orphaned outputs from a previous (v1 or v2) receipt on upgrade. */
@@ -501,6 +504,21 @@ function pathWithinAny(path: string, roots: readonly string[]): boolean {
   return roots.some((rootPath) => path === rootPath || path.startsWith(`${rootPath}/`));
 }
 
+function matchesRecordedLeaf(full: string, stats: Stats, entry: RecordedOrphanedOutput): boolean {
+  if (entry.mode === undefined) return false;
+  const actualMode = stats.mode & 0o7777;
+  if (actualMode !== entry.mode) return false;
+  if (entry.type === 'file') {
+    if (!stats.isFile() || entry.sha256 === undefined) return false;
+    return hashFile(full, stats.size, ['sha256'], false)[0] === entry.sha256;
+  }
+  if (entry.type === 'symlink') {
+    if (!stats.isSymbolicLink() || entry.linkText === undefined) return false;
+    return readlinkSync(full) === entry.linkText;
+  }
+  return false;
+}
+
 export function removeOrphanedOutputs(
   root: string,
   previous: readonly OrphanedOutputTask[],
@@ -545,16 +563,19 @@ export function removeOrphanedOutputs(
     });
     const recordedLeaves = safeRecorded
       .filter((entry) => entry.type === 'file' || entry.type === 'symlink')
-      .map((entry) => entry.path)
-      .sort((left, right) => right.split('/').length - left.split('/').length || left.localeCompare(right));
-    for (const path of recordedLeaves) {
+      .sort(
+        (left, right) =>
+          right.path.split('/').length - left.path.split('/').length || left.path.localeCompare(right.path),
+      );
+    for (const entry of recordedLeaves) {
+      const path = entry.path;
       if (tracked.has(path) || pathWithinAny(path, declared)) continue;
       if (!ancestorsHaveNoSymlink(realRoot, path)) continue;
       const full = join(realRoot, path);
       const parentReal = realpathSync(dirname(full));
       if (!isInsidePhysicalDir(projectReal, parentReal)) continue;
       const stats = lstatSync(full, { throwIfNoEntry: false });
-      if (stats === undefined || (!stats.isFile() && !stats.isSymbolicLink())) continue;
+      if (stats === undefined || !matchesRecordedLeaf(full, stats, entry)) continue;
       rmSync(full, { force: true });
       removed.push(path);
     }

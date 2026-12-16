@@ -1781,16 +1781,17 @@ directory is upgraded to a full nanosecond node/namespace stamp when its members
 clock. On Linux, on a filesystem without fine-grained timestamps such as ZFS, that clock moves once a jiffy: 1 ms at
 `CONFIG_HZ=1000`, as on CI's runner, and 10 ms at `CONFIG_HZ=100`, the slowest. A same-size rewrite in the tick a stamp
 was read in leaves every field of that stamp as it was. So a census reads the clock before its first stat, and records a
-node whose later of ctime and mtime is within 10 ms of that time with its ctime `unproven`, which no later read equals.
-This is git's racily clean rule (`Documentation/technical/racy-git.txt`), and the Nx archive repair below applies it to
-Nx's own file hashes. Node can read neither the jiffy nor a filesystem's granularity, and a shorter window reopens the
-gap on a slower kernel, so the window is the slowest tick and is not an option. A reader that meets an unproven stamp
-re-reads the node against its recorded bytes, link text or membership, as it does a node whose ctime alone moved; one
-that holds nothing to re-read it against counts it moved. The local plugin modules, which hash every byte on every read,
-record their stamps as read. So does a workspace capture's own stability check, which compares the stamps it read: only
-the capture after it distrusts them. The installed-package census records its stamps as read too, since its identity
-binds what it read, and names beside them the files it read in their change tick, which the census that takes its hashes
-reads again.
+node whose later of ctime and mtime is within 10 ms of that time with `:unproven` appended to its full stamp (preserving
+the captured `ctime` so a reader can distinguish an unchanged same-tick capture from an actual `ctime` change), which no
+later read equals. This is git's racily clean rule (`Documentation/technical/racy-git.txt`), and the Nx archive repair
+below applies it to Nx's own file hashes. Node can read neither the jiffy nor a filesystem's granularity, and a shorter
+window reopens the gap on a slower kernel, so the window is the slowest tick and is not an option. A reader that meets
+an unchanged unproven stamp re-reads the node against its recorded bytes, link text or membership; one that holds
+nothing to re-read it against counts it moved. The local plugin modules, which hash every byte on every read, record
+their stamps as read. So does a workspace capture's own stability check, which compares the stamps it read: only the
+capture after it distrusts them. The installed-package census records its stamps as read too, since its identity binds
+what it read, and names beside them the files it read in their change tick, which the census that takes its hashes reads
+again.
 
 A physically missing required factory after the clean cutover is an invalid installation and fails loudly; it is not a
 proof miss that can fall back to the graph RPC. Consumers adopt the normal static import only after the public producer
@@ -1838,18 +1839,18 @@ environment identity and bound tool/module inputs, independent product output SH
 explicit clean tracked-tree assertion. It includes every completed required task's Nx identity and every Nx-expanded
 public output. Files carry SHA-256; symlinks carry text and mode without following them; directories carry mode, ordered
 membership and child-census digest, including empty directories. The producer source/tool/output witnesses must stay
-stable through publication, and every refusal that one moved names the first nodes that did. A tool or installed-module
-node whose device, inode, mode, size and mtime are unchanged and only its ctime moved is re-read and compared with its
-recorded bytes, link text and membership, as any moved stamp requires a full comparison: under `globalStore` the closure
-lives in Bun's install cache, which every checkout on the machine shares, and linking a package's bin on any of their
-installs re-chmods the store file to the mode it already has. A directory whose size or mtime moved while its device,
-inode and mode stayed is compared with its recorded membership: an entry came or went in it. The membership a receipt
-records of a `node_modules` leaves out the patched Nx daemon's macOS watcher probe, `nx-watch-probe-<pid>-<n>`
-(`patches/README.md`, "A stopped watcher stream is never served from"), which any nx command's first daemon request
-creates there and removes at any moment of another command's run; since the stability check spans the whole run, from
-capture to the post-execution census, a probe counted as a member refused producer runs that changed no tool. A source,
-tool or output node the census read in the tick it changed in, as a task's last writes are, is recorded unproven and
-re-read the same way. The command's stdout/stderr digest is not a product digest. The bound tool/module inputs are the
+stable through publication, and every refusal that one moved names the first nodes that did. A source, tool or output
+node the census read in the tick it changed in, as a task's last writes are, is recorded `:unproven` and — when all six
+stat fields including `ctime` are still identical — is re-read and compared with its recorded bytes, link text or
+membership. Any actual `ctime` change on an executed tool file or symlink during execution or validation refuses,
+because without an OS-level generation pin an in-place rewrite+restore of bytes and mtime or an original-inode
+move-aside/restore swap is indistinguishable from a same-mode `chmod` (a settled same-mode `chmod` before read-only
+validation still re-reads bytes/mode and keeps the hit, and during read-only graph installation census a `ctime`-only
+move is re-hashed). A directory whose size or mtime moved while its device, inode and mode stayed is compared with its
+recorded membership only for demonstrated scratch directories (`node_modules` and filtered publication roots outside
+expanded roots). The membership a receipt records of a `node_modules` leaves out the patched Nx daemon's macOS watcher
+probe, `nx-watch-probe-<pid>-<n>` (`patches/README.md`, "A stopped watcher stream is never served from") and
+`node_modules/.cache`. The command's stdout/stderr digest is not a product digest. The bound tool/module inputs are the
 installed closures of Nx, this plugin, TypeScript and local graph plugins, and the producer executables. A task's npm
 external inputs (`AllExternalDependencies` and the npm nodes of its project's dependency closure) are Nx's lockfile
 identities: the task's hash details and the committed `bun.lock` bind them, and no installed closure is resolved for
@@ -1878,17 +1879,18 @@ tree invalidates the receipt. Multi-target consumers require one tree and retain
 
 The consumer validates this stored receipt against its declared target, committed-tree/configuration identity, declared
 environment/tool inputs and actual output census. It never re-hashes the provider's task graph in its own environment.
-Its read of the recorded tools must stay stable through that census on the same terms as the producer's: a tool node
-whose ctime alone moved is re-read and compared with the receipt, and a refusal names the nodes that moved. During that
-validation, a tool file whose current stamp equals the proven stamp recorded in the receipt takes its SHA-256 from the
-receipt by the producer's rule, while any moved or unproven node is re-read. A valid receipt is the hit. A missing,
-mismatched, stale or unbound receipt requires the authoritative graph RPC, then a loud miss/refusal without running a
-target or writing provider outputs. That RPC goes only to a daemon already serving the provider: the probe never starts
-one, since a start writes the provider's workspace data and a sandboxed consumer may only read its provider, so with
-none serving the refusal names `no-daemon`. A managed consumer requires the installed `probeBuilt` operation and the
-complete producer-receipt contract; an old receipt lacking it refuses, never falls back to `ensureBuilt` or a producer
-writer. `ensureBuilt` remains the normal build/stream operation with its existing hit/built/failed results and Nx's
-current source/cache/artifact verdict.
+Its read of the recorded tools must stay stable through that census on the same terms as the producer's: an unchanged
+`:unproven` same-tick node is re-read and compared with the receipt, while an actual `ctime` change or inode move during
+validation refuses and names the nodes that moved. During that validation, a tool file whose current stamp equals the
+proven stamp recorded in the receipt takes its SHA-256 from the receipt by the producer's rule, while any moved or
+unproven node is re-read (so a settled same-mode `chmod` before validation still verifies bytes/mode and keeps the hit).
+A valid receipt is the hit. A missing, mismatched, stale or unbound receipt requires the authoritative graph RPC, then a
+loud miss/refusal without running a target or writing provider outputs. That RPC goes only to a daemon already serving
+the provider: the probe never starts one, since a start writes the provider's workspace data and a sandboxed consumer
+may only read its provider, so with none serving the refusal names `no-daemon`. A managed consumer requires the
+installed `probeBuilt` operation and the complete producer-receipt contract; an old receipt lacking it refuses, never
+falls back to `ensureBuilt` or a producer writer. `ensureBuilt` remains the normal build/stream operation with its
+existing hit/built/failed results and Nx's current source/cache/artifact verdict.
 
 **A refusal never replaces a receipt.** A run whose products the hooks cannot prove publishes a refusal instead: its
 detail, in its own `producer-refusal-<sha>.json` beside `producer-receipt-<sha>.json`. A refusal says only that this run

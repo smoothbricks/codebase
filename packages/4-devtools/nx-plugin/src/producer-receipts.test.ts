@@ -2,6 +2,7 @@
 import { describe, expect, it } from 'bun:test';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
+import { lstatSync } from 'node:fs';
 import {
   chmod,
   mkdir,
@@ -258,7 +259,7 @@ describe('actual producer completion evidence', () => {
       await rm(root, { recursive: true, force: true });
     }
   });
-  it('refuses version 1 receipts as proof, enforces workspace/producer ownership, cross-target transfers, untracked local files, and tracked-source evidence during upgrade orphan cleanup', async () => {
+  it('refuses version 1 receipts as proof, enforces workspace/producer ownership, scheduled overrides, leaf identity, failing owner resolution, and tracked-source evidence during upgrade orphan cleanup', async () => {
     const root = await realpath(await mkdtemp(join(tmpdir(), 'producer-v1-refusal-')));
     const nonGitRoot = await realpath(await mkdtemp(join(tmpdir(), 'producer-v1-nongit-')));
     try {
@@ -271,6 +272,9 @@ describe('actual producer completion evidence', () => {
       const stale = join(root, 'app', 'dist', 'stale.txt');
       const nowTracked = join(root, 'app', 'dist', 'now-tracked.txt');
       const transferred = join(root, 'app', 'dist', 'transferred.txt');
+      const scheduledOverride = join(root, 'app', 'dist', 'scheduled-override.txt');
+      const modifiedSameName = join(root, 'app', 'dist', 'modified-same-name.txt');
+      const symlinkSameName = join(root, 'app', 'dist', 'symlink-same-name.txt');
       const untrackedLocal = join(root, 'app', 'dist', 'untracked-local.txt');
       const current = join(root, 'app', 'dist', 'current.txt');
       const externalDir = join(root, 'external');
@@ -280,6 +284,9 @@ describe('actual producer completion evidence', () => {
       await writeFile(stale, 'old layout\n');
       await writeFile(nowTracked, 'former output now tracked source\n');
       await writeFile(transferred, 'adopted by another workspace target\n');
+      await writeFile(scheduledOverride, 'adopted by an outside scheduled task override\n');
+      await writeFile(modifiedSameName, 'user replaced former output at exact same path\n');
+      await symlink(current, symlinkSameName);
       await writeFile(untrackedLocal, 'local developer file not recorded by previous receipt\n');
       await writeFile(current, 'new layout\n');
       await writeFile(externalFile, 'outside project\n');
@@ -294,7 +301,7 @@ describe('actual producer completion evidence', () => {
         }).status,
       ).toBe(0);
 
-      const projectGraph: import('nx/src/config/project-graph').ProjectGraph = {
+      const baseProjectGraph: import('nx/src/config/project-graph').ProjectGraph = {
         nodes: {
           app: {
             name: 'app',
@@ -314,6 +321,7 @@ describe('actual producer completion evidence', () => {
               root: 'other',
               targets: {
                 adopt: { executor: 'nx:noop', outputs: ['{workspaceRoot}/app/dist/transferred.txt'] },
+                overrideAdopt: { executor: 'nx:noop', outputs: [] },
               },
             },
           },
@@ -330,7 +338,21 @@ describe('actual producer completion evidence', () => {
         hash: 'new-hash',
         hashDetails: { command: 'noop', nodes: {} },
       };
-      const runPre = (workspaceRoot: string, runId: string) =>
+      const scheduledOutsideTask: Task = {
+        id: 'other:overrideAdopt',
+        target: { project: 'other', target: 'overrideAdopt' },
+        projectRoot: 'other',
+        overrides: { output: 'app/dist/scheduled-override.txt' },
+        outputs: ['app/dist/scheduled-override.txt'],
+        cache: true,
+        hash: 'override-hash',
+        hashDetails: { command: 'noop', nodes: {} },
+      };
+      const runPre = (
+        workspaceRoot: string,
+        runId: string,
+        graphOverride: import('nx/src/config/project-graph').ProjectGraph = baseProjectGraph,
+      ) =>
         preTasksExecution(
           { producerReceipts: { targets: ['app:build'] } },
           {
@@ -338,11 +360,11 @@ describe('actual producer completion evidence', () => {
             workspaceRoot,
             nxJsonConfiguration: {},
             argv: ['nx', 'run', 'app:build'],
-            projectGraph,
+            projectGraph: graphOverride,
             taskGraph: {
-              roots: ['app:build'],
-              tasks: { 'app:build': currentTask },
-              dependencies: { 'app:build': [] },
+              roots: ['app:build', 'other:overrideAdopt'],
+              tasks: { 'app:build': currentTask, 'other:overrideAdopt': scheduledOutsideTask },
+              dependencies: { 'app:build': [], 'other:overrideAdopt': [] },
               continuousDependencies: {},
             },
           },
@@ -360,17 +382,67 @@ describe('actual producer completion evidence', () => {
         dependencies: { 'app:build': [] },
         continuousDependencies: {},
       };
+      const fileMode = Number(lstatSync(stale).mode & 0o7777);
       const recordedTasks = [
         {
           id: 'app:build',
           outputs: [
             { path: 'app/dist', type: 'directory' },
-            { path: 'app/dist/stale.txt', type: 'file' },
-            { path: 'app/dist/now-tracked.txt', type: 'file' },
-            { path: 'app/dist/transferred.txt', type: 'file' },
-            { path: 'app/linked-out/keep.txt', type: 'file' },
+            {
+              path: 'app/dist/stale.txt',
+              type: 'file',
+              mode: fileMode,
+              sha256: createHash('sha256').update('old layout\n').digest('hex'),
+            },
+            {
+              path: 'app/dist/now-tracked.txt',
+              type: 'file',
+              mode: fileMode,
+              sha256: createHash('sha256').update('former output now tracked source\n').digest('hex'),
+            },
+            {
+              path: 'app/dist/transferred.txt',
+              type: 'file',
+              mode: fileMode,
+              sha256: createHash('sha256').update('adopted by another workspace target\n').digest('hex'),
+            },
+            {
+              path: 'app/dist/scheduled-override.txt',
+              type: 'file',
+              mode: fileMode,
+              sha256: createHash('sha256').update('adopted by an outside scheduled task override\n').digest('hex'),
+            },
+            // Recorded with OLD product bytes, now replaced at exact same path by local file / symlink -> MUST preserve!
+            {
+              path: 'app/dist/modified-same-name.txt',
+              type: 'file',
+              mode: fileMode,
+              sha256: createHash('sha256').update('original old product bytes\n').digest('hex'),
+            },
+            {
+              path: 'app/dist/symlink-same-name.txt',
+              type: 'file',
+              mode: fileMode,
+              sha256: createHash('sha256').update('original old product bytes\n').digest('hex'),
+            },
+            {
+              path: 'app/linked-out/keep.txt',
+              type: 'file',
+              mode: fileMode,
+              sha256: createHash('sha256').update('outside project\n').digest('hex'),
+            },
           ],
         },
+      ];
+      const allInitialDistEntries = [
+        'current.txt',
+        'modified-same-name.txt',
+        'now-tracked.txt',
+        'scheduled-override.txt',
+        'stale.txt',
+        'symlink-same-name.txt',
+        'transferred.txt',
+        'untracked-local.txt',
       ];
 
       // (a) A stale receipt belonging to a different workspace OR a different producer target MUST NOT delete outputs.
@@ -383,17 +455,10 @@ describe('actual producer completion evidence', () => {
           JSON.stringify({ version: 1, disposition: 'published', receipt: foreign, taskGraph: legacyTaskGraph }),
         );
         await runPre(root, `foreign-orphan-${foreign.producer.target}`);
-        expect((await readdir(join(root, 'app', 'dist'))).sort()).toEqual([
-          'current.txt',
-          'now-tracked.txt',
-          'stale.txt',
-          'transferred.txt',
-          'untracked-local.txt',
-        ]);
+        expect((await readdir(join(root, 'app', 'dist'))).sort()).toEqual(allInitialDistEntries);
       }
 
-      // (b) Missing tracked-source evidence (non-git workspace where `git ls-files` cannot prove tracked files)
-      // MUST fail closed and delete nothing.
+      // (b) Missing tracked-source evidence (non-git workspace) MUST fail closed and delete nothing.
       await symlink(join(repoRoot, 'node_modules'), join(nonGitRoot, 'node_modules'), 'dir');
       await mkdir(join(nonGitRoot, PRODUCER_RECORDS), { recursive: true });
       await mkdir(join(nonGitRoot, 'app', 'dist'), { recursive: true });
@@ -411,9 +476,8 @@ describe('actual producer completion evidence', () => {
       await runPre(nonGitRoot, 'missing-tracked-evidence-run');
       expect((await readdir(join(nonGitRoot, 'app', 'dist'))).sort()).toEqual(['current.txt', 'stale.txt']);
 
-      // (c) Legacy v1/producer-v1 receipt bound to THIS git workspace & target is still refused as proof, yet prunes
-      // ONLY recorded orphan `stale.txt` — preserving tracked `now-tracked.txt`, cross-target transferred
-      // `transferred.txt`, untracked local `untracked-local.txt`, and symlink-escaped `external/keep.txt`.
+      // (c) If resolving declared outputs throws for ANY target in projectGraph (invalid output declaration),
+      // destructive cleanup MUST be skipped completely (preserving even matching `stale.txt`).
       await writeFile(
         receiptPath,
         JSON.stringify({
@@ -423,6 +487,31 @@ describe('actual producer completion evidence', () => {
           taskGraph: legacyTaskGraph,
         }),
       );
+      const throwingProjectGraph: import('nx/src/config/project-graph').ProjectGraph = {
+        ...baseProjectGraph,
+        nodes: {
+          ...baseProjectGraph.nodes,
+          broken: {
+            name: 'broken',
+            type: 'lib',
+            data: {
+              root: 'broken',
+              targets: {
+                // Invalid relative output without {projectRoot}/{workspaceRoot} causes Nx validateOutputs to throw.
+                bad: { executor: 'nx:noop', outputs: ['invalid-unanchored-output'] },
+              },
+            },
+          },
+        },
+        dependencies: { ...baseProjectGraph.dependencies, broken: [] },
+      };
+      await runPre(root, 'throwing-owner-resolution-run', throwingProjectGraph);
+      expect((await readdir(join(root, 'app', 'dist'))).sort()).toEqual(allInitialDistEntries);
+
+      // (d) Legacy v1/producer-v1 receipt bound to THIS git workspace & target is still refused as proof, yet prunes
+      // ONLY recorded orphan `stale.txt` whose leaf matches prior (mode, sha256) — preserving tracked `now-tracked.txt`,
+      // cross-target `transferred.txt`, outside-scheduled `scheduled-override.txt`, locally modified/symlink-replaced
+      // `modified-same-name.txt` & `symlink-same-name.txt`, untracked `untracked-local.txt`, and `external/keep.txt`.
       expect(readProducerReceipt(root, task.id)).toEqual({
         ok: false,
         detail: `Producer completion receipt at ${receiptPath} is legacy format version 1 (producer version 1), which predates tool stamps; rebuild the producer to publish a current receipt`,
@@ -430,7 +519,10 @@ describe('actual producer completion evidence', () => {
       await runPre(root, 'upgrade-orphan-run');
       expect((await readdir(join(root, 'app', 'dist'))).sort()).toEqual([
         'current.txt',
+        'modified-same-name.txt',
         'now-tracked.txt',
+        'scheduled-override.txt',
+        'symlink-same-name.txt',
         'transferred.txt',
         'untracked-local.txt',
       ]);
@@ -1084,19 +1176,33 @@ describe("the producer hook's installed-closure census", () => {
       await symlink(checkout, pluginLink, 'dir');
       await pastTick();
 
-      // 11. Unchanged same-tick capture (`:unproven`) and same-mode `chmod` ACCEPT, while same-tick byte rewrite REFUSES.
+      // 11. Same-tick unproven capture, unrelated parent churn, and in-place rewrite/restore round trip:
+      // (a) Unrelated sibling churn in `checkout`'s parent dir (`root`) does NOT invalidate tools or reuse.
       const ahead = new Date(Date.now() + 60_000);
       await writeFile(dist, originalBytes);
       await chmod(dist, 0o755);
       await utimes(dist, ahead, ahead);
+      await utimes(join(modules, '.bin'), ahead, ahead);
       const unprovenCaptured: NodeWitness[] = [];
       const unprovenTools = [closure(root, record, unprovenCaptured)];
       expect(unprovenCaptured.find(({ path }) => path === dist)?.stamp).toEndWith(':unproven');
-      // 11a. Unchanged same-tick file accepts.
+      expect(unprovenCaptured.find(({ path }) => path === join(modules, '.bin'))?.stamp).toEndWith(':unproven');
+      // 11a. Unrelated sibling churn in parent dir + unchanged freshly-created dir (`.bin`) + unchanged same-tick file PASS.
+      await writeFile(join(root, 'unrelated-parent-sibling.tmp'), 'churn');
+      await rm(join(root, 'unrelated-parent-sibling.tmp'));
       expect(movedToolNodes(unprovenCaptured, unprovenTools)).toBeNull();
-      // 11b. Same-mode chmod (advances file ctime without parent rename) accepts.
+      // 11b. In-place rewrite -> intervening read -> restore exact original bytes & original mtime (advancing ctime) MUST refuse!
+      await pastTick();
+      const origMtime = lstatSync(dist).mtime;
+      const settledCaptured: NodeWitness[] = [];
+      const settledTools = [closure(root, record, settledCaptured)];
+      expect(movedToolNodes(settledCaptured, settledTools)).toBeNull();
+      await writeFile(dist, 'export const value = 2;\n');
+      expect(await readFile(dist, 'utf8')).toBe('export const value = 2;\n');
+      await writeFile(dist, originalBytes);
       await chmod(dist, 0o755);
-      expect(movedToolNodes(unprovenCaptured, unprovenTools)).toBeNull();
+      await utimes(dist, origMtime, origMtime);
+      expect(movedToolNodes(settledCaptured, settledTools)).toContain(dist);
       // 11c. Same-tick byte rewrite refuses.
       await writeFile(dist, 'export const value = 2;\n');
       await chmod(dist, 0o755);
@@ -1107,33 +1213,40 @@ describe("the producer hook's installed-closure census", () => {
     }
   });
 
-  it('walks .bin executable links through intermediate directory aliases + parent traversal and fails closed on symlink cycles and unsupported candidate manifests', async () => {
+  it('walks .bin executable links through intermediate symlinks AND ordinary directories + parent traversal and fails closed on symlink cycles and unsupported candidate manifests', async () => {
     const { root } = await developerLinkedWorkspace();
     try {
       const checkout = join(root, 'checkout');
       const modules = join(root, 'node_modules');
       const record = join(root, 'census.json');
-      // Build a `.bin` symlink pointing through a directory alias followed by `..`:
-      // `node_modules/.bin/aliased-tool` -> `../../alias-holder/aliasDir/../real-target.sh`
-      // where `alias-holder/aliasDir` is a symlink to `real-box/nested`.
-      // The OS resolves `aliasDir` FIRST to `real-box/nested`, then `..` to `real-box`, opening `real-box/real-target.sh`
-      // (NOT `alias-holder/real-target.sh` which naive lexical `path.resolve` would check!).
+      // Build two `.bin` symlinks:
+      // 1) `aliased-tool` -> `../../alias-holder/aliasDir/../real-target.sh` (symlink intermediate dir `aliasDir`)
+      // 2) `ordinary-dir-tool` -> `../../ordinary-holder/d/../tool.sh` (ORDINARY intermediate dir `d`!)
       await mkdir(join(modules, '.bin'), { recursive: true });
       await mkdir(join(root, 'alias-holder'), { recursive: true });
+      await mkdir(join(root, 'ordinary-holder', 'd'), { recursive: true });
       await mkdir(join(root, 'real-box', 'nested'), { recursive: true });
       await mkdir(join(root, 'other-box', 'nested'), { recursive: true });
       const decoyTarget = join(root, 'alias-holder', 'real-target.sh');
       const realTarget = join(root, 'real-box', 'real-target.sh');
       const otherTarget = join(root, 'other-box', 'real-target.sh');
+      const ordinaryTool = join(root, 'ordinary-holder', 'tool.sh');
+      const otherOrdinaryTool = join(root, 'other-box', 'tool.sh');
       await writeFile(decoyTarget, '#!/bin/sh\necho DECOY\n');
       await writeFile(realTarget, '#!/bin/sh\necho REAL\n');
       await writeFile(otherTarget, '#!/bin/sh\necho OTHER\n');
+      await writeFile(ordinaryTool, '#!/bin/sh\necho ORDINARY\n');
+      await writeFile(otherOrdinaryTool, '#!/bin/sh\necho HIJACKED\n');
       await chmod(decoyTarget, 0o755);
       await chmod(realTarget, 0o755);
       await chmod(otherTarget, 0o755);
+      await chmod(ordinaryTool, 0o755);
+      await chmod(otherOrdinaryTool, 0o755);
       const aliasDir = join(root, 'alias-holder', 'aliasDir');
+      const ordinaryDir = join(root, 'ordinary-holder', 'd');
       await symlink(join(root, 'real-box', 'nested'), aliasDir, 'dir');
       await symlink('../../alias-holder/aliasDir/../real-target.sh', join(modules, '.bin', 'aliased-tool'));
+      await symlink('../../ordinary-holder/d/../tool.sh', join(modules, '.bin', 'ordinary-dir-tool'));
       await pastTick();
 
       const captured: NodeWitness[] = [];
@@ -1156,6 +1269,20 @@ describe("the producer hook's installed-closure census", () => {
       expect(movedToolNodes(captured2, tools2)).toContain(aliasDir);
       await rm(aliasDir);
       await symlink(join(root, 'real-box', 'nested'), aliasDir, 'dir');
+      await pastTick();
+
+      // (b2) Replacing an initially ORDINARY intermediate directory `d` with a symlink to `other-box/nested`
+      // (leaving `.bin/ordinary-dir-tool` and `ordinary-holder/tool.sh` completely untouched!) MUST refuse,
+      // AND recreating `d` back as a new ordinary directory MUST STILL refuse via `dir-identity`!
+      const captured2b: NodeWitness[] = [];
+      const tools2b = [closure(root, record, captured2b)];
+      expect(movedToolNodes(captured2b, tools2b)).toBeNull();
+      await rm(ordinaryDir, { recursive: true });
+      await symlink(join(root, 'other-box', 'nested'), ordinaryDir, 'dir');
+      expect(movedToolNodes(captured2b, tools2b)).toContain(ordinaryDir);
+      await rm(ordinaryDir);
+      await mkdir(ordinaryDir);
+      expect(movedToolNodes(captured2b, tools2b)).toContain(ordinaryDir);
 
       // (c) Symlink cycle inside `node_modules/.bin` MUST fail closed (`ok: false`).
       await symlink('loop-b', join(modules, '.bin', 'loop-a'));

@@ -14,7 +14,7 @@ import {
   utimes,
   writeFile,
 } from 'node:fs/promises';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { outsideTreesTmpdir } from '@smoothbricks/cargo-retain/testing/outside-trees';
 import fc from 'fast-check';
 import type { ProjectGraph } from 'nx/src/config/project-graph';
@@ -662,6 +662,30 @@ describe('installed graph input identity', () => {
     expect(parsed(proof).files.find(({ path }) => path === output)?.sha256).toBe(
       createHash('sha256').update('exports.value = 1;').digest('hex'),
     );
+  });
+
+  it('does not leak parent directory sibling churn into graphInstallationIdentity', async () => {
+    const { plugin, resolver } = await packages();
+    const before = graphInstallationIdentity(
+      root,
+      { plugins: ['@smoothbricks/nx-plugin'] },
+      resolver,
+      expandOutputs,
+      null,
+    );
+    expect(before).not.toBeNull();
+    // Create and remove an unrelated sibling right beside `plugin` in its parent directory.
+    const sibling = join(dirname(plugin), 'unrelated-sibling-churn.tmp');
+    await writeFile(sibling, 'churn');
+    await rm(sibling);
+    const after = graphInstallationIdentity(
+      root,
+      { plugins: ['@smoothbricks/nx-plugin'] },
+      resolver,
+      expandOutputs,
+      null,
+    );
+    expect(after).toBe(before);
   });
 
   it('names every moved node, and re-reads only one whose ctime alone moved', async () => {
