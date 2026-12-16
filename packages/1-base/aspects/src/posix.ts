@@ -83,6 +83,13 @@ export type ChildPid = number & PosixBrand<'ChildPid'>;
 /** Valid POSIX signal number (signed 32-bit integer at runtime). */
 export type PosixSignal = number & PosixBrand<'PosixSignal'>;
 
+/**
+ * Universally portable POSIX signal number identical across Linux, macOS, and BSD
+ * (`1` SIGHUP, `2` SIGINT, `3` SIGQUIT, `9` SIGKILL, `13` SIGPIPE, `14` SIGALRM,
+ * `15` SIGTERM). Covariant subtype of `PosixSignal`.
+ */
+export type PortablePosixSignal = number & PosixBrand<'PosixSignal' | 'PortablePosixSignal'>;
+
 /** Non-empty absolute POSIX filesystem path starting with `'/'` and containing no NUL (`'\0'`) byte. */
 export type PosixAbsPath = string & PosixBrand<'AbsPath' | 'NoNul'>;
 
@@ -142,9 +149,13 @@ export function asPosixAbsPath(s: string): PosixAbsPath | undefined {
  * `1` (`SIGHUP`), `2` (`SIGINT`), `3` (`SIGQUIT`), `9` (`SIGKILL`),
  * `13` (`SIGPIPE`), `14` (`SIGALRM`), `15` (`SIGTERM`).
  *
- * @establish PosixSignal
+ * Narrows to `PortablePosixSignal` (a covariant subtype of `PosixSignal`), so a
+ * `false` branch over `PosixSignal` preserves non-portable signals such as
+ * target-OS `SIGUSR1` instead of eliminating `PosixSignal` to `never`.
+ *
+ * @establish PosixSignal, PortablePosixSignal
  */
-export function isPortablePosixSignal(n: number): n is PosixSignal {
+export function isPortablePosixSignal(n: number): n is PortablePosixSignal {
   return n === 1 || n === 2 || n === 3 || n === 9 || n === 13 || n === 14 || n === 15;
 }
 
@@ -160,50 +171,50 @@ export const POSIX_STDOUT_FD: PosixFd = assertAspect(1, isPosixFd, 'POSIX_STDOUT
 export const POSIX_STDERR_FD: PosixFd = assertAspect(2, isPosixFd, 'POSIX_STDERR_FD must be a valid PosixFd');
 
 /** Universally portable POSIX `SIGHUP` signal (`1`, identical across Linux, macOS, and BSD). */
-export const POSIX_SIGHUP: PosixSignal = assertAspect(
+export const POSIX_SIGHUP: PortablePosixSignal = assertAspect(
   1,
   isPortablePosixSignal,
-  'POSIX_SIGHUP must be a portable PosixSignal',
+  'POSIX_SIGHUP must be a PortablePosixSignal',
 );
 
 /** Universally portable POSIX `SIGINT` signal (`2`, identical across Linux, macOS, and BSD). */
-export const POSIX_SIGINT: PosixSignal = assertAspect(
+export const POSIX_SIGINT: PortablePosixSignal = assertAspect(
   2,
   isPortablePosixSignal,
-  'POSIX_SIGINT must be a portable PosixSignal',
+  'POSIX_SIGINT must be a PortablePosixSignal',
 );
 
 /** Universally portable POSIX `SIGQUIT` signal (`3`, identical across Linux, macOS, and BSD). */
-export const POSIX_SIGQUIT: PosixSignal = assertAspect(
+export const POSIX_SIGQUIT: PortablePosixSignal = assertAspect(
   3,
   isPortablePosixSignal,
-  'POSIX_SIGQUIT must be a portable PosixSignal',
+  'POSIX_SIGQUIT must be a PortablePosixSignal',
 );
 
 /** Universally portable POSIX `SIGKILL` signal (`9`, identical across Linux, macOS, and BSD). */
-export const POSIX_SIGKILL: PosixSignal = assertAspect(
+export const POSIX_SIGKILL: PortablePosixSignal = assertAspect(
   9,
   isPortablePosixSignal,
-  'POSIX_SIGKILL must be a portable PosixSignal',
+  'POSIX_SIGKILL must be a PortablePosixSignal',
 );
 
 /** Universally portable POSIX `SIGPIPE` signal (`13`, identical across Linux, macOS, and BSD). */
-export const POSIX_SIGPIPE: PosixSignal = assertAspect(
+export const POSIX_SIGPIPE: PortablePosixSignal = assertAspect(
   13,
   isPortablePosixSignal,
-  'POSIX_SIGPIPE must be a portable PosixSignal',
+  'POSIX_SIGPIPE must be a PortablePosixSignal',
 );
 
 /** Universally portable POSIX `SIGALRM` signal (`14`, identical across Linux, macOS, and BSD). */
-export const POSIX_SIGALRM: PosixSignal = assertAspect(
+export const POSIX_SIGALRM: PortablePosixSignal = assertAspect(
   14,
   isPortablePosixSignal,
-  'POSIX_SIGALRM must be a portable PosixSignal',
+  'POSIX_SIGALRM must be a PortablePosixSignal',
 );
 
 /** Universally portable POSIX `SIGTERM` signal (`15`, identical across Linux, macOS, and BSD). */
-export const POSIX_SIGTERM: PosixSignal = assertAspect(
+export const POSIX_SIGTERM: PortablePosixSignal = assertAspect(
   15,
   isPortablePosixSignal,
-  'POSIX_SIGTERM must be a portable PosixSignal',
+  'POSIX_SIGTERM must be a PortablePosixSignal',
 );

@@ -3,6 +3,11 @@
   "compilerOptions": {
     "rootDir": "src",
     "types": ["bun"],
+    "paths": {
+      "@scriptc/experimental": [
+        "../../../tooling/direnv/.devenv/profile/libexec/scriptc/packages/experimental/index.d.ts"
+      ]
+    },
     "composite": false,
     "declaration": false,
     "declarationMap": false,

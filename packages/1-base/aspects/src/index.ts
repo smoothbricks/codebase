@@ -143,6 +143,7 @@ export {
   type LockFd,
   type MmapSharedView,
   type PidFd,
+  type PortablePosixSignal,
   POSIX_SIGALRM,
   POSIX_SIGHUP,
   POSIX_SIGINT,

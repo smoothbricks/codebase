@@ -1,4 +1,28 @@
 import { describe, expect, it } from 'bun:test';
+import type {
+  ChildPid as ExperimentalChildPid,
+  LockFd as ExperimentalLockFd,
+  MmapSharedView as ExperimentalMmapSharedView,
+  PidFd as ExperimentalPidFd,
+  PosixAbsPath as ExperimentalPosixAbsPath,
+  posixAcceptUnix as experimentalPosixAcceptUnix,
+  posixBindUnixListener as experimentalPosixBindUnixListener,
+  PosixBrand as ExperimentalPosixBrand,
+  posixClose as experimentalPosixClose,
+  PosixErrno as ExperimentalPosixErrno,
+  PosixFd as ExperimentalPosixFd,
+  posixIsErr as experimentalPosixIsErr,
+  posixIsOk as experimentalPosixIsOk,
+  posixKill as experimentalPosixKill,
+  posixMmapShared as experimentalPosixMmapShared,
+  posixMunmapShared as experimentalPosixMunmapShared,
+  posixOpenFile as experimentalPosixOpenFile,
+  PosixSignal as ExperimentalPosixSignal,
+  posixVerifyUnixSocketFd as experimentalPosixVerifyUnixSocketFd,
+  SharedMemFd as ExperimentalSharedMemFd,
+  UnixListenerFd as ExperimentalUnixListenerFd,
+  UnixSocketFd as ExperimentalUnixSocketFd,
+} from '@scriptc/experimental';
 import {
   type Aligned,
   type Ascii,
@@ -92,6 +116,7 @@ import {
   type NoPercentOrPlus,
   type NoThrow,
   type PidFd,
+  type PortablePosixSignal,
   POSIX_SIGALRM,
   POSIX_SIGHUP,
   POSIX_SIGINT,
@@ -1118,11 +1143,21 @@ describe('@smoothbricks/aspects POSIX handle brands & sound portable admission g
   it('exports universally portable branded POSIX fd and signal constants', () => {
     const acceptFd = (fd: PosixFd): number => fd;
     const acceptSig = (sig: PosixSignal): number => sig;
+    const acceptPortableSig = (sig: PortablePosixSignal): number => sig;
 
     expect(acceptFd(POSIX_STDIN_FD)).toBe(0);
     expect(acceptFd(POSIX_STDOUT_FD)).toBe(1);
     expect(acceptFd(POSIX_STDERR_FD)).toBe(2);
 
+    expect(acceptPortableSig(POSIX_SIGHUP)).toBe(1);
+    expect(acceptPortableSig(POSIX_SIGINT)).toBe(2);
+    expect(acceptPortableSig(POSIX_SIGQUIT)).toBe(3);
+    expect(acceptPortableSig(POSIX_SIGKILL)).toBe(9);
+    expect(acceptPortableSig(POSIX_SIGPIPE)).toBe(13);
+    expect(acceptPortableSig(POSIX_SIGALRM)).toBe(14);
+    expect(acceptPortableSig(POSIX_SIGTERM)).toBe(15);
+
+    // PortablePosixSignal widens covariantly to PosixSignal with zero casts.
     expect(acceptSig(POSIX_SIGHUP)).toBe(1);
     expect(acceptSig(POSIX_SIGINT)).toBe(2);
     expect(acceptSig(POSIX_SIGQUIT)).toBe(3);
@@ -1172,12 +1207,27 @@ describe('@smoothbricks/aspects POSIX handle brands & sound portable admission g
     expect(isPortablePosixSignal(Number.NEGATIVE_INFINITY)).toBe(false);
 
     const acceptSig = (sig: PosixSignal): number => sig;
+    const acceptPortableSig = (sig: PortablePosixSignal): number => sig;
     const raw = 15;
     if (isPortablePosixSignal(raw)) {
+      expect(acceptPortableSig(raw)).toBe(15);
       expect(acceptSig(raw)).toBe(15);
     } else {
       throw new Error('Expected SIGTERM (15) to pass isPortablePosixSignal');
     }
+
+    // False branch of isPortablePosixSignal MUST preserve PosixSignal (e.g. target-OS SIGUSR1) rather than narrowing to never.
+    const classifySignal = (sig: PosixSignal): 'portable' | 'target-os' => {
+      if (!isPortablePosixSignal(sig)) {
+        const preserved: PosixSignal = sig;
+        void acceptSig(preserved);
+        return 'target-os';
+      }
+      const narrowed: PortablePosixSignal = sig;
+      void acceptPortableSig(narrowed);
+      return 'portable';
+    };
+    expect(classifySignal(POSIX_SIGTERM)).toBe('portable');
   });
 
   it('validates PosixAbsPath boundaries (leading slash, non-empty, no NUL)', () => {
@@ -1205,25 +1255,12 @@ describe('@smoothbricks/aspects POSIX handle brands & sound portable admission g
     type _StripPidFd = AssertTrue<IsExact<StripAspects<PidFd>, number>>;
     type _StripChildPid = AssertTrue<IsExact<StripAspects<ChildPid>, number>>;
     type _StripSignal = AssertTrue<IsExact<StripAspects<PosixSignal>, number>>;
+    type _StripPortableSignal = AssertTrue<IsExact<StripAspects<PortablePosixSignal>, number>>;
     type _StripAbsPath = AssertTrue<IsExact<StripAspects<PosixAbsPath>, string>>;
     type _StripMmapView = AssertTrue<IsExact<StripAspects<MmapSharedView>, Uint8Array>>;
 
-    // Exact structural interoperability with `@scriptc/experimental`'s `__hts_posix_brand` shapes.
-    type ExperimentalPosixBrand<Tags extends string> = {
-      readonly __hts_posix_brand: { readonly [K in Tags]: true };
-    };
-    type ExperimentalPosixErrno = Int32 & ExperimentalPosixBrand<'PosixErrno'>;
-    type ExperimentalPosixFd = Int32 & ExperimentalPosixBrand<'PosixFd'>;
-    type ExperimentalUnixSocketFd = Int32 & ExperimentalPosixBrand<'PosixFd' | 'UnixSocketFd'>;
-    type ExperimentalUnixListenerFd = Int32 & ExperimentalPosixBrand<'PosixFd' | 'UnixListenerFd'>;
-    type ExperimentalSharedMemFd = Int32 & ExperimentalPosixBrand<'PosixFd' | 'SharedMemFd'>;
-    type ExperimentalLockFd = Int32 & ExperimentalPosixBrand<'PosixFd' | 'LockFd'>;
-    type ExperimentalPidFd = Int32 & ExperimentalPosixBrand<'PosixFd' | 'PidFd'>;
-    type ExperimentalChildPid = Int32 & ExperimentalPosixBrand<'ChildPid'>;
-    type ExperimentalPosixSignal = Int32 & ExperimentalPosixBrand<'PosixSignal'>;
-    type ExperimentalPosixAbsPath = string & ExperimentalPosixBrand<'AbsPath' | 'NoNul'>;
-    type ExperimentalMmapSharedView = Uint8Array & ExperimentalPosixBrand<'MmapShared'>;
-
+    // Exact bidirectional structural interoperability against the real pinned `@scriptc/experimental` declarations.
+    type _InteropBrand = AssertTrue<IsExact<PosixBrand<'PosixFd'>, ExperimentalPosixBrand<'PosixFd'>>>;
     type _InteropErrno = AssertTrue<IsExact<PosixErrno, ExperimentalPosixErrno>>;
     type _InteropFd = AssertTrue<IsExact<PosixFd, ExperimentalPosixFd>>;
     type _InteropUnixSocket = AssertTrue<IsExact<UnixSocketFd, ExperimentalUnixSocketFd>>;
@@ -1233,6 +1270,7 @@ describe('@smoothbricks/aspects POSIX handle brands & sound portable admission g
     type _InteropPidFd = AssertTrue<IsExact<PidFd, ExperimentalPidFd>>;
     type _InteropChildPid = AssertTrue<IsExact<ChildPid, ExperimentalChildPid>>;
     type _InteropSignal = AssertTrue<IsExact<PosixSignal, ExperimentalPosixSignal>>;
+    type _InteropPortableSignal = AssertTrue<PortablePosixSignal extends ExperimentalPosixSignal ? true : false>;
     type _InteropAbsPath = AssertTrue<IsExact<PosixAbsPath, ExperimentalPosixAbsPath>>;
     type _InteropMmapView = AssertTrue<IsExact<MmapSharedView, ExperimentalMmapSharedView>>;
     type _BrandAliasCheck = AssertTrue<IsExact<PosixFd, number & PosixBrand<'PosixFd'>>>;
@@ -1246,6 +1284,7 @@ describe('@smoothbricks/aspects POSIX handle brands & sound portable admission g
     const acceptPidFd = (fd: PidFd): number => fd;
     const acceptPid = (pid: ChildPid): number => pid;
     const acceptSig = (sig: PosixSignal): number => sig;
+    const acceptPortableSig = (sig: PortablePosixSignal): number => sig;
     const acceptPath = (p: PosixAbsPath): string => p;
     const acceptMmap = (v: MmapSharedView): number => v.byteLength;
 
@@ -1262,21 +1301,34 @@ describe('@smoothbricks/aspects POSIX handle brands & sound portable admission g
       pFd: PidFd,
       pid: ChildPid,
       sig: PosixSignal,
+      portableSig: PortablePosixSignal,
       absPath: PosixAbsPath,
       mmap: MmapSharedView,
       expSock: ExperimentalUnixSocketFd,
       expErrno: ExperimentalPosixErrno,
       expPath: ExperimentalPosixAbsPath,
       expMmap: ExperimentalMmapSharedView,
+      expOpen: typeof experimentalPosixOpenFile,
+      expBind: typeof experimentalPosixBindUnixListener,
+      expAccept: typeof experimentalPosixAcceptUnix,
+      expVerifySock: typeof experimentalPosixVerifyUnixSocketFd,
+      expClose: typeof experimentalPosixClose,
+      expKill: typeof experimentalPosixKill,
+      expMmapFn: typeof experimentalPosixMmapShared,
+      expMunmapFn: typeof experimentalPosixMunmapShared,
+      expIsOk: typeof experimentalPosixIsOk,
+      expIsErr: typeof experimentalPosixIsErr,
     ): void => {
-      // Specialized fd subtypes widen cleanly to PosixFd with zero casts.
+      // Specialized fd subtypes and PortablePosixSignal widen cleanly with zero casts.
       acceptFd(unixSock);
       acceptFd(unixListener);
       acceptFd(shmFd);
       acceptFd(lockFd);
       acceptFd(pFd);
+      acceptSig(portableSig);
+      acceptPortableSig(portableSig);
 
-      // Zero-cast bidirectional interop with `@scriptc/experimental`.
+      // Zero-cast bidirectional interop with real pinned `@scriptc/experimental` intrinsics.
       acceptSocket(expSock);
       acceptFd(expSock);
       acceptErrno(expErrno);
@@ -1293,6 +1345,46 @@ describe('@smoothbricks/aspects POSIX handle brands & sound portable admission g
       void _expPathFromAspects;
       void _expMmapFromAspects;
 
+      const openRes: PosixFd | PosixErrno = expOpen(absPath, 0, 0o600);
+      if (expIsOk(openRes)) {
+        const openedFd: PosixFd = openRes;
+        expClose(openedFd);
+      }
+      if (expIsErr(openRes)) {
+        const openErr: PosixErrno = openRes;
+        acceptErrno(openErr);
+      }
+      const listenerRes = expBind(absPath, 0o600, 128);
+      if (expIsOk(listenerRes)) {
+        const boundListener: UnixListenerFd = listenerRes;
+        const acceptedRes = expAccept(boundListener, new Uint32Array(2));
+        if (expIsOk(acceptedRes)) {
+          const clientSock: UnixSocketFd = acceptedRes;
+          expClose(clientSock);
+        }
+        expClose(boundListener);
+      }
+      const verifiedSock = expVerifySock(unixSock);
+      if (expIsOk(verifiedSock)) {
+        acceptSocket(verifiedSock);
+      }
+      const mapped: MmapSharedView = expMmapFn(shmFd, 4096);
+      expMunmapFn(mapped);
+      expMunmapFn(mmap);
+      expKill(pid, sig);
+      expKill(pid, portableSig);
+      expKill(pid, POSIX_SIGTERM);
+
+      // Union narrowing: `false` branch of isPortablePosixSignal retains PosixSignal (does NOT collapse to never).
+      if (!isPortablePosixSignal(sig)) {
+        type _RemainingSignalIsPosixSignal = AssertTrue<IsExact<typeof sig, PosixSignal>>;
+        const _keepSig: _RemainingSignalIsPosixSignal = true;
+        void _keepSig;
+        expKill(pid, sig);
+      }
+
+      // @ts-expect-error PosixSignal cannot be passed where PortablePosixSignal is expected
+      acceptPortableSig(sig);
       // @ts-expect-error raw number cannot be passed where PosixErrno is expected
       acceptErrno(rawNum);
       // @ts-expect-error PosixErrno is NOT assignable to PosixFd
@@ -1356,8 +1448,10 @@ describe('@smoothbricks/aspects POSIX handle brands & sound portable admission g
       _StripPidFd,
       _StripChildPid,
       _StripSignal,
+      _StripPortableSignal,
       _StripAbsPath,
       _StripMmapView,
+      _InteropBrand,
       _InteropErrno,
       _InteropFd,
       _InteropUnixSocket,
@@ -1367,6 +1461,7 @@ describe('@smoothbricks/aspects POSIX handle brands & sound portable admission g
       _InteropPidFd,
       _InteropChildPid,
       _InteropSignal,
+      _InteropPortableSignal,
       _InteropAbsPath,
       _InteropMmapView,
       _BrandAliasCheck,
@@ -1394,7 +1489,10 @@ describe('@smoothbricks/aspects POSIX handle brands & sound portable admission g
       true,
       true,
       true,
+      true,
+      true,
+      true,
     ];
-    expect(posixTypeProofs).toHaveLength(23);
+    expect(posixTypeProofs).toHaveLength(26);
   });
 });
