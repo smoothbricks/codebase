@@ -317,6 +317,23 @@ export function scriptcBuildArguments(invocation: ScriptcInvocation): string[] {
 }
 
 /**
+ * The environment of one `scriptc build`: `SCRIPTC_TARGET` with `SCRIPTC_CC=zigcc`, and `SCRIPTC_CODEGEN_SERVER=0`
+ * unless the caller opted in. Each task builds its package and exits, and scriptc's resident codegen server captures
+ * streams with `tmpfile()` under `/tmp`, which a sandboxed workspace denies in favor of `TMPDIR`.
+ */
+export function scriptcBuildEnv(
+  invocation: Pick<ScriptcInvocation, 'triple'>,
+  env: NodeJS.ProcessEnv = process.env,
+): NodeJS.ProcessEnv {
+  return {
+    ...env,
+    SCRIPTC_TARGET: invocation.triple,
+    SCRIPTC_CC: 'zigcc',
+    SCRIPTC_CODEGEN_SERVER: env.SCRIPTC_CODEGEN_SERVER ?? '0',
+  };
+}
+
+/**
  * The zig commands that archive a package's C: one compile per source for the triple, then one archive of the objects.
  * zig cc without an optimization flag compiles in Debug mode with UBSan, whose handlers only a zig link carries;
  * scriptc links the archive itself, so the C is compiled `-O2` (scriptc's own release posture) with UBSan off.
@@ -346,7 +363,7 @@ async function runScriptc(invocation: ScriptcInvocation): Promise<boolean> {
   // The LLVM IR scriptc keeps beside an executable by default is no declared output.
   const child = spawn('scriptc', scriptcBuildArguments(invocation), {
     cwd: invocation.cwd,
-    env: { ...process.env, SCRIPTC_TARGET: invocation.triple, SCRIPTC_CC: 'zigcc' },
+    env: scriptcBuildEnv(invocation),
     stdio: 'inherit',
     windowsHide: true,
   });

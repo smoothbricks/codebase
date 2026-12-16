@@ -7,6 +7,7 @@ import {
   type EmitInvocation,
   runScriptcNative,
   scriptcBuildArguments,
+  scriptcBuildEnv,
   type ScriptcInvocation,
   type ScriptcRunner,
   untransformedTypiaCalls,
@@ -234,6 +235,23 @@ describe('scriptc-native', () => {
         '--ffi',
         '/stage/ffi.json',
       ]);
+    });
+
+    it('disables the resident codegen server by default while honoring an explicit SCRIPTC_CODEGEN_SERVER override', () => {
+      expect(scriptcBuildEnv({ triple: 'x86_64-linux-musl' }, { PATH: '/bin' })).toEqual({
+        PATH: '/bin',
+        SCRIPTC_TARGET: 'x86_64-linux-musl',
+        SCRIPTC_CC: 'zigcc',
+        SCRIPTC_CODEGEN_SERVER: '0',
+      });
+      expect(
+        scriptcBuildEnv({ triple: 'aarch64-apple-darwin' }, { PATH: '/bin', SCRIPTC_CODEGEN_SERVER: '1' }),
+      ).toEqual({
+        PATH: '/bin',
+        SCRIPTC_TARGET: 'aarch64-apple-darwin',
+        SCRIPTC_CC: 'zigcc',
+        SCRIPTC_CODEGEN_SERVER: '1',
+      });
     });
 
     it('compiles each C source for the triple with zig, then archives the objects in one step', () => {
