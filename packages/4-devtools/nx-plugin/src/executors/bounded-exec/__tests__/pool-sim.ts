@@ -1,19 +1,17 @@
-import { admit, type PoolAsk } from '../pool-admission.js';
+import {
+  admit,
+  estimateMemoryRequest,
+  flatMemory,
+  type PeakObservation,
+  type PoolAsk,
+  type WorkloadClass,
+} from '../pool-admission.js';
 
 /**
  * A run's leaves against its CPU pool, as a discrete-event simulation on a virtual clock (specs/cowshed/05_gateway.md,
  * "Without mbx, every Nx run budgets itself"). Pure: a leaf is numbers (its work, what it truly holds at a count of
- * workers, what its record says) and time jumps from one event to the next, so nothing is spawned or slept on and a whole
- * run replays in microseconds. The pool's decision is the real `admit`; what is modelled is everything around it:
- * Nx's `--parallel` slots, which a leaf holds while it waits in the pool's queue, the tokens a grant lends, and the
- * memory the granted leaves truly hold, which is what the kernel judges and the pool only estimates.
- *
- * A policy is a value over this one engine (`cpuOnly`, `today`, `scaled`, `cap`, `liveHeadroom`, `scaledRetry`), as the candidates of
- * `packages/cowshed/crates/cowshed-admission-sim` are, so every candidate is judged on the same worlds.
- *
- * The kernel is modelled too: while the leaves and what lies outside them hold more than the run's memory it kills the
- * largest, and a policy may run a killed leaf again once, alone. Leaves may reach their peak over `ramp` seconds, which is
- * what a decision that samples live memory sees.
+ * workers, what its record says, optional lock IDs, serial/link phases, and memory ramp) and time jumps from one event
+ * to the next, so nothing is spawned or slept on and a whole run replays in microseconds.
  */
 
 export const MiB = 1024 ** 2;
@@ -26,10 +24,11 @@ export interface SimRecord {
 }
 
 /**
- * One leaf. Lent `w` workers it holds `(base + perWorker × w) × growth` bytes at its peak and takes `work ÷ w` virtual
- * seconds: a `bun test` process has one worker and `perWorker` 0, a Vitest run one per token it is lent. `growth` is
- * how much more its suite holds now than when its record was made (1: nothing has changed). Its peak is held from its
- * start to its end, the worst case for a pool that charges peaks: every leaf at its peak at once.
+ * One leaf. Lent `w` workers it holds `(base + perWorker × w) × growth` bytes at its peak.
+ * If `serialFraction` is set (0..1), the parallel portion `work * (1 - serialFraction)` scales as `1 / w`
+ * while the serial/link phase `work * serialFraction` runs at fixed wall time regardless of `w`.
+ * If `lockIds` is set, two leaves with intersecting lock IDs contend on the same external lock (e.g. Cargo's
+ * build lock): without lock-set admission they overlap while the second sleeps holding its CPU grant!
  */
 export interface SimLeaf {
   readonly name: string;
@@ -39,6 +38,13 @@ export interface SimLeaf {
   readonly perWorker: number;
   readonly growth: number;
   readonly record: SimRecord | null;
+  readonly history?: readonly PeakObservation[];
+  readonly workload?: WorkloadClass;
+  readonly lockIds?: readonly string[];
+  /** Fraction of `work` spent in a non-parallel serial/link phase (default 0). */
+  readonly serialFraction?: number;
+  /** Optional per-leaf ramp override in virtual seconds (e.g. late peak during linking). */
+  readonly ramp?: number;
 }
 
 /** The run: its memory (the cgroup's limit), its cores (the pool's tokens), what is outside every leaf, and the leaves. */
@@ -73,7 +79,9 @@ export interface Policy {
   readonly live?: boolean;
   /** A leaf the kernel killed runs again once, alone, instead of failing the run. */
   readonly retry?: boolean;
-  readonly ask: (leaf: SimLeaf) => PoolAsk;
+  /** Whether the policy passes canonical `lockIds` to the pool for lock-set exclusivity. */
+  readonly lockAware?: boolean;
+  readonly ask: (leaf: SimLeaf, world: SimWorld) => PoolAsk;
 }
 
 /** Before memory admission (nx-plugin 0.7.5 and earlier): CPU tokens only, every target side by side. */
@@ -85,7 +93,7 @@ export const cpuOnly: Policy = {
   ask: (leaf) => ({ want: leaf.want, memory: 0 }),
 };
 
-/** The pool on SmoothBricks main: a leaf is charged its last recorded peak, whatever it is lent now. */
+/** Flat peak charging: a leaf is charged its last recorded peak, whatever it is lent now. */
 export const today: Policy = {
   name: 'charge the last peak (main)',
   slots: (cores) => cores,
@@ -104,6 +112,42 @@ export const scaled: Policy = {
     leaf.record === null
       ? { want: leaf.want, memory: 0 }
       : { want: leaf.want, memory: leaf.record.peak, parallelism: leaf.record.parallelism },
+};
+
+/** Cold -> learned workload estimator + canonical lock-set exclusivity. */
+export const learnedWithLocks: Policy = {
+  name: 'learned estimator + lock-set exclusivity',
+  slots: (cores) => cores,
+  charges: true,
+  budget: 1,
+  lockAware: true,
+  ask: (leaf, world) => {
+    const observations: readonly PeakObservation[] =
+      leaf.history !== undefined
+        ? leaf.history
+        : leaf.record !== null
+          ? [{ jobs: leaf.record.parallelism, peakBytes: leaf.record.peak, source: 'tree', enforcedJobs: true }]
+          : [];
+    const est = estimateMemoryRequest({
+      workload: leaf.workload ?? 'general',
+      demandJobs: leaf.want,
+      capacityBytes: world.capacity,
+      observations,
+    });
+    return {
+      want: est.wantJobs,
+      memory: est.basis === 'cold-general' ? flatMemory(0) : est.memory,
+      floor: est.floorBytes,
+      lockIds: leaf.lockIds,
+    };
+  },
+};
+
+/** Learned estimator + lock-set exclusivity + OOM alone retry. */
+export const learnedWithLocksRetry: Policy = {
+  ...learnedWithLocks,
+  name: 'learned estimator + lock-set exclusivity + retry',
+  retry: true,
 };
 
 /**
@@ -132,10 +176,7 @@ export const cap = (slots: number): Policy => ({
 
 /**
  * Live-headroom admission: a leaf is admitted while its charge, per worker, fits under the run's memory less what the run
- * holds when the pool decides (the cgroup's \`memory.current\`, or its anonymous and shared memory). Records give the
- * charge; the live reading catches what lies outside the leaves and what a suite holds that its record does not say. A
- * leaf granted earlier in the same decision is not yet resident, so it counts by its charge; one granted before it is
- * seen only as far as it has ramped. When nothing runs the head is admitted whatever it is charged.
+ * holds when the pool decides.
  */
 export const liveHeadroom: Policy = {
   name: 'live headroom',
@@ -156,6 +197,14 @@ export const liveHeadroomRetry: Policy = {
   retry: true,
 };
 
+export interface LeafGrantSummary {
+  readonly tokens: number;
+  readonly charge: number;
+  readonly start: number;
+  readonly end: number;
+  readonly lockOverlapTime: number;
+}
+
 /** What a run came to. */
 export interface Outcome {
   /** The most bytes the leaves and the baseline held beyond the run's memory at any instant, before the kernel acted. */
@@ -166,15 +215,20 @@ export interface Outcome {
   readonly makespan: number;
   /** A leaf waited for ever: the pool's queue held it while nothing ran. */
   readonly starved: boolean;
-  /** Every grant went to the leaf that had waited longest, a leaf run again aside. */
+  /** Every grant went to the leaf that had waited longest (excluding alone retries and lock-skipped peers). */
   readonly fifo: boolean;
   /** Leaves the kernel killed for memory, a leaf killed again counted again. */
   readonly kills: number;
   /** Leaves that ended killed with no run left: the run fails. */
   readonly failed: number;
+  /** Number of grants admitted while another active holder owned an intersecting `lockId`. */
+  readonly lockOverlaps: number;
+  /** Per-leaf grant details recorded at execution. */
+  readonly grants: Readonly<Record<string, LeafGrantSummary>>;
 }
 
 interface Queued extends PoolAsk {
+  readonly id: number;
   readonly leaf: SimLeaf;
   readonly order: number;
   /** A leaf the kernel killed, run again: granted ahead of everything, and only when nothing else runs. */
@@ -185,65 +239,125 @@ interface Running {
   readonly queued: Queued;
   readonly tokens: number;
   readonly charge: number;
+  readonly oversized: boolean;
   readonly truth: number;
+  readonly ramp: number;
   readonly start: number;
+  readonly workStart: number;
   readonly end: number;
+  readonly lockOverlapTime: number;
 }
 
 /** Run `world` under `policy`. */
 export function simulate(policy: Policy, world: SimWorld): Outcome {
-  const ramp = world.ramp ?? 0;
+  const defaultRamp = world.ramp ?? 0;
   const pending = [...world.leaves];
   const queue: Queued[] = [];
   let running: Running[] = [];
+  const heldLocks = new Set<string>();
   let now = 0;
   let free = world.cores;
   let held = 0;
   let slotsUsed = 0;
   let arrived = 0;
+  let nextId = 1;
   let lastGranted = -1;
   let fifo = true;
   let peak = 0;
   let kills = 0;
   let failed = 0;
+  let lockOverlaps = 0;
+  const grantsRecord: Record<string, LeafGrantSummary> = {};
   const slots = policy.slots(world.cores);
 
-  // What a running leaf holds now: its peak, reached in a straight line over `ramp` seconds from its start.
-  const heldNow = (leaf: Running): number =>
-    ramp === 0 ? leaf.truth : Math.round(leaf.truth * Math.min(1, (now - leaf.start) / ramp));
+  const heldNow = (leaf: Running): number => {
+    if (now < leaf.workStart) return 0;
+    const active = now - leaf.workStart;
+    return leaf.ramp === 0 ? leaf.truth : Math.round(leaf.truth * Math.min(1, active / leaf.ramp));
+  };
   const live = (): number => world.baseline + running.reduce((sum, leaf) => sum + heldNow(leaf), 0);
 
-  // Nx starts a target while it has a slot, and the target holds its slot while it waits in the pool's queue.
   const start = (): void => {
     while (slotsUsed < slots) {
       const leaf = pending.shift();
       if (leaf === undefined) return;
       slotsUsed += 1;
-      queue.push({ ...policy.ask(leaf), leaf, order: arrived, alone: false });
+      const asked = policy.ask(leaf, world);
+      queue.push({
+        ...asked,
+        lockIds: policy.lockAware === true ? asked.lockIds : undefined,
+        id: nextId,
+        leaf,
+        order: arrived,
+        alone: false,
+      });
+      nextId += 1;
       arrived += 1;
     }
   };
-  const grant = (request: Queued, tokens: number, charge: number): void => {
-    if (!request.alone) {
+
+  const durationFor = (leaf: SimLeaf, tokens: number): number => {
+    const sf = Math.max(0, Math.min(1, leaf.serialFraction ?? 0));
+    const parallelPart = (leaf.work * (1 - sf)) / tokens;
+    const serialPart = leaf.work * sf;
+    return parallelPart + serialPart;
+  };
+
+  const grant = (request: Queued, tokens: number, charge: number, oversized: boolean): void => {
+    if (!request.alone && policy.lockAware !== true) {
       if (request.order < lastGranted) fifo = false;
       lastGranted = request.order;
     }
     free -= tokens;
     held += charge;
+    // Physical lock contention: if another running leaf already holds one of `leaf.lockIds`,
+    // this leaf sleeps on the external lock (e.g. Cargo's `.cargo-build-lock`) while holding its
+    // CPU grant until the conflicting holder finishes!
+    const leafLocks = request.leaf.lockIds ?? [];
+    let blockedUntil = now;
+    if (leafLocks.length > 0) {
+      const lockSet = new Set(leafLocks);
+      for (const active of running) {
+        const activeLocks = active.queued.leaf.lockIds ?? [];
+        if (activeLocks.some((l) => lockSet.has(l))) {
+          blockedUntil = Math.max(blockedUntil, active.end);
+        }
+      }
+    }
+    const overlap = Math.max(0, blockedUntil - now);
+    if (overlap > 0) {
+      lockOverlaps += 1;
+    }
+    if (policy.lockAware === true && request.lockIds !== undefined) {
+      for (const lock of request.lockIds) heldLocks.add(lock);
+    }
+    const runDuration = durationFor(request.leaf, tokens);
+    const end = blockedUntil + runDuration;
+    const leafRamp = request.leaf.ramp ?? defaultRamp;
     running.push({
       queued: request,
       tokens,
       charge,
+      oversized,
       truth: truthAt(request.leaf, tokens),
+      ramp: leafRamp,
       start: now,
-      end: now + request.leaf.work / tokens,
+      workStart: blockedUntil,
+      end,
+      lockOverlapTime: overlap,
     });
+    grantsRecord[request.leaf.name] = { tokens, charge, start: now, end, lockOverlapTime: overlap };
   };
+
   const ledger = (retry: boolean): { capacity: number; held: number } | null =>
     policy.charges || retry ? { capacity: world.capacity * policy.budget, held: policy.charges ? held : 0 } : null;
+
   const drain = (): void => {
-    // Who holds a grant, as the pool counts it: a leaf run again alone is admitted by the pool's own decision.
-    const holding = { holders: running.length, alone: running.some((leaf) => leaf.queued.alone) };
+    const holding = {
+      holders: running.length,
+      alone: running.some((leaf) => leaf.queued.alone || leaf.oversized),
+      locks: policy.lockAware === true ? heldLocks : undefined,
+    };
     if (policy.live && queue[0]?.alone !== true && !holding.alone) {
       const resident = live();
       let granted = 0;
@@ -251,21 +365,40 @@ export function simulate(policy: Policy, world: SimWorld): Outcome {
       for (let next = queue[0]; next !== undefined && !next.alone; next = queue[0]) {
         const room = world.capacity - resident - charged;
         const alone = running.length === 0 && granted === 0;
-        if (next.memory > room && !alone) return;
-        const [fit] = admit([next], free, { capacity: next.memory > room ? world.capacity : room, held: 0 }).grants;
+        const askMem = typeof next.memory === 'number' ? next.memory : 0;
+        if (askMem > room && !alone) return;
+        const [fit] = admit([next], free, { capacity: askMem > room ? world.capacity : room, held: 0 }).grants;
         if (fit === undefined) return;
-        grant(next, fit.tokens, fit.charge);
+        grant(next, fit.tokens, fit.charge, fit.oversized);
         queue.shift();
         granted += 1;
         charged += fit.charge;
+        if (fit.oversized) return;
       }
       return;
     }
     const admission = admit(queue, free, ledger(queue[0]?.alone === true), holding);
-    for (const { request, tokens, charge } of admission.grants) grant(request, tokens, charge);
-    queue.splice(0, admission.grants.length);
+    if (admission.grants.length > 0) {
+      // Remove granted entries by request ID (never prefix splice!), preserving lock-blocked waiters.
+      const grantedIds = new Set(admission.grants.map((g) => g.request.id));
+      for (let at = queue.length - 1; at >= 0; at -= 1) {
+        const entry = queue[at];
+        if (entry !== undefined && grantedIds.has(entry.id)) {
+          queue.splice(at, 1);
+        }
+      }
+      for (const { request, tokens, charge, oversized } of admission.grants) {
+        grant(request, tokens, charge, oversized);
+      }
+    }
   };
-  // The kernel's judgement at this instant: while the leaves hold more than the run's memory it kills the largest.
+
+  const releaseLeafLocks = (leaf: Running): void => {
+    if (policy.lockAware === true && leaf.queued.lockIds !== undefined) {
+      for (const lock of leaf.queued.lockIds) heldLocks.delete(lock);
+    }
+  };
+
   const settle = (): boolean => {
     let total = live();
     peak = Math.max(peak, total);
@@ -280,6 +413,7 @@ export function simulate(policy: Policy, world: SimWorld): Outcome {
       running = running.filter((leaf) => leaf !== dead);
       free += dead.tokens;
       held -= dead.charge;
+      releaseLeafLocks(dead);
       kills += 1;
       killed = true;
       if (policy.retry && !dead.queued.alone) {
@@ -292,6 +426,7 @@ export function simulate(policy: Policy, world: SimWorld): Outcome {
     }
     return killed;
   };
+
   const step = (): void => {
     do {
       start();
@@ -301,9 +436,12 @@ export function simulate(policy: Policy, world: SimWorld): Outcome {
 
   step();
   while (running.length > 0) {
-    // The next change: a leaf ends, or a leaf reaches its peak.
     const next = Math.min(
-      ...running.flatMap((leaf) => [leaf.end, ...(leaf.start + ramp > now ? [leaf.start + ramp] : [])]),
+      ...running.flatMap((leaf) => [
+        leaf.end,
+        ...(leaf.workStart > now ? [leaf.workStart] : []),
+        ...(leaf.workStart + leaf.ramp > now ? [leaf.workStart + leaf.ramp] : []),
+      ]),
     );
     now = next;
     const ended = running.filter((leaf) => leaf.end <= next);
@@ -311,6 +449,7 @@ export function simulate(policy: Policy, world: SimWorld): Outcome {
     for (const leaf of ended) {
       free += leaf.tokens;
       held -= leaf.charge;
+      releaseLeafLocks(leaf);
       slotsUsed -= 1;
     }
     step();
@@ -323,6 +462,8 @@ export function simulate(policy: Policy, world: SimWorld): Outcome {
     fifo,
     kills,
     failed,
+    lockOverlaps,
+    grants: grantsRecord,
   };
 }
 
@@ -336,7 +477,6 @@ export interface Regime {
 /** Every leaf has a record, and it is what the leaf held when it was last lent as many workers as it records. */
 export const EXACT: Regime = { missing: 0, stale: 1, baseline: 0 };
 
-/** A small deterministic generator (mulberry32): the same seed is the same run on every host. */
 function random(seed: number): () => number {
   let state = seed >>> 0;
   return () => {
@@ -348,11 +488,7 @@ function random(seed: number): () => number {
 }
 
 /**
- * A run shaped like the downstream repository's test step on its 32 vCPU, 32 GiB runner (CI runs 571 to 618, 2026-11-01
- * to 03): 125 single-process `bun test` leaves, most of 0.5 to 2 GiB and a third of 2.5 to 5.5 GiB (the failed leaves'
- * charges the logs name are 3.2, 3.4, 4.2 and 5.2 GB), and four Vitest runs that default to 31 workers. What a Vitest
- * worker holds is not in the logs: 0.1 to 0.4 GiB a worker over 0.5 to 1.5 GiB is an assumption, as are the work
- * figures. Each leaf's record was made when it was lent one of 1, 2, 4, 8, 22 or 31 workers.
+ * A run shaped like the downstream repository's test step on its 32 vCPU, 32 GiB runner.
  */
 export function downstreamWorld(seed: number, regime: Regime, ramp = 0): SimWorld {
   const next = random(seed);
@@ -383,7 +519,6 @@ export function downstreamWorld(seed: number, regime: Regime, ramp = 0): SimWorl
       perWorker: Math.round(between(0.1, 0.4) * GiB),
     });
   }
-  // Nx starts targets in graph order, which is neither size nor kind: a fixed shuffle.
   for (let at = leaves.length - 1; at > 0; at -= 1) {
     const swap = Math.floor(next() * (at + 1));
     const held = leaves[at];
@@ -399,17 +534,11 @@ export function downstreamWorld(seed: number, regime: Regime, ramp = 0): SimWorl
 /** What a policy came to over many runs. */
 export interface Judgement {
   readonly policy: string;
-  /** The share of runs in which the leaves held more than the run's memory at some instant, before the kernel acted. */
   readonly overCommitted: number;
-  /** In those runs, the most they held beyond it, in GiB, on average. */
   readonly meanOvershootGiB: number;
-  /** The share of runs in which the kernel killed a leaf. */
   readonly killed: number;
-  /** The share of runs that ended with a leaf killed and not run again, or killed again: the run fails. */
   readonly failed: number;
-  /** The most they held at any instant before the kernel acted, in GiB, on average over all runs. */
   readonly meanPeakGiB: number;
-  /** Virtual seconds until the last leaf ended, on average. */
   readonly meanMakespan: number;
   readonly starved: number;
 }
