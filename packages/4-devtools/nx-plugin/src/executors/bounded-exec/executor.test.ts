@@ -4688,7 +4688,12 @@ const arrive = (test) => new Promise((resolve, reject) => {
         'fi',
         'if [ "$2" = "nextest" ] && [ "$3" = "list" ]; then',
         `  printf 'x\\n' >> ${JSON.stringify(compileCountFile)}`,
-        '  printf \'{"rust-binaries":{}}\\n\'',
+        "  cat <<'EOF'",
+        JSON.stringify({
+          'rust-build-meta': { 'target-directory': join(workspace.root, 'target') },
+          'rust-binaries': {},
+        }),
+        'EOF',
         '  exit 0',
         'fi',
         'if [ "$1" = "test" ]; then',

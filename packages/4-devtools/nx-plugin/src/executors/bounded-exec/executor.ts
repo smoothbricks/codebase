@@ -934,6 +934,7 @@ async function runCommand(
           const dirs = resolveCargoDirectories(cwd, context.root, effectiveEnv, {
             manifestPath: layout.manifestPath,
             targetDir: layout.targetDir,
+            configArgs: layout.configArgs,
           });
           for (const id of deriveCargoLockIds({
             buildDirectory: dirs.buildDirectory,
@@ -956,6 +957,7 @@ async function runCommand(
           const dirs = resolveCargoDirectories(cwd, context.root, effectiveEnv, {
             manifestPath: layout.manifestPath,
             targetDir: layout.targetDir,
+            configArgs: layout.configArgs,
           });
           for (const id of deriveCargoLockIds({
             buildDirectory: dirs.buildDirectory,
@@ -1425,9 +1427,6 @@ async function runCommand(
       );
     }
     subtreeRetired = false;
-    if (grant?.registerPgid !== undefined && child.pid !== undefined && process.platform !== 'win32') {
-      void grant.registerPgid(child.pid).catch(() => {});
-    }
     const reportChannel = child.stdio.at(PEAK_FD);
     const waiterReport =
       measured === null ? null : readWaiterReport(reportChannel instanceof Readable ? reportChannel : null);

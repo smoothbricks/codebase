@@ -167,21 +167,32 @@ interface CargoConfigDocument {
 
 const isCargoConfigDocument = typia.createIs<CargoConfigDocument>();
 
+interface CargoMetadataDoc {
+  readonly packages: readonly { readonly name: string }[];
+  readonly workspace_root: string;
+  readonly target_directory: string;
+}
+
+const isCargoMetadataDoc = typia.createIs<CargoMetadataDoc>();
+
 interface BinariesMetadataDoc {
-  readonly 'rust-build-meta'?: {
-    readonly 'target-directory'?: string;
-    readonly 'non-test-binaries'?: Readonly<Record<string, readonly { readonly path?: string }[]>>;
+  readonly 'rust-build-meta': {
+    readonly 'target-directory': string;
+    readonly 'non-test-binaries'?: Readonly<
+      Record<string, readonly { readonly name: string; readonly kind: string; readonly path: string }[]>
+    >;
   };
-  readonly 'rust-binaries'?: Readonly<Record<string, { readonly 'binary-path'?: string }>>;
+  readonly 'rust-binaries': Readonly<Record<string, { readonly 'binary-id': string; readonly 'binary-path': string }>>;
 }
 
 const isBinariesMetadataDoc = typia.createIs<BinariesMetadataDoc>();
 
 /**
- * Extract `[build] target-dir` and `[build] build-dir` from `.cargo/config.toml` or `.cargo/config`
+ * Extract `[build] target-dir` and `[build] build-dir` from `.cargo/config` or `.cargo/config.toml`
  * walking upward from Cargo's invocation `cwd` to the filesystem root (plus `CARGO_HOME` as Cargo's
  * lowest-precedence fallback), resolving relative values against the directory containing `.cargo/`.
- * Fails closed on unreadable or malformed TOML config files (never silently ignoring errors).
+ * Per Cargo's documented hierarchical rules, when BOTH `.cargo/config` and `.cargo/config.toml` exist
+ * in the same directory, extensionless `.cargo/config` wins! Fails closed on unreadable/malformed TOML.
  */
 function readCargoConfigDirs(
   cwd: string,
@@ -196,7 +207,8 @@ function readCargoConfigDirs(
     const canonConfigDir = canonicalizePath(configDir);
     if (visitedDirs.has(canonConfigDir)) return;
     visitedDirs.add(canonConfigDir);
-    for (const filename of ['config.toml', 'config'] as const) {
+    // Per Cargo's documented precedence, extensionless `config` takes precedence over `config.toml`.
+    for (const filename of ['config', 'config.toml'] as const) {
       const candidate = join(configDir, filename);
       if (!existsSync(candidate)) continue;
       let text: string;
@@ -227,7 +239,6 @@ function readCargoConfigDirs(
           buildDir = resolve(resolveBase, build['build-dir'].trim());
         }
       }
-      // Cargo prefers `.cargo/config.toml` over `.cargo/config` in the same directory.
       break;
     }
   };
@@ -247,6 +258,57 @@ function readCargoConfigDirs(
       ? resolve(cwd, env.CARGO_HOME.trim())
       : join(homedir(), '.cargo');
   inspectConfigDir(cargoHome, cargoHome);
+  return { targetDir, buildDir };
+}
+
+/**
+ * Parse explicit CLI `--config <KEY=VALUE|PATH>` overrides (Cargo evaluates them left-to-right,
+ * with later flags overriding earlier ones, and relative paths resolved against `cwd`). Fails
+ * closed on unreadable config files or unparseable TOML overrides.
+ */
+function parseCliConfigDirs(
+  cwd: string,
+  configArgs: readonly string[],
+): { readonly targetDir: string | null; readonly buildDir: string | null } {
+  let targetDir: string | null = null;
+  let buildDir: string | null = null;
+  for (const raw of configArgs) {
+    const trimmed = raw.trim();
+    if (trimmed.length === 0) continue;
+    let text: string;
+    let resolveBase = cwd;
+    let sourceLabel = `--config ${trimmed}`;
+    if (trimmed.includes('=')) {
+      text = trimmed;
+    } else {
+      const filePath = resolve(cwd, trimmed);
+      sourceLabel = `--config ${filePath}`;
+      resolveBase = path.dirname(filePath);
+      try {
+        text = readFileSync(filePath, 'utf8');
+      } catch (error) {
+        throw new Error(`cannot read ${sourceLabel}: ${error instanceof Error ? error.message : String(error)}`);
+      }
+    }
+    let parsed: unknown;
+    try {
+      parsed = parseToml(text);
+    } catch (error) {
+      throw new Error(`invalid TOML in ${sourceLabel}: ${error instanceof Error ? error.message : String(error)}`);
+    }
+    if (!isCargoConfigDocument(parsed)) {
+      throw new Error(`malformed [build] table in ${sourceLabel}`);
+    }
+    const build = parsed.build;
+    if (build !== undefined) {
+      if (build['target-dir'] !== undefined && build['target-dir'].trim() !== '') {
+        targetDir = resolve(resolveBase, build['target-dir'].trim());
+      }
+      if (build['build-dir'] !== undefined && build['build-dir'].trim() !== '') {
+        buildDir = resolve(resolveBase, build['build-dir'].trim());
+      }
+    }
+  }
   return { targetDir, buildDir };
 }
 
@@ -311,13 +373,14 @@ export function findCargoWorkspaceRoot(startDir: string, workspaceRoot: string):
 export interface CargoDirectoryOverrides {
   readonly manifestPath?: string | null | undefined;
   readonly targetDir?: string | null | undefined;
+  readonly configArgs?: readonly string[] | undefined;
 }
 
 /**
  * Resolve Cargo's effective `(buildDirectory, targetDirectory, cargoRoot)` honoring CLI overrides
- * (`--manifest-path`, `--target-dir`), environment overrides (`CARGO_TARGET_DIR`,
- * `CARGO_BUILD_BUILD_DIR`), `.cargo/config.toml` walked upward from `cwd` (`[build] target-dir` /
- * `build-dir`), and enclosing Cargo workspace layout without spawning Cargo.
+ * (`--manifest-path`, `--target-dir`, `--config`), environment overrides (`CARGO_TARGET_DIR`,
+ * `CARGO_BUILD_TARGET_DIR`, `CARGO_BUILD_BUILD_DIR`, `CARGO_BUILD_DIR`), `.cargo/config` /
+ * `.cargo/config.toml` walked upward from `cwd`, and enclosing Cargo workspace layout without spawning Cargo.
  */
 export function resolveCargoDirectories(
   cwd: string,
@@ -330,18 +393,29 @@ export function resolveCargoDirectories(
       ? path.dirname(resolve(cwd, overrides.manifestPath))
       : cwd;
   const cargoRoot = findCargoWorkspaceRoot(manifestStartDir, workspaceRoot);
-  // Cargo discovers `.cargo/config.toml` walking upward from the invocation `cwd`, NOT the manifest dir.
+  // Cargo discovers `.cargo/config` / `.cargo/config.toml` walking upward from `cwd`, NOT the manifest dir.
   const configDirs = readCargoConfigDirs(cwd, env);
+  const cliConfigDirs =
+    overrides?.configArgs !== undefined && overrides.configArgs.length > 0
+      ? parseCliConfigDirs(cwd, overrides.configArgs)
+      : { targetDir: null, buildDir: null };
+  const envTargetDir =
+    env.CARGO_TARGET_DIR !== undefined && env.CARGO_TARGET_DIR.trim() !== ''
+      ? resolve(cwd, env.CARGO_TARGET_DIR.trim())
+      : env.CARGO_BUILD_TARGET_DIR !== undefined && env.CARGO_BUILD_TARGET_DIR.trim() !== ''
+        ? resolve(cwd, env.CARGO_BUILD_TARGET_DIR.trim())
+        : null;
   const rawTargetDir =
     overrides?.targetDir !== undefined && overrides.targetDir !== null && overrides.targetDir.trim() !== ''
       ? resolve(cwd, overrides.targetDir)
-      : env.CARGO_TARGET_DIR !== undefined && env.CARGO_TARGET_DIR.trim() !== ''
-        ? resolve(cwd, env.CARGO_TARGET_DIR)
-        : (configDirs.targetDir ?? join(cargoRoot, 'target'));
-  const rawBuildDir =
+      : (cliConfigDirs.targetDir ?? envTargetDir ?? configDirs.targetDir ?? join(cargoRoot, 'target'));
+  const envBuildDir =
     env.CARGO_BUILD_BUILD_DIR !== undefined && env.CARGO_BUILD_BUILD_DIR.trim() !== ''
-      ? resolve(cwd, env.CARGO_BUILD_BUILD_DIR)
-      : (configDirs.buildDir ?? rawTargetDir);
+      ? resolve(cwd, env.CARGO_BUILD_BUILD_DIR.trim())
+      : env.CARGO_BUILD_DIR !== undefined && env.CARGO_BUILD_DIR.trim() !== ''
+        ? resolve(cwd, env.CARGO_BUILD_DIR.trim())
+        : null;
+  const rawBuildDir = cliConfigDirs.buildDir ?? envBuildDir ?? configDirs.buildDir ?? rawTargetDir;
   return {
     buildDirectory: canonicalizePath(rawBuildDir),
     targetDirectory: canonicalizePath(rawTargetDir),
@@ -349,18 +423,20 @@ export function resolveCargoDirectories(
   };
 }
 
-/** Parse Cargo profile directory, optional `--target`, `--manifest-path`, and `--target-dir` from args or shell command. */
+/** Parse Cargo profile directory, optional `--target`, `--manifest-path`, `--target-dir`, and `--config` overrides. */
 export function parseCargoBuildLayout(argsOrCommand: readonly string[] | string): {
   readonly profileDir: string;
   readonly targetTriple: string | null;
   readonly manifestPath: string | null;
   readonly targetDir: string | null;
+  readonly configArgs: readonly string[];
 } {
   const tokens: readonly string[] = typeof argsOrCommand === 'string' ? splitShellArgs(argsOrCommand) : argsOrCommand;
   let profileDir = 'debug';
   let targetTriple: string | null = null;
   let manifestPath: string | null = null;
   let targetDir: string | null = null;
+  const configArgs: string[] = [];
   for (let i = 0; i < tokens.length; i += 1) {
     const token = tokens[i];
     if (token === undefined) continue;
@@ -401,9 +477,17 @@ export function parseCargoBuildLayout(argsOrCommand: readonly string[] | string)
       }
     } else if (token.startsWith('--target-dir=')) {
       targetDir = token.slice('--target-dir='.length);
+    } else if (token === '--config') {
+      const next = tokens[i + 1];
+      if (next !== undefined) {
+        configArgs.push(next);
+        i += 1;
+      }
+    } else if (token.startsWith('--config=')) {
+      configArgs.push(token.slice('--config='.length));
     }
   }
-  return { profileDir, targetTriple, manifestPath, targetDir };
+  return { profileDir, targetTriple, manifestPath, targetDir, configArgs };
 }
 
 export interface RunFlightIdentity {
@@ -417,74 +501,52 @@ export interface RunFlightIdentity {
   readonly compileEnvHash?: string | undefined;
 }
 
-const COMPILE_ENV_EXACT = new Set([
-  'RUSTFLAGS',
-  'CARGO_ENCODED_RUSTFLAGS',
-  'RUSTDOCFLAGS',
-  'CARGO_ENCODED_RUSTDOCFLAGS',
-  'RUSTC',
-  'RUSTC_WRAPPER',
-  'RUSTC_WORKSPACE_WRAPPER',
-  'RUSTUP_TOOLCHAIN',
-  'RUSTUP_HOME',
-  'CARGO',
-  'CARGO_HOME',
-  'CARGO_TARGET_DIR',
-  'CARGO_BUILD_BUILD_DIR',
-  'CARGO_BUILD_TARGET',
-  'MACOSX_DEPLOYMENT_TARGET',
-  'IPHONEOS_DEPLOYMENT_TARGET',
-  'SDKROOT',
-  'CC',
-  'CXX',
-  'AR',
-  'LD',
-  'RANLIB',
-  'CFLAGS',
-  'CXXFLAGS',
-  'CPPFLAGS',
-  'LDFLAGS',
-  'PKG_CONFIG',
-  'PKG_CONFIG_PATH',
-  'PKG_CONFIG_SYSROOT_DIR',
-  'PKG_CONFIG_ALLOW_CROSS',
-  'OPENSSL_DIR',
-  'OPENSSL_STATIC',
-  'COWSHED_CARGO_ROUTE',
-  'MBX_TARGET_VIEWS',
-  'MBX_TARGET_ROOT',
-  'MBX_DISABLE',
-  'MBX_CACHE_DIR',
+/**
+ * Variables that are strictly per-task scheduling/plumbing metadata or display settings and never
+ * alter compiled Cargo/build-script outputs. Every OTHER variable in the effective process
+ * environment — including arbitrary `cargo:rerun-if-env-changed=VAR` build-script inputs — is
+ * hashed into `compileEnvFingerprint` so differing compiled binaries never alias into one flight!
+ */
+const FLIGHT_ENV_IGNORED = new Set([
+  'CARGO_BUILD_JOBS',
+  'CARGO_MAKEFLAGS',
+  'MAKEFLAGS',
+  'BOUNDED_EXEC_CPU_POOL',
+  'BOUNDED_EXEC_CPU_TOKENS',
+  'BOUNDED_EXEC_FIXTURE_DIR',
+  'BOUNDED_EXEC_OWNER_POOL',
+  'BOUNDED_EXEC_OWNER_TOKEN',
+  'BOUNDED_EXEC_JUNIT',
+  'BOUNDED_EXEC_TEMPLATE_DIR',
+  'BOUNDED_EXEC_MUTATION_REPORT',
+  'NX_TASK_TARGET_PROJECT',
+  'NX_TASK_TARGET_TARGET',
+  'NX_TASK_TARGET_CONFIGURATION',
+  'NX_TASK_HASH',
+  'TMPDIR',
+  'TMP',
+  'TEMP',
+  'SHLVL',
+  '_',
+  'PWD',
+  'OLDPWD',
+  'TERM',
+  'COLORTERM',
+  'NO_COLOR',
+  'FORCE_COLOR',
+  'CLICOLOR',
+  'CLICOLOR_FORCE',
 ]);
 
-const COMPILE_ENV_PREFIXES = [
-  'CARGO_BUILD_',
-  'CARGO_TARGET_',
-  'CARGO_PROFILE_',
-  'CARGO_CFG_',
-  'CARGO_FEATURE_',
-  'CARGO_UNSTABLE_',
-  'CC_',
-  'CXX_',
-  'AR_',
-  'CFLAGS_',
-  'CXXFLAGS_',
-  'PKG_CONFIG_',
-] as const;
-
-const COMPILE_ENV_IGNORED = new Set(['CARGO_BUILD_JOBS', 'CARGO_MAKEFLAGS', 'MAKEFLAGS']);
-
-/** Deterministic digest of every compile-affecting environment variable so flights never coalesce across differing build flags or toolchains. */
+/** Deterministic digest of the full sanitized compile/build-script environment so arbitrary build-script env reads never alias flights. */
 export function compileEnvFingerprint(env: Readonly<NodeJS.ProcessEnv>): string {
   const entries: [string, string][] = [];
   for (const [key, value] of Object.entries(env)) {
-    if (value === undefined || COMPILE_ENV_IGNORED.has(key)) continue;
-    if (COMPILE_ENV_EXACT.has(key) || COMPILE_ENV_PREFIXES.some((prefix) => key.startsWith(prefix))) {
-      entries.push([key, value]);
-    }
+    if (value === undefined || FLIGHT_ENV_IGNORED.has(key)) continue;
+    entries.push([key, value]);
   }
   entries.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
-  const hash = createHash('sha256').update('compile-env-v1\0');
+  const hash = createHash('sha256').update('compile-env-v2\0');
   for (const [key, value] of entries) {
     hash.update(key).update('=').update(value).update('\0');
   }
@@ -706,7 +768,6 @@ async function runWithWaiterAndSubtree(
   owner: SubtreeOwner | null,
   appendStderr: (chunk: string) => void,
   cancelSignal?: AbortSignal,
-  onSpawnedPgid?: (pgid: number) => Promise<void>,
 ): Promise<{
   readonly exitCode: number;
   readonly signal: NodeJS.Signals | null;
@@ -758,13 +819,6 @@ async function runWithWaiterAndSubtree(
     detached: process.platform !== 'win32',
     stdio,
   });
-
-  // Register the detached child process group with the parent cpu-pool immediately so an unexpected
-  // SIGKILL of this process retires the compiler tree before the pool releases Cargo locks.
-  const registeredPgid =
-    child.pid !== undefined && process.platform !== 'win32' && onSpawnedPgid !== undefined
-      ? onSpawnedPgid(child.pid).catch(() => {})
-      : null;
 
   const handleStream = owner !== null ? child.stdio.at(HANDLE_FD) : null;
   const admissionPromise =
@@ -899,9 +953,6 @@ async function runWithWaiterAndSubtree(
   const status = await exited;
   clearTimeout(timeoutHandle);
   cancelSignal?.removeEventListener('abort', onCancel);
-  if (registeredPgid !== null) {
-    await registeredPgid;
-  }
   if (termination !== null) {
     await termination;
   }
@@ -1111,10 +1162,12 @@ export async function runMeasuredCompile(options: RunMeasuredCompileOptions): Pr
     else options.withdrawn.addEventListener('abort', onWithdrawn, { once: true });
   }
   let releaseRequested = false;
+  let grantLost = false;
   if (grant !== null) {
     void grant.closed.then(() => {
       // If the parent pool dies or closes our grant unexpectedly mid-compile, cancel the detached compiler!
       if (!releaseRequested) {
+        grantLost = true;
         cancelController.abort();
       }
     });
@@ -1175,12 +1228,18 @@ export async function runMeasuredCompile(options: RunMeasuredCompileOptions): Pr
       const owner: SubtreeOwner | null =
         options.subtreeOwner !== undefined
           ? options.subtreeOwner
-          : process.env[SUPERVISOR_SOCKET_ENV] !== undefined
+          : options.env[SUPERVISOR_SOCKET_ENV] !== undefined
             ? cowshedSubtreeOwner(
                 options.env[COWSHED_EXECUTABLE_ENV] ?? process.env[COWSHED_EXECUTABLE_ENV] ?? 'cowshed',
               )
             : null;
       const target = options.spawnTarget(compileEnv);
+      // When holding an exclusive Cargo lock on a parent cpu-pool, attach `peak-waiter` as the
+      // surviving direct parent owner-guard BEFORE spawning the compiler (`11_shell.md`).
+      if (grant !== null && grant.ownerToken !== null && options.inherited !== null && process.platform !== 'win32') {
+        compileEnv.BOUNDED_EXEC_OWNER_POOL = options.inherited.socket;
+        compileEnv.BOUNDED_EXEC_OWNER_TOKEN = grant.ownerToken;
+      }
       const ran = await runWithWaiterAndSubtree(
         target,
         options.cwd,
@@ -1190,11 +1249,6 @@ export async function runMeasuredCompile(options: RunMeasuredCompileOptions): Pr
         owner,
         options.appendStderr,
         cancelController.signal,
-        grant?.registerPgid
-          ? async (pgid) => {
-              await grant.registerPgid?.(pgid);
-            }
-          : undefined,
       );
       exitCode = ran.exitCode;
       signal = ran.signal;
@@ -1207,6 +1261,17 @@ export async function runMeasuredCompile(options: RunMeasuredCompileOptions): Pr
         spawnError = `ENOENT: ${ran.spawnErrorMessage ?? target.file}`;
       } else if (ran.spawnErrorMessage !== undefined) {
         spawnError = ran.spawnErrorMessage;
+      }
+      // Report verified retirement (or taint locks on survivors!) BEFORE releasing the grant.
+      if (grant !== null && grant.ownerToken !== null) {
+        if (retireError !== null) {
+          await grant.taintLocks?.(retireError);
+        } else if (!grantLost) {
+          const cleared = await grant.clearOwner?.();
+          if (cleared === false) {
+            cleanupError ??= 'cpu-pool did not acknowledge owner retirement cleanup';
+          }
+        }
       }
     }
 
@@ -1362,6 +1427,19 @@ export type PrecompileOutcome =
  * `binaries-metadata.json` present on disk). Never allows a flight to claim success with missing
  * artifacts and silently fall back to running Cargo under a test-sized grant.
  */
+function isWithinDirectory(targetDir: string, candidatePath: string): boolean {
+  const rel = isAbsolute(candidatePath) ? relative(targetDir, candidatePath) : candidatePath;
+  return rel !== '' && !rel.startsWith('..') && !isAbsolute(rel);
+}
+
+/**
+ * Strictly validate that a precompile flight produced a complete, reusable artifact bundle matching
+ * `nextest-binaries.ts`: valid `cargo-metadata.json` (`packages`, `workspace_root`, `target_directory`),
+ * valid `binaries-metadata.json` (`rust-build-meta.target-directory` + `rust-binaries` map where every
+ * entry names a non-empty `binary-id` and existing `binary-path`, and every `non-test-binaries` entry
+ * names `name`, `kind`, and existing `path` within `target-directory`), plus `final/` when `layout.toml`
+ * is present. Legitimate empty `rust-binaries: {}` suites are allowed.
+ */
 function validateReusableFixtureArtifacts(
   dir: string,
 ): { readonly ok: true } | { readonly ok: false; readonly reason: string } {
@@ -1373,16 +1451,27 @@ function validateReusableFixtureArtifacts(
   if (!existsSync(binariesMetaPath)) {
     return { ok: false, reason: `precompile flight produced no binaries-metadata.json in ${dir}` };
   }
+  let parsedCargo: unknown;
   try {
     const cargoRaw = readFileSync(cargoMetaPath, 'utf8').trim();
     if (cargoRaw.length === 0) {
       return { ok: false, reason: `precompile flight wrote empty cargo-metadata.json in ${dir}` };
     }
-    JSON.parse(cargoRaw);
+    parsedCargo = JSON.parse(cargoRaw);
   } catch (error) {
     return {
       ok: false,
       reason: `precompile flight wrote invalid cargo-metadata.json in ${dir}: ${error instanceof Error ? error.message : String(error)}`,
+    };
+  }
+  if (
+    !isCargoMetadataDoc(parsedCargo) ||
+    parsedCargo.workspace_root.trim() === '' ||
+    parsedCargo.target_directory.trim() === ''
+  ) {
+    return {
+      ok: false,
+      reason: `precompile flight wrote malformed cargo-metadata.json (requires packages, workspace_root, target_directory) in ${dir}`,
     };
   }
   let parsedBinaries: unknown;
@@ -1399,17 +1488,31 @@ function validateReusableFixtureArtifacts(
     };
   }
   if (!isBinariesMetadataDoc(parsedBinaries)) {
-    return { ok: false, reason: `precompile flight wrote malformed binaries-metadata.json in ${dir}` };
+    return {
+      ok: false,
+      reason: `precompile flight wrote malformed binaries-metadata.json (requires rust-build-meta.target-directory and rust-binaries) in ${dir}`,
+    };
   }
   if (existsSync(join(dir, 'layout.toml')) && !existsSync(join(dir, 'final'))) {
     return { ok: false, reason: `precompile flight wrote layout.toml without final/ exports in ${dir}` };
   }
-  const targetDir = parsedBinaries['rust-build-meta']?.['target-directory'];
-  const nonTest = parsedBinaries['rust-build-meta']?.['non-test-binaries'];
-  if (targetDir !== undefined && nonTest !== undefined) {
+  const targetDir = parsedBinaries['rust-build-meta']['target-directory'];
+  if (targetDir.trim() === '') {
+    return { ok: false, reason: `precompile flight wrote empty rust-build-meta.target-directory in ${dir}` };
+  }
+  const nonTest = parsedBinaries['rust-build-meta']['non-test-binaries'];
+  if (nonTest !== undefined) {
     for (const entries of Object.values(nonTest)) {
       for (const entry of entries) {
-        if (entry.path === undefined || entry.path.length === 0) continue;
+        if (entry.name.trim() === '' || entry.kind.trim() === '' || entry.path.trim() === '') {
+          return { ok: false, reason: `precompile flight wrote malformed non-test-binaries entry in ${dir}` };
+        }
+        if (!isWithinDirectory(targetDir, entry.path)) {
+          return {
+            ok: false,
+            reason: `precompile flight placed non-test binary ${entry.path} outside ${targetDir}`,
+          };
+        }
         const binPath = isAbsolute(entry.path) ? entry.path : join(targetDir, entry.path);
         if (!existsSync(binPath)) {
           return { ok: false, reason: `precompile flight missing promoted binary ${binPath}` };
@@ -1417,13 +1520,22 @@ function validateReusableFixtureArtifacts(
       }
     }
   }
-  const rustBinaries = parsedBinaries['rust-binaries'];
-  if (rustBinaries !== undefined) {
-    for (const entry of Object.values(rustBinaries)) {
-      const binPath = entry['binary-path'];
-      if (binPath !== undefined && binPath.length > 0 && !existsSync(binPath)) {
-        return { ok: false, reason: `precompile flight missing test binary ${binPath}` };
-      }
+  for (const entry of Object.values(parsedBinaries['rust-binaries'])) {
+    if (entry['binary-id'].trim() === '' || entry['binary-path'].trim() === '') {
+      return {
+        ok: false,
+        reason: `precompile flight wrote rust-binaries entry with empty binary-id or binary-path in ${dir}`,
+      };
+    }
+    if (!isWithinDirectory(targetDir, entry['binary-path'])) {
+      return {
+        ok: false,
+        reason: `precompile flight placed test binary ${entry['binary-path']} outside ${targetDir}`,
+      };
+    }
+    const binPath = isAbsolute(entry['binary-path']) ? entry['binary-path'] : join(targetDir, entry['binary-path']);
+    if (!existsSync(binPath)) {
+      return { ok: false, reason: `precompile flight missing test binary ${binPath}` };
     }
   }
   return { ok: true };
@@ -1452,6 +1564,7 @@ export async function precompileNativeTestOnce(options: PrecompileNativeTestOpti
     dirs = resolveCargoDirectories(options.cwd, workspaceRoot, options.env, {
       manifestPath: layout.manifestPath,
       targetDir: layout.targetDir,
+      configArgs: layout.configArgs,
     });
   } catch (error) {
     return {
@@ -1560,6 +1673,17 @@ export async function precompileNativeTestOnce(options: PrecompileNativeTestOpti
       readMemoryBytes: options.readMemoryBytes,
       subtreeOwner: options.subtreeOwner,
       withdrawn: leaderCancel.signal,
+      // Validate complete reusable artifact bundle WHILE still holding the compile grant and BEFORE
+      // persisting a passed verdict or training `peakHistory`!
+      onBeforeRelease: async (signal) => {
+        if (signal.aborted) {
+          throw new Error('precompile cancelled before artifact validation');
+        }
+        const validated = validateReusableFixtureArtifacts(flightDir);
+        if (!validated.ok) {
+          throw new Error(validated.reason);
+        }
+      },
       spawnTarget: () => ({
         file: '/bin/sh',
         args: ['-c', options.fixtureCommand],
@@ -1577,16 +1701,13 @@ export async function precompileNativeTestOnce(options: PrecompileNativeTestOpti
 
     compiledPeakBytes = result.peakBytes;
     timedOut = result.timedOut;
-    if (result.ok) {
-      const validated = validateReusableFixtureArtifacts(flightDir);
-      terminal = validated.ok ? { status: 'succeeded' } : { status: 'failed', exitCode: 1, error: validated.reason };
-    } else {
-      terminal = {
-        status: 'failed',
-        exitCode: result.exitCode,
-        error: result.error ?? `precompile exited with status ${result.exitCode}`,
-      };
-    }
+    terminal = result.ok
+      ? { status: 'succeeded' }
+      : {
+          status: 'failed',
+          exitCode: result.exitCode,
+          error: result.error ?? `precompile exited with status ${result.exitCode}`,
+        };
   } catch (error) {
     terminal = {
       status: 'failed',

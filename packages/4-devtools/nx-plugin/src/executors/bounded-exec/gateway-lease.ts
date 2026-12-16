@@ -10,6 +10,7 @@ export interface LeaseAnswer {
   readonly tokens?: number;
   readonly charged?: number;
   readonly oversized?: { readonly memory: number };
+  readonly ownerToken?: string;
 }
 
 const isCpuProgress = typia.createEquals<CpuLeaseProgress>();

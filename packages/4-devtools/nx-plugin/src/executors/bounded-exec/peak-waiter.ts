@@ -1,4 +1,7 @@
 import { writeSync } from 'node:fs';
+import { connect, type Socket } from 'node:net';
+import { childPids, processGroups } from '@smoothbricks/procinfo';
+import { DEADLINE_PATIENCE, judgeReap } from '../../process-group.js';
 import { HOST_MEMORY } from './host-memory.js';
 
 /**
@@ -8,16 +11,11 @@ import { HOST_MEMORY } from './host-memory.js';
  * command's pid to the report descriptor, waits for the command, writes its peak there, each as one JSON line, and
  * ends as the command did: with its exit code, or with its signal raised on itself.
  *
- * The peak is what the command's tree held side by side. Every {@link SAMPLE_MS} while the command runs, the waiter
- * sums what the command and each descendant the kernel links to it hold (`HostMemory.treeResidentBytes`) and keeps the
- * largest sum. At the exit it takes the larger of that and the command's `ru_maxrss`, the largest resident set any one
- * process of the tree it waited on reached, which a spike between two samples still reaches: Node, which runs the
- * executor, reaps a child without its rusage; Bun's `Subprocess.resourceUsage()` reports it. A tree it could not read
- * is said on the command's stderr, and its peak is then the larger of what was read and `ru_maxrss`.
- *
- * The waiter leads the leaf's process group, so the executor's group signals reach the command directly: it ignores
- * SIGINT, SIGTERM and SIGHUP and outlives the command to report it. A SIGKILL of the group ends it unreported. The
- * command whose pid it names is the leaf's runner, which a hang snapshot samples (specs/cowshed/08_testing.md).
+ * When `BOUNDED_EXEC_OWNER_POOL` and `BOUNDED_EXEC_OWNER_TOKEN` are set (for lock-guarded measured compiles), the
+ * waiter acts as the surviving direct parent holding the unreaped child's process identity (`11_shell.md`): it
+ * attaches to the `cpu-pool` owner-guard protocol BEFORE spawning the compiler (so holder death before attach prevents
+ * the compiler from ever starting), and on an unexpected holder-death `{"op":"retire"}` command kills and reaps its
+ * own direct child and every group/descendant member via `@smoothbricks/procinfo` before replying `owner-retired`.
  */
 
 interface BunSubprocess {
@@ -47,6 +45,8 @@ function isBunSpawner(runtime: unknown): runtime is BunSpawner {
 
 /** How often, in ms, the waiter sums what its command's tree holds while the command runs. */
 const SAMPLE_MS = 250;
+const OWNER_POOL_ENV = 'BOUNDED_EXEC_OWNER_POOL';
+const OWNER_TOKEN_ENV = 'BOUNDED_EXEC_OWNER_TOKEN';
 const IGNORED = ['SIGINT', 'SIGTERM', 'SIGHUP'] as const;
 const bun: unknown = Reflect.get(globalThis, 'Bun');
 const [reportFd, list, file, ...args] = process.argv.slice(2);
@@ -64,6 +64,115 @@ const report = (
     // The executor that would read the report is gone.
   }
 };
+
+const ownerPoolSocket = process.env[OWNER_POOL_ENV];
+const ownerToken = process.env[OWNER_TOKEN_ENV];
+delete process.env[OWNER_POOL_ENV];
+delete process.env[OWNER_TOKEN_ENV];
+
+interface OwnerGuardConnection {
+  readonly socket: Socket;
+  onRetire(handler: () => void): void;
+  sendRetired(ok: boolean, detail?: string): Promise<void>;
+}
+
+async function attachOwnerGuard(socketPath: string, token: string): Promise<OwnerGuardConnection | null> {
+  return new Promise<OwnerGuardConnection | null>((resolve) => {
+    // smoo-lint-ignore WAIT-CONNECT -- WHY unbounded: connect and attach-owner handshake are bounded by the 5s timer below, and the attached owner-guard socket lives until child exit or cpu-pool close
+    const conn = connect(socketPath);
+    let attached = false;
+    let settled = false;
+    let buffered = '';
+    let retireHandler: (() => void) | null = null;
+    let retirePending = false;
+    const done = (value: OwnerGuardConnection | null): void => {
+      if (settled) return;
+      settled = true;
+      resolve(value);
+    };
+    const timer = setTimeout(() => {
+      conn.destroy();
+      done(null);
+    }, 5_000);
+    timer.unref();
+    conn.on('connect', () => {
+      conn.write(`${JSON.stringify({ op: 'attach-owner', version: 2, ownerToken: token })}\n`);
+    });
+    conn.on('data', (chunk: Buffer) => {
+      buffered += chunk.toString('utf8');
+      for (let nl = buffered.indexOf('\n'); nl !== -1; nl = buffered.indexOf('\n')) {
+        const line = buffered.slice(0, nl);
+        buffered = buffered.slice(nl + 1);
+        const trimmed = line.trim();
+        if (!attached) {
+          clearTimeout(timer);
+          if (trimmed === '{"ok":true,"owner":"attached"}') {
+            attached = true;
+            const guard: OwnerGuardConnection = {
+              socket: conn,
+              onRetire(handler) {
+                retireHandler = handler;
+                if (retirePending) {
+                  retirePending = false;
+                  handler();
+                }
+              },
+              sendRetired(ok, detail) {
+                return new Promise<void>((sent) => {
+                  if (conn.destroyed || !conn.writable) {
+                    sent();
+                    return;
+                  }
+                  const msg = ok
+                    ? { op: 'owner-retired', version: 2, ok: true }
+                    : { op: 'owner-retired', version: 2, ok: false, ...(detail === undefined ? {} : { detail }) };
+                  const ackTimer = setTimeout(() => {
+                    conn.destroy();
+                    sent();
+                  }, 5_000);
+                  ackTimer.unref();
+                  conn.once('close', () => {
+                    clearTimeout(ackTimer);
+                    sent();
+                  });
+                  conn.end(`${JSON.stringify(msg)}\n`);
+                });
+              },
+            };
+            done(guard);
+          } else {
+            conn.destroy();
+            done(null);
+          }
+          continue;
+        }
+        if (trimmed === '{"op":"retire"}') {
+          if (retireHandler !== null) retireHandler();
+          else retirePending = true;
+        }
+      }
+    });
+    conn.on('error', () => {
+      clearTimeout(timer);
+      done(null);
+    });
+    conn.on('close', () => {
+      clearTimeout(timer);
+      done(null);
+    });
+  });
+}
+
+let ownerGuard: OwnerGuardConnection | null = null;
+if (ownerPoolSocket !== undefined && ownerPoolSocket !== '' && ownerToken !== undefined && ownerToken !== '') {
+  ownerGuard = await attachOwnerGuard(ownerPoolSocket, ownerToken);
+  if (ownerGuard === null) {
+    report({ unmeasured: 'owner-guard attach to cpu-pool was refused before spawn' });
+    writeSync(2, 'bounded-exec: owner-guard attach to cpu-pool failed; refusing to start compile\n');
+    process.exit(1);
+  }
+}
+
 const passed = list === '' ? [] : list.split(',').map(Number);
 const stdio: (number | 'inherit' | 'ignore')[] = ['inherit', 'inherit', 'inherit'];
 for (let fd = 3; fd <= Math.max(2, ...passed); fd += 1) stdio.push(passed.includes(fd) ? fd : 'ignore');
@@ -74,12 +183,98 @@ try {
   child = bun.spawn([file, ...args], { stdio });
 } catch (error) {
   const reason = error instanceof Error ? error.message : String(error);
+  await ownerGuard?.sendRetired(true);
   report({ unmeasured: `the command did not start: ${reason}` });
   writeSync(2, `bounded-exec: could not start ${file}: ${reason}\n`);
   process.exit(1);
 }
 report({ started: child.pid });
 const root = child.pid;
+
+const listGroupAndTreeMembers = (childAlive: boolean): number[] => {
+  const pids = new Set<number>();
+  if (processGroups !== null) {
+    try {
+      for (const pid of processGroups.pids(process.pid)) {
+        if (pid !== process.pid) pids.add(pid);
+      }
+    } catch {
+      // Group query unavailable.
+    }
+  }
+  const stack: number[] = childAlive ? [root] : [...pids];
+  const visited = new Set<number>([process.pid]);
+  while (stack.length > 0) {
+    const cur = stack.pop();
+    if (cur === undefined || visited.has(cur)) continue;
+    visited.add(cur);
+    pids.add(cur);
+    try {
+      for (const descendant of childPids(cur)) {
+        if (!visited.has(descendant)) stack.push(descendant);
+      }
+    } catch {
+      // Process exited.
+    }
+  }
+  return [...pids];
+};
+
+let childExited = false;
+void child.exited.then(() => {
+  childExited = true;
+});
+
+let retirePromise: Promise<void> | null = null;
+const retireOwnedSubtree = (): Promise<void> => {
+  if (retirePromise !== null) return retirePromise;
+  retirePromise = (async (): Promise<void> => {
+    // Kill the direct unreaped child AND every process in our owned group/tree (except ourselves)
+    // before reaping, so zero PID reuse can occur and zero TERM-ignoring descendants survive!
+    for (let round = 0; ; round += 1) {
+      const members = listGroupAndTreeMembers(!childExited);
+      for (const pid of members) {
+        try {
+          process.kill(pid, 'SIGKILL');
+        } catch {
+          // Process already exited.
+        }
+      }
+      if (!childExited) {
+        try {
+          process.kill(root, 'SIGKILL');
+        } catch {
+          // Child already exited.
+        }
+      }
+      const verdict = judgeReap({
+        round,
+        patience: DEADLINE_PATIENCE,
+        members: !childExited || members.length > 0,
+      });
+      if (verdict.kind === 'empty') {
+        await child.exited;
+        await ownerGuard?.sendRetired(true);
+        return;
+      }
+      if (verdict.kind === 'members-left') {
+        await ownerGuard?.sendRetired(false, `members-left in group ${process.pid}: [${members.join(', ')}]`);
+        return;
+      }
+      await new Promise<void>((done) => setTimeout(done, DEADLINE_PATIENCE.pauseMs));
+    }
+  })();
+  return retirePromise;
+};
+
+let retireRequested = false;
+ownerGuard?.onRetire(() => {
+  retireRequested = true;
+  void retireOwnedSubtree().finally(() => {
+    process.exit(137);
+  });
+});
+
 let treePeak = 0;
 let treeSampled = false;
 let unreadTree: string | null = null;
@@ -101,6 +296,10 @@ const sampler = setInterval(() => {
 await child.exited;
 clearInterval(sampler);
 await reading;
+if (retireRequested && retirePromise !== null) {
+  await retirePromise;
+  process.exit(137);
+}
 if (unreadTree !== null) {
   writeSync(
     2,
@@ -116,6 +315,13 @@ if (usage === undefined) {
   const source: 'tree' | 'rusage' | 'rusage-fallback' =
     unreadTree !== null ? 'rusage-fallback' : treeSampled && treePeak >= rusageBytes ? 'tree' : 'rusage';
   report({ peakBytes, source });
+}
+if (ownerGuard !== null) {
+  const leftovers = listGroupAndTreeMembers(false);
+  if (leftovers.length === 0) {
+    await ownerGuard.sendRetired(true);
+  }
+  // If leftovers remain, leave retirement verification to the live executor (which sends `clear-owner` or `taint-locks`).
 }
 if (child.signalCode !== null) {
   for (const signal of IGNORED) process.removeListener(signal, ignore);

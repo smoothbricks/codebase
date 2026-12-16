@@ -458,8 +458,13 @@ describe('cargo-zigbuild executor', () => {
           { root },
         );
 
-        // Wait until fake cargo-zigbuild is actually running under the Cargo lock!
-        await producerReady.promise;
+        // Wait until fake cargo-zigbuild is actually running under the Cargo lock (racing against early failure!).
+        await Promise.race([
+          producerReady.promise,
+          executorPromise.then((early) => {
+            throw new Error(`cargoZigbuildExecutor exited before producer readiness: success=${early.success}`);
+          }),
+        ]);
 
         // Now queue the competing writer on the SAME release Cargo lock; `onQueued` fires as soon as the
         // pool actor has queued it behind `cli`, then we release the fake compiler and assert BOTH files
@@ -484,7 +489,12 @@ describe('cargo-zigbuild executor', () => {
             }
           }
         });
-        await corrupterQueued.promise;
+        await Promise.race([
+          corrupterQueued.promise,
+          corrupter.then(() => {
+            throw new Error('corrupter settled before queueing behind Cargo lock');
+          }),
+        ]);
         expect(corrupterRan).toBe(false);
 
         releaseProducer.resolve();
@@ -502,6 +512,23 @@ describe('cargo-zigbuild executor', () => {
         // Verdict directory must segregate configuration (`cli:cli-x64-linux:production`).
         const verdictFiles = await readdir(join(root, '.nx', 'workspace-data', 'bounded-exec'));
         expect(verdictFiles.some((name) => name.includes('production'))).toBe(true);
+
+        // Cancellation during `publishArtifact` staging MUST clean up `.partial` and refuse to commit!
+        const cancelPub = new AbortController();
+        cancelPub.abort();
+        const cancelledOut = join(root, 'dist/bin/linux-x64/cancelled-cli');
+        const sampleInputs = cargoBuildInputs(root, `${builtPath}: ${join(root, 'crates/cli/src/main.rs')}\n`, {
+          root,
+          local: [{ id: 'path:cli', name: 'cli', version: '0.1.0', manifest: manifestPath }],
+          pinned: new Map(),
+          edges: new Map([['path:cli', []]]),
+        });
+        if (sampleInputs === null) throw new Error('expected build inputs');
+        await expect(
+          publishArtifact(builtPath, cancelledOut, { kind: 'bin', name: 'cli' }, sampleInputs, cancelPub.signal),
+        ).rejects.toThrow(/publication cancelled/);
+        await expect(stat(cancelledOut)).rejects.toThrow();
+        await expect(stat(`${cancelledOut}.partial`)).rejects.toThrow();
 
         // Missing `.d` dep-info MUST fail closed right inside `onBeforeRelease` (no live fallback!).
         await writeFile(

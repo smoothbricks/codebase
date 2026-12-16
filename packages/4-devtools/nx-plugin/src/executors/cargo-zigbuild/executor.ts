@@ -287,23 +287,43 @@ export function buildInputsOf(
 /**
  * Writes the artifact and its input record into the directory `output` is in, which the target declares as its Nx
  * output (`{options.output}/../`), so a cache hit restores both. The artifact is copied then renamed, so the output
- * path never holds a partial file, and the record follows it.
+ * path never holds a partial file, and the record follows it. Honors `signal` across staging and immediately before
+ * the final atomic `rename`, deleting staged temp files on cancellation without committing.
  */
 export async function publishArtifact(
   built: string,
   output: string,
   artifact: ZigbuildArtifact,
   inputs: BuildInputRecord,
+  signal?: AbortSignal,
 ): Promise<void> {
+  const assertNotCancelled = (stage: string): void => {
+    if (signal?.aborted === true) {
+      throw new Error(`publication cancelled ${stage}`);
+    }
+  };
+  assertNotCancelled('before staging');
   const directory = path.dirname(output);
   await mkdir(directory, { recursive: true });
   const staging = `${output}.partial`;
-  await copyFile(built, staging);
-  if (artifact.kind === 'bin') {
-    await chmod(staging, 0o755);
+  let committed = false;
+  try {
+    await copyFile(built, staging);
+    assertNotCancelled('after copying staged artifact');
+    if (artifact.kind === 'bin') {
+      await chmod(staging, 0o755);
+    }
+    assertNotCancelled('before atomic rename');
+    await rename(staging, output);
+    committed = true;
+    assertNotCancelled('before writing build-inputs receipt');
+    writeBuildInputs(directory, inputs);
+  } catch (error) {
+    if (!committed) {
+      await rm(staging, { force: true }).catch(() => {});
+    }
+    throw error;
   }
-  await rename(staging, output);
-  writeBuildInputs(directory, inputs);
 }
 
 const ZIGBUILD_TIMEOUT_MS = 1_200_000;
@@ -486,7 +506,15 @@ export default async function cargoZigbuildExecutor(
       console.error(`${command}: cancelled before writing published output`);
       return { success: false };
     }
-    await publishArtifact(snappedArtifact, output, artifact, inputs.value);
+    try {
+      await publishArtifact(snappedArtifact, output, artifact, inputs.value, cancelController.signal);
+    } catch (error) {
+      if (cancelController.signal.aborted) {
+        console.error(`${command}: ${error instanceof Error ? error.message : String(error)}`);
+        return { success: false };
+      }
+      throw error;
+    }
     const publishMs = Date.now() - publishStartedAt;
     process.stderr.write(
       `cowshed: cargo-zigbuild published task=${taskId ?? options.package} queue_wait_ms=${compileResult.queueWaitMs} tokens=${compileResult.grantedTokens ?? 'ungranted'}/${compileResult.wantJobs} cargo_ms=${compileResult.compileMs} publish_ms=${publishMs} peak_bytes=${compileResult.peakBytes ?? 'unmeasured'}\n`,

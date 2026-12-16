@@ -118,8 +118,14 @@ describe('native-fixture-compile singleflight precompilation', () => {
             observedCargoMakeflags = env.CARGO_MAKEFLAGS;
             leaderEntered.resolve();
             await releaseLeader.promise;
-            writeFileSync(join(fixtureDir, 'cargo-metadata.json'), '{"packages":[]}');
-            writeFileSync(join(fixtureDir, 'binaries-metadata.json'), '{"rust-binaries":{}}');
+            writeFileSync(
+              join(fixtureDir, 'cargo-metadata.json'),
+              JSON.stringify({ packages: [], workspace_root: store, target_directory: join(store, 'target') }),
+            );
+            writeFileSync(
+              join(fixtureDir, 'binaries-metadata.json'),
+              JSON.stringify({ 'rust-build-meta': { 'target-directory': join(store, 'target') }, 'rust-binaries': {} }),
+            );
             return { exitCode: 0, peakBytes: 6 * GIB };
           },
         });
@@ -150,7 +156,15 @@ describe('native-fixture-compile singleflight precompilation', () => {
       expect(later.kind).toBe('cached');
       expect(compiles).toBe(1);
 
-      // A flight that exits 0 without writing valid fixture artifacts MUST fail closed (never returning null artifacts!).
+      // A flight that exits 0 without writing valid fixture artifacts MUST fail closed BEFORE persisting
+      // a passed verdict or training `peakHistory`!
+      const missingCostKey = stableCompileCostKey({
+        workspaceRoot: store,
+        cargoRoot: store,
+        compileArgs: ['-p', 'cowshed-missing-artifacts'],
+        profile: 'debug',
+        toolchain: `|||${process.platform}-${process.arch}`,
+      });
       const incomplete = await precompileNativeTestOnce({
         cwd: store,
         workspaceRoot: store,
@@ -170,6 +184,11 @@ describe('native-fixture-compile singleflight precompilation', () => {
       expect(incomplete.kind).toBe('failed');
       if (incomplete.kind === 'failed') {
         expect(incomplete.error).toContain('cargo-metadata.json');
+      }
+      const missingVerdict = await readLastPeak(join(store, 'bounded-exec', encodeURIComponent(missingCostKey)));
+      expect(missingVerdict.ok).toBe(true);
+      if (missingVerdict.ok) {
+        expect(missingVerdict.history).toEqual([]);
       }
     } finally {
       await made.pool.close();
@@ -696,6 +715,7 @@ describe('native-fixture-compile singleflight precompilation', () => {
         targetTriple: 'aarch64-apple-darwin',
         manifestPath: 'crates/app/Cargo.toml',
         targetDir: null,
+        configArgs: [],
       });
 
       // Even before `custom-target` exists, symlinked workspace and real workspace canonicalize to IDENTICAL lock IDs!
@@ -743,6 +763,30 @@ describe('native-fixture-compile singleflight precompilation', () => {
         fixtureCommand: 'cmd-a',
       });
       expect(f1).not.toBe(f2);
+      // Arbitrary build-script env vars (`cargo:rerun-if-env-changed=CUSTOM_VAR`) MUST change flight identity,
+      // while benign per-task plumbing vars (`NX_TASK_HASH`, `CARGO_BUILD_JOBS`) MUST NOT fragment flights!
+      expect(compileEnvFingerprint({ CUSTOM_BUILD_SCRIPT_VAR: 'alpha' })).not.toBe(
+        compileEnvFingerprint({ CUSTOM_BUILD_SCRIPT_VAR: 'beta' }),
+      );
+      expect(
+        compileEnvFingerprint({ CUSTOM_BUILD_SCRIPT_VAR: 'alpha', NX_TASK_HASH: 'h1', CARGO_BUILD_JOBS: '2' }),
+      ).toBe(compileEnvFingerprint({ CUSTOM_BUILD_SCRIPT_VAR: 'alpha', NX_TASK_HASH: 'h2', CARGO_BUILD_JOBS: '8' }));
+
+      // Per Cargo docs, when BOTH `.cargo/config` and `.cargo/config.toml` exist in the same dir,
+      // extensionless `.cargo/config` MUST win!
+      const bothConfigsCwd = join(root, 'both-configs');
+      mkdirSync(join(bothConfigsCwd, '.cargo'), { recursive: true });
+      writeFileSync(join(bothConfigsCwd, '.cargo', 'config'), '[build]\ntarget-dir = "extensionless-wins"\n');
+      writeFileSync(join(bothConfigsCwd, '.cargo', 'config.toml'), '[build]\ntarget-dir = "toml-loses"\n');
+      const bothDirs = resolveCargoDirectories(bothConfigsCwd, realWs, {});
+      expect(bothDirs.targetDirectory.endsWith('/extensionless-wins')).toBe(true);
+
+      // Explicit `--config build.target-dir="..."` CLI override overrides `.cargo/config`!
+      const cliLayout = parseCargoBuildLayout(`cargo build --config 'build.target-dir="cli-config-target"'`);
+      expect(cliLayout.configArgs).toEqual(['build.target-dir="cli-config-target"']);
+      const cliDirs = resolveCargoDirectories(bothConfigsCwd, realWs, {}, { configArgs: cliLayout.configArgs });
+      expect(cliDirs.targetDirectory.endsWith('/cli-config-target')).toBe(true);
+
       // Dotted TOML keys (`build.target-dir = "..."`) discovered upward from cwd even with external `--manifest-path`!
       const dottedCwd = join(root, 'dotted-cwd');
       mkdirSync(join(dottedCwd, '.cargo'), { recursive: true });

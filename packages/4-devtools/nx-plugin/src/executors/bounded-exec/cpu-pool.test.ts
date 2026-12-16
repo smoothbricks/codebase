@@ -28,7 +28,9 @@ import { CPU_TOKENS_ENV } from './runner-sizing.js';
 type PoolReply =
   | CpuLeaseProgress
   | CpuLeaseQueued
-  | { ok: true; lease: 'granted'; tokens: number; charged?: number }
+  | { ok: true; lease: 'granted'; tokens: number; charged?: number; ownerToken?: string }
+  | { ok: true; owner: 'attached' | 'retired' | 'cleared' | 'tainted' }
+  | { op: 'retire' }
   | { ok: true; flight: 'leader'; server: number }
   | { ok: true; flight: 'follower'; server: number }
   | { ok: true; flight: 'result'; status: 'succeeded' }
@@ -1043,7 +1045,12 @@ describe('protocol v2, lock-set exclusivity, exclusive oversize, and socket sing
     // Return ONLY the outside FIFO byte while holder A STILL holds lock L!
     // Because `needsCpu` stayed true despite B's WaitLock skip, C MUST wake immediately!
     cargo.give(1);
-    expect(await disjointC.next()).toEqual({ ok: true, lease: 'granted', tokens: 1 });
+    expect(await disjointC.next()).toMatchObject({
+      ok: true,
+      lease: 'granted',
+      tokens: 1,
+      ownerToken: expect.any(String),
+    });
 
     // Now test lending barrier: release C so 1 token is free while B is still lock-blocked behind A;
     // a lent case behind B MUST NOT be granted while ordinary waiter B waits!
@@ -1057,7 +1064,12 @@ describe('protocol v2, lock-set exclusivity, exclusive oversize, and socket sing
     // Release A -> B takes the freed token & lock L BEFORE the lent case gets anything!
     holderA.release();
     await holderA.closed;
-    expect(await waiterB.next()).toEqual({ ok: true, lease: 'granted', tokens: 1 });
+    expect(await waiterB.next()).toMatchObject({
+      ok: true,
+      lease: 'granted',
+      tokens: 1,
+      ownerToken: expect.any(String),
+    });
     waiterB.socket.destroy();
     await waiterB.closed;
     expect(await lentCase.next()).toEqual({ ok: true, lease: 'granted', tokens: 1 });
@@ -1101,5 +1113,115 @@ describe('protocol v2, lock-set exclusivity, exclusive oversize, and socket sing
       healthy.release();
       await healthy.closed;
     }
+  });
+
+  it('releases tokens, memory, and locks ONCE when a holding socket sends an oversized or multi-line control frame', async () => {
+    const made = await createCpuPool(4, NEVER, { bytes: 8 * 1024 ** 3, source: 'test' });
+    if (!made.ok) throw new Error(made.error);
+    pools.push(made.pool);
+    const parent = readInheritedCpuPool(made.pool.environment);
+    if (parent === null) throw new Error('expected inherited pool');
+
+    for (const [label, badFrame] of [
+      ['oversized', `${'x'.repeat(5000)}\n`],
+      ['multi-line', '{"op":"a"}\n{"op":"b"}\n'],
+    ] as const) {
+      const lock = `cargo:framing-${label}`;
+      const holder = childOf(
+        parent.socket,
+        JSON.stringify({
+          op: 'cpu-pool',
+          version: 2,
+          want: 4,
+          memory: { kind: 'flat', bytes: 6 * 1024 ** 3 },
+          lockIds: [lock],
+        }),
+      );
+      expect(await holder.next()).toEqual(QUEUED);
+      expect(await holder.next()).toMatchObject({ ok: true, lease: 'granted', tokens: 4, charged: 6 * 1024 ** 3 });
+
+      const queuedWaiter = childOf(
+        parent.socket,
+        JSON.stringify({
+          op: 'cpu-pool',
+          version: 2,
+          want: 4,
+          memory: { kind: 'flat', bytes: 6 * 1024 ** 3 },
+          lockIds: [lock],
+        }),
+      );
+      expect(await queuedWaiter.next()).toEqual(QUEUED);
+
+      // Sending a bad framing payload on the holding socket MUST destroy it and route through the
+      // SINGLE close path, restoring all 4 tokens, 6 GiB memory, and the lock so queuedWaiter proceeds!
+      holder.socket.write(badFrame);
+      await holder.closed;
+      expect(await queuedWaiter.next()).toMatchObject({
+        ok: true,
+        lease: 'granted',
+        tokens: 4,
+        charged: 6 * 1024 ** 3,
+      });
+      queuedWaiter.socket.destroy();
+      await queuedWaiter.closed;
+    }
+  });
+
+  it('refuses attach-owner after holder death and keeps locks tainted when retirement reports survivors', async () => {
+    const made = await createCpuPool(4, NEVER, { bytes: 8 * 1024 ** 3, source: 'test' });
+    if (!made.ok) throw new Error(made.error);
+    pools.push(made.pool);
+    const parent = readInheritedCpuPool(made.pool.environment);
+    if (parent === null) throw new Error('expected inherited pool');
+
+    // 1) Holder closes BEFORE guard attaches -> attach-owner MUST be refused so compiler never starts!
+    const deadHolder = await takeParentCpuTokens(parent, 1, null, { lockIds: ['cargo:pre-attach-death'] });
+    expect(deadHolder.granted).toBe(true);
+    if (!deadHolder.granted || deadHolder.ownerToken === null) return;
+    const staleToken = deadHolder.ownerToken;
+    deadHolder.release();
+    await deadHolder.closed;
+    const lateGuard = childOf(
+      parent.socket,
+      JSON.stringify({ op: 'attach-owner', version: 2, ownerToken: staleToken }),
+    );
+    expect(await lateGuard.next()).toMatchObject({ ok: false, code: 'invalid-request' });
+
+    // 2) Attached guard reports survivors (`ok: false`) on unexpected holder death -> lock stays TAINTED,
+    //    conflicting lock waiter is NOT granted, while a disjoint lock request IS granted!
+    const taintedLock = 'cargo:tainted-survivors';
+    const holder = await takeParentCpuTokens(parent, 1, null, { lockIds: [taintedLock] });
+    expect(holder.granted).toBe(true);
+    if (!holder.granted || holder.ownerToken === null) return;
+    const guard = childOf(
+      parent.socket,
+      JSON.stringify({ op: 'attach-owner', version: 2, ownerToken: holder.ownerToken }),
+    );
+    expect(await guard.next()).toEqual({ ok: true, owner: 'attached' });
+
+    const conflicting = childOf(
+      parent.socket,
+      JSON.stringify({ op: 'cpu-pool', version: 2, want: 1, lockIds: [taintedLock] }),
+    );
+    expect(await conflicting.next()).toEqual(QUEUED);
+
+    // Unexpected holder close triggers `{"op":"retire"}` to the guard.
+    holder.release();
+    await holder.closed;
+    expect(await guard.next()).toEqual({ op: 'retire' });
+
+    // Guard reports survivors (`ok: false`) -> pool taints `taintedLock` and does NOT grant `conflicting`!
+    guard.socket.write(`${JSON.stringify({ op: 'owner-retired', version: 2, ok: false, detail: 'members-left' })}\n`);
+    expect(await guard.next()).toEqual({ ok: true, owner: 'tainted' });
+
+    // A disjoint lock request STILL succeeds immediately, proving the actor drained and `conflicting` stayed blocked!
+    const disjoint = await takeParentCpuTokens(parent, 1, null, { lockIds: ['cargo:disjoint-healthy'] });
+    expect(disjoint.granted).toBe(true);
+    if (disjoint.granted) {
+      disjoint.release();
+      await disjoint.closed;
+    }
+    conflicting.socket.destroy();
+    await conflicting.closed;
   });
 });

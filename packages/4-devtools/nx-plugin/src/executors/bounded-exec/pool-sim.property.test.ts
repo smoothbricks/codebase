@@ -333,16 +333,116 @@ describe('a run pool over the simulation', () => {
         expect(totalCharged).toBeLessThan(22 * GB);
         expect(totalCharged).toBeGreaterThan(20 * GB);
         if (serialFraction > 0) {
+          // Under realistic 20% serial fraction, simultaneous 4+4 is strictly faster than serialized 12-worker runs.
           expect(improved.makespan).toBeLessThan(oldScaled.makespan);
+        } else {
+          // Under 0% serial (ideal linear parallel speedup), bounding single-point Go to 4 workers trades
+          // single-target peak parallelism (~100 vs ~66.7 simulated units) to eliminate 32+ GB starvation
+          // and admit both Go targets simultaneously within 22 GB.
+          expect(improved.makespan).toBe(100);
+          expect(oldScaled.makespan).toBeLessThan(improved.makespan);
         }
       }
     });
 
-    it('eliminates the stranded 2/9 CLI grant and lock-wait overlap on the 9-core publish run (job 153287305534)', () => {
-      // Replays publish run 49758520416 / job 153287305534 on the 9-core host (dynamic pool 9 -> 11 -> 9
-      // with helper-bin-arm64 (9/9) holding Cargo's release lock while cli-x64-linux arrives when 2 spare
-      // tokens open up): lock-unaware admission strands cli-x64-linux on 2/9 overlapping helper-bin-arm64;
-      // lock-aware admission holds cli-x64-linux at 0 CPU / 0 RAM until helper-bin-arm64 releases, then grants 9/9!
+    it('replays observed start order of 9-core publish run 49758520416 (job 153287305534: arm64 CLI 09:09:07 -> x64 CLI 09:09:59 -> arm64 helper 09:13:05)', () => {
+      // True observed start order from publish run 49758520416 / job 153287305534:
+      // - t=0   (09:09:07): cowshed:cli-arm64-linux starts on 9/9 release lock.
+      // - t=52  (09:09:59): cowshed:cli-x64-linux arrives; inferred dynamic pool growth 9 -> 11 leaves 2 spare tokens
+      //                     (under lock-unaware admission it takes a stranded 2/9 grant overlapping the release lock!).
+      // - t=238 (09:13:05): cowshed:helper-bin-arm64 arrives; inferred capacity returns 11 -> 9.
+      // Note: task start offsets (0s, 52s, 238s) are observed; capacity timeline (9 -> 11 -> 9) and work units are
+      // inferred to reproduce the observed 9/9 -> 2/9 -> 9/9 grant sequence cleanly.
+      const releaseLock = ['cargo:workspace:/repo:target:/repo/target:profile:release'];
+      const world: SimWorld = {
+        capacity: 32 * GiB,
+        cores: 9,
+        capacityChanges: [
+          { at: 52, cores: 11 },
+          { at: 238, cores: 9 },
+        ],
+        baseline: 0,
+        leaves: [
+          {
+            name: 'cli-arm64-linux',
+            want: 9,
+            work: 900,
+            base: 2 * GiB,
+            perWorker: 400 * MiB,
+            growth: 1,
+            record: { peak: Math.round(5.6 * GiB), parallelism: 9 },
+            history: [
+              { jobs: 4, peakBytes: Math.round(3.6 * GiB), source: 'tree', enforcedJobs: true },
+              { jobs: 9, peakBytes: Math.round(5.6 * GiB), source: 'tree', enforcedJobs: true },
+            ],
+            workload: 'rust-precompile',
+            lockIds: releaseLock,
+            serialFraction: 0.2,
+            arriveAt: 0,
+          },
+          {
+            name: 'cli-x64-linux',
+            want: 9,
+            work: 900,
+            base: 2 * GiB,
+            perWorker: 400 * MiB,
+            growth: 1,
+            record: { peak: Math.round(5.6 * GiB), parallelism: 9 },
+            history: [
+              { jobs: 4, peakBytes: Math.round(3.6 * GiB), source: 'tree', enforcedJobs: true },
+              { jobs: 9, peakBytes: Math.round(5.6 * GiB), source: 'tree', enforcedJobs: true },
+            ],
+            workload: 'rust-precompile',
+            lockIds: releaseLock,
+            serialFraction: 0.2,
+            arriveAt: 52,
+          },
+          {
+            name: 'helper-bin-arm64',
+            want: 9,
+            work: 900,
+            base: 2 * GiB,
+            perWorker: 400 * MiB,
+            growth: 1,
+            record: { peak: Math.round(5.6 * GiB), parallelism: 9 },
+            history: [
+              { jobs: 4, peakBytes: Math.round(3.6 * GiB), source: 'tree', enforcedJobs: true },
+              { jobs: 9, peakBytes: Math.round(5.6 * GiB), source: 'tree', enforcedJobs: true },
+            ],
+            workload: 'rust-precompile',
+            lockIds: releaseLock,
+            serialFraction: 0.2,
+            arriveAt: 238,
+          },
+        ],
+      };
+
+      const oldCpuOnly = simulate(cpuOnly, world);
+      const improved = simulate(learnedWithLocks, world);
+
+      // Lock-unaware admission strands cli-x64-linux on 2/9 at t=52 overlapping cli-arm64-linux!
+      expect(oldCpuOnly.grants['cli-arm64-linux']?.tokens).toBe(9);
+      expect(oldCpuOnly.grants['cli-x64-linux']?.tokens).toBe(2);
+      expect(oldCpuOnly.lockOverlaps).toBeGreaterThan(0);
+
+      // Lock-aware admission gives every release build full 9/9 in FIFO order with 0 lock overlaps and faster makespan!
+      expect(improved.overshoot).toBe(0);
+      expect(improved.lockOverlaps).toBe(0);
+      expect(improved.runnableFifo).toBe(true);
+      expect(improved.grants['cli-arm64-linux']?.tokens).toBe(9);
+      expect(improved.grants['cli-x64-linux']?.tokens).toBe(9);
+      expect(improved.grants['helper-bin-arm64']?.tokens).toBe(9);
+      expect(improved.grants['cli-x64-linux']?.start).toBeGreaterThanOrEqual(
+        improved.grants['cli-arm64-linux']?.end ?? 0,
+      );
+      expect(improved.grants['helper-bin-arm64']?.start).toBeGreaterThanOrEqual(
+        improved.grants['cli-x64-linux']?.end ?? 0,
+      );
+      expect(improved.makespan).toBeLessThan(oldCpuOnly.makespan * 0.8);
+    });
+
+    it('synthetic control: helper-first 9-core release lock contention with disjoint peer admission and post-completion capacity change', () => {
+      // Synthetic control (helper-first order + disjoint debug peer + late t=2000 capacityChange that must not extend makespan).
       const releaseLock = ['cargo:workspace:/repo:target:/repo/target:profile:release'];
       const debugLock = ['cargo:workspace:/repo:target:/repo/target:profile:debug'];
       const world: SimWorld = {

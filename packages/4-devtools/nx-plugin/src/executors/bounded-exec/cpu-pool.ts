@@ -1,11 +1,11 @@
 import { execFile } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
 import { closeSync, constants, openSync, readSync, writeSync } from 'node:fs';
 import { chmod, rm } from 'node:fs/promises';
 import { connect, createServer, type Server, Socket } from 'node:net';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
 import typia from 'typia';
-import { DEADLINE_PATIENCE, killProcessGroup, signalProcessGroup } from '../../process-group.js';
 import { ownedSocketDirectory } from '../../testing.js';
 import type { CaseCore } from './case-gate.js';
 import { holdLease, type Unleased } from './gateway-lease.js';
@@ -139,11 +139,32 @@ interface CompleteFlightRequest {
   error?: string & typia.tags.MaxLength<1024>;
 }
 
-/** Follow-up message on a `holding` socket registering a detached child process group owned by this grant. */
-interface RegisterPgidRequest {
-  op: 'register-pgid';
+/** Surviving parent guard attaching to a lock-bearing grant BEFORE spawning the compiler. */
+interface AttachOwnerRequest {
+  op: 'attach-owner';
   version: number & typia.tags.Type<'uint32'> & typia.tags.Minimum<1>;
-  pgid: number & typia.tags.Type<'uint32'> & typia.tags.Minimum<1>;
+  ownerToken: string & typia.tags.MinLength<1> & typia.tags.MaxLength<128>;
+}
+
+/** Surviving parent guard confirming retirement (or survivors) of its owned child process tree. */
+interface OwnerRetiredRequest {
+  op: 'owner-retired';
+  version: number & typia.tags.Type<'uint32'> & typia.tags.Minimum<1>;
+  ok: boolean;
+  detail?: string & typia.tags.MaxLength<512>;
+}
+
+/** Alive grant holder reporting verified local retirement before releasing its grant. */
+interface ClearOwnerRequest {
+  op: 'clear-owner';
+  version: number & typia.tags.Type<'uint32'> & typia.tags.Minimum<1>;
+}
+
+/** Alive grant holder reporting failed retirement so conflicting locks stay tainted. */
+interface TaintLocksRequest {
+  op: 'taint-locks';
+  version: number & typia.tags.Type<'uint32'> & typia.tags.Minimum<1>;
+  reason: string & typia.tags.MinLength<1> & typia.tags.MaxLength<512>;
 }
 
 /** Terminal result of a run-scoped singleflight compile, retained until the pool closes. */
@@ -159,8 +180,9 @@ export interface Oversized {
 type CpuPoolReply =
   | CpuLeaseProgress
   | CpuLeaseQueued
-  | { ok: true; lease: 'granted'; tokens: number; oversized?: Oversized; charged?: number }
-  | { ok: true; registered: number }
+  | { ok: true; lease: 'granted'; tokens: number; oversized?: Oversized; charged?: number; ownerToken?: string }
+  | { ok: true; owner: 'attached' | 'retired' | 'cleared' | 'tainted' }
+  | { op: 'retire' }
   | { ok: true; flight: 'leader'; server: number }
   | { ok: true; flight: 'follower'; server: number }
   | { ok: true; flight: 'recorded' }
@@ -171,7 +193,10 @@ type CpuPoolReply =
 const isCpuPoolRequest = typia.createEquals<CpuPoolRequest>();
 const isJoinFlightRequest = typia.createEquals<JoinFlightRequest>();
 const isCompleteFlightRequest = typia.createEquals<CompleteFlightRequest>();
-const isRegisterPgidRequest = typia.createEquals<RegisterPgidRequest>();
+const isAttachOwnerRequest = typia.createEquals<AttachOwnerRequest>();
+const isOwnerRetiredRequest = typia.createEquals<OwnerRetiredRequest>();
+const isClearOwnerRequest = typia.createEquals<ClearOwnerRequest>();
+const isTaintLocksRequest = typia.createEquals<TaintLocksRequest>();
 const isFlightReply = typia.createEquals<
   | CpuLeaseProgress
   | { ok: true; flight: 'leader'; server: number }
@@ -216,7 +241,17 @@ type Phase =
       readonly starved: boolean;
       readonly lend: boolean;
       readonly lockIds: readonly string[];
-      readonly ownedPgids: Set<number>;
+      readonly ownerToken: string | null;
+      ownerGuard: Socket | null;
+      ownerAttached: boolean;
+      ownerRetired: boolean;
+      tainted: boolean;
+      awaitingGuardRetire: boolean;
+      retireDone?: () => void;
+    }
+  | {
+      readonly kind: 'owner-guard';
+      readonly holderPhase: Extract<Phase, { kind: 'holding' }>;
     }
   | { readonly kind: 'flight-leader'; readonly flightKey: string }
   | { readonly kind: 'flight-follower'; readonly flightKey: string }
@@ -259,10 +294,14 @@ export type TokenGrant =
       tokens: number;
       charged: number | null;
       oversized: Oversized | null;
+      /** Secret token for a surviving parent guard (`peak-waiter`) to attach before spawning a lock-guarded compiler. */
+      ownerToken: string | null;
       release: () => void;
       closed: Promise<void>;
-      /** Register a detached child process group so unexpected holder death retires it before releasing locks. */
-      registerPgid?: (pgid: number) => Promise<boolean>;
+      /** Confirm verified local retirement before releasing a lock-guarded grant. */
+      clearOwner?: () => Promise<boolean>;
+      /** Report unverified retirement / surviving descendants so conflicting locks stay tainted. */
+      taintLocks?: (reason: string) => Promise<boolean>;
     }
   | Unleased;
 
@@ -413,21 +452,30 @@ export async function takeParentCpuTokens(
       reason: `the parent CPU pool charged ${JSON.stringify(charged)} in a grant, which is no byte count`,
     };
   }
+  const ownerToken = typeof lease.answer.ownerToken === 'string' ? lease.answer.ownerToken : null;
   return {
     granted: true,
     tokens,
     charged: charged ?? null,
     oversized: oversized ?? null,
+    ownerToken,
     release: lease.release,
     closed: lease.closed,
     ...(lease.sendControl !== undefined
       ? {
-          registerPgid: (pgid: number): Promise<boolean> => {
-            if (!Number.isSafeInteger(pgid) || pgid < 1) return Promise.resolve(false);
-            const payload: RegisterPgidRequest = {
-              op: 'register-pgid',
+          clearOwner: (): Promise<boolean> => {
+            const payload: ClearOwnerRequest = {
+              op: 'clear-owner',
               version: CPU_POOL_PROTOCOL_VERSION,
-              pgid,
+            };
+            return lease.sendControl?.(`${JSON.stringify(payload)}\n`) ?? Promise.resolve(false);
+          },
+          taintLocks: (reason: string): Promise<boolean> => {
+            const trimmed = reason.trim().slice(0, 512) || 'unverified retirement';
+            const payload: TaintLocksRequest = {
+              op: 'taint-locks',
+              version: CPU_POOL_PROTOCOL_VERSION,
+              reason: trimmed,
             };
             return lease.sendControl?.(`${JSON.stringify(payload)}\n`) ?? Promise.resolve(false);
           },
@@ -1028,17 +1076,23 @@ export async function createCpuPool(
   const failures: string[] = [];
   const queue: Waiter[] = [];
   const children = new Set<Socket>();
+  const ownerGrants = new Map<string, Extract<Phase, { kind: 'holding' }>>();
+  const taintedLocks = new Map<string, string>();
   const pendingRetirements = new Set<Promise<void>>();
-  const isProcessGroupAlive = (pgid: number): boolean => {
-    if (process.platform === 'win32') return false;
-    try {
-      process.kill(-pgid, 0);
-      return true;
-    } catch (error) {
-      return error instanceof Error && 'code' in error && error.code === 'EPERM';
+  const taintPhaseLocks = (phase: Extract<Phase, { kind: 'holding' }>, reason: string): void => {
+    phase.tainted = true;
+    for (const lock of phase.lockIds) {
+      taintedLocks.set(lock, reason);
+      heldLocks.add(lock);
     }
+    process.stderr.write(
+      `bounded-exec: the CPU pool at ${socketPath} tainted locks [${phase.lockIds.join(', ')}] after unverified retirement: ${reason}\n`,
+    );
   };
   const releaseHoldingPhase = (phase: Extract<Phase, { kind: 'holding' }>): void => {
+    if (phase.ownerToken !== null) {
+      ownerGrants.delete(phase.ownerToken);
+    }
     // Release-once accounting via the Bend2-proven `release_holder` kernel.
     const released = releaseHeldGrant(phase.id, 0, heldMemory, heldGrants);
     if (released.released) {
@@ -1049,7 +1103,9 @@ export async function createCpuPool(
       heldTokens -= phase.tokens;
       if (phase.starved) starvedHolders -= 1;
       for (const lock of phase.lockIds) {
-        heldLocks.delete(lock);
+        if (!taintedLocks.has(lock)) {
+          heldLocks.delete(lock);
+        }
       }
       if (phase.alone) aloneHolder = false;
       if (phase.oversized) oversizedHolder = false;
@@ -1214,7 +1270,8 @@ export async function createCpuPool(
         charge,
         exclusive: request.alone === true || oversized,
       });
-      request.child.phase = {
+      const ownerToken = request.lockIds.length > 0 ? randomBytes(16).toString('hex') : null;
+      const holdingPhase: Extract<Phase, { kind: 'holding' }> = {
         kind: 'holding',
         id: request.id,
         bytes,
@@ -1226,15 +1283,37 @@ export async function createCpuPool(
         starved,
         lend: request.lend === true,
         lockIds: request.lockIds,
-        ownedPgids: new Set<number>(),
+        ownerToken,
+        ownerGuard: null,
+        ownerAttached: false,
+        ownerRetired: false,
+        tainted: false,
+        awaitingGuardRetire: false,
       };
+      if (ownerToken !== null) {
+        ownerGrants.set(ownerToken, holdingPhase);
+      }
+      request.child.phase = holdingPhase;
       request.child.socket.write(
         frame(
           memory === null
-            ? { ok: true, lease: 'granted', tokens: granted }
+            ? { ok: true, lease: 'granted', tokens: granted, ...(ownerToken === null ? {} : { ownerToken }) }
             : oversized
-              ? { ok: true, lease: 'granted', tokens: granted, charged: charge, oversized: { memory: memory.bytes } }
-              : { ok: true, lease: 'granted', tokens: granted, charged: charge },
+              ? {
+                  ok: true,
+                  lease: 'granted',
+                  tokens: granted,
+                  charged: charge,
+                  oversized: { memory: memory.bytes },
+                  ...(ownerToken === null ? {} : { ownerToken }),
+                }
+              : {
+                  ok: true,
+                  lease: 'granted',
+                  tokens: granted,
+                  charged: charge,
+                  ...(ownerToken === null ? {} : { ownerToken }),
+                },
         ),
       );
 
@@ -1259,6 +1338,12 @@ export async function createCpuPool(
 
   const refuse = (child: Child, error: string): void => {
     const phase = child.phase;
+    // NEVER overwrite an active `holding` phase to `done`: destroy the socket so the SINGLE `close`
+    // handler consumes `holding` once and releases CPU tokens, charged memory, and locks cleanly.
+    if (phase.kind === 'holding') {
+      child.socket.destroy();
+      return;
+    }
     child.phase = { kind: 'done' };
     // Never strand waiting followers if an active flight leader sends a malformed/oversized/mismatched frame.
     if (phase.kind === 'flight-leader') {
@@ -1303,29 +1388,48 @@ export async function createCpuPool(
           break;
         }
         case 'holding': {
-          const livePgids =
-            process.platform === 'win32' ? [] : [...phase.ownedPgids].filter((pgid) => isProcessGroupAlive(pgid));
-          if (livePgids.length > 0) {
-            // Unexpected holder death (e.g. SIGKILL) while detached compiler children are still running:
-            // keep locks, tokens, and memory held until every registered process group is retired!
-            const retiring = (async (): Promise<void> => {
-              for (const pgid of livePgids) {
-                try {
-                  await killProcessGroup(pgid, DEADLINE_PATIENCE, (group) => {
-                    signalProcessGroup(group, 'SIGKILL');
-                  });
-                } catch {
-                  // Process group already vanished or unreachable.
-                }
-              }
-              releaseHoldingPhase(phase);
-              if (!closing) drain(0);
-            })();
-            pendingRetirements.add(retiring);
-            void retiring.finally(() => pendingRetirements.delete(retiring));
-            return;
+          // Immediately invalidate `ownerToken` so any racing guard that has not yet attached is refused before spawn!
+          if (phase.ownerToken !== null) {
+            ownerGrants.delete(phase.ownerToken);
+          }
+          // Clean pool accounting shutdown (`closing === true`) ends accounting, NEVER work (`05_gateway.md`).
+          if (closing) {
+            releaseHoldingPhase(phase);
+            break;
+          }
+          // Unexpected holder death (or protocol violation) while an attached surviving parent guard
+          // still owns a live compiler subtree: keep locks/tokens/memory held until the guard confirms retirement!
+          if (phase.ownerAttached && !phase.ownerRetired && !phase.tainted) {
+            if (phase.ownerGuard !== null && phase.ownerGuard.writable) {
+              phase.awaitingGuardRetire = true;
+              const retiredPromise = new Promise<void>((done) => {
+                phase.retireDone = done;
+              });
+              pendingRetirements.add(retiredPromise);
+              void retiredPromise.finally(() => pendingRetirements.delete(retiredPromise));
+              phase.ownerGuard.write(frame({ op: 'retire' }));
+              return;
+            }
+            // Guard vanished without confirming retirement while holder never sent `clear-owner`:
+            // taint locks so no conflicting Cargo build can race unretired survivors!
+            taintPhaseLocks(phase, 'owner guard disconnected without confirming retirement');
           }
           releaseHoldingPhase(phase);
+          break;
+        }
+        case 'owner-guard': {
+          const holder = phase.holderPhase;
+          if (holder.ownerGuard === socket) {
+            holder.ownerGuard = null;
+          }
+          if (!closing && holder.awaitingGuardRetire && !holder.ownerRetired) {
+            // Holder died unexpectedly and the surviving parent guard closed WITHOUT confirming `owner-retired: ok`!
+            taintPhaseLocks(holder, 'owner guard closed before confirming retirement');
+            holder.awaitingGuardRetire = false;
+            releaseHoldingPhase(holder);
+            holder.retireDone?.();
+            drain(0);
+          }
           break;
         }
         case 'flight-leader': {
@@ -1352,11 +1456,20 @@ export async function createCpuPool(
     let buffered: Buffer = EMPTY;
     const rejectRequest = (error: string): void => {
       buffered = EMPTY;
+      if (child.phase.kind === 'holding') {
+        socket.destroy();
+        return;
+      }
       refuse(child, error);
     };
     socket.on('data', (chunk: Buffer) => {
       if (child.phase.kind === 'done') return;
-      if (child.phase.kind !== 'reading' && child.phase.kind !== 'flight-leader' && child.phase.kind !== 'holding') {
+      if (
+        child.phase.kind !== 'reading' &&
+        child.phase.kind !== 'flight-leader' &&
+        child.phase.kind !== 'holding' &&
+        child.phase.kind !== 'owner-guard'
+      ) {
         socket.destroy();
         return;
       }
@@ -1388,15 +1501,47 @@ export async function createCpuPool(
         parsed = undefined;
       }
 
-      // Follow-up control frame on an active `holding` grant: only `register-pgid` is allowed; any
-      // other second request destroys the connection and returns its tokens (cpu-pool contract).
+      // Follow-up control frame on an active `holding` grant: only `clear-owner` or `taint-locks`
+      // is allowed; any other second request destroys the connection and returns its tokens.
       if (child.phase.kind === 'holding') {
-        if (!isRegisterPgidRequest(parsed) || parsed.version !== CPU_POOL_PROTOCOL_VERSION) {
+        if (isClearOwnerRequest(parsed) && parsed.version === CPU_POOL_PROTOCOL_VERSION) {
+          child.phase.ownerRetired = true;
+          socket.write(frame({ ok: true, owner: 'cleared' }));
+          return;
+        }
+        if (isTaintLocksRequest(parsed) && parsed.version === CPU_POOL_PROTOCOL_VERSION) {
+          taintPhaseLocks(child.phase, parsed.reason);
+          socket.write(frame({ ok: true, owner: 'tainted' }));
+          return;
+        }
+        socket.destroy();
+        return;
+      }
+
+      // Confirmation frame from an attached surviving parent guard (`peak-waiter`).
+      if (child.phase.kind === 'owner-guard') {
+        const holder = child.phase.holderPhase;
+        if (!isOwnerRetiredRequest(parsed) || parsed.version !== CPU_POOL_PROTOCOL_VERSION) {
           socket.destroy();
           return;
         }
-        child.phase.ownedPgids.add(parsed.pgid);
-        socket.write(frame({ ok: true, registered: parsed.pgid }));
+        if (holder.ownerGuard === socket) {
+          holder.ownerGuard = null;
+        }
+        if (parsed.ok) {
+          holder.ownerRetired = true;
+          socket.end(frame({ ok: true, owner: 'retired' }));
+        } else {
+          taintPhaseLocks(holder, parsed.detail ?? 'owner guard reported surviving descendants');
+          socket.end(frame({ ok: true, owner: 'tainted' }));
+        }
+        if (holder.awaitingGuardRetire) {
+          holder.awaitingGuardRetire = false;
+          releaseHoldingPhase(holder);
+          holder.retireDone?.();
+          if (!closing) drain(0);
+        }
+        child.phase = { kind: 'done' };
         return;
       }
 
@@ -1427,7 +1572,27 @@ export async function createCpuPool(
         return;
       }
 
-      // Initial line: either `join-flight` or `cpu-pool`.
+      // Initial line: `attach-owner`, `join-flight`, or `cpu-pool`.
+      if (isAttachOwnerRequest(parsed)) {
+        if (parsed.version !== CPU_POOL_PROTOCOL_VERSION) {
+          refuse(
+            child,
+            `unsupported cpu-pool owner protocol version ${parsed.version}; expected ${CPU_POOL_PROTOCOL_VERSION}`,
+          );
+          return;
+        }
+        const holder = ownerGrants.get(parsed.ownerToken);
+        if (holder === undefined || holder.ownerAttached || closing) {
+          refuse(child, 'owner grant is no longer active or already attached');
+          return;
+        }
+        holder.ownerAttached = true;
+        holder.ownerGuard = socket;
+        child.phase = { kind: 'owner-guard', holderPhase: holder };
+        socket.write(frame({ ok: true, owner: 'attached' }));
+        return;
+      }
+
       if (isJoinFlightRequest(parsed)) {
         if (parsed.version !== CPU_POOL_PROTOCOL_VERSION) {
           refuse(
@@ -1539,6 +1704,8 @@ export async function createCpuPool(
       for (const socket of children) {
         socket.destroy();
       }
+      // Yield one tick so socket `close` callbacks run before checking `pendingRetirements`.
+      await new Promise<void>((done) => setImmediate(done));
       if (pendingRetirements.size > 0) {
         await Promise.allSettled([...pendingRetirements]);
       }
