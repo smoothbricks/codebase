@@ -8,6 +8,7 @@ import {
   mkdtemp,
   readFile,
   realpath,
+  rename,
   rm,
   stat,
   symlink,
@@ -29,6 +30,7 @@ import {
   captureProducerSource,
   captureProducerSources,
   dirtyProviderPaths,
+  type OrphanedOutputTask,
   producerOutputPaths,
   type ProducerSourceObservation,
   producerSourceUnchanged,
@@ -575,20 +577,26 @@ async function repositoryReceiptProofs(): Promise<readonly RepositoryReceiptProo
 }
 
 describe('a producer layout change', () => {
-  it('removes what its previous receipt declared and nothing declares now, inside the declaring project', async () => {
+  it('removes only recorded former outputs no workspace target declares now, while protecting ownership transfers, untracked local files, and missing tracked evidence', async () => {
     const tool = 'packages/tool';
-    const step = (id: string, outputs: string[], projectRoot = tool): Task => ({
+    const step = (
+      id: string,
+      outputs: string[],
+      recordedOutputs: readonly { readonly path: string; readonly type: 'file' | 'symlink' | 'directory' }[],
+      projectRoot = tool,
+    ): OrphanedOutputTask => ({
       id,
       target: { project: id.split(':')[0] ?? id, target: id.split(':')[1] ?? id },
-      overrides: {},
       outputs,
-      cache: true,
       projectRoot,
+      recordedOutputs,
     });
     const files = [
       `${tool}/dist/bin/smoo-tool`,
+      `${tool}/dist/bin/untracked-local.txt`,
       `${tool}/dist/bin/darwin-arm64/smoo-tool`,
       `${tool}/dist/ts/index.js`,
+      `${tool}/dist/transferred/handover.bin`,
       'packages/other/dist/kept.js',
       'shared/out/kept.txt',
     ];
@@ -596,34 +604,71 @@ describe('a producer layout change', () => {
       await mkdir(join(root, file, '..'), { recursive: true });
       await writeFile(join(root, file), file);
     }
-    const previous = [
-      // The old layout: one executable straight in dist/bin, from a target that no longer exists.
-      step('tool:scriptc-native', [`${tool}/dist/bin`]),
-      step('tool:tsc-js', [`${tool}/dist/ts`]),
+    const previous: readonly OrphanedOutputTask[] = [
+      // The old layout: one executable straight in dist/bin, plus an output transferred to another target.
+      step(
+        'tool:scriptc-native',
+        [`${tool}/dist/bin`, `${tool}/dist/transferred`],
+        [
+          { path: `${tool}/dist/bin`, type: 'directory' },
+          { path: `${tool}/dist/bin/smoo-tool`, type: 'file' },
+          { path: `${tool}/dist/transferred/handover.bin`, type: 'file' },
+        ],
+      ),
+      step('tool:tsc-js', [`${tool}/dist/ts`], [{ path: `${tool}/dist/ts/index.js`, type: 'file' }]),
       // Left this producer's graph, but its target still exists: not this producer's to clean.
-      step('other:build', ['packages/other/dist'], 'packages/other'),
+      step(
+        'other:build',
+        ['packages/other/dist'],
+        [{ path: 'packages/other/dist/kept.js', type: 'file' }],
+        'packages/other',
+      ),
       // Outside its project root.
-      step('tool:shared', ['shared/out']),
+      step('tool:shared', ['shared/out'], [{ path: 'shared/out/kept.txt', type: 'file' }]),
     ];
-    const current = [
-      step('tool:scriptc-arm64-macos', [`${tool}/dist/bin/darwin-arm64`]),
-      step('tool:tsc-js', [`${tool}/dist/ts`]),
+    // Protected current outputs across ALL workspace targets (including an outside-closure target adopting `transferred`).
+    const protectedOutputs = [
+      `${tool}/dist/bin/darwin-arm64`,
+      `${tool}/dist/ts`,
+      `${tool}/dist/transferred/handover.bin`,
     ];
-
-    const removed = removeOrphanedOutputs(
-      root,
-      previous,
-      current,
-      expandOutputs,
-      (task) => task.id !== 'tool:scriptc-native',
-    );
-
-    expect(removed).toEqual([`${tool}/dist/bin/smoo-tool`]);
+    const currentTaskIds = new Set(['tool:scriptc-arm64-macos', 'tool:tsc-js']);
     const present = async (file: string) =>
       lstat(join(root, file)).then(
         () => true,
         () => false,
       );
+
+    // (c) Missing tracked-source evidence (`tracked === null`) MUST fail closed and delete nothing.
+    expect(
+      removeOrphanedOutputs(
+        root,
+        previous,
+        protectedOutputs,
+        currentTaskIds,
+        expandOutputs,
+        (task) => task.id !== 'tool:scriptc-native',
+        null,
+      ),
+    ).toEqual([]);
+    expect(await present(`${tool}/dist/bin/smoo-tool`)).toBe(true);
+
+    // With valid tracked-source evidence:
+    // - deletes ONLY the independently recorded orphan `${tool}/dist/bin/smoo-tool`
+    // - (a) preserves `${tool}/dist/transferred/handover.bin` (ownership transferred to another workspace target)
+    // - (b) preserves `${tool}/dist/bin/untracked-local.txt` (untracked local file not recorded in previous receipt)
+    //   and therefore preserves `${tool}/dist/bin` because it is non-empty!
+    const removed = removeOrphanedOutputs(
+      root,
+      previous,
+      protectedOutputs,
+      currentTaskIds,
+      expandOutputs,
+      (task) => task.id !== 'tool:scriptc-native',
+      new Set(),
+    );
+
+    expect(removed).toEqual([`${tool}/dist/bin/smoo-tool`]);
     expect(await present(`${tool}/dist/bin/smoo-tool`)).toBe(false);
     for (const file of files.slice(1)) expect(await present(file), file).toBe(true);
   });
@@ -948,19 +993,29 @@ describe('published producer receipt validation', () => {
           },
         },
         {
-          name: 'a ctime move on a tool node during execution/validation refuses (closing original-inode move-aside/restore swaps), while a settled same-mode chmod before validation keeps the hit',
+          name: 'same-mode chmod without parent rename keeps the hit while original-inode move-aside/restore and byte rewrites refuse',
           run: async () => {
             const past = new Date(Date.now() - 1000);
             await utimes(toolPath, past, past);
             const before = lstatSync(toolPath, { bigint: true });
+            const parentStampBefore = nodeStamp(lstatSync(dirname(toolPath), { bigint: true }));
             const observed: NodeWitness[] = [
-              { path: toolPath, stamp: nodeStamp(Object.assign(before, { ctimeNs: before.mtimeNs })) },
+              {
+                path: toolPath,
+                stamp: nodeStamp(Object.assign(before, { ctimeNs: before.mtimeNs })),
+                parentStamp: parentStampBefore,
+              },
             ];
+            // Same-mode chmod touches ONLY the file's ctime (not its parent dir), so content verification accepts.
             chmodSync(toolPath, toolMode);
-            expect(movedToolNodes(observed, published.receipt.producer.tools)).toBe(toolPath);
-            // Same-mode chmod before validation (once past its change tick) re-reads bytes/mode and keeps the hit.
-            await pastTick();
+            expect(movedToolNodes(observed, published.receipt.producer.tools)).toBeNull();
             expect(readProducerReceipt(root, 'app:build')).toEqual({ ok: true, value: published.receipt });
+            // Original-inode move-aside + middle-generation + restore advances parent dir mtime/ctime -> REFUSES!
+            const aside = `${toolPath}.aside`;
+            await rename(toolPath, aside);
+            await writeFile(toolPath, '#!/bin/sh\nexit 9\n');
+            await rename(aside, toolPath);
+            expect(movedToolNodes(observed, published.receipt.producer.tools)).toBe(toolPath);
             // A byte rewrite during validation refuses and names the tool node.
             const native = load('nx/src/native');
             const originalExpand = native.expandOutputs;

@@ -258,8 +258,9 @@ describe('actual producer completion evidence', () => {
       await rm(root, { recursive: true, force: true });
     }
   });
-  it('refuses version 1 receipts as proof, enforces workspace/producer ownership and tracked-source preservation during upgrade orphan cleanup', async () => {
+  it('refuses version 1 receipts as proof, enforces workspace/producer ownership, cross-target transfers, untracked local files, and tracked-source evidence during upgrade orphan cleanup', async () => {
     const root = await realpath(await mkdtemp(join(tmpdir(), 'producer-v1-refusal-')));
+    const nonGitRoot = await realpath(await mkdtemp(join(tmpdir(), 'producer-v1-nongit-')));
     try {
       await symlink(join(repoRoot, 'node_modules'), join(root, 'node_modules'), 'dir');
       expect(spawnSync('git', ['-C', root, 'init', '-q'], { encoding: 'utf8' }).status).toBe(0);
@@ -269,6 +270,8 @@ describe('actual producer completion evidence', () => {
       const receiptPath = join(records, `producer-receipt-${name}.json`);
       const stale = join(root, 'app', 'dist', 'stale.txt');
       const nowTracked = join(root, 'app', 'dist', 'now-tracked.txt');
+      const transferred = join(root, 'app', 'dist', 'transferred.txt');
+      const untrackedLocal = join(root, 'app', 'dist', 'untracked-local.txt');
       const current = join(root, 'app', 'dist', 'current.txt');
       const externalDir = join(root, 'external');
       const externalFile = join(externalDir, 'keep.txt');
@@ -276,6 +279,8 @@ describe('actual producer completion evidence', () => {
       await mkdir(externalDir, { recursive: true });
       await writeFile(stale, 'old layout\n');
       await writeFile(nowTracked, 'former output now tracked source\n');
+      await writeFile(transferred, 'adopted by another workspace target\n');
+      await writeFile(untrackedLocal, 'local developer file not recorded by previous receipt\n');
       await writeFile(current, 'new layout\n');
       await writeFile(externalFile, 'outside project\n');
       await symlink(externalDir, join(root, 'app', 'linked-out'), 'dir');
@@ -301,8 +306,19 @@ describe('actual producer completion evidence', () => {
               },
             },
           },
+          // Outside `app:build`'s planned closure, adopts `app/dist/transferred.txt`.
+          other: {
+            name: 'other',
+            type: 'lib',
+            data: {
+              root: 'other',
+              targets: {
+                adopt: { executor: 'nx:noop', outputs: ['{workspaceRoot}/app/dist/transferred.txt'] },
+              },
+            },
+          },
         },
-        dependencies: { app: [] },
+        dependencies: { app: [], other: [] },
       };
       const currentTask: Task = {
         id: 'app:build',
@@ -314,12 +330,12 @@ describe('actual producer completion evidence', () => {
         hash: 'new-hash',
         hashDetails: { command: 'noop', nodes: {} },
       };
-      const runPre = (runId: string) =>
+      const runPre = (workspaceRoot: string, runId: string) =>
         preTasksExecution(
           { producerReceipts: { targets: ['app:build'] } },
           {
             id: runId,
-            workspaceRoot: root,
+            workspaceRoot,
             nxJsonConfiguration: {},
             argv: ['nx', 'run', 'app:build'],
             projectGraph,
@@ -338,38 +354,72 @@ describe('actual producer completion evidence', () => {
             id: 'app:build',
             target: { project: 'app', target: 'build' },
             projectRoot: 'app',
-            outputs: ['app/dist/stale.txt', 'app/dist/now-tracked.txt', 'app/linked-out/keep.txt'],
+            outputs: ['app/dist', 'app/linked-out/keep.txt'],
           },
         },
         dependencies: { 'app:build': [] },
         continuousDependencies: {},
       };
+      const recordedTasks = [
+        {
+          id: 'app:build',
+          outputs: [
+            { path: 'app/dist', type: 'directory' },
+            { path: 'app/dist/stale.txt', type: 'file' },
+            { path: 'app/dist/now-tracked.txt', type: 'file' },
+            { path: 'app/dist/transferred.txt', type: 'file' },
+            { path: 'app/linked-out/keep.txt', type: 'file' },
+          ],
+        },
+      ];
 
       // (a) A stale receipt belonging to a different workspace OR a different producer target MUST NOT delete outputs.
       for (const foreign of [
-        { workspaceRoot: '/some/other/workspace', producer: { version: 1, target: task.id } },
-        { workspaceRoot: root, producer: { version: 1, target: 'other:build' } },
+        { workspaceRoot: '/some/other/workspace', producer: { version: 1, target: task.id }, tasks: recordedTasks },
+        { workspaceRoot: root, producer: { version: 1, target: 'other:build' }, tasks: recordedTasks },
       ]) {
         await writeFile(
           receiptPath,
           JSON.stringify({ version: 1, disposition: 'published', receipt: foreign, taskGraph: legacyTaskGraph }),
         );
-        await runPre(`foreign-orphan-${foreign.producer.target}`);
+        await runPre(root, `foreign-orphan-${foreign.producer.target}`);
         expect((await readdir(join(root, 'app', 'dist'))).sort()).toEqual([
           'current.txt',
           'now-tracked.txt',
           'stale.txt',
+          'transferred.txt',
+          'untracked-local.txt',
         ]);
       }
 
-      // (b) Legacy v1/producer-v1 receipt bound to THIS workspace & target is still refused as proof,
-      // yet prunes ONLY untracked non-symlinked orphan `stale.txt`, preserving tracked `now-tracked.txt` & `external/keep.txt`.
+      // (b) Missing tracked-source evidence (non-git workspace where `git ls-files` cannot prove tracked files)
+      // MUST fail closed and delete nothing.
+      await symlink(join(repoRoot, 'node_modules'), join(nonGitRoot, 'node_modules'), 'dir');
+      await mkdir(join(nonGitRoot, PRODUCER_RECORDS), { recursive: true });
+      await mkdir(join(nonGitRoot, 'app', 'dist'), { recursive: true });
+      await writeFile(join(nonGitRoot, 'app', 'dist', 'stale.txt'), 'old layout\n');
+      await writeFile(join(nonGitRoot, 'app', 'dist', 'current.txt'), 'new layout\n');
+      await writeFile(
+        join(nonGitRoot, PRODUCER_RECORDS, `producer-receipt-${name}.json`),
+        JSON.stringify({
+          version: 1,
+          disposition: 'published',
+          receipt: { workspaceRoot: nonGitRoot, producer: { version: 1, target: task.id }, tasks: recordedTasks },
+          taskGraph: legacyTaskGraph,
+        }),
+      );
+      await runPre(nonGitRoot, 'missing-tracked-evidence-run');
+      expect((await readdir(join(nonGitRoot, 'app', 'dist'))).sort()).toEqual(['current.txt', 'stale.txt']);
+
+      // (c) Legacy v1/producer-v1 receipt bound to THIS git workspace & target is still refused as proof, yet prunes
+      // ONLY recorded orphan `stale.txt` — preserving tracked `now-tracked.txt`, cross-target transferred
+      // `transferred.txt`, untracked local `untracked-local.txt`, and symlink-escaped `external/keep.txt`.
       await writeFile(
         receiptPath,
         JSON.stringify({
           version: 1,
           disposition: 'published',
-          receipt: { workspaceRoot: root, producer: { version: 1, target: task.id } },
+          receipt: { workspaceRoot: root, producer: { version: 1, target: task.id }, tasks: recordedTasks },
           taskGraph: legacyTaskGraph,
         }),
       );
@@ -377,8 +427,13 @@ describe('actual producer completion evidence', () => {
         ok: false,
         detail: `Producer completion receipt at ${receiptPath} is legacy format version 1 (producer version 1), which predates tool stamps; rebuild the producer to publish a current receipt`,
       });
-      await runPre('upgrade-orphan-run');
-      expect((await readdir(join(root, 'app', 'dist'))).sort()).toEqual(['current.txt', 'now-tracked.txt']);
+      await runPre(root, 'upgrade-orphan-run');
+      expect((await readdir(join(root, 'app', 'dist'))).sort()).toEqual([
+        'current.txt',
+        'now-tracked.txt',
+        'transferred.txt',
+        'untracked-local.txt',
+      ]);
       expect(await readFile(externalFile, 'utf8')).toBe('outside project\n');
 
       // Legacy v1/producer-v2 receipt (predating witness roles) is also refused cleanly.
@@ -396,6 +451,7 @@ describe('actual producer completion evidence', () => {
       });
     } finally {
       await rm(root, { recursive: true, force: true });
+      await rm(nonGitRoot, { recursive: true, force: true });
     }
   });
   it('enforces canonical closure equality (defaultConfiguration, dependencies, continuousDependencies) and refuses missing prerequisites across preTasksExecution and postTasksExecution', async () => {
@@ -1028,17 +1084,119 @@ describe("the producer hook's installed-closure census", () => {
       await symlink(checkout, pluginLink, 'dir');
       await pastTick();
 
-      // 11. Same-tick byte rewrite (dated ahead so recorded stamp is `:unproven`) MUST refuse.
+      // 11. Unchanged same-tick capture (`:unproven`) and same-mode `chmod` ACCEPT, while same-tick byte rewrite REFUSES.
       const ahead = new Date(Date.now() + 60_000);
       await writeFile(dist, originalBytes);
       await chmod(dist, 0o755);
       await utimes(dist, ahead, ahead);
       const unprovenCaptured: NodeWitness[] = [];
       const unprovenTools = [closure(root, record, unprovenCaptured)];
+      expect(unprovenCaptured.find(({ path }) => path === dist)?.stamp).toEndWith(':unproven');
+      // 11a. Unchanged same-tick file accepts.
+      expect(movedToolNodes(unprovenCaptured, unprovenTools)).toBeNull();
+      // 11b. Same-mode chmod (advances file ctime without parent rename) accepts.
+      await chmod(dist, 0o755);
+      expect(movedToolNodes(unprovenCaptured, unprovenTools)).toBeNull();
+      // 11c. Same-tick byte rewrite refuses.
       await writeFile(dist, 'export const value = 2;\n');
       await chmod(dist, 0o755);
       await utimes(dist, ahead, ahead);
       expect(movedToolNodes(unprovenCaptured, unprovenTools)).toBe(dist);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('walks .bin executable links through intermediate directory aliases + parent traversal and fails closed on symlink cycles and unsupported candidate manifests', async () => {
+    const { root } = await developerLinkedWorkspace();
+    try {
+      const checkout = join(root, 'checkout');
+      const modules = join(root, 'node_modules');
+      const record = join(root, 'census.json');
+      // Build a `.bin` symlink pointing through a directory alias followed by `..`:
+      // `node_modules/.bin/aliased-tool` -> `../../alias-holder/aliasDir/../real-target.sh`
+      // where `alias-holder/aliasDir` is a symlink to `real-box/nested`.
+      // The OS resolves `aliasDir` FIRST to `real-box/nested`, then `..` to `real-box`, opening `real-box/real-target.sh`
+      // (NOT `alias-holder/real-target.sh` which naive lexical `path.resolve` would check!).
+      await mkdir(join(modules, '.bin'), { recursive: true });
+      await mkdir(join(root, 'alias-holder'), { recursive: true });
+      await mkdir(join(root, 'real-box', 'nested'), { recursive: true });
+      await mkdir(join(root, 'other-box', 'nested'), { recursive: true });
+      const decoyTarget = join(root, 'alias-holder', 'real-target.sh');
+      const realTarget = join(root, 'real-box', 'real-target.sh');
+      const otherTarget = join(root, 'other-box', 'real-target.sh');
+      await writeFile(decoyTarget, '#!/bin/sh\necho DECOY\n');
+      await writeFile(realTarget, '#!/bin/sh\necho REAL\n');
+      await writeFile(otherTarget, '#!/bin/sh\necho OTHER\n');
+      await chmod(decoyTarget, 0o755);
+      await chmod(realTarget, 0o755);
+      await chmod(otherTarget, 0o755);
+      const aliasDir = join(root, 'alias-holder', 'aliasDir');
+      await symlink(join(root, 'real-box', 'nested'), aliasDir, 'dir');
+      await symlink('../../alias-holder/aliasDir/../real-target.sh', join(modules, '.bin', 'aliased-tool'));
+      await pastTick();
+
+      const captured: NodeWitness[] = [];
+      const tools = [closure(root, record, captured)];
+      expect(movedToolNodes(captured, tools)).toBeNull();
+
+      // (a) Mutating the physical target `real-box/real-target.sh` (leaving `.bin` link and `aliasDir` untouched) MUST refuse.
+      await writeFile(realTarget, '#!/bin/sh\necho REAL_MUTATED\n');
+      expect(movedToolNodes(captured, tools)).toContain(realTarget);
+      await writeFile(realTarget, '#!/bin/sh\necho REAL\n');
+      await pastTick();
+
+      const captured2: NodeWitness[] = [];
+      const tools2 = [closure(root, record, captured2)];
+      expect(movedToolNodes(captured2, tools2)).toBeNull();
+
+      // (b) Retargeting the intermediate directory alias `aliasDir` (leaving `.bin` link untouched) MUST refuse.
+      await rm(aliasDir);
+      await symlink(join(root, 'other-box', 'nested'), aliasDir, 'dir');
+      expect(movedToolNodes(captured2, tools2)).toContain(aliasDir);
+      await rm(aliasDir);
+      await symlink(join(root, 'real-box', 'nested'), aliasDir, 'dir');
+
+      // (c) Symlink cycle inside `node_modules/.bin` MUST fail closed (`ok: false`).
+      await symlink('loop-b', join(modules, '.bin', 'loop-a'));
+      await symlink('loop-a', join(modules, '.bin', 'loop-b'));
+      const cycleResult = installedClosureTool(
+        root,
+        { plugins: ['@smoothbricks/nx-plugin'] },
+        null,
+        record,
+        readModulePackageJson,
+        expandOutputs,
+        { start: censusStart(), observed: [] },
+      );
+      expect(cycleResult.ok).toBe(false);
+      if (!cycleResult.ok) expect(cycleResult.detail).toContain('Symlink cycle');
+      await rm(join(modules, '.bin', 'loop-a'));
+      await rm(join(modules, '.bin', 'loop-b'));
+
+      // (d) Unsupported candidate manifest shape (non-string `main`) MUST fail closed (`ok: false`).
+      const badPkg = join(modules, 'bad-manifest-pkg');
+      await mkdir(badPkg, { recursive: true });
+      await writeFile(join(badPkg, 'package.json'), JSON.stringify({ name: 'bad-manifest-pkg', main: 123 }));
+      await writeFile(
+        join(checkout, 'package.json'),
+        JSON.stringify({
+          name: '@smoothbricks/nx-plugin',
+          version: '0.0.0',
+          optionalDependencies: { 'bad-manifest-pkg': '1.0.0' },
+        }),
+      );
+      const badManifestResult = installedClosureTool(
+        root,
+        { plugins: ['@smoothbricks/nx-plugin'] },
+        null,
+        record,
+        readModulePackageJson,
+        expandOutputs,
+        { start: censusStart(), observed: [] },
+      );
+      expect(badManifestResult.ok).toBe(false);
+      if (!badManifestResult.ok) expect(badManifestResult.detail).toContain('Unsupported candidate package manifest');
     } finally {
       await rm(root, { recursive: true, force: true });
     }

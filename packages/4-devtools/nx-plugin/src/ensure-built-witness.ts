@@ -396,6 +396,8 @@ export interface NodeWitness {
   readonly path: string;
   readonly stamp: string;
   readonly roles?: readonly WitnessRole[];
+  /** Parent directory raw {@link nodeStamp} captured alongside this node so move-aside/restore renames are distinguishable from same-mode chmod and unchanged same-tick captures. */
+  readonly parentStamp?: string;
 }
 
 export interface WorkspaceSnapshot {
@@ -505,7 +507,7 @@ export interface NodeDeltaEvidence {
 export interface NodeDeltaCheck {
   readonly defaultRoles?: readonly WitnessRole[];
   readonly evidence?: (path: string) => NodeDeltaEvidence | undefined;
-  readonly sameOnCtime?: (path: string) => boolean;
+  readonly sameOnCtime?: (path: string, node: NodeWitness) => boolean;
   readonly sameMembers?: (path: string) => boolean;
   readonly currentEntries?: (path: string, roles: readonly WitnessRole[]) => readonly string[];
 }
@@ -596,7 +598,7 @@ export function movedNodeDeltas(nodes: readonly NodeWitness[], check?: NodeDelta
     if (move === 'same') continue;
     const newStamp = parseNodeStamp(observed);
     if (move === 'ctime') {
-      if (check?.sameOnCtime?.(node.path) === true) continue;
+      if (check?.sameOnCtime?.(node.path, node) === true) continue;
       let oldSha256: string | undefined;
       let newSha256: string | undefined;
       let oldLinkText: string | undefined;
@@ -901,7 +903,14 @@ export function provenInstallationCensus(
           if (read.stats.isSymbolicLink()) return { roles: ['publication'], type: 'symlink', mode };
           return { roles: ['publication'], type: 'file', mode, sha256 };
         },
-        sameOnCtime: (path) => {
+        sameOnCtime: (path, node) => {
+          if (node.parentStamp !== undefined) {
+            try {
+              if (nodeStamp(lstatSync(dirname(path), { bigint: true })) !== node.parentStamp) return false;
+            } catch {
+              return false;
+            }
+          }
           const expected = hashes.get(path);
           return expected !== undefined && expected === sha256OfFile(path);
         },
@@ -982,7 +991,10 @@ export function graphInstallationCensus(
   function walk(path: string, selected?: ReadonlySet<string>): void {
     const stats = lstatSync(path, { bigint: true });
     const stamp = nodeStamp(stats);
-    nodes.push({ path, stamp });
+    const parentPath = dirname(path);
+    const parentStats =
+      parentPath === path ? undefined : (reads?.get(parentPath)?.stats ?? lstatSync(parentPath, { bigint: true }));
+    nodes.push({ path, stamp, ...(parentStats === undefined ? {} : { parentStamp: nodeStamp(parentStats) }) });
     reads?.set(path, { stats, start, role: 'publication' });
     if (stats.isSymbolicLink()) {
       const physical = realpathSync(path);

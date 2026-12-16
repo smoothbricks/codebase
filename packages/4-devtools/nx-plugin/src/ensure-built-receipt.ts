@@ -10,6 +10,7 @@ import {
   readlinkSync,
   readSync,
   realpathSync,
+  rmdirSync,
   rmSync,
 } from 'node:fs';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
@@ -22,6 +23,7 @@ import {
   formatNodeDeltas,
   movedNodeDeltas,
   movedNodes,
+  nodeStamp,
   type NodeWitness,
   type PublicationSelection,
   recordedStamp,
@@ -171,7 +173,14 @@ export function receiptNode(
   publications?: ReadonlyMap<string, PublicationSelection>,
 ): EnsureBuiltOutputReceipt {
   const stats = known?.stats ?? lstatSync(path, { bigint: true });
-  census?.observed.push({ path, stamp: recordedStamp(stats, known?.start ?? census.start), roles });
+  const parentPath = dirname(path);
+  const parentStamp = parentPath === path ? undefined : nodeStamp(lstatSync(parentPath, { bigint: true }));
+  census?.observed.push({
+    path,
+    stamp: recordedStamp(stats, known?.start ?? census.start),
+    roles,
+    ...(parentStamp === undefined ? {} : { parentStamp }),
+  });
   const mode = Number(stats.mode & 0o7777n);
   if (stats.isFile())
     return {
@@ -436,6 +445,11 @@ export function trackedSourcePaths(root: string): ReadonlySet<string> | null {
   return tracked;
 }
 
+export interface RecordedOrphanedOutput {
+  readonly path: string;
+  readonly type: 'file' | 'symlink' | 'directory';
+}
+
 /** Minimal validated task fields needed to prune orphaned outputs from a previous (v1 or v2) receipt on upgrade. */
 export interface OrphanedOutputTask {
   readonly id: string;
@@ -446,6 +460,8 @@ export interface OrphanedOutputTask {
   };
   readonly projectRoot?: string;
   readonly outputs: readonly string[];
+  /** Independent per-entry outputs actually recorded by the previous receipt (required to prune without touching untracked local files). */
+  readonly recordedOutputs?: readonly RecordedOrphanedOutput[];
 }
 
 function parseSafeRelativePath(path: string | undefined): string | null {
@@ -481,44 +497,30 @@ function hasTrackedDescendant(tracked: ReadonlySet<string>, path: string): boole
   return false;
 }
 
+function pathWithinAny(path: string, roots: readonly string[]): boolean {
+  return roots.some((rootPath) => path === rootPath || path.startsWith(`${rootPath}/`));
+}
+
 export function removeOrphanedOutputs(
   root: string,
   previous: readonly OrphanedOutputTask[],
-  current: readonly Task[],
+  protectedOutputs: readonly string[],
+  currentTaskIds: ReadonlySet<string>,
   expand: typeof expandOutputs,
   defined: (task: OrphanedOutputTask) => boolean,
-  tracked: ReadonlySet<string> = new Set(),
+  tracked: ReadonlySet<string> | null,
 ): string[] {
+  // Never run destructive cleanup without positive tracked-source evidence.
+  if (tracked === null) return [];
   const realRoot = realpathSync(root);
-  const declared = current.flatMap((task) => expand(root, task.outputs));
-  const currentIds = new Set(current.map((task) => task.id));
+  const literalProtected = protectedOutputs
+    .map((entry) => entry.replace(/\/+$/u, ''))
+    .filter((entry) => !/[*?[\]{}!]/u.test(entry) && parseSafeRelativePath(entry) !== null);
+  const expandedProtected = protectedOutputs.length === 0 ? [] : expand(root, [...protectedOutputs]);
+  const declared = [...new Set([...literalProtected, ...expandedProtected])];
   const removed: string[] = [];
-  function prune(path: string, projectReal: string): void {
-    if (tracked.has(path)) return;
-    if (declared.some((output) => path === output || path.startsWith(`${output}/`))) return;
-    if (!ancestorsHaveNoSymlink(realRoot, path)) return;
-    const full = join(realRoot, path);
-    const parentReal = realpathSync(dirname(full));
-    if (!isInsidePhysicalDir(projectReal, parentReal)) return;
-    const stats = lstatSync(full, { throwIfNoEntry: false });
-    if (stats === undefined) return;
-    const holdsDeclared = declared.some((output) => output.startsWith(`${path}/`));
-    const holdsTracked = hasTrackedDescendant(tracked, path);
-    if (!holdsDeclared && !holdsTracked) {
-      if (stats.isSymbolicLink()) {
-        rmSync(full, { force: true });
-      } else {
-        rmSync(full, { recursive: true, force: true });
-      }
-      removed.push(path);
-      return;
-    }
-    if (stats.isDirectory() && !stats.isSymbolicLink()) {
-      for (const name of readdirSync(full)) prune(`${path}/${name}`, projectReal);
-    }
-  }
   for (const task of previous) {
-    if (!currentIds.has(task.id) && defined(task)) continue;
+    if (!currentTaskIds.has(task.id) && defined(task)) continue;
     const project = parseSafeRelativePath(task.projectRoot);
     if (project === null) continue;
     if (!ancestorsHaveNoSymlink(realRoot, `${project}/_`)) continue;
@@ -526,13 +528,54 @@ export function removeOrphanedOutputs(
     if (projectStats === undefined || projectStats.isSymbolicLink() || !projectStats.isDirectory()) continue;
     const projectReal = realpathSync(join(realRoot, project));
     if (!isInsidePhysicalDir(realRoot, projectReal) || projectReal === realRoot) continue;
-    for (const expandedOutput of expand(root, [...task.outputs])) {
-      const output = parseSafeRelativePath(expandedOutput);
-      if (output === null) continue;
-      if (!output.startsWith(`${project}/`)) continue;
-      const lexical = resolve(realRoot, output);
-      if (!isInsidePhysicalDir(projectReal, lexical)) continue;
-      prune(output, projectReal);
+    // Only prune entries independently recorded in the previous receipt's own output manifest.
+    if (task.recordedOutputs === undefined || task.recordedOutputs.length === 0) continue;
+    const taskDeclared = [
+      ...new Set([
+        ...task.outputs
+          .map((entry) => entry.replace(/\/+$/u, ''))
+          .filter((entry) => !/[*?[\]{}!]/u.test(entry) && parseSafeRelativePath(entry) !== null),
+        ...(task.outputs.length === 0 ? [] : expand(root, [...task.outputs])),
+      ]),
+    ];
+    const safeRecorded = task.recordedOutputs.filter((entry) => {
+      const safe = parseSafeRelativePath(entry.path);
+      if (safe === null || !safe.startsWith(`${project}/`) || !pathWithinAny(safe, taskDeclared)) return false;
+      return isInsidePhysicalDir(projectReal, resolve(realRoot, safe));
+    });
+    const recordedLeaves = safeRecorded
+      .filter((entry) => entry.type === 'file' || entry.type === 'symlink')
+      .map((entry) => entry.path)
+      .sort((left, right) => right.split('/').length - left.split('/').length || left.localeCompare(right));
+    for (const path of recordedLeaves) {
+      if (tracked.has(path) || pathWithinAny(path, declared)) continue;
+      if (!ancestorsHaveNoSymlink(realRoot, path)) continue;
+      const full = join(realRoot, path);
+      const parentReal = realpathSync(dirname(full));
+      if (!isInsidePhysicalDir(projectReal, parentReal)) continue;
+      const stats = lstatSync(full, { throwIfNoEntry: false });
+      if (stats === undefined || (!stats.isFile() && !stats.isSymbolicLink())) continue;
+      rmSync(full, { force: true });
+      removed.push(path);
+    }
+    const recordedDirs = safeRecorded
+      .filter((entry) => entry.type === 'directory')
+      .map((entry) => entry.path)
+      .sort((left, right) => right.split('/').length - left.split('/').length || left.localeCompare(right));
+    for (const path of recordedDirs) {
+      if (tracked.has(path) || hasTrackedDescendant(tracked, path)) continue;
+      if (pathWithinAny(path, declared) || declared.some((output) => output.startsWith(`${path}/`))) continue;
+      if (!ancestorsHaveNoSymlink(realRoot, path)) continue;
+      const full = join(realRoot, path);
+      const parentReal = realpathSync(dirname(full));
+      if (!isInsidePhysicalDir(projectReal, parentReal)) continue;
+      const stats = lstatSync(full, { throwIfNoEntry: false });
+      if (stats === undefined || !stats.isDirectory() || stats.isSymbolicLink()) continue;
+      // Only remove a previously recorded directory once it is genuinely empty: untracked local files stay intact.
+      if (readdirSync(full).length === 0) {
+        rmdirSync(full);
+        removed.push(path);
+      }
     }
   }
   return removed.sort();
