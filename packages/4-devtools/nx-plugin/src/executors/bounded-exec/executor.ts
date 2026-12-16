@@ -1,5 +1,5 @@
 import { type ChildProcess, type IOType, spawn } from 'node:child_process';
-import { accessSync, constants, existsSync } from 'node:fs';
+import { accessSync, constants } from 'node:fs';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { constants as osConstants, tmpdir, userInfo } from 'node:os';
 import { delimiter, isAbsolute, join, resolve as resolvePath } from 'node:path';
@@ -77,6 +77,7 @@ import {
 } from './mutation-report.js';
 import {
   deriveCargoLockIds,
+  materializePrivateFixtureDir,
   parseCargoBuildLayout,
   precompileNativeTestOnce,
   resolveCargoDirectories,
@@ -104,6 +105,7 @@ import { type LastPeak, readLastPeak } from './peak-charge.js';
 import {
   estimateMemoryRequest,
   type PeakObservation,
+  type PeakObservationSource,
   recordPeakObservation,
   type WorkloadClass,
 } from './pool-admission.js';
@@ -378,10 +380,9 @@ export async function runBoundedExec(
   cpuReader?: CpuLivenessReader,
 ): Promise<BoundedExecResult> {
   const directory = context.record?.directory ?? null;
-  // The task's last recorded peak, and the tokens it was lent when the peak was measured, are its charge in its parent's
-  // pool, read once before a run's clear removes them: a command run again after a kill is charged by the record the
-  // killed run replaced, not by the peak it reached before it was killed.
-  const lastPeak = directory !== null && inherited !== null ? await readLastPeak(directory) : null;
+  // Read the task's last record whenever a record directory exists so credible `peakHistory` is
+  // preserved across ungranted runs and pre-start refusals as well as admitted runs.
+  const lastPeak = directory !== null ? await readLastPeak(directory) : null;
   // The walls its last run recorded size the minimum its reservation names (suite-minimum.ts), read before the same
   // clear removes them.
   const lastWalls = directory !== null ? await readLastWalls(directory) : new Map<string, number>();
@@ -478,6 +479,7 @@ async function runCommand(
       // Nobody is left to tell.
     }
   };
+  const preservedPeakHistory: readonly PeakObservation[] = lastPeak?.ok === true ? lastPeak.history : [];
   // A run refused before its command exists says why and records an operational failure, and no peak: nothing ran.
   const refuseUnstarted = async (message: string): Promise<BoundedExecResult> => {
     appendStderr(message);
@@ -488,6 +490,7 @@ async function runCommand(
         hash: task.hash,
         verdict: judgeOperationalFailure(1, null, { kind: 'executor', message }),
         peakBytes: null,
+        ...(preservedPeakHistory.length > 0 ? { peakHistory: preservedPeakHistory } : {}),
       });
     }
     return { success: false, terminalOutput: outputChunks.join('') };
@@ -530,14 +533,15 @@ async function runCommand(
   if (runtime !== null) {
     return refuseUnstarted(describeRuntimePinRefusal(runtime, context.record?.task.id));
   }
-  if (lastPeak !== null && !lastPeak.ok) {
+  if (inherited !== null && lastPeak !== null && !lastPeak.ok) {
     return refuseUnstarted(
       `bounded-exec: ${lastPeak.error}; it is this task's memory charge, so the command does not run\n`,
     );
   }
   // A task with no recorded peak uses its workload cold prior (0 for general tasks) until it has one.
   const charge = lastPeak?.ok === true ? lastPeak.peakBytes : null;
-  const lastPeakHistory: readonly PeakObservation[] = lastPeak?.ok === true ? lastPeak.history : [];
+  const legacyFlatPeakBytes = lastPeak?.ok === true ? lastPeak.legacyFlatPeakBytes : null;
+  const lastPeakHistory: readonly PeakObservation[] = preservedPeakHistory;
 
   let lease: RamTempLease | null = null;
   let hostTaskDir: {
@@ -808,9 +812,11 @@ async function runCommand(
 
   // A termination signal arriving before the child spawns (for example while waiting in askParentPool or setting up
   // fixtures) would otherwise exit without cleaning up the leased `<lease>/<5>` directory.
+  const earlyCancel = new AbortController();
   let earlyCleanup = (): Promise<void> => releaseLease(false);
   const onEarlyTerminationSignal = (signal: NodeJS.Signals): void => {
     removeEarlySignalHandlers();
+    earlyCancel.abort();
     void earlyCleanup().finally(() => process.kill(process.pid, signal));
   };
   const onEarlySigint = (): void => onEarlyTerminationSignal('SIGINT');
@@ -833,15 +839,14 @@ async function runCommand(
     const mbx = mbxPool(process.env);
     // Singleflight per-crate precompilation under a run cpu-pool (without mbx scheduler): compile once
     // over the pool socket (`join-flight`) with learned memory estimation & Cargo lock exclusivity
-    // before admitting sibling shards. Propagate compile failures/timeouts cleanly instead of
-    // falling through to a test-sized grant.
+    // for both sharded (including `:production`/config-suffixed) and unsharded `nativeTest` leaves,
+    // and reuse the compiled fixture artifacts directly so the test grant never contends on Cargo locks.
+    let reusedFixtureArtifactsDir: string | null = null;
     if (
       inherited !== null &&
       mbx === null &&
       fixture !== null &&
       attempt.nativeCargoArgs !== undefined &&
-      context.record?.task.id !== undefined &&
-      /-shard\d+$/.test(context.record.task.id) &&
       process.platform !== 'win32'
     ) {
       const workspaceDataDir = workspaceDataDirectoryForWorkspace(context.root);
@@ -860,6 +865,7 @@ async function runCommand(
         env: { ...process.env, ...targetEnv(options.env, appendStderr) },
         appendStderr,
         killAfterMs,
+        withdrawn: earlyCancel.signal,
         subtreeOwner: owner,
       });
       if (precompiled.kind === 'failed') {
@@ -882,34 +888,75 @@ async function runCommand(
         }
         return { success: false, terminalOutput: outputChunks.join('') };
       }
+      if (precompiled.kind === 'compiled' || precompiled.kind === 'waited' || precompiled.kind === 'cached') {
+        reusedFixtureArtifactsDir = precompiled.fixtureArtifactsDir;
+      }
     }
     const demand = runnerDemand(requested, options.parallelism, cores, process.env, options.env);
     const workload: WorkloadClass =
       demand.kind === 'go-build' ? 'go-compile' : demand.kind === 'cargo' ? 'rust-build' : 'general';
-    const capacityBytes =
-      inherited !== null && workload !== 'general'
-        ? await readRunMemory().then((reading) => (reading.ok ? reading.memory.bytes : null))
-        : null;
+    let capacityBytes: number | null = null;
+    if (inherited !== null && workload !== 'general') {
+      const reading = await readRunMemory();
+      if (!reading.ok) {
+        removeEarlySignalHandlers();
+        await releaseLease(false);
+        return refuseUnstarted(
+          `bounded-exec: cannot read run memory for ${workload} admission (${reading.error}); refusing to run\n`,
+        );
+      }
+      capacityBytes = reading.memory.bytes;
+    }
     const estimate = estimateMemoryRequest({
       workload,
       demandJobs: demand.want,
       capacityBytes,
       observations: lastPeakHistory,
-      legacyFlatPeakBytes: lastPeakHistory.length === 0 ? charge : null,
+      legacyFlatPeakBytes,
     });
-    const cargoLockIds =
-      inherited !== null && demand.kind === 'cargo'
-        ? (() => {
-            const dirs = resolveCargoDirectories(cwd, context.root, { ...process.env, ...options.env });
-            const layout = parseCargoBuildLayout(requested);
-            return deriveCargoLockIds({
-              buildDirectory: dirs.buildDirectory,
-              targetDirectory: dirs.targetDirectory,
-              profileDir: layout.profileDir,
-              targetTriple: layout.targetTriple,
-            });
-          })()
-        : undefined;
+    const cargoLockIds = (() => {
+      if (inherited === null) return undefined;
+      const effectiveEnv = { ...process.env, ...options.env };
+      const locks = new Set<string>();
+      if (demand.kind === 'cargo') {
+        const layout = parseCargoBuildLayout(requested);
+        const dirs = resolveCargoDirectories(cwd, context.root, effectiveEnv, {
+          manifestPath: layout.manifestPath,
+          targetDir: layout.targetDir,
+        });
+        for (const id of deriveCargoLockIds({
+          buildDirectory: dirs.buildDirectory,
+          targetDirectory: dirs.targetDirectory,
+          profileDir: layout.profileDir,
+          targetTriple: layout.targetTriple,
+        })) {
+          locks.add(id);
+        }
+      }
+      // If a Cargo fixture will STILL execute inside this grant (not replaced by singleflight reuse),
+      // carry its canonical Cargo lock IDs so it never contends with another same-workspace compiler!
+      if (
+        reusedFixtureArtifactsDir === null &&
+        fixture !== null &&
+        (attempt.nativeCargoArgs !== undefined ||
+          runnerDemand(fixture.command, undefined, cores, process.env, options.env).kind === 'cargo')
+      ) {
+        const layout = parseCargoBuildLayout(attempt.nativeCargoArgs ?? fixture.command);
+        const dirs = resolveCargoDirectories(cwd, context.root, effectiveEnv, {
+          manifestPath: layout.manifestPath,
+          targetDir: layout.targetDir,
+        });
+        for (const id of deriveCargoLockIds({
+          buildDirectory: dirs.buildDirectory,
+          targetDirectory: dirs.targetDirectory,
+          profileDir: layout.profileDir,
+          targetTriple: layout.targetTriple,
+        })) {
+          locks.add(id);
+        }
+      }
+      return locks.size > 0 ? [...locks].sort() : undefined;
+    })();
     const asked = Date.now();
     // A pool that answered and refused is a live budget, and running beside it would count the run twice: the run fails
     // instead. A pool whose endpoint is gone (its holder exited) lends nothing, and the run goes on as asked.
@@ -1028,6 +1075,7 @@ async function runCommand(
       lockWaits: readonly LockWait[],
       cpuRising: readonly CpuRise[],
       peakBytes: number | null,
+      peakSource: PeakObservationSource | null = null,
     ): Promise<void> => {
       if (context.record === undefined) {
         return;
@@ -1070,9 +1118,17 @@ async function runCommand(
       if (verdict.outcome === 'bound' && verdict.bound === 'test') {
         appendStderr(`Every failing test failed only on its per-test timeout: ${verdict.tests.join(', ')}\n`);
       }
+      // A gated nextest run borrows extra lent tokens beyond `cpu.tokens`, so its width is NOT enforced.
+      const enforcedJobs = lender === null && caseGate === null;
       const credibleObservation =
-        verdict.outcome === 'passed' && peakBytes !== null && peakBytes > 0 && cpu !== undefined && cpu.tokens >= 1
-          ? ({ jobs: cpu.tokens, peakBytes, source: 'tree', enforcedJobs: true } as const)
+        verdict.outcome === 'passed' &&
+        peakBytes !== null &&
+        peakBytes > 0 &&
+        peakSource !== null &&
+        peakSource !== 'rusage-fallback' &&
+        cpu !== undefined &&
+        cpu.tokens >= 1
+          ? ({ jobs: cpu.tokens, peakBytes, source: peakSource, enforcedJobs } as const)
           : null;
       const nextPeakHistory = recordPeakObservation(lastPeakHistory, credibleObservation, credibleObservation !== null);
       await writeRecord(recordDirectory, {
@@ -1219,7 +1275,15 @@ async function runCommand(
       fixture !== null &&
       options.unitsCommand !== undefined;
     const segment =
-      fixture === null ? null : counted ? `{ ${fixture.command}; } >&2 && ${options.unitsCommand}` : fixture.command;
+      fixture === null
+        ? null
+        : reusedFixtureArtifactsDir !== null
+          ? counted
+            ? (options.unitsCommand ?? null)
+            : null
+          : counted
+            ? `{ ${fixture.command}; } >&2 && ${options.unitsCommand}`
+            : fixture.command;
     const fixtureHooked =
       process.platform === 'win32' || segment === null ? null : withFixtureLifecycle(segment, command);
     const hooked = process.platform === 'win32' ? null : (fixtureHooked ?? withRunnerLifecycle(command));
@@ -1273,6 +1337,9 @@ async function runCommand(
         fixtureDirectory = await mkdtemp(
           resolvePath(lease?.directory ?? hostTaskDir?.directory ?? ordinaryTemp ?? tmpdir(), 'smoo-fixture-'),
         );
+        if (reusedFixtureArtifactsDir !== null) {
+          await materializePrivateFixtureDir(reusedFixtureArtifactsDir, fixtureDirectory);
+        }
         env[FIXTURE_DIRECTORY_ENV] = fixtureDirectory;
         env[FIXTURE_STORE_ENV] = join(workspaceDataDirectoryForWorkspace(context.root), 'native-fixture-metadata');
       } catch (error) {
@@ -1299,7 +1366,6 @@ async function runCommand(
     if (results !== null && !results.ok) return refuse(`bounded-exec: ${results.error}\n`);
     resultWriter = results?.ok ? results.writer : null;
     try {
-      const binDirs = [join(cwd, 'node_modules', '.bin'), join(context.root, 'node_modules', '.bin')];
       // fd 3 is the runner lifecycle's duplex socket when the command is hooked; the subtree admission takes fd 4, which
       // cowshed closes fd 4 before exec; fd 5 is a Cargo leaf's mbx admission stream or a reserved leaf's ask and grant;
       // the waiter, when there is one, passes them on and reports the command's peak on fd 6.
@@ -1307,7 +1373,7 @@ async function runCommand(
         measured !== null
           ? spawn(measured.file, measured.args, {
               cwd,
-              env: mergeEnv(lease?.directory ?? hostTaskDir?.directory ?? ordinaryTemp, env, binDirs),
+              env: mergeEnv(lease?.directory ?? hostTaskDir?.directory ?? ordinaryTemp, env),
               stdio: measured.stdio,
               detached: process.platform !== 'win32',
               windowsHide: true,
@@ -1315,7 +1381,7 @@ async function runCommand(
           : root === undefined
             ? spawn(shellCommand, [], {
                 cwd,
-                env: mergeEnv(lease?.directory ?? hostTaskDir?.directory ?? ordinaryTemp, env, binDirs),
+                env: mergeEnv(lease?.directory ?? hostTaskDir?.directory ?? ordinaryTemp, env),
                 shell: true,
                 stdio: descriptors.length === 0 ? 'pipe' : ['pipe', 'pipe', 'pipe', ...descriptors],
                 detached: process.platform !== 'win32',
@@ -1323,7 +1389,7 @@ async function runCommand(
               })
             : spawn(root.file, root.args, {
                 cwd,
-                env: mergeEnv(lease?.directory ?? hostTaskDir?.directory ?? ordinaryTemp, env, binDirs),
+                env: mergeEnv(lease?.directory ?? hostTaskDir?.directory ?? ordinaryTemp, env),
                 stdio: ['pipe', 'pipe', 'pipe', ...descriptors],
                 detached: process.platform !== 'win32',
                 windowsHide: true,
@@ -2062,6 +2128,7 @@ async function runCommand(
       );
     }
     const peakBytes = reported?.kind === 'measured' ? reported.bytes : null;
+    const peakSource: PeakObservationSource | null = reported?.kind === 'measured' ? reported.source : null;
 
     // A Go run sums nothing itself, and a reader that keeps part of a long output cannot count it: the sum ends the output.
     const goRun = progress.goSummary();
@@ -2090,6 +2157,7 @@ async function runCommand(
       state.lockWaits,
       state.cpuRising,
       peakBytes,
+      peakSource,
     );
     const killedForMemory = killedFromOutside({
       sentSignal: state.sentSignal,
@@ -2127,34 +2195,15 @@ function resolveCwd(cwd: string | undefined, root: string): string {
  * Owned scratch is the command's temp directory (`TMPDIR`, `GOTMPDIR`, `TEMP`, `TMP`) unless the target names its own
  * `TMPDIR` (or overrides individual variables explicitly). `GOCACHE` is never touched so shared build caches stay warm.
  */
-function mergeEnv(
-  directory: string | null,
-  env: Record<string, string>,
-  extraBinDirs: readonly string[] = [],
-): NodeJS.ProcessEnv {
+function mergeEnv(directory: string | null, env: Record<string, string>): NodeJS.ProcessEnv {
   const inherited = withoutPoolEnv(process.env);
-  const merged: NodeJS.ProcessEnv =
-    directory === null
-      ? { ...inherited, ...env }
-      : env.TMPDIR !== undefined
-        ? { ...inherited, TMPDIR: directory, ...env }
-        : { ...inherited, TMPDIR: directory, GOTMPDIR: directory, TEMP: directory, TMP: directory, ...env };
-  if (extraBinDirs.length > 0) {
-    const current = merged.PATH ?? '';
-    const existing = new Set(current.split(delimiter).filter(Boolean));
-    const additions: string[] = [];
-    for (const dir of extraBinDirs) {
-      if (!existing.has(dir) && existsSync(dir)) {
-        existing.add(dir);
-        additions.push(dir);
-      }
-    }
-    if (additions.length > 0) {
-      merged.PATH =
-        current.length > 0 ? `${current}${delimiter}${additions.join(delimiter)}` : additions.join(delimiter);
-    }
+  if (directory === null) {
+    return { ...inherited, ...env };
   }
-  return merged;
+  if (env.TMPDIR !== undefined) {
+    return { ...inherited, TMPDIR: directory, ...env };
+  }
+  return { ...inherited, TMPDIR: directory, GOTMPDIR: directory, TEMP: directory, TMP: directory, ...env };
 }
 
 /**

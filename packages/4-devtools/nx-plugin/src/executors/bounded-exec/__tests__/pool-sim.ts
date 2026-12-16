@@ -45,6 +45,14 @@ export interface SimLeaf {
   readonly serialFraction?: number;
   /** Optional per-leaf ramp override in virtual seconds (e.g. late peak during linking). */
   readonly ramp?: number;
+  /** Optional virtual arrival time in seconds (default 0). */
+  readonly arriveAt?: number;
+}
+
+/** Dynamic pool core capacity change at a virtual timestamp. */
+export interface SimCapacityChange {
+  readonly at: number;
+  readonly cores: number;
 }
 
 /** The run: its memory (the cgroup's limit), its cores (the pool's tokens), what is outside every leaf, and the leaves. */
@@ -56,6 +64,8 @@ export interface SimWorld {
   readonly leaves: readonly SimLeaf[];
   /** Seconds a granted leaf takes to reach its peak, from nothing; 0 (the default): it holds its peak from its start. */
   readonly ramp?: number;
+  /** Optional dynamic core-count changes during the run (e.g. host vCPU restore). */
+  readonly capacityChanges?: readonly SimCapacityChange[];
 }
 
 /** What a leaf truly holds when it is lent `workers`. */
@@ -217,6 +227,8 @@ export interface Outcome {
   readonly starved: boolean;
   /** Every grant went to the leaf that had waited longest (excluding alone retries and lock-skipped peers). */
   readonly fifo: boolean;
+  /** Among runnable (non-lock-blocked, non-alone) queued leaves, grants never bypassed an earlier runnable waiter. */
+  readonly runnableFifo: boolean;
   /** Leaves the kernel killed for memory, a leaf killed again counted again. */
   readonly kills: number;
   /** Leaves that ended killed with no run left: the run fails. */
@@ -252,10 +264,12 @@ interface Running {
 export function simulate(policy: Policy, world: SimWorld): Outcome {
   const defaultRamp = world.ramp ?? 0;
   const pending = [...world.leaves];
+  const pendingChanges = [...(world.capacityChanges ?? [])].sort((a, b) => a.at - b.at);
   const queue: Queued[] = [];
   let running: Running[] = [];
   const heldLocks = new Set<string>();
   let now = 0;
+  let currentCores = world.cores;
   let free = world.cores;
   let held = 0;
   let slotsUsed = 0;
@@ -263,12 +277,13 @@ export function simulate(policy: Policy, world: SimWorld): Outcome {
   let nextId = 1;
   let lastGranted = -1;
   let fifo = true;
+  let runnableFifo = true;
   let peak = 0;
   let kills = 0;
   let failed = 0;
   let lockOverlaps = 0;
   const grantsRecord: Record<string, LeafGrantSummary> = {};
-  const slots = policy.slots(world.cores);
+  let slots = policy.slots(world.cores);
 
   const heldNow = (leaf: Running): number => {
     if (now < leaf.workStart) return 0;
@@ -277,9 +292,24 @@ export function simulate(policy: Policy, world: SimWorld): Outcome {
   };
   const live = (): number => world.baseline + running.reduce((sum, leaf) => sum + heldNow(leaf), 0);
 
+  const applyCapacityChanges = (): void => {
+    while (pendingChanges.length > 0 && (pendingChanges[0]?.at ?? Infinity) <= now) {
+      const change = pendingChanges.shift();
+      if (change === undefined) break;
+      const delta = change.cores - currentCores;
+      if (delta > 0) {
+        currentCores = change.cores;
+        free += delta;
+        slots = policy.slots(currentCores);
+      }
+    }
+  };
+
   const start = (): void => {
     while (slotsUsed < slots) {
-      const leaf = pending.shift();
+      const idx = pending.findIndex((leaf) => (leaf.arriveAt ?? 0) <= now);
+      if (idx === -1) return;
+      const leaf = pending.splice(idx, 1)[0];
       if (leaf === undefined) return;
       slotsUsed += 1;
       const asked = policy.ask(leaf, world);
@@ -379,11 +409,31 @@ export function simulate(policy: Policy, world: SimWorld): Outcome {
     }
     const admission = admit(queue, free, ledger(queue[0]?.alone === true), holding);
     if (admission.grants.length > 0) {
+      // Verify runnable-order preservation: no granted non-alone leaf bypassed an earlier runnable (non-lock-blocked) waiter.
+      const grantedSet = new Set(admission.grants.map((g) => g.request.id));
+      const seenLocks = new Set(heldLocks);
+      for (const granted of admission.grants) {
+        if (!granted.request.alone) {
+          for (const earlier of queue) {
+            if (earlier.id === granted.request.id) break;
+            if (grantedSet.has(earlier.id) || earlier.alone) continue;
+            const blockedByLock =
+              policy.lockAware === true &&
+              earlier.lockIds !== undefined &&
+              earlier.lockIds.some((l) => seenLocks.has(l));
+            if (!blockedByLock) {
+              runnableFifo = false;
+            }
+          }
+        }
+        if (policy.lockAware === true && granted.request.lockIds !== undefined) {
+          for (const l of granted.request.lockIds) seenLocks.add(l);
+        }
+      }
       // Remove granted entries by request ID (never prefix splice!), preserving lock-blocked waiters.
-      const grantedIds = new Set(admission.grants.map((g) => g.request.id));
       for (let at = queue.length - 1; at >= 0; at -= 1) {
         const entry = queue[at];
-        if (entry !== undefined && grantedIds.has(entry.id)) {
+        if (entry !== undefined && grantedSet.has(entry.id)) {
           queue.splice(at, 1);
         }
       }
@@ -429,21 +479,33 @@ export function simulate(policy: Policy, world: SimWorld): Outcome {
 
   const step = (): void => {
     do {
+      applyCapacityChanges();
       start();
       drain();
     } while (settle());
   };
 
   step();
-  while (running.length > 0) {
-    const next = Math.min(
-      ...running.flatMap((leaf) => [
-        leaf.end,
-        ...(leaf.workStart > now ? [leaf.workStart] : []),
-        ...(leaf.workStart + leaf.ramp > now ? [leaf.workStart + leaf.ramp] : []),
-      ]),
-    );
+  for (;;) {
+    const nextTimes: number[] = [];
+    for (const leaf of running) {
+      nextTimes.push(leaf.end);
+      if (leaf.workStart > now) nextTimes.push(leaf.workStart);
+      if (leaf.workStart + leaf.ramp > now) nextTimes.push(leaf.workStart + leaf.ramp);
+    }
+    for (const leaf of pending) {
+      const arrival = leaf.arriveAt ?? 0;
+      if (arrival > now) nextTimes.push(arrival);
+    }
+    for (const change of pendingChanges) {
+      if (change.at > now) nextTimes.push(change.at);
+    }
+    if (nextTimes.length === 0) break;
+    const next = Math.min(...nextTimes);
     now = next;
+    // Sample peak / kernel OOM AT `now = next` BEFORE removing finishing leaves so a peak reached
+    // right at a leaf's exit instant (e.g. ramp === duration) is never missed!
+    settle();
     const ended = running.filter((leaf) => leaf.end <= next);
     running = running.filter((leaf) => leaf.end > next);
     for (const leaf of ended) {
@@ -460,6 +522,7 @@ export function simulate(policy: Policy, world: SimWorld): Outcome {
     makespan: now,
     starved: queue.length > 0 || pending.length > 0,
     fifo,
+    runnableFifo,
     kills,
     failed,
     lockOverlaps,

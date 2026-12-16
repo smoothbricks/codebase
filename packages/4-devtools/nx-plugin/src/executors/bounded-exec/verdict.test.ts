@@ -415,12 +415,39 @@ describe('bounded-exec verdicts', () => {
       peakBytes: 3_420_061_696,
       parallelism: 22,
       history: [{ jobs: 22, peakBytes: 3_420_061_696, source: 'tree', enforcedJobs: true }],
+      legacyFlatPeakBytes: null,
     });
-    // A record of a run that was lent nothing, or none, names no parallelism: its charge is flat.
+    // A record of a passed run that was lent nothing names no parallelism: its legacy flat charge is its peak.
     await writeRecord(directory, { task: 'app:test', hash: null, verdict, peakBytes: 7 });
-    expect(await readLastPeak(directory)).toEqual({ ok: true, peakBytes: 7, parallelism: null, history: [] });
+    expect(await readLastPeak(directory)).toEqual({
+      ok: true,
+      peakBytes: 7,
+      parallelism: null,
+      history: [],
+      legacyFlatPeakBytes: 7,
+    });
+    // A FAILED run's peakBytes is NEVER passed as a credible legacyFlatPeakBytes!
+    await writeRecord(directory, {
+      task: 'app:test',
+      hash: null,
+      verdict: { outcome: 'failed', exitCode: 1, tests: [] },
+      peakBytes: 9_999_999,
+    });
+    expect(await readLastPeak(directory)).toEqual({
+      ok: true,
+      peakBytes: 9_999_999,
+      parallelism: null,
+      history: [],
+      legacyFlatPeakBytes: null,
+    });
     await rm(join(directory, VERDICT_FILE));
-    expect(await readLastPeak(directory)).toEqual({ ok: true, peakBytes: null, parallelism: null, history: [] });
+    expect(await readLastPeak(directory)).toEqual({
+      ok: true,
+      peakBytes: null,
+      parallelism: null,
+      history: [],
+      legacyFlatPeakBytes: null,
+    });
   });
   it('copies the lock waits the snapshot named into the wedged verdict', () => {
     const cache = '/Users/dev/.cargo/.package-cache';

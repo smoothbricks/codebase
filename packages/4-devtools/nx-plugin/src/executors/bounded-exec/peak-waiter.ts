@@ -54,7 +54,10 @@ if (!isBunSpawner(bun) || HOST_MEMORY === null || reportFd === undefined || list
   throw new Error('peak-waiter runs on Bun, on Linux or macOS, as `peak-waiter.js <report fd> <fds> <file> [args…]`');
 }
 const memory = HOST_MEMORY;
-const report = (line: { started: number } | { peakBytes: number } | { unmeasured: string }): void => {
+const report = (
+  line:
+    { started: number } | { peakBytes: number; source: 'tree' | 'rusage' | 'rusage-fallback' } | { unmeasured: string },
+): void => {
   try {
     writeSync(Number(reportFd), `${JSON.stringify(line)}\n`);
   } catch {
@@ -78,11 +81,13 @@ try {
 report({ started: child.pid });
 const root = child.pid;
 let treePeak = 0;
+let treeSampled = false;
 let unreadTree: string | null = null;
 let reading: Promise<void> | null = null;
 const sample = async (): Promise<void> => {
   try {
     treePeak = Math.max(treePeak, await memory.treeResidentBytes(root));
+    treeSampled = true;
   } catch (error) {
     unreadTree ??= error instanceof Error ? error.message : String(error);
   }
@@ -103,11 +108,15 @@ if (unreadTree !== null) {
   );
 }
 const usage = child.resourceUsage();
-report(
-  usage === undefined
-    ? { unmeasured: 'Bun read no resource usage for the exited command' }
-    : { peakBytes: Math.max(treePeak, memory.peakBytes(usage.maxRSS, bun.version)) },
-);
+if (usage === undefined) {
+  report({ unmeasured: 'Bun read no resource usage for the exited command' });
+} else {
+  const rusageBytes = memory.peakBytes(usage.maxRSS, bun.version);
+  const peakBytes = Math.max(treePeak, rusageBytes);
+  const source: 'tree' | 'rusage' | 'rusage-fallback' =
+    unreadTree !== null ? 'rusage-fallback' : treeSampled && treePeak >= rusageBytes ? 'tree' : 'rusage';
+  report({ peakBytes, source });
+}
 if (child.signalCode !== null) {
   for (const signal of IGNORED) process.removeListener(signal, ignore);
   process.kill(process.pid, child.signalCode);

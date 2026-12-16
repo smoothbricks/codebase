@@ -1,6 +1,7 @@
 import type { IOType } from 'node:child_process';
 import type { Readable } from 'node:stream';
 import { fileURLToPath } from 'node:url';
+import type { PeakObservationSource } from '@smoothbricks/exec-schedule/admission';
 import typia from 'typia';
 import { HOST_MEMORY } from './host-memory.js';
 import { resolveOnPath } from './runtime-pin.js';
@@ -28,13 +29,14 @@ const WAITER = fileURLToPath(
  */
 type WaiterLine =
   | { readonly started: number & typia.tags.Type<'uint32'> }
-  | { readonly peakBytes: number & typia.tags.Type<'uint64'> }
+  | { readonly peakBytes: number & typia.tags.Type<'uint64'>; readonly source?: PeakObservationSource }
   | { readonly unmeasured: string };
 const isWaiterLine = typia.createEquals<WaiterLine>();
 
-/** A leaf's peak in bytes, or why it went unmeasured. */
+/** A leaf's peak in bytes (with its winning source), or why it went unmeasured. */
 export type LeafPeak =
-  { readonly kind: 'measured'; readonly bytes: number } | { readonly kind: 'unmeasured'; readonly reason: string };
+  | { readonly kind: 'measured'; readonly bytes: number; readonly source: PeakObservationSource }
+  | { readonly kind: 'unmeasured'; readonly reason: string };
 
 /** The Bun a leaf's waiter runs on, or why its peak goes unmeasured. */
 export type PeakWaiter =
@@ -125,7 +127,7 @@ export function readWaiterReport(stream: Readable | null | undefined): WaiterRep
     } else {
       end =
         'peakBytes' in parsed
-          ? { kind: 'measured', bytes: parsed.peakBytes }
+          ? { kind: 'measured', bytes: parsed.peakBytes, source: parsed.source ?? 'tree' }
           : { kind: 'unmeasured', reason: parsed.unmeasured };
     }
   };

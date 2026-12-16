@@ -29,6 +29,7 @@ type PoolReply =
   | CpuLeaseProgress
   | CpuLeaseQueued
   | { ok: true; lease: 'granted'; tokens: number; charged?: number }
+  | { ok: true; flight: 'leader'; server: number }
   | { ok: true; flight: 'follower'; server: number }
   | { ok: true; flight: 'result'; status: 'succeeded' }
   | { ok: true; flight: 'result'; status: 'failed'; exitCode: number; error: string }
@@ -945,6 +946,160 @@ describe('protocol v2, lock-set exclusivity, exclusive oversize, and socket sing
     expect(late3.kind).toBe('result');
     if (late3.kind === 'result') {
       expect(late3.outcome.status).toBe('failed');
+    }
+  });
+
+  it('never strands followers when a flight leader sends a malformed, oversized, wrong-version, or wrong-key completion frame', async () => {
+    const { parent } = await openPool(2);
+    const badFrames = [
+      { key: 'flight:bad-json', frame: 'not-json' },
+      { key: 'flight:bad-oversize', frame: 'x'.repeat(5000) },
+      {
+        key: 'flight:bad-version',
+        frame: JSON.stringify({
+          op: 'complete-flight',
+          version: 99,
+          flightKey: 'flight:bad-version',
+          status: 'succeeded',
+        }),
+      },
+      {
+        key: 'flight:bad-key',
+        frame: JSON.stringify({ op: 'complete-flight', version: 2, flightKey: 'flight:other', status: 'succeeded' }),
+      },
+    ];
+    for (const tc of badFrames) {
+      const leaderRaw = childOf(
+        parent.socket,
+        JSON.stringify({ op: 'join-flight', version: 2, flightKey: tc.key, task: 'leader' }),
+      );
+      expect(await leaderRaw.next()).toMatchObject({ ok: true, flight: 'leader' });
+      const followerRaw = childOf(
+        parent.socket,
+        JSON.stringify({ op: 'join-flight', version: 2, flightKey: tc.key, task: 'follower' }),
+      );
+      expect(await followerRaw.next()).toEqual({ ok: true, flight: 'follower', server: process.pid });
+
+      // Leader sends bad second frame -> refused AND waiting follower MUST immediately wake with failure!
+      leaderRaw.socket.write(`${tc.frame}\n`);
+      expect(await leaderRaw.next()).toMatchObject({ ok: false, code: 'invalid-request' });
+      expect(await followerRaw.next()).toMatchObject({ ok: true, flight: 'result', status: 'failed' });
+
+      // Late joiner ALSO receives the retained failed result immediately instead of becoming a fresh leader or hanging!
+      const late = await joinCpuPoolFlight(parent, tc.key, 'late');
+      expect(late).toMatchObject({ kind: 'result', outcome: { status: 'failed' }, waited: false });
+    }
+  });
+
+  it('bounds multibyte UTF-8 completion errors within MAX_REQUEST_BYTES and reports explicit ack failure when server closes', async () => {
+    const { pool, parent } = await openPool(2);
+    const leader1 = await joinCpuPoolFlight(parent, 'flight:utf8', 'leader');
+    expect(leader1.kind).toBe('leader');
+    if (leader1.kind !== 'leader') return;
+    const hugeMultibyteError = '🔥💥エラー'.repeat(1200);
+    const ack1 = await leader1.complete({ status: 'failed', exitCode: 101, error: hugeMultibyteError });
+    expect(ack1).toEqual({ ok: true });
+    const late1 = await joinCpuPoolFlight(parent, 'flight:utf8', 'late');
+    expect(late1.kind).toBe('result');
+    if (late1.kind === 'result') {
+      expect(late1.outcome.status).toBe('failed');
+    }
+
+    // If the pool closes before completion ack arrives, complete() returns { ok: false } instead of silently succeeding!
+    const leader2 = await joinCpuPoolFlight(parent, 'flight:lost-ack', 'leader');
+    expect(leader2.kind).toBe('leader');
+    if (leader2.kind !== 'leader') return;
+    await pool.close();
+    const ack2 = await leader2.complete({ status: 'succeeded' });
+    expect(ack2.ok).toBe(false);
+  });
+
+  it('wakes a runnable disjoint peer via FIFO token return while a lock-blocked head waits, and preserves the lending barrier', async () => {
+    const { pool, parent } = await openPool(2);
+    const fifo = jobserverFifo(pool);
+    const cargo = jobserverClient(fifo);
+    // Outside FIFO reader holds the 1 fifo token; only the implicit slot (1 token) remains free.
+    expect(cargo.take(1)).toBe(1);
+
+    // Holder A takes the implicit slot + lock L.
+    const holderA = await takeParentCpuTokens(parent, 1, null, { task: 'holder-A', lockIds: ['lock:L'] });
+    expect(holderA.granted).toBe(true);
+    if (!holderA.granted) return;
+
+    // Waiter B wants lock L (lock-blocked behind A).
+    const waiterB = childOf(
+      parent.socket,
+      JSON.stringify({ op: 'cpu-pool', version: 2, want: 1, lockIds: ['lock:L'], task: 'waiter-B' }),
+    );
+    expect(await waiterB.next()).toEqual(QUEUED);
+
+    // Disjoint waiter C arrives behind B with a disjoint lock, needing CPU (0 tokens free).
+    const disjointC = childOf(
+      parent.socket,
+      JSON.stringify({ op: 'cpu-pool', version: 2, want: 1, lockIds: ['lock:D'], task: 'disjoint-C' }),
+    );
+    expect(await disjointC.next()).toEqual(QUEUED);
+
+    // Return ONLY the outside FIFO byte while holder A STILL holds lock L!
+    // Because `needsCpu` stayed true despite B's WaitLock skip, C MUST wake immediately!
+    cargo.give(1);
+    expect(await disjointC.next()).toEqual({ ok: true, lease: 'granted', tokens: 1 });
+
+    // Now test lending barrier: release C so 1 token is free while B is still lock-blocked behind A;
+    // a lent case behind B MUST NOT be granted while ordinary waiter B waits!
+    disjointC.socket.destroy();
+    await disjointC.closed;
+    const lentCase = childOf(
+      parent.socket,
+      JSON.stringify({ op: 'cpu-pool', version: 2, want: 1, lend: true, left: 500 }),
+    );
+    expect(await lentCase.next()).toEqual(QUEUED);
+    // Release A -> B takes the freed token & lock L BEFORE the lent case gets anything!
+    holderA.release();
+    await holderA.closed;
+    expect(await waiterB.next()).toEqual({ ok: true, lease: 'granted', tokens: 1 });
+    waiterB.socket.destroy();
+    await waiterB.closed;
+    expect(await lentCase.next()).toEqual({ ok: true, lease: 'granted', tokens: 1 });
+  });
+
+  it('survives valid extreme uint32/uint64 v2 boundary frames without crashing the pool actor', async () => {
+    const made = await createCpuPool(4, NEVER, { bytes: 32 * 1024 ** 3, source: 'test' });
+    if (!made.ok) throw new Error(made.error);
+    pools.push(made.pool);
+    const parent = readInheritedCpuPool(made.pool.environment);
+    if (parent === null) throw new Error('expected inherited pool');
+
+    // Extreme floorKiB past MAX_SAFE_INTEGER/1024 -> cleanly refused as invalid-request.
+    const badFloor = childOf(
+      parent.socket,
+      JSON.stringify({ op: 'cpu-pool', version: 2, want: 1, floorKiB: Number.MAX_SAFE_INTEGER }),
+    );
+    expect(await badFloor.next()).toMatchObject({ ok: false, code: 'invalid-request' });
+
+    // Extreme valid uint32 want & measuredJobs + huge uint64 memory -> handled safely without throwing!
+    const maxU32 = 4_294_967_295;
+    const extremeProp = childOf(
+      parent.socket,
+      JSON.stringify({
+        op: 'cpu-pool',
+        version: 2,
+        want: maxU32,
+        memory: { kind: 'proportional', peakBytes: Number.MAX_SAFE_INTEGER, measuredJobs: maxU32 },
+      }),
+    );
+    expect(await extremeProp.next()).toEqual(QUEUED);
+    expect(await extremeProp.next()).toMatchObject({ ok: true, lease: 'granted', tokens: 1 });
+    extremeProp.socket.destroy();
+    await extremeProp.closed;
+
+    // A healthy subsequent request proves the pool actor survived completely intact.
+    const healthy = await takeParentCpuTokens(parent, 2, flatMemory(1024 * 1024), { task: 'healthy-after-boundary' });
+    expect(healthy.granted).toBe(true);
+    if (healthy.granted) {
+      expect(healthy.tokens).toBe(2);
+      healthy.release();
+      await healthy.closed;
     }
   });
 });

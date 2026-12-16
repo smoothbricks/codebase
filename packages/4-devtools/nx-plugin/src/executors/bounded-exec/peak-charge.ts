@@ -12,6 +12,8 @@ export type LastPeak =
       readonly peakBytes: number | null;
       readonly parallelism: number | null;
       readonly history: readonly PeakObservation[];
+      /** Credible flat peak ONLY from a passed legacy record (never from a failed/killed/partial run). */
+      readonly legacyFlatPeakBytes: number | null;
     }
   | { readonly ok: false; readonly error: string };
 
@@ -20,29 +22,29 @@ export type LastPeak =
  * in its run's pool. Null when the task has no record or its record no peak; a record that cannot be
  * read is an error naming it, never a charge of nothing. Legacy verdicts without `peakHistory`
  * synthesize a single width observation when both `peakBytes > 0` and `cpu.tokens >= 1` are present
- * on a completed verdict so warm workspaces immediately feed the learned estimator.
+ * on a passed verdict, and expose `legacyFlatPeakBytes` ONLY for passed verdicts (never failed runs).
  */
 export async function readLastPeak(directory: string): Promise<LastPeak> {
   try {
     const record = await readRecord(directory);
     if (record === null) {
-      return { ok: true, peakBytes: null, parallelism: null, history: [] };
+      return { ok: true, peakBytes: null, parallelism: null, history: [], legacyFlatPeakBytes: null };
     }
     const peakBytes = record.peakBytes;
     const parallelism = record.cpu?.tokens ?? null;
+    const passed = record.verdict.outcome === 'passed';
     if (record.peakHistory !== undefined) {
-      return { ok: true, peakBytes, parallelism, history: record.peakHistory };
+      const legacyFlatPeakBytes =
+        record.peakHistory.length === 0 && passed && peakBytes !== null && peakBytes > 0 ? peakBytes : null;
+      return { ok: true, peakBytes, parallelism, history: record.peakHistory, legacyFlatPeakBytes };
     }
-    const credibleLegacy =
-      record.verdict.outcome === 'passed' &&
-      peakBytes !== null &&
-      peakBytes > 0 &&
-      parallelism !== null &&
-      parallelism >= 1;
+    const credibleLegacy = passed && peakBytes !== null && peakBytes > 0 && parallelism !== null && parallelism >= 1;
     const history: readonly PeakObservation[] = credibleLegacy
       ? [{ jobs: parallelism, peakBytes, source: 'tree', enforcedJobs: true }]
       : [];
-    return { ok: true, peakBytes, parallelism, history };
+    const legacyFlatPeakBytes =
+      history.length === 0 && passed && peakBytes !== null && peakBytes > 0 ? peakBytes : null;
+    return { ok: true, peakBytes, parallelism, history, legacyFlatPeakBytes };
   } catch (error) {
     return {
       ok: false,

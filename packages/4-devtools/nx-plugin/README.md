@@ -2757,23 +2757,23 @@ instead of each sizing its runner to the whole host. Its scope is one run. A com
 as configured, sized only by the ceilings it inherits, and nothing is said; a cowshed job's own jobserver fifo still
 reaches it by Cargo's own rule ("Cargo reads its holder's jobserver").
 
-The run's pool charges memory too. Each task is charged its last recorded peak (`peakBytes` in its `verdict.json`,
-below), nothing while it has none, and is granted only while the charges of the tasks holding grants plus its own fit
-the run's memory: the least finite `memory.max` of the run's cgroup and its ancestors and the host's `MemTotal` on
-Linux, `hw.memsize` on macOS (`host-memory.ts`). A run whose memory cannot be read fails in `preTasksExecution`, naming
-the file or sysctl. A task whose own peak exceeds the run's memory is granted once nothing else holds memory, and its
-stderr says so; the wait line names the charge as `memory=<bytes>` or `memory=none`. A granted executor's sub-pool
-charges no memory. The charge follows the parallelism the task is lent: its record's `cpu.tokens` is the parallelism its
-peak was measured under, and the pool charges the peak in proportion to the tokens it lends when that is more
-(`ceil(peak × tokens ÷ measured)`, never less than the peak). A task whose whole ask does not fit is lent the most
-tokens that do, and its wait line names the bytes charged (`memory=<peak> charged=<bytes>`) when they differ from the
-peak. Each grant is said on the pool's stderr with the task, its charge, what the holders are charged of the run's
-memory and what the run's bound holds live (anonymous plus shared memory). A command that died of a SIGKILL this
-executor did not send, with no bound of its own ended, was killed by the kernel for memory: it runs once more, alone in
-its run's pool (`"alone":true` in the request), which grants it only while no leaf holds a grant and nothing beside it,
-and says so. A host CI scope's first run of a task it holds no record of is the `memory=none` case: the managed
-`setup-devenv` action starts a scope from the records of the pushes it follows (a pull request's base branch's, a
-release workflow's CI's) and takes, at each run, the record of every task the scope lacks
+The run's pool charges memory too. Each task is charged from its last recorded peak (`peakBytes` and bounded
+`peakHistory` in its `verdict.json`, below) — general tasks are charged nothing while unrecorded, while compiler
+workloads (Rust and Go builds) apply their bounded cold prior until their first credible measurement — and is granted
+only while the charges of the tasks holding grants plus its own fit the run's memory: the least finite `memory.max` of
+the run's cgroup and its ancestors and the host's `MemTotal` on Linux, `hw.memsize` on macOS (`host-memory.ts`). A run
+whose memory cannot be read fails in `preTasksExecution`, naming the file or sysctl. A task whose single-token charge
+alone exceeds the run's memory is granted 1 token exclusively once nothing else holds a grant, blocking neighbors until
+release, and its stderr says so; the wait line names the charge as `memory=<bytes>` or `memory=none`. A granted
+executor's sub-pool charges no memory. Protocol v2 requests carry explicit tagged memory models (`flat`, `proportional`,
+or `affine`), optional `floorKiB`, and canonical exclusive `lockIds` (keeping lock-conflicting Cargo builds at 0 CPU
+tokens and 0 memory while disjoint peers proceed). Each grant is said on the pool's stderr with the task, its charge,
+what the holders are charged of the run's memory and what the run's bound holds live (anonymous plus shared memory). A
+command that died of a SIGKILL this executor did not send, with no bound of its own ended, was killed by the kernel for
+memory: it runs once more, alone in its run's pool (`"alone":true` in the request), which grants it only while no leaf
+holds a grant and nothing beside it, and says so. A host CI scope's first run of a task it holds no record of is the
+`memory=none` case: the managed `setup-devenv` action starts a scope from the records of the pushes it follows (a pull
+request's base branch's, a release workflow's CI's) and takes, at each run, the record of every task the scope lacks
 (`specs/cowshed/05_gateway.md`, "Without mbx, every Nx run budgets itself").
 
 A child-runtime owner can diagnose a death without guessing from its WebSocket close. `bounded-exec` passes the

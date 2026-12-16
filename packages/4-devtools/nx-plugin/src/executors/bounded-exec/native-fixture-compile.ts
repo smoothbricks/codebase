@@ -1,12 +1,11 @@
 import { type IOType, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, realpathSync } from 'node:fs';
-import { mkdtemp, rm } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
-import path, { join, relative, resolve } from 'node:path';
+import { accessSync, constants, existsSync, mkdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { cp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import path, { delimiter, join, relative, resolve } from 'node:path';
 import { Readable } from 'node:stream';
 import { compile_budget } from '@smoothbricks/exec-schedule/pool-kernel';
-import { DEADLINE_PATIENCE, killProcessGroup, signalProcessGroup } from '../../process-group.js';
+import { DEADLINE_PATIENCE, describeMembersLeft, killProcessGroup, signalProcessGroup } from '../../process-group.js';
 import { createCpuPool, type FlightOutcome, joinCpuPoolFlight } from './cpu-pool.js';
 import { readRunMemory } from './host-memory.js';
 import { type LeafPeak, PEAK_FD, peakWaiter, readWaiterReport, underWaiter } from './leaf-peak.js';
@@ -24,6 +23,7 @@ import { readLastPeak } from './peak-charge.js';
 import {
   estimateMemoryRequest,
   type PeakObservation,
+  type PeakObservationSource,
   recordPeakObservation,
   type WorkloadClass,
 } from './pool-admission.js';
@@ -52,19 +52,163 @@ export function nativeCompileBudget(cores: number, runMemoryBytes: number | null
   return { want: budget.want, charge: budget.charge_mib > 0 ? budget.charge_mib * MIB : null };
 }
 
+/**
+ * Canonicalize `targetPath` even when its leaf does not exist yet (e.g., `target/` before first
+ * build) by resolving symlinks on the nearest existing ancestor and joining the remaining segments.
+ */
 function canonicalizePath(targetPath: string): string {
   const abs = resolve(targetPath);
   try {
     return realpathSync(abs);
   } catch {
-    return abs;
+    const tail: string[] = [];
+    let cur = abs;
+    for (;;) {
+      const parent = path.dirname(cur);
+      if (parent === cur) return abs;
+      tail.push(path.basename(cur));
+      cur = parent;
+      if (existsSync(cur)) {
+        try {
+          const realParent = realpathSync(cur);
+          return join(realParent, ...tail.reverse());
+        } catch {
+          return abs;
+        }
+      }
+    }
   }
+}
+
+/** Minimal POSIX shell word splitter supporting single quotes, double quotes, and backslash escapes. */
+export function splitShellArgs(command: string): string[] {
+  const words: string[] = [];
+  let current = '';
+  let inToken = false;
+  let quote: "'" | '"' | null = null;
+  for (let i = 0; i < command.length; i += 1) {
+    const ch = command[i];
+    if (ch === undefined) break;
+    if (quote === "'") {
+      if (ch === "'") {
+        quote = null;
+      } else {
+        current += ch;
+      }
+      continue;
+    }
+    if (quote === '"') {
+      if (ch === '"') {
+        quote = null;
+      } else if (ch === '\\' && i + 1 < command.length) {
+        const next = command[i + 1];
+        if (next === '"' || next === '\\' || next === '$' || next === '`') {
+          current += next;
+          i += 1;
+        } else {
+          current += ch;
+        }
+      } else {
+        current += ch;
+      }
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      inToken = true;
+    } else if (ch === '\\' && i + 1 < command.length) {
+      current += command[i + 1] ?? '';
+      i += 1;
+      inToken = true;
+    } else if (/\s/.test(ch)) {
+      if (inToken) {
+        words.push(current);
+        current = '';
+        inToken = false;
+      }
+    } else if (ch === ';' || ch === '&' || ch === '|') {
+      if (inToken) {
+        words.push(current);
+        current = '';
+        inToken = false;
+      }
+      if ((ch === '&' || ch === '|') && command[i + 1] === ch) {
+        words.push(ch + ch);
+        i += 1;
+      } else {
+        words.push(ch);
+      }
+    } else {
+      current += ch;
+      inToken = true;
+    }
+  }
+  if (inToken) words.push(current);
+  return words;
 }
 
 /** Strip a cargo-zigbuild glibc suffix (`x86_64-unknown-linux-gnu.2.17` -> `x86_64-unknown-linux-gnu`). */
 function bareCargoTriple(target: string): string {
   const match = /\.\d+\.\d+$/.exec(target);
   return match === null ? target : target.slice(0, match.index);
+}
+
+/**
+ * Extract `[build] target-dir` and `[build] build-dir` from `.cargo/config.toml` or `.cargo/config`
+ * walking upward from `startDir` (bounded by `workspaceRoot`), resolving relative values against
+ * the directory containing `.cargo/` (Cargo's exact resolution rule).
+ */
+function readCargoConfigDirs(
+  startDir: string,
+  workspaceRoot: string,
+): { readonly targetDir: string | null; readonly buildDir: string | null } {
+  const stopAt = canonicalizePath(workspaceRoot);
+  let cur = canonicalizePath(startDir);
+  let targetDir: string | null = null;
+  let buildDir: string | null = null;
+  for (;;) {
+    for (const candidate of [join(cur, '.cargo', 'config.toml'), join(cur, '.cargo', 'config')]) {
+      if (!existsSync(candidate)) continue;
+      try {
+        const text = readFileSync(candidate, 'utf8');
+        let inBuild = false;
+        for (const rawLine of text.split(/\r?\n/)) {
+          const line = rawLine.replace(/#.*$/, '').trim();
+          if (line.length === 0) continue;
+          const section = /^\[([^\]]+)\]$/.exec(line);
+          if (section !== null) {
+            inBuild = section[1]?.trim() === 'build';
+            continue;
+          }
+          if (!inBuild) continue;
+          if (targetDir === null) {
+            const m = /^target-dir\s*=\s*(?:"([^"]+)"|'([^']+)')/.exec(line);
+            const raw = m?.[1] ?? m?.[2];
+            if (raw !== undefined && raw.trim() !== '') {
+              targetDir = resolve(cur, raw.trim());
+            }
+          }
+          if (buildDir === null) {
+            const m = /^build-dir\s*=\s*(?:"([^"]+)"|'([^']+)')/.exec(line);
+            const raw = m?.[1] ?? m?.[2];
+            if (raw !== undefined && raw.trim() !== '') {
+              buildDir = resolve(cur, raw.trim());
+            }
+          }
+        }
+      } catch {
+        // Ignore unreadable config file and keep walking.
+      }
+      if (targetDir !== null && buildDir !== null) {
+        return { targetDir, buildDir };
+      }
+    }
+    if (cur === stopAt) break;
+    const parent = path.dirname(cur);
+    if (parent === cur) break;
+    cur = parent;
+  }
+  return { targetDir, buildDir };
 }
 
 export interface CargoLockSpec {
@@ -123,39 +267,63 @@ export function findCargoWorkspaceRoot(startDir: string, workspaceRoot: string):
   return foundManifestDir ?? stopAt;
 }
 
+export interface CargoDirectoryOverrides {
+  readonly manifestPath?: string | null | undefined;
+  readonly targetDir?: string | null | undefined;
+}
+
 /**
- * Resolve Cargo's effective `(buildDirectory, targetDirectory)` from environment overrides and
+ * Resolve Cargo's effective `(buildDirectory, targetDirectory, cargoRoot)` honoring CLI overrides
+ * (`--manifest-path`, `--target-dir`), environment overrides (`CARGO_TARGET_DIR`,
+ * `CARGO_BUILD_BUILD_DIR`), `.cargo/config.toml` (`[build] target-dir` / `build-dir`), and
  * enclosing Cargo workspace layout without spawning Cargo.
  */
 export function resolveCargoDirectories(
   cwd: string,
   workspaceRoot: string,
   env: Readonly<NodeJS.ProcessEnv>,
+  overrides?: CargoDirectoryOverrides,
 ): { readonly buildDirectory: string; readonly targetDirectory: string; readonly cargoRoot: string } {
-  const cargoRoot = findCargoWorkspaceRoot(cwd, workspaceRoot);
-  const targetDirectory =
-    env.CARGO_TARGET_DIR !== undefined && env.CARGO_TARGET_DIR.trim() !== ''
-      ? resolve(cwd, env.CARGO_TARGET_DIR)
-      : join(cargoRoot, 'target');
-  const buildDirectory =
+  const startDir =
+    overrides?.manifestPath !== undefined && overrides.manifestPath !== null && overrides.manifestPath.trim() !== ''
+      ? path.dirname(resolve(cwd, overrides.manifestPath))
+      : cwd;
+  const cargoRoot = findCargoWorkspaceRoot(startDir, workspaceRoot);
+  const configDirs = readCargoConfigDirs(startDir, workspaceRoot);
+  const rawTargetDir =
+    overrides?.targetDir !== undefined && overrides.targetDir !== null && overrides.targetDir.trim() !== ''
+      ? resolve(cwd, overrides.targetDir)
+      : env.CARGO_TARGET_DIR !== undefined && env.CARGO_TARGET_DIR.trim() !== ''
+        ? resolve(cwd, env.CARGO_TARGET_DIR)
+        : (configDirs.targetDir ?? join(cargoRoot, 'target'));
+  const rawBuildDir =
     env.CARGO_BUILD_BUILD_DIR !== undefined && env.CARGO_BUILD_BUILD_DIR.trim() !== ''
       ? resolve(cwd, env.CARGO_BUILD_BUILD_DIR)
-      : targetDirectory;
-  return { buildDirectory, targetDirectory, cargoRoot };
+      : (configDirs.buildDir ?? rawTargetDir);
+  return {
+    buildDirectory: canonicalizePath(rawBuildDir),
+    targetDirectory: canonicalizePath(rawTargetDir),
+    cargoRoot,
+  };
 }
 
-/** Parse Cargo profile directory (`debug`, `release`, or custom) and optional `--target` from args or shell command. */
+/** Parse Cargo profile directory, optional `--target`, `--manifest-path`, and `--target-dir` from args or shell command. */
 export function parseCargoBuildLayout(argsOrCommand: readonly string[] | string): {
   readonly profileDir: string;
   readonly targetTriple: string | null;
+  readonly manifestPath: string | null;
+  readonly targetDir: string | null;
 } {
-  const tokens: readonly string[] =
-    typeof argsOrCommand === 'string' ? argsOrCommand.trim().split(/\s+/) : argsOrCommand;
+  const tokens: readonly string[] = typeof argsOrCommand === 'string' ? splitShellArgs(argsOrCommand) : argsOrCommand;
   let profileDir = 'debug';
   let targetTriple: string | null = null;
+  let manifestPath: string | null = null;
+  let targetDir: string | null = null;
   for (let i = 0; i < tokens.length; i += 1) {
     const token = tokens[i];
     if (token === undefined) continue;
+    // Stop scanning flags once a command separator begins a downstream step (e.g. `&& smoo-nx-build-inputs`).
+    if (token === '&&' || token === '||' || token === ';') break;
     if (token === '--release' || token === '-r') {
       profileDir = 'release';
     } else if (token === '--profile') {
@@ -175,9 +343,125 @@ export function parseCargoBuildLayout(argsOrCommand: readonly string[] | string)
       }
     } else if (token.startsWith('--target=')) {
       targetTriple = bareCargoTriple(token.slice('--target='.length));
+    } else if (token === '--manifest-path') {
+      const next = tokens[i + 1];
+      if (next !== undefined) {
+        manifestPath = next;
+        i += 1;
+      }
+    } else if (token.startsWith('--manifest-path=')) {
+      manifestPath = token.slice('--manifest-path='.length);
+    } else if (token === '--target-dir') {
+      const next = tokens[i + 1];
+      if (next !== undefined) {
+        targetDir = next;
+        i += 1;
+      }
+    } else if (token.startsWith('--target-dir=')) {
+      targetDir = token.slice('--target-dir='.length);
     }
   }
-  return { profileDir, targetTriple };
+  return { profileDir, targetTriple, manifestPath, targetDir };
+}
+
+export interface RunFlightIdentity {
+  readonly costKey: string;
+  readonly cwd: string;
+  readonly buildDirectory: string;
+  readonly targetDirectory: string;
+  readonly storeDir: string;
+  readonly fixtureCommand: string;
+  readonly cargoExecutable?: string | undefined;
+}
+
+/** Resolve the first executable `cargo` on `env.PATH` (or `env.CARGO`) so wrapped/overlaid toolchains get distinct flights. */
+function resolveCargoExecutable(cwd: string, env: Readonly<NodeJS.ProcessEnv>): string {
+  const explicit = env.CARGO;
+  if (explicit !== undefined && explicit !== '') {
+    return canonicalizePath(resolve(cwd, explicit));
+  }
+  const binary = process.platform === 'win32' ? 'cargo.exe' : 'cargo';
+  const realCwd = canonicalizePath(cwd);
+  for (const entry of (env.PATH ?? '').split(delimiter)) {
+    const dir = entry === '' ? realCwd : resolve(realCwd, entry);
+    const candidate = join(dir, binary);
+    try {
+      const info = statSync(candidate);
+      if (!info.isFile()) continue;
+      accessSync(candidate, constants.X_OK);
+      return realpathSync.native(candidate);
+    } catch {
+      // Missing or non-executable candidate on PATH; keep scanning.
+    }
+  }
+  return binary;
+}
+
+/**
+ * Exact run-local singleflight work identity — separate from the reusable cross-run `costKey` —
+ * binding resolved directories, `cwd`, `storeDir`, resolved `cargo` binary, and exact
+ * `fixtureCommand` so two distinct compilations in the same run never coalesce onto the wrong flight.
+ */
+export function runFlightKey(identity: RunFlightIdentity): string {
+  const hash = createHash('sha256')
+    .update('flight-v3\0')
+    .update(identity.costKey)
+    .update('\0')
+    .update(canonicalizePath(identity.cwd))
+    .update('\0')
+    .update(canonicalizePath(identity.buildDirectory))
+    .update('\0')
+    .update(canonicalizePath(identity.targetDirectory))
+    .update('\0')
+    .update(canonicalizePath(identity.storeDir))
+    .update('\0')
+    .update(identity.cargoExecutable ?? '')
+    .update('\0')
+    .update(identity.fixtureCommand)
+    .digest('hex')
+    .slice(0, 24);
+  return `precompile:${hash}`;
+}
+
+function rewriteJsonPathPrefix(text: string, fromPrefixes: readonly string[], toPrefix: string): string {
+  const parsed: unknown = JSON.parse(text);
+  return JSON.stringify(parsed, (_key, value: unknown) => {
+    if (typeof value !== 'string') return value;
+    for (const prefix of fromPrefixes) {
+      if (value === prefix) return toPrefix;
+      if (value.startsWith(`${prefix}${path.sep}`) || value.startsWith(`${prefix}/`)) {
+        return `${toPrefix}${value.slice(prefix.length)}`;
+      }
+    }
+    return value;
+  });
+}
+
+/**
+ * Materialize an invocation-private copy of a completed flight's fixture directory (`cargo-metadata.json`,
+ * `binaries-metadata.json`, and any private promoted executables under `final/`), rewriting any embedded
+ * `flightDir/final` paths to `targetDir/final` so each consumer owns and cleans up its own directory.
+ */
+export async function materializePrivateFixtureDir(sourceDir: string, targetDir: string): Promise<void> {
+  await cp(sourceDir, targetDir, { recursive: true, force: true });
+  const sourceFinal = join(sourceDir, 'final');
+  const realSourceFinal = join(canonicalizePath(sourceDir), 'final');
+  const fromPrefixes = sourceFinal === realSourceFinal ? [sourceFinal] : [sourceFinal, realSourceFinal];
+  const targetFinal = join(targetDir, 'final');
+  for (const jsonName of ['cargo-metadata.json', 'binaries-metadata.json'] as const) {
+    const filePath = join(targetDir, jsonName);
+    if (!existsSync(filePath)) continue;
+    const raw = await readFile(filePath, 'utf8');
+    await writeFile(filePath, rewriteJsonPathPrefix(raw, fromPrefixes, targetFinal));
+  }
+  const layoutPath = join(targetDir, 'layout.toml');
+  if (existsSync(layoutPath)) {
+    let text = await readFile(layoutPath, 'utf8');
+    for (const prefix of fromPrefixes) {
+      text = text.replaceAll(JSON.stringify(prefix), JSON.stringify(targetFinal));
+    }
+    await writeFile(layoutPath, text);
+  }
 }
 
 export interface StableCompileIdentity {
@@ -251,11 +535,20 @@ export interface RunMeasuredCompileOptions {
   readonly setCargoBuildJobs?: boolean | undefined;
   readonly appendStderr: (chunk: string) => void;
   readonly spawnTarget: (env: NodeJS.ProcessEnv) => MeasuredSpawnTarget;
+  /** Optional cancellation signal (e.g. leader socket loss or SIGINT/SIGTERM) that terminates the compile tree. */
+  readonly withdrawn?: AbortSignal | undefined;
+  /**
+   * Optional hook invoked ONLY on a clean successful compile while the Cargo lock grant is still
+   * held (e.g. `cargo-zigbuild` snapshotting its artifact + dep-info before another Cargo build can
+   * overwrite the shared target directory).
+   */
+  readonly onBeforeRelease?: () => Promise<void>;
   /** Optional override for tests (replaces child process execution). */
   readonly runCustom?: (env: NodeJS.ProcessEnv) => Promise<{
     readonly exitCode: number;
     readonly signal?: NodeJS.Signals | null;
     readonly peakBytes?: number | null;
+    readonly peakSource?: PeakObservationSource;
     readonly timedOut?: boolean;
   }>;
   /** Optional override for tests (replaces `readRunMemory`). */
@@ -269,12 +562,14 @@ export interface MeasuredCompileResult {
   readonly exitCode: number;
   readonly signal: NodeJS.Signals | null;
   readonly timedOut: boolean;
+  readonly cancelled: boolean;
   readonly error: string | null;
   readonly grantedTokens: number | null;
   readonly wantJobs: number;
   readonly queueWaitMs: number;
   readonly compileMs: number;
   readonly peakBytes: number | null;
+  readonly peakSource: PeakObservationSource | null;
   readonly basis: string;
 }
 
@@ -290,14 +585,28 @@ async function runWithWaiterAndSubtree(
   killAfterMs: number,
   owner: SubtreeOwner | null,
   appendStderr: (chunk: string) => void,
+  cancelSignal?: AbortSignal,
 ): Promise<{
   readonly exitCode: number;
   readonly signal: NodeJS.Signals | null;
   readonly peak: LeafPeak;
   readonly timedOut: boolean;
+  readonly cancelled: boolean;
+  readonly retireError: string | null;
   readonly spawnErrorCode?: string;
   readonly spawnErrorMessage?: string;
 }> {
+  if (cancelSignal?.aborted === true) {
+    return {
+      exitCode: 130,
+      signal: 'SIGTERM',
+      peak: { kind: 'unmeasured', reason: 'compile cancelled before start' },
+      timedOut: false,
+      cancelled: true,
+      retireError: null,
+    };
+  }
+
   const waiter = peakWaiter();
   let spawnFile = target.file;
   let spawnArgs = [...target.args];
@@ -360,51 +669,58 @@ async function runWithWaiterAndSubtree(
 
   let settled = false;
   let timedOut = false;
+  let cancelled = false;
+  let retireError: string | null = null;
   let spawnErrorCode: string | undefined;
   let spawnErrorMessage: string | undefined;
   let timeoutHandle: NodeJS.Timeout | undefined;
-  let termination: Promise<void> = Promise.resolve();
+  let termination: Promise<void> | null = null;
 
   let resolveExit!: (status: { code: number | null; signal: NodeJS.Signals | null }) => void;
   const exited = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((done) => {
     resolveExit = done;
   });
 
-  const terminateTree = async (): Promise<void> => {
-    const pid = child.pid;
-    if (pid !== undefined && process.platform !== 'win32') {
-      try {
-        signalProcessGroup(pid, 'SIGTERM');
-      } catch {
-        // Process group already exited.
+  const terminateTree = (): Promise<void> => {
+    if (termination !== null) return termination;
+    termination = (async (): Promise<void> => {
+      const pid = child.pid;
+      if (pid !== undefined && process.platform !== 'win32') {
+        try {
+          signalProcessGroup(pid, 'SIGTERM');
+        } catch {
+          // Process group already exited.
+        }
+        if (!settled && killAfterMs > 0) {
+          let graceTimer: NodeJS.Timeout | undefined;
+          await Promise.race([
+            exited,
+            new Promise<void>((done) => {
+              graceTimer = setTimeout(done, killAfterMs);
+              graceTimer.unref();
+            }),
+          ]);
+          clearTimeout(graceTimer);
+        }
+        try {
+          const membersLeft = await killProcessGroup(pid, DEADLINE_PATIENCE, (group) => {
+            signalProcessGroup(group, 'SIGKILL');
+          });
+          if (membersLeft) {
+            retireError ??= describeMembersLeft(pid);
+          }
+        } catch (error) {
+          retireError ??= `failed to kill compile process group ${pid}: ${error instanceof Error ? error.message : String(error)}`;
+        }
+      } else if (pid !== undefined) {
+        try {
+          child.kill('SIGKILL');
+        } catch {
+          // Already exited.
+        }
       }
-      if (!settled && killAfterMs > 0) {
-        await Promise.race([
-          exited,
-          new Promise<void>((done) => {
-            const grace = setTimeout(done, killAfterMs);
-            grace.unref();
-          }),
-        ]);
-      }
-      try {
-        await killProcessGroup(pid, DEADLINE_PATIENCE, (group) => {
-          signalProcessGroup(group, 'SIGKILL');
-        });
-      } catch {
-        // Group already gone.
-      }
-    } else if (pid !== undefined) {
-      try {
-        child.kill('SIGTERM');
-      } catch {
-        // Already exited.
-      }
-    }
-    if (!settled) {
-      settled = true;
-      resolveExit({ code: 124, signal: 'SIGKILL' });
-    }
+    })();
+    return termination;
   };
 
   if (timeoutMs !== undefined && timeoutMs > 0) {
@@ -412,9 +728,23 @@ async function runWithWaiterAndSubtree(
       if (settled) return;
       timedOut = true;
       appendStderr(`cowshed: compile timed out after ${timeoutMs}ms; terminating process tree\n`);
-      termination = terminateTree();
+      void terminateTree();
     }, timeoutMs);
     timeoutHandle.unref();
+  }
+
+  const onCancel = (): void => {
+    if (settled) return;
+    cancelled = true;
+    appendStderr('cowshed: compile cancelled; terminating process tree\n');
+    void terminateTree();
+  };
+  if (cancelSignal !== undefined) {
+    if (cancelSignal.aborted) {
+      onCancel();
+    } else {
+      cancelSignal.addEventListener('abort', onCancel, { once: true });
+    }
   }
 
   child.once('error', (error: NodeJS.ErrnoException) => {
@@ -437,28 +767,51 @@ async function runWithWaiterAndSubtree(
     }
   });
 
+  // Always await real child reap + full termination before proceeding to subtree retirement.
   const status = await exited;
   clearTimeout(timeoutHandle);
-  await termination;
+  cancelSignal?.removeEventListener('abort', onCancel);
+  if (termination !== null) {
+    await termination;
+  }
 
-  // Always retire the owned subtree BEFORE returning (and BEFORE releasing CPU/lock grants!).
+  // Always verify owned-subtree retirement (or process-group emptiness) BEFORE returning/releasing grants!
   if (owner !== null && admissionPromise !== null) {
     const admitted = await admissionPromise;
     if (admitted.kind === 'admitted') {
       const retired = await owner.retire(admitted.handle, killAfterMs);
       if (retired.kind === 'failed') {
-        appendStderr(`cowshed: could not retire compile subtree: ${retired.detail}\n`);
+        const msg = `could not retire compile subtree: ${retired.detail}`;
+        retireError ??= msg;
+        appendStderr(`cowshed: ${msg}\n`);
       } else if (retired.kind === 'refused') {
-        appendStderr(`cowshed: supervisor refused compile subtree retirement (${retired.reason})\n`);
+        const msg = `supervisor refused compile subtree retirement (${retired.reason})`;
+        retireError ??= msg;
+        appendStderr(`cowshed: ${msg}\n`);
       }
+    } else if (admitted.kind === 'refused') {
+      const msg = `supervisor refused compile subtree admission (${admitted.reason})`;
+      retireError ??= msg;
+      appendStderr(`cowshed: ${msg}\n`);
+    } else {
+      const msg = `compile subtree admission failed: ${admitted.detail}`;
+      retireError ??= msg;
+      appendStderr(`cowshed: ${msg}\n`);
     }
-  } else if (child.pid !== undefined && process.platform !== 'win32' && timedOut) {
+  } else if (child.pid !== undefined && process.platform !== 'win32') {
     try {
-      await killProcessGroup(child.pid, DEADLINE_PATIENCE, (group) => {
+      const membersLeft = await killProcessGroup(child.pid, DEADLINE_PATIENCE, (group) => {
         signalProcessGroup(group, 'SIGKILL');
       });
-    } catch {
-      // Group already empty.
+      if (membersLeft) {
+        const msg = describeMembersLeft(child.pid);
+        retireError ??= msg;
+        appendStderr(`cowshed: ${msg}\n`);
+      }
+    } catch (error) {
+      const msg = `failed to verify compile process group ${child.pid} empty: ${error instanceof Error ? error.message : String(error)}`;
+      retireError ??= msg;
+      appendStderr(`cowshed: ${msg}\n`);
     }
   }
 
@@ -468,10 +821,12 @@ async function runWithWaiterAndSubtree(
       : { kind: 'unmeasured', reason: waiter.kind === 'unmeasured' ? waiter.reason : 'no peak waiter' };
 
   return {
-    exitCode: timedOut ? 124 : (status.code ?? (status.signal !== null ? 1 : 0)),
+    exitCode: timedOut ? 124 : cancelled ? 130 : (status.code ?? (status.signal !== null ? 1 : 0)),
     signal: status.signal,
     peak,
     timedOut,
+    cancelled,
+    retireError,
     spawnErrorCode,
     spawnErrorMessage,
   };
@@ -480,23 +835,70 @@ async function runWithWaiterAndSubtree(
 /**
  * Shared measured compiler execution helper used by both singleflight native test precompilation
  * and `cargo-zigbuild`:
- * - Reads bounded width observation history from the task/compile `verdict.json` (no second store).
+ * - Reads bounded width observation history from the task/compile `verdict.json` (no second store),
+ *   failing closed on unreadable verdicts or unreadable run memory.
  * - Computes `(wantJobs, taggedMemoryModel, floorBytes)` via `estimateMemoryRequest`.
  * - Requests atomic `(lockIds, wantJobs, memory)` from `cpu-pool` so lock-blocked builds hold 0 CPU & 0 RAM.
  * - Runs the compiler inside a dedicated private sub-pool FIFO under `peak-waiter` + `owned-subtree`.
- * - Retires the owned subtree and closes the sub-pool BEFORE releasing the `cpu-pool` grant.
- * - Writes updated `verdict.json` with bounded `peakHistory` on credible completed runs.
+ * - Cancels the compiler on caller abort or parent grant loss, verifies process-group & owned-subtree
+ *   retirement, invokes optional `onBeforeRelease` while holding the Cargo lock, closes the sub-pool,
+ *   and ONLY THEN releases the `cpu-pool` grant.
+ * - Writes updated `verdict.json` with bounded `peakHistory` ONLY on credible, cleanly-retired runs.
  */
 export async function runMeasuredCompile(options: RunMeasuredCompileOptions): Promise<MeasuredCompileResult> {
   const killAfterMs = options.killAfterMs ?? DEFAULT_KILL_AFTER_MS;
   const lastPeak = options.verdictDirectory !== undefined ? await readLastPeak(options.verdictDirectory) : null;
+  if (lastPeak !== null && !lastPeak.ok) {
+    options.appendStderr(`cowshed: ${lastPeak.error}\n`);
+    return {
+      ok: false,
+      exitCode: 1,
+      signal: null,
+      timedOut: false,
+      cancelled: false,
+      error: lastPeak.error,
+      grantedTokens: null,
+      wantJobs: Math.max(1, Math.floor(options.demandJobs)),
+      queueWaitMs: 0,
+      compileMs: 0,
+      peakBytes: null,
+      peakSource: null,
+      basis: 'unreadable-verdict',
+    };
+  }
   const history: readonly PeakObservation[] = lastPeak?.ok === true ? lastPeak.history : [];
-  const legacyFlatPeakBytes = lastPeak?.ok === true && history.length === 0 ? lastPeak.peakBytes : null;
+  const legacyFlatPeakBytes = lastPeak?.ok === true ? lastPeak.legacyFlatPeakBytes : null;
 
-  const memoryBytes =
-    options.readMemoryBytes !== undefined
-      ? await options.readMemoryBytes()
-      : await readRunMemory().then((reading) => (reading.ok ? reading.memory.bytes : null));
+  let memoryBytes: number | null;
+  if (options.readMemoryBytes !== undefined) {
+    memoryBytes = await options.readMemoryBytes();
+  } else {
+    const reading = await readRunMemory();
+    if (!reading.ok) {
+      if (options.inherited !== null) {
+        const msg = `cannot read run memory for measured compile: ${reading.error}`;
+        options.appendStderr(`cowshed: ${msg}\n`);
+        return {
+          ok: false,
+          exitCode: 1,
+          signal: null,
+          timedOut: false,
+          cancelled: false,
+          error: msg,
+          grantedTokens: null,
+          wantJobs: Math.max(1, Math.floor(options.demandJobs)),
+          queueWaitMs: 0,
+          compileMs: 0,
+          peakBytes: null,
+          peakSource: null,
+          basis: 'unreadable-memory',
+        };
+      }
+      memoryBytes = null;
+    } else {
+      memoryBytes = reading.memory.bytes;
+    }
+  }
 
   const estimate = estimateMemoryRequest({
     workload: options.workload,
@@ -527,12 +929,14 @@ export async function runMeasuredCompile(options: RunMeasuredCompileOptions): Pr
       exitCode: 1,
       signal: null,
       timedOut: false,
+      cancelled: false,
       error: `cowshed: cpu-pool parent pool refused: ${parent.refusal}`,
       grantedTokens: null,
       wantJobs: estimate.wantJobs,
       queueWaitMs,
       compileMs: 0,
       peakBytes: null,
+      peakSource: null,
       basis: estimate.basis,
     };
   }
@@ -549,30 +953,54 @@ export async function runMeasuredCompile(options: RunMeasuredCompileOptions): Pr
     }
   }
 
+  const cancelController = new AbortController();
+  const onWithdrawn = (): void => cancelController.abort();
+  if (options.withdrawn !== undefined) {
+    if (options.withdrawn.aborted) cancelController.abort();
+    else options.withdrawn.addEventListener('abort', onWithdrawn, { once: true });
+  }
+  let releaseRequested = false;
+  if (grant !== null) {
+    void grant.closed.then(() => {
+      // If the parent pool dies or closes our grant unexpectedly mid-compile, cancel the detached compiler!
+      if (!releaseRequested) {
+        cancelController.abort();
+      }
+    });
+  }
+
   let subPool: Awaited<ReturnType<typeof createCpuPool>> | null = null;
   const compileStartedAt = Date.now();
   let exitCode = 1;
   let signal: NodeJS.Signals | null = null;
   let timedOut = false;
+  let cancelled = false;
   let peakBytes: number | null = null;
+  let peakSource: PeakObservationSource | null = null;
   let spawnError: string | null = null;
+  let retireError: string | null = null;
+  let cleanupError: string | null = null;
+  let beforeReleaseError: string | null = null;
 
   try {
     const compileEnv: NodeJS.ProcessEnv = { ...options.env };
     if (grant !== null) {
       subPool = await createCpuPool(grant.tokens, grant.closed, null);
       if (!subPool.ok) {
+        cleanupError = `cowshed: cpu pool unavailable: ${subPool.error}`;
         return {
           ok: false,
           exitCode: 1,
           signal: null,
           timedOut: false,
-          error: `cowshed: cpu pool unavailable: ${subPool.error}`,
+          cancelled: false,
+          error: cleanupError,
           grantedTokens: grant.tokens,
           wantJobs: estimate.wantJobs,
           queueWaitMs,
           compileMs: 0,
           peakBytes: null,
+          peakSource: null,
           basis: estimate.basis,
         };
       }
@@ -589,7 +1017,9 @@ export async function runMeasuredCompile(options: RunMeasuredCompileOptions): Pr
       exitCode = custom.exitCode;
       signal = custom.signal ?? null;
       timedOut = custom.timedOut === true;
+      cancelled = cancelController.signal.aborted;
       peakBytes = custom.peakBytes ?? null;
+      peakSource = custom.peakBytes !== undefined && custom.peakBytes !== null ? (custom.peakSource ?? 'tree') : null;
     } else {
       const owner: SubtreeOwner | null =
         options.subtreeOwner !== undefined
@@ -608,39 +1038,75 @@ export async function runMeasuredCompile(options: RunMeasuredCompileOptions): Pr
         killAfterMs,
         owner,
         options.appendStderr,
+        cancelController.signal,
       );
       exitCode = ran.exitCode;
       signal = ran.signal;
       timedOut = ran.timedOut;
+      cancelled = ran.cancelled;
+      retireError = ran.retireError;
       peakBytes = ran.peak.kind === 'measured' ? ran.peak.bytes : null;
+      peakSource = ran.peak.kind === 'measured' ? ran.peak.source : null;
       if (ran.spawnErrorCode === 'ENOENT') {
         spawnError = `ENOENT: ${ran.spawnErrorMessage ?? target.file}`;
       } else if (ran.spawnErrorMessage !== undefined) {
         spawnError = ran.spawnErrorMessage;
       }
     }
-  } finally {
-    if (subPool?.ok) {
-      await subPool.pool.close();
+
+    // Run `onBeforeRelease` (e.g. private artifact + dep-info snapshot) ONLY on clean success while still holding the Cargo lock!
+    if (
+      options.onBeforeRelease !== undefined &&
+      !timedOut &&
+      !cancelled &&
+      spawnError === null &&
+      retireError === null &&
+      exitCode === 0
+    ) {
+      try {
+        await options.onBeforeRelease();
+      } catch (error) {
+        beforeReleaseError = error instanceof Error ? error.message : String(error);
+      }
     }
-    grant?.release();
+  } finally {
+    options.withdrawn?.removeEventListener('abort', onWithdrawn);
+    try {
+      if (subPool?.ok) {
+        const closed = await subPool.pool.close();
+        if (!closed.ok) {
+          cleanupError = `cpu sub-pool did not close cleanly: ${closed.error}`;
+          options.appendStderr(`cowshed: ${cleanupError}\n`);
+        }
+      }
+    } finally {
+      releaseRequested = true;
+      grant?.release();
+    }
   }
 
   const compileMs = Date.now() - compileStartedAt;
-  const ok = !timedOut && spawnError === null && exitCode === 0;
+  const operationalError = spawnError ?? retireError ?? cleanupError ?? beforeReleaseError;
+  const ok = !timedOut && !cancelled && operationalError === null && exitCode === 0;
   const grantedJobs = grant?.tokens ?? null;
 
-  // Record bounded observation history in verdict.json ONLY for credible completed runs.
+  // Record bounded observation history in verdict.json ONLY for credible, cleanly-retired passed runs.
   if (options.verdictDirectory !== undefined) {
     mkdirSync(options.verdictDirectory, { recursive: true });
     const credibleObservation =
-      ok && peakBytes !== null && peakBytes > 0 && grantedJobs !== null && grantedJobs >= 1
-        ? ({ jobs: grantedJobs, peakBytes, source: 'tree', enforcedJobs: true } as const)
+      ok &&
+      peakBytes !== null &&
+      peakBytes > 0 &&
+      peakSource !== null &&
+      peakSource !== 'rusage-fallback' &&
+      grantedJobs !== null &&
+      grantedJobs >= 1
+        ? ({ jobs: grantedJobs, peakBytes, source: peakSource, enforcedJobs: true } as const)
         : null;
     const nextHistory = recordPeakObservation(history, credibleObservation, credibleObservation !== null);
     const verdict =
-      spawnError !== null
-        ? judgeOperationalFailure(exitCode, null, { kind: 'executor', message: spawnError })
+      operationalError !== null
+        ? judgeOperationalFailure(exitCode, null, { kind: 'executor', message: operationalError })
         : judgeRun({
             exitCode,
             elapsedMs: compileMs,
@@ -669,14 +1135,22 @@ export async function runMeasuredCompile(options: RunMeasuredCompileOptions): Pr
     exitCode,
     signal,
     timedOut,
+    cancelled,
     error:
-      spawnError ??
-      (timedOut ? `compile timed out after ${options.timeoutMs}ms` : ok ? null : `exited with status ${exitCode}`),
+      operationalError ??
+      (timedOut
+        ? `compile timed out after ${options.timeoutMs}ms`
+        : cancelled
+          ? 'compile cancelled'
+          : ok
+            ? null
+            : `exited with status ${exitCode}`),
     grantedTokens: grantedJobs,
     wantJobs: estimate.wantJobs,
     queueWaitMs,
     compileMs,
     peakBytes,
+    peakSource,
     basis: estimate.basis,
   };
 }
@@ -711,28 +1185,37 @@ export interface PrecompileNativeTestOptions {
 }
 
 export type PrecompileOutcome =
-  | { readonly kind: 'cached' }
-  | { readonly kind: 'compiled'; readonly peakBytes: number | null }
-  | { readonly kind: 'waited' }
+  | { readonly kind: 'cached'; readonly fixtureArtifactsDir: string | null }
+  | { readonly kind: 'compiled'; readonly peakBytes: number | null; readonly fixtureArtifactsDir: string | null }
+  | { readonly kind: 'waited'; readonly fixtureArtifactsDir: string | null }
   | { readonly kind: 'absent'; readonly reason: string }
   | { readonly kind: 'failed'; readonly exitCode: number; readonly error: string; readonly timedOut?: boolean };
 
+function hasReusableFixtureArtifacts(dir: string): boolean {
+  return existsSync(join(dir, 'binaries-metadata.json')) && existsSync(join(dir, 'cargo-metadata.json'));
+}
+
 /**
- * Run-scoped socket singleflight per-crate precompilation for sharded `nativeTest` leaves running
+ * Run-scoped socket singleflight per-crate precompilation for `nativeTest` leaves running
  * under an Nx run's `cpu-pool`.
  *
  * - Singleflight coordination lives inside the `cpu-pool` server (`join-flight` / `complete-flight`):
  *   zero lock polling, zero PID lockfiles, zero success-only `done` stamps.
  * - Waiting followers hold 0 CPU tokens and 0 memory and receive the terminal result immediately
  *   over the socket on leader completion, failure, or leader death.
- * - The leader compiles via `runMeasuredCompile` with stable cost identity (separate from the
- *   ephemeral flight ID), canonical Cargo lock IDs, `peak-waiter`, `owned-subtree` teardown, and
- *   verdict feedback into `peakHistory`.
+ * - Run-local `flightKey` (binding resolved directories, `cwd`, `storeDir`, and exact `fixtureCommand`)
+ *   is kept distinct from the cross-run `costKey` (`stableCompileCostKey`).
+ * - Compiled fixture artifacts (including private promoted executables under `<flightDir>/final`)
+ *   are stored inside the run's `cpu-pool` directory so every sibling reuses them directly without
+ *   re-invoking Cargo under its test grant, and removed automatically when the run's pool closes.
  */
 export async function precompileNativeTestOnce(options: PrecompileNativeTestOptions): Promise<PrecompileOutcome> {
   const workspaceRoot = options.workspaceRoot ?? options.cwd;
-  const dirs = resolveCargoDirectories(options.cwd, workspaceRoot, options.env);
   const layout = parseCargoBuildLayout(options.cargoArgs);
+  const dirs = resolveCargoDirectories(options.cwd, workspaceRoot, options.env, {
+    manifestPath: layout.manifestPath,
+    targetDir: layout.targetDir,
+  });
   const toolchain = toolchainIdentityFromEnv(options.env);
   const costKey = stableCompileCostKey({
     workspaceRoot,
@@ -742,7 +1225,16 @@ export async function precompileNativeTestOnce(options: PrecompileNativeTestOpti
     profile: layout.profileDir,
     toolchain,
   });
-  const flightKey = `precompile:${costKey}`;
+  const flightKey = runFlightKey({
+    costKey,
+    cwd: options.cwd,
+    buildDirectory: dirs.buildDirectory,
+    targetDirectory: dirs.targetDirectory,
+    storeDir: options.storeDir,
+    cargoExecutable: resolveCargoExecutable(options.cwd, options.env),
+    fixtureCommand: options.fixtureCommand,
+  });
+  const flightDir = join(path.dirname(options.inherited.socket), 'flights', flightKey.replace(/[^a-zA-Z0-9_-]/g, '_'));
   const label =
     options.taskId !== undefined ? `${options.taskId}:precompile` : `native-test:${options.cargoArgs.join(' ')}`;
 
@@ -755,7 +1247,10 @@ export async function precompileNativeTestOnce(options: PrecompileNativeTestOpti
   }
   if (joined.kind === 'result') {
     if (joined.outcome.status === 'succeeded') {
-      return joined.waited ? { kind: 'waited' } : { kind: 'cached' };
+      const artifacts = hasReusableFixtureArtifacts(flightDir) ? flightDir : null;
+      return joined.waited
+        ? { kind: 'waited', fixtureArtifactsDir: artifacts }
+        : { kind: 'cached', fixtureArtifactsDir: artifacts };
     }
     return { kind: 'failed', exitCode: joined.outcome.exitCode, error: joined.outcome.error };
   }
@@ -772,17 +1267,30 @@ export async function precompileNativeTestOnce(options: PrecompileNativeTestOpti
       ? taskDirectory(options.workspaceDataDir, costKey)
       : join(options.storeDir, 'verdicts', costKey.replace(/[^a-zA-Z0-9_-]/g, '_'));
 
-  let tempFixture: string | null = null;
+  // Cancel detached compiler if either the caller withdraws OR the leader socket closes unexpectedly.
+  const leaderCancel = new AbortController();
+  const onWithdrawn = (): void => leaderCancel.abort();
+  if (options.withdrawn !== undefined) {
+    if (options.withdrawn.aborted) leaderCancel.abort();
+    else options.withdrawn.addEventListener('abort', onWithdrawn, { once: true });
+  }
+  let completionStarting = false;
+  void joined.closed.then(() => {
+    if (!completionStarting) {
+      leaderCancel.abort();
+    }
+  });
+
   let terminal: FlightOutcome = { status: 'failed', exitCode: 1, error: 'precompile did not finish' };
   let compiledPeakBytes: number | null = null;
   let timedOut = false;
 
   try {
-    tempFixture = await mkdtemp(join(tmpdir(), 'smoo-precompile-'));
-    const fixtureDir = tempFixture;
+    await rm(flightDir, { recursive: true, force: true }).catch(() => {});
+    await mkdir(flightDir, { recursive: true });
     const baseEnv: NodeJS.ProcessEnv = {
       ...options.env,
-      [FIXTURE_DIRECTORY_ENV]: fixtureDir,
+      [FIXTURE_DIRECTORY_ENV]: flightDir,
       [FIXTURE_STORE_ENV]: options.storeDir,
     };
 
@@ -803,17 +1311,18 @@ export async function precompileNativeTestOnce(options: PrecompileNativeTestOpti
       appendStderr: options.appendStderr,
       readMemoryBytes: options.readMemoryBytes,
       subtreeOwner: options.subtreeOwner,
+      withdrawn: leaderCancel.signal,
       spawnTarget: () => ({
         file: '/bin/sh',
         args: ['-c', options.fixtureCommand],
       }),
       ...(runCompileMeasured !== undefined
         ? {
-            runCustom: (compileEnv) => runCompileMeasured(compileEnv, fixtureDir),
+            runCustom: (compileEnv) => runCompileMeasured(compileEnv, flightDir),
           }
         : runCompile !== undefined
           ? {
-              runCustom: async (compileEnv) => ({ exitCode: await runCompile(compileEnv, fixtureDir) }),
+              runCustom: async (compileEnv) => ({ exitCode: await runCompile(compileEnv, flightDir) }),
             }
           : {}),
     });
@@ -834,14 +1343,26 @@ export async function precompileNativeTestOnce(options: PrecompileNativeTestOpti
       error: error instanceof Error ? error.message : String(error),
     };
   } finally {
-    if (tempFixture !== null) {
-      await rm(tempFixture, { recursive: true, force: true }).catch(() => {});
+    options.withdrawn?.removeEventListener('abort', onWithdrawn);
+    if (terminal.status !== 'succeeded') {
+      await rm(flightDir, { recursive: true, force: true }).catch(() => {});
     }
-    await joined.complete(terminal);
+    completionStarting = true;
+  }
+
+  const ack = await joined.complete(terminal);
+  if (!ack.ok) {
+    return {
+      kind: 'failed',
+      exitCode: terminal.status === 'failed' ? terminal.exitCode : 1,
+      error: terminal.status === 'failed' ? `${terminal.error}; ${ack.reason}` : ack.reason,
+      timedOut,
+    };
   }
 
   if (terminal.status === 'succeeded') {
-    return { kind: 'compiled', peakBytes: compiledPeakBytes };
+    const artifacts = hasReusableFixtureArtifacts(flightDir) ? flightDir : null;
+    return { kind: 'compiled', peakBytes: compiledPeakBytes, fixtureArtifactsDir: artifacts };
   }
   return { kind: 'failed', exitCode: terminal.exitCode, error: terminal.error, timedOut };
 }

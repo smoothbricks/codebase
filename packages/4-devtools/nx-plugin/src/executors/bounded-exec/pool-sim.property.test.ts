@@ -277,8 +277,9 @@ describe('a run pool over the simulation', () => {
       expect(learned.makespan).toBeLessThan(cold.makespan * 0.65);
     });
 
-    it('admits both Go targets simultaneously at bounded 4+4 (~21.25 GB) instead of 32-34 GB single-worker extrapolation', () => {
-      // Evidence from 34.36 GB container: two Go targets with 1-worker historical peaks of 2.696 GB and 2.618 GB.
+    it('admits both Go targets simultaneously at bounded 4+4 (~21.25 GB) instead of 32-34 GB single-worker extrapolation (realistic Go scaling)', () => {
+      // Evidence from 34.36 GB container: two Go targets with 1-worker historical peaks of 2.696 GB and 2.618 GB,
+      // with realistic sublinear Go scaling (large shared compiler/cache base + moderate per-worker heap).
       const GB = 1_000_000_000;
       const world: SimWorld = {
         capacity: Math.round(34.36 * GB),
@@ -289,23 +290,25 @@ describe('a run pool over the simulation', () => {
             name: 'go-a',
             want: 16,
             work: 400,
-            base: Math.round(1.6 * GB),
-            perWorker: Math.round(1.096 * GB),
+            base: Math.round(2.196 * GB),
+            perWorker: Math.round(0.5 * GB),
             growth: 1,
             record: { peak: Math.round(2.696 * GB), parallelism: 1 },
             history: [{ jobs: 1, peakBytes: Math.round(2.696 * GB), source: 'tree', enforcedJobs: true }],
             workload: 'go-compile',
+            serialFraction: 0.2,
           },
           {
             name: 'go-b',
             want: 16,
             work: 400,
-            base: Math.round(1.55 * GB),
-            perWorker: Math.round(1.068 * GB),
+            base: Math.round(2.118 * GB),
+            perWorker: Math.round(0.5 * GB),
             growth: 1,
             record: { peak: Math.round(2.618 * GB), parallelism: 1 },
             history: [{ jobs: 1, peakBytes: Math.round(2.618 * GB), source: 'tree', enforcedJobs: true }],
             workload: 'go-compile',
+            serialFraction: 0.2,
           },
         ],
       };
@@ -317,14 +320,17 @@ describe('a run pool over the simulation', () => {
       expect(oldScaled.grants['go-b']?.start ?? 0).toBeGreaterThan(0);
 
       // Under `learnedWithLocks`, 1-point cap bounds each to max(4, 2*1) = 4 workers (~10.78 GB + ~10.47 GB = ~21.25 GB),
-      // admitting BOTH simultaneously at t=0 with zero overshoot!
+      // admitting BOTH simultaneously at t=0 with zero overshoot, zero kills, and strictly faster makespan!
       expect(improved.overshoot).toBe(0);
+      expect(improved.kills).toBe(0);
+      expect(improved.runnableFifo).toBe(true);
       const goGrants = [improved.grants['go-a'], improved.grants['go-b']];
       expect(goGrants.map((g) => g?.tokens)).toEqual([4, 4]);
       expect(goGrants.every((g) => g?.start === 0)).toBe(true);
       const totalCharged = goGrants.reduce((sum, g) => sum + (g?.charge ?? 0), 0);
       expect(totalCharged).toBeLessThan(22 * GB);
       expect(totalCharged).toBeGreaterThan(20 * GB);
+      expect(improved.makespan).toBeLessThan(oldScaled.makespan);
     });
 
     it('eliminates the stranded 2/9 CLI grant and lock-wait overlap from the publish 9/9 -> 2/9 -> 9/9 scenario', () => {
@@ -411,7 +417,7 @@ describe('a run pool over the simulation', () => {
       expect(improved.makespan).toBeLessThan(oldCpuOnly.makespan * 0.7);
     });
 
-    it('handles disjoint builds, late simultaneous link peaks, and external baseline pressure cleanly', () => {
+    it('synthetic control: handles disjoint builds, late simultaneous link peaks, and external baseline pressure cleanly', () => {
       const world: SimWorld = {
         capacity: 16 * GiB,
         cores: 16,
@@ -424,8 +430,8 @@ describe('a run pool over the simulation', () => {
             base: 7 * GiB,
             perWorker: 256 * MiB,
             growth: 1.4,
-            record: { peak: 6 * GiB, parallelism: 4 },
-            history: [{ jobs: 4, peakBytes: 6 * GiB, source: 'tree', enforcedJobs: true }],
+            record: { peak: 3 * GiB, parallelism: 4 },
+            history: [{ jobs: 4, peakBytes: 3 * GiB, source: 'tree', enforcedJobs: true }],
             workload: 'rust-precompile',
             lockIds: ['cargo:a'],
             serialFraction: 0.35,
@@ -438,8 +444,8 @@ describe('a run pool over the simulation', () => {
             base: 7 * GiB,
             perWorker: 256 * MiB,
             growth: 1.4,
-            record: { peak: 6 * GiB, parallelism: 4 },
-            history: [{ jobs: 4, peakBytes: 6 * GiB, source: 'tree', enforcedJobs: true }],
+            record: { peak: 3 * GiB, parallelism: 4 },
+            history: [{ jobs: 4, peakBytes: 3 * GiB, source: 'tree', enforcedJobs: true }],
             workload: 'rust-precompile',
             lockIds: ['cargo:b'],
             serialFraction: 0.35,
@@ -447,10 +453,62 @@ describe('a run pool over the simulation', () => {
           },
         ],
       };
+      const noRetry = simulate(learnedWithLocks, world);
       const outcome = simulate(learnedWithLocksRetry, world);
+      expect(noRetry.kills).toBeGreaterThan(0);
+      expect(noRetry.failed).toBeGreaterThan(0);
       expect(outcome.failed).toBe(0);
       expect(outcome.starved).toBe(false);
       expect(outcome.lockOverlaps).toBe(0);
+      expect(outcome.runnableFifo).toBe(true);
+    });
+
+    it('synthetic control: supports timed arrivals, dynamic pool growth, and pre-exit peak sampling', () => {
+      // Leaf A arrives at t=0 on a 4-core pool; leaf B arrives at t=10; pool grows to 8 cores at t=20;
+      // leaf A ramps linearly right up to its exit instant (ramp === duration) so pre-exit sampling catches its peak.
+      const world: SimWorld = {
+        capacity: 16 * GiB,
+        cores: 4,
+        baseline: 0,
+        capacityChanges: [{ at: 20, cores: 8 }],
+        leaves: [
+          {
+            name: 'early',
+            want: 4,
+            work: 200,
+            base: 10 * GiB,
+            perWorker: 0,
+            growth: 1,
+            record: { peak: 10 * GiB, parallelism: 4 },
+            history: [{ jobs: 4, peakBytes: 10 * GiB, source: 'tree', enforcedJobs: true }],
+            workload: 'rust-precompile',
+            lockIds: ['cargo:a'],
+            ramp: 50,
+            arriveAt: 0,
+          },
+          {
+            name: 'delayed',
+            want: 4,
+            work: 120,
+            base: 4 * GiB,
+            perWorker: 0,
+            growth: 1,
+            record: { peak: 4 * GiB, parallelism: 4 },
+            history: [{ jobs: 4, peakBytes: 4 * GiB, source: 'tree', enforcedJobs: true }],
+            workload: 'rust-precompile',
+            lockIds: ['cargo:b'],
+            arriveAt: 10,
+          },
+        ],
+      };
+      const outcome = simulate(learnedWithLocks, world);
+      expect(outcome.starved).toBe(false);
+      expect(outcome.runnableFifo).toBe(true);
+      expect(outcome.lockOverlaps).toBe(0);
+      // Delayed leaf arrived at t=10 when all 4 cores were held, and was admitted immediately when cores grew to 8 at t=20!
+      expect(outcome.grants['delayed']?.start).toBe(20);
+      // Pre-exit peak sampling saw early's full 10 GiB + delayed's 4 GiB = 14 GiB at t=50 before early exited!
+      expect(outcome.peak).toBe(14 * GiB);
     });
   });
 

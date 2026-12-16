@@ -3220,11 +3220,18 @@ async function createProjectTargets(
   // release-check judges already built shipping artifacts and remains dependency-free.
   const addonProducers = nativeToolDependsOn(nativeTools, 'procinfo');
   if (addonProducers.length > 0) {
+    const isProcinfoProject = addonProducers.some((dep) => {
+      if (typeof dep !== 'object' || dep === null || !('projects' in dep)) return false;
+      const projects = dep.projects;
+      return Array.isArray(projects) ? projects.includes(projectName) : projects === projectName;
+    });
     for (const name of new Set([...Object.keys(targets), ...Object.keys(declaredTargets)])) {
       const declared = declaredTargets[name];
       const executor =
         isRecord(declared) && declared.executor !== undefined ? declared.executor : targets[name]?.executor;
       if (executor !== '@smoothbricks/nx-plugin:bounded-exec' || name === 'release-check') continue;
+      // The procinfo addon producer's own napi build targets cannot depend on procinfo:napi-native (circular).
+      if (isProcinfoProject && (name === 'cargo-napi' || name.startsWith('napi-'))) continue;
       const runs = [...targetOptionSets(declared), ...targetOptionSets(targets[name])];
       const needsAddon = runs.some(
         (options) =>
@@ -3908,9 +3915,11 @@ function createNapiTargets(
     }
     // macOS addons need Apple's SDK, which zig does not carry: the napi CLI
     // drives the host's own toolchain and writes the platform `.d.ts`. Route the
-    // compile through bounded-exec so it gets measured memory/lock-group admission.
+    // compile through bounded-exec so it gets measured memory/lock-group admission,
+    // naming the package's own `.bin/napi` directly so PATH cannot shadow it.
+    const boundedNapiCommand = repoRooted ? napiCommand : './node_modules/.bin/napi';
     const platformBuild = (profile: CargoProfile): string =>
-      `${napiCommand} build${CARGO_PROFILE_FLAG[profile]} --platform --no-js --dts ${config.binaryName}.${convention.outputName}.d.ts --target ${triple} ${commonCommand} --output-dir ${runOutputDirectory}${recordInputs(triple, profile, runOutputDirectory)}`;
+      `${boundedNapiCommand} build${CARGO_PROFILE_FLAG[profile]} --platform --no-js --dts ${config.binaryName}.${convention.outputName}.d.ts --target ${triple} ${commonCommand} --output-dir ${runOutputDirectory}${recordInputs(triple, profile, runOutputDirectory)}`;
     targets[targetName] = {
       executor: '@smoothbricks/nx-plugin:bounded-exec',
       metadata: CARGO_PRODUCER_METADATA,

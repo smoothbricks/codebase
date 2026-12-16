@@ -34,8 +34,10 @@ import { captureHangDiagnostics, HANG_CAPTURE_MS, type HangDiagnostics } from '.
 import { MBX_QUEUE_POLL_MS } from './mbx-queue.js';
 import { MBX_AGING_MS_ENV, RESERVATIONS_ENV, RESERVATIONS_UNSERVED_ENV } from './mbx-reservations.js';
 import { MUTATION_REPORT_ARTIFACT, MUTATION_REPORT_ENV, TASK_ARTIFACTS_ENV } from './mutation-report.js';
+import { deriveCargoLockIds, resolveCargoDirectories } from './native-fixture-compile.js';
 import { createNoSpaceWatch } from './no-space.js';
 import { cowshedSubtreeOwner, type SubtreeOwner } from './owned-subtree.js';
+import { readLastPeak } from './peak-charge.js';
 import { CPU_POOL_ENV, type InheritedCpuPool, readInheritedCpuPool } from './pool-environment.js';
 import { PROGRESS_SOCKET_ENV } from './progress-channel.js';
 import {
@@ -4614,6 +4616,95 @@ const arrive = (test) => new Promise((resolve, reject) => {
       expect(result.terminalOutput).toContain('cowshed: precompile failed');
       expect(result.terminalOutput).not.toContain('runner=process');
       expect(existsSync(marker)).toBe(false);
+    } finally {
+      if (savedMbx !== undefined) process.env.COWSHED_MBX_SOCKET = savedMbx;
+      await made.pool.close();
+    }
+  });
+
+  it('serializes :production-suffixed and unsharded nativeTest precompilation against a simultaneous same-workspace Cargo lock holder and preserves peakHistory across refusals', async () => {
+    const workspace = await createWorkspace();
+    const verdictDir = join(workspace.root, 'verdict-prod');
+    await mkdir(verdictDir, { recursive: true });
+    // Seed a credible peakHistory entry and verify a pre-start refusal preserves it!
+    await writeRecord(verdictDir, {
+      task: 'pkg:test-shard1:production',
+      hash: 'h0',
+      verdict: { outcome: 'passed' },
+      cpu: { tokens: 4, want: 4, waitedMs: 0 },
+      peakBytes: 4 * 1024 ** 3,
+      peakHistory: [{ jobs: 4, peakBytes: 4 * 1024 ** 3, source: 'tree', enforcedJobs: true }],
+    });
+    const refusedResult = await runBoundedExec(
+      { command: 'true', fixtureCommand: 'true', timeoutMs: 10_000 },
+      {
+        ...workspace.context,
+        record: { task: { id: 'pkg:test-shard1:production', hash: 'h1' }, directory: verdictDir },
+      },
+      createProcessTreeKiller(),
+      null,
+    );
+    expect(refusedResult.success).toBe(false);
+    const preserved = await readLastPeak(verdictDir);
+    expect(preserved.ok).toBe(true);
+    if (preserved.ok) {
+      expect(preserved.history).toEqual([{ jobs: 4, peakBytes: 4 * 1024 ** 3, source: 'tree', enforcedJobs: true }]);
+    }
+
+    // Now hold the workspace's debug Cargo lock while a `:production`-suffixed nativeTest starts:
+    // it MUST wait for the lock holder before its precompile executes!
+    const made = await createCpuPool(4, new Promise<void>(() => {}), null);
+    if (!made.ok) throw new Error(made.error);
+    const inherited = readInheritedCpuPool(made.pool.environment);
+    if (inherited === null) throw new Error('expected inherited pool');
+    const savedMbx = process.env.COWSHED_MBX_SOCKET;
+    delete process.env.COWSHED_MBX_SOCKET;
+    try {
+      const dirs = resolveCargoDirectories(workspace.root, workspace.root, {});
+      const debugLocks = deriveCargoLockIds({
+        buildDirectory: dirs.buildDirectory,
+        targetDirectory: dirs.targetDirectory,
+        profileDir: 'debug',
+      });
+      const holder = await takeParentCpuTokens(inherited, 2, null, { task: 'other-cargo', lockIds: debugLocks });
+      expect(holder.granted).toBe(true);
+      if (!holder.granted) return;
+
+      let settled = false;
+      const runPromise = runBoundedExec(
+        {
+          command: 'true',
+          timeoutMs: 10_000,
+          nativeTest: { cargoArgs: ['-p', 'unsharded-crate'] },
+        },
+        {
+          ...workspace.context,
+          record: {
+            task: { id: 'pkg:test-unsharded:production', hash: 'h2' },
+            directory: join(workspace.root, 'verdict-unsharded'),
+          },
+        },
+        createProcessTreeKiller(),
+        null,
+        inherited,
+      ).finally(() => {
+        settled = true;
+      });
+
+      // Acquire a disjoint peer grant to verify the pool actor processed our nativeTest arrival while holder kept it queued.
+      const disjoint = await takeParentCpuTokens(inherited, 1, null, {
+        task: 'disjoint-probe',
+        lockIds: ['cargo-build:/other:release'],
+      });
+      expect(disjoint.granted).toBe(true);
+      if (disjoint.granted) disjoint.release();
+      expect(settled).toBe(false);
+
+      // Releasing the Cargo lock unblocks the nativeTest precompile!
+      holder.release();
+      await holder.closed;
+      const result = await runPromise;
+      expect(result.terminalOutput).toContain('cowshed: measured-compile');
     } finally {
       if (savedMbx !== undefined) process.env.COWSHED_MBX_SOCKET = savedMbx;
       await made.pool.close();

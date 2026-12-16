@@ -175,6 +175,9 @@ const stringifyReply = typia.json.createStringify<CpuPoolReply>();
 
 /** A request over this many bytes is refused as `invalid-request` (specs/cowshed/05_gateway.md, "Wire"). */
 const MAX_REQUEST_BYTES = 4096;
+/** Maximum `floorKiB` whose byte conversion `floorKiB * KIB` stays within `Number.MAX_SAFE_INTEGER`. */
+const MAX_WIRE_FLOOR_KIB = Math.floor(Number.MAX_SAFE_INTEGER / KIB);
+const FLIGHT_COMPLETE_ACK_MS = 10_000;
 const TOO_LONG = `a request is one line of at most ${MAX_REQUEST_BYTES} bytes`;
 const EMPTY: Buffer = Buffer.alloc(0);
 const POOL_DIRECTORY = 'cpu-pool-';
@@ -398,18 +401,81 @@ export async function takeParentCpuTokens(
   };
 }
 
+/** Explicit positive acknowledgement from `complete-flight`, or why completion was not recorded. */
+export type FlightCompleteAck = { readonly ok: true } | { readonly ok: false; readonly reason: string };
+
 /** Result of joining a run-scoped singleflight on the parent `cpu-pool` socket. */
 export type FlightJoin =
   | {
       readonly kind: 'leader';
-      /** Notify the pool and all subscribed followers of the terminal compile outcome, then close. */
-      readonly complete: (outcome: FlightOutcome) => Promise<void>;
+      /** Notify the pool and all subscribed followers of the terminal compile outcome and await explicit ack. */
+      readonly complete: (outcome: FlightOutcome) => Promise<FlightCompleteAck>;
+      /** Resolves when the leader socket closes (e.g. parent pool shutdown or crash). */
+      readonly closed: Promise<void>;
       /** Close the leader socket without completing (triggers immediate leader-death notification). */
       readonly abort: () => void;
     }
   | { readonly kind: 'result'; readonly outcome: FlightOutcome; readonly waited: boolean }
   | { readonly kind: 'absent'; readonly reason: string }
   | { readonly kind: 'refused'; readonly reason: string; readonly wait?: CpuWaitRow };
+
+/**
+ * Serialize a `complete-flight` JSON line guaranteed to fit strictly within `MAX_REQUEST_BYTES`
+ * UTF-8 bytes (accounting for multi-byte UTF-8 characters and JSON escaping).
+ */
+function encodeCompleteFlightLine(flightKey: string, outcome: FlightOutcome): string {
+  if (outcome.status === 'succeeded') {
+    const msg: CompleteFlightRequest = {
+      op: 'complete-flight',
+      version: CPU_POOL_PROTOCOL_VERSION,
+      flightKey,
+      status: 'succeeded',
+    };
+    return `${JSON.stringify(msg)}\n`;
+  }
+  const makeLine = (errorText: string): string => {
+    const msg: CompleteFlightRequest = {
+      op: 'complete-flight',
+      version: CPU_POOL_PROTOCOL_VERSION,
+      flightKey,
+      status: 'failed',
+      exitCode: outcome.exitCode,
+      error: errorText,
+    };
+    return `${JSON.stringify(msg)}\n`;
+  };
+  const MAX_ERROR_CHARS = 1024;
+  let text = outcome.error.length > MAX_ERROR_CHARS ? outcome.error.slice(0, MAX_ERROR_CHARS) : outcome.error;
+  // Avoid splitting a UTF-16 surrogate pair at the char cap.
+  if (text.length > 0) {
+    const lastCode = text.charCodeAt(text.length - 1);
+    if (lastCode >= 0xd800 && lastCode <= 0xdbff) {
+      text = text.slice(0, -1);
+    }
+  }
+  let line = makeLine(text);
+  if (Buffer.byteLength(line, 'utf8') <= MAX_REQUEST_BYTES) return line;
+  let lo = 0;
+  let hi = text.length;
+  while (lo < hi) {
+    let mid = Math.ceil((lo + hi) / 2);
+    if (mid > 0 && mid < text.length) {
+      const code = text.charCodeAt(mid - 1);
+      if (code >= 0xd800 && code <= 0xdbff) mid -= 1;
+    }
+    if (mid <= lo) break;
+    const candidate = makeLine(text.slice(0, mid));
+    if (Buffer.byteLength(candidate, 'utf8') <= MAX_REQUEST_BYTES) {
+      lo = mid;
+      line = candidate;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  text = text.slice(0, lo);
+  line = makeLine(text);
+  return Buffer.byteLength(line, 'utf8') <= MAX_REQUEST_BYTES ? line : makeLine('precompile failed');
+}
 
 /**
  * Join a run-scoped singleflight compile on the parent `cpu-pool` socket.
@@ -423,6 +489,7 @@ export function joinCpuPoolFlight(
   flightKey: string,
   task?: string,
   withdrawn?: AbortSignal,
+  completeAckTimeoutMs: number = FLIGHT_COMPLETE_ACK_MS,
 ): Promise<FlightJoin> {
   if (parent.socket.length === 0 || parent.socket.includes('\0')) {
     return Promise.resolve({
@@ -435,14 +502,24 @@ export function joinCpuPoolFlight(
   const promise = new Promise<FlightJoin>((done) => {
     resolve = done;
   });
+  let resolveClosed!: () => void;
+  const closed = new Promise<void>((done) => {
+    resolveClosed = done;
+  });
   const wait = new CpuLeaseWait();
   // eslint-disable-next-line deadline/no-unbounded-wait -- WHY unbounded: control-bounded connect/send and heartbeat-silence-bounded follower wait via armWait()
   const connection = connect(parent.socket);
   let state: 'connecting' | 'asked' | 'follower' | 'leader' | 'settled' = 'connecting';
   let buffered = '';
   let timer: NodeJS.Timeout | undefined;
-  let resolveRecorded: (() => void) | null = null;
+  let settleComplete: ((ack: FlightCompleteAck) => void) | null = null;
   let leaderCompleted = false;
+
+  const finishComplete = (ack: FlightCompleteAck): void => {
+    const cb = settleComplete;
+    settleComplete = null;
+    cb?.(ack);
+  };
 
   const settle = (outcome: FlightJoin): void => {
     if (state === 'settled') return;
@@ -482,7 +559,10 @@ export function joinCpuPoolFlight(
       parsed = JSON.parse(line);
     } catch {
       if (state === 'leader') {
-        resolveRecorded?.();
+        finishComplete({
+          ok: false,
+          reason: `the cpu-pool flight endpoint ${parent.socket} sent invalid JSON on completion: ${line}`,
+        });
         connection.destroy();
       } else {
         settle({ kind: 'refused', reason: `the cpu-pool flight endpoint ${parent.socket} sent invalid JSON: ${line}` });
@@ -491,7 +571,10 @@ export function joinCpuPoolFlight(
     }
     if (!isFlightReply(parsed)) {
       if (state === 'leader') {
-        resolveRecorded?.();
+        finishComplete({
+          ok: false,
+          reason: `the cpu-pool flight endpoint ${parent.socket} answered something unexpected on completion: ${line}`,
+        });
         connection.destroy();
       } else {
         settle({
@@ -514,44 +597,66 @@ export function joinCpuPoolFlight(
       return;
     }
     if (!parsed.ok) {
-      settle({ kind: 'refused', reason: `the cpu-pool flight endpoint refused (${parsed.code}: ${parsed.error})` });
+      if (state === 'leader') {
+        finishComplete({
+          ok: false,
+          reason: `the cpu-pool flight endpoint refused completion (${parsed.code}: ${parsed.error})`,
+        });
+        connection.destroy();
+      } else {
+        settle({ kind: 'refused', reason: `the cpu-pool flight endpoint refused (${parsed.code}: ${parsed.error})` });
+      }
       return;
     }
     if (parsed.flight === 'recorded') {
-      resolveRecorded?.();
-      resolveRecorded = null;
+      finishComplete({ ok: true });
       connection.destroy();
       return;
     }
     if (state === 'asked' && parsed.flight === 'leader') {
       state = 'leader';
       clearTimeout(timer);
-      const complete = async (outcome: FlightOutcome): Promise<void> => {
-        if (leaderCompleted || connection.destroyed) return;
+      const complete = async (outcome: FlightOutcome): Promise<FlightCompleteAck> => {
+        if (leaderCompleted) {
+          return { ok: false, reason: 'complete-flight was already sent for this leader' };
+        }
+        if (connection.destroyed || !connection.writable) {
+          leaderCompleted = true;
+          return { ok: false, reason: `the cpu-pool flight socket at ${parent.socket} closed before completion` };
+        }
         leaderCompleted = true;
-        const msg: CompleteFlightRequest =
-          outcome.status === 'succeeded'
-            ? { op: 'complete-flight', version: CPU_POOL_PROTOCOL_VERSION, flightKey: key, status: 'succeeded' }
-            : {
-                op: 'complete-flight',
-                version: CPU_POOL_PROTOCOL_VERSION,
-                flightKey: key,
-                status: 'failed',
-                exitCode: outcome.exitCode,
-                error: outcome.error.slice(0, 1024),
-              };
-        const acked = new Promise<void>((done) => {
-          resolveRecorded = done;
-          connection.once('close', done);
+        const encoded = encodeCompleteFlightLine(key, outcome);
+        return await new Promise<FlightCompleteAck>((done) => {
+          let ackTimer: NodeJS.Timeout | undefined;
+          const finish = (ack: FlightCompleteAck): void => {
+            clearTimeout(ackTimer);
+            settleComplete = null;
+            done(ack);
+          };
+          settleComplete = finish;
+          ackTimer = setTimeout(() => {
+            connection.destroy();
+            finish({
+              ok: false,
+              reason: `cpu-pool flight completion at ${parent.socket} timed out after ${completeAckTimeoutMs}ms awaiting explicit recorded ack`,
+            });
+          }, completeAckTimeoutMs);
+          ackTimer.unref();
+          connection.write(encoded, (err) => {
+            if (err) {
+              connection.destroy();
+              finish({ ok: false, reason: `failed to write complete-flight frame: ${err.message}` });
+            }
+          });
         });
-        connection.write(`${JSON.stringify(msg)}\n`);
-        await acked;
       };
       resolve({
         kind: 'leader',
         complete,
+        closed,
         abort: () => {
           leaderCompleted = true;
+          finishComplete({ ok: false, reason: 'leader aborted flight before completion' });
           connection.destroy();
         },
       });
@@ -601,14 +706,19 @@ export function joinCpuPoolFlight(
   connection.on('error', (error) => {
     if (state === 'connecting') {
       settle({ kind: 'absent', reason: `nothing answers for cpu-pool flight at ${parent.socket} (${error.message})` });
-    } else if (state !== 'leader') {
+    } else if (state === 'leader') {
+      finishComplete({ ok: false, reason: `the cpu-pool flight socket errored before ack: ${error.message}` });
+    } else {
       settle({ kind: 'refused', reason: error.message });
     }
   });
 
   connection.on('close', () => {
-    resolveRecorded?.();
-    resolveRecorded = null;
+    resolveClosed();
+    finishComplete({
+      ok: false,
+      reason: `the cpu-pool flight connection at ${parent.socket} closed before recording completion`,
+    });
     if (state !== 'leader' && state !== 'settled') {
       settle({
         kind: 'refused',
@@ -1066,7 +1176,7 @@ export async function createCpuPool(
         );
       }
     }
-    if (admission.waiting === 'cpu' && heldTokens < capacity) {
+    if (admission.needsCpu && heldTokens < capacity) {
       watchForTokens();
     } else {
       stopWatching();
@@ -1076,7 +1186,24 @@ export async function createCpuPool(
   }
 
   const refuse = (child: Child, error: string): void => {
+    const phase = child.phase;
     child.phase = { kind: 'done' };
+    // Never strand waiting followers if an active flight leader sends a malformed/oversized/mismatched frame.
+    if (phase.kind === 'flight-leader') {
+      const flight = flights.get(phase.flightKey);
+      if (flight?.kind === 'running' && flight.leader === child) {
+        finishFlight(phase.flightKey, {
+          status: 'failed',
+          exitCode: 1,
+          error: `precompile leader protocol error: ${error}`,
+        });
+      }
+    } else if (phase.kind === 'flight-follower') {
+      const flight = flights.get(phase.flightKey);
+      if (flight?.kind === 'running') {
+        flight.followers.delete(child);
+      }
+    }
     child.socket.end(frame({ ok: false, code: 'invalid-request', error }));
   };
 
@@ -1278,6 +1405,13 @@ export async function createCpuPool(
         );
         return;
       }
+      if (parsed.floorKiB !== undefined && parsed.floorKiB > MAX_WIRE_FLOOR_KIB) {
+        refuse(
+          child,
+          `floorKiB ${parsed.floorKiB} exceeds maximum representable byte floor (${MAX_WIRE_FLOOR_KIB} KiB)`,
+        );
+        return;
+      }
       const id = nextWaiterId;
       nextWaiterId += 1;
       child.phase = { kind: 'queued', id };
@@ -1309,6 +1443,15 @@ export async function createCpuPool(
       clearTimeout(settle);
       idle.observe(lending.now(), 0, false);
       stopWatching();
+      for (const [flightKey, flight] of flights) {
+        if (flight.kind === 'running') {
+          finishFlight(flightKey, {
+            status: 'failed',
+            exitCode: 1,
+            error: 'cpu-pool shut down before flight completed',
+          });
+        }
+      }
       await started;
       for (const socket of children) {
         socket.destroy();

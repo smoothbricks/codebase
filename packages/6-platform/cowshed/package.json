@@ -392,12 +392,12 @@
           "outputDir": ".cache/bin/darwin-arm64",
           "timeoutMs": 1200000,
           "killAfterMs": 10000,
-          "command": "napi build --bin cowshed --target aarch64-apple-darwin --manifest-path crates/cowshed-cli/Cargo.toml --package cowshed-cli --output-dir {args.outputDir} && node \"$(realpath ../../../node_modules/@smoothbricks/nx-plugin)/../build-inputs/dist/ts/bin/smoo-nx-build-inputs.js\" --manifest-path crates/cowshed-cli/Cargo.toml --dep-info aarch64-apple-darwin/debug/cowshed.d --output {args.outputDir}"
+          "command": "./node_modules/.bin/napi build --bin cowshed --target aarch64-apple-darwin --manifest-path crates/cowshed-cli/Cargo.toml --package cowshed-cli --output-dir {args.outputDir} && node \"$(realpath ../../../node_modules/@smoothbricks/nx-plugin)/../build-inputs/dist/ts/bin/smoo-nx-build-inputs.js\" --manifest-path crates/cowshed-cli/Cargo.toml --dep-info aarch64-apple-darwin/debug/cowshed.d --output {args.outputDir}"
         },
         "configurations": {
           "production": {
             "outputDir": "dist/bin/darwin-arm64",
-            "command": "napi build --release --bin cowshed --target aarch64-apple-darwin --manifest-path crates/cowshed-cli/Cargo.toml --package cowshed-cli --output-dir {args.outputDir} && node \"$(realpath ../../../node_modules/@smoothbricks/nx-plugin)/../build-inputs/dist/ts/bin/smoo-nx-build-inputs.js\" --manifest-path crates/cowshed-cli/Cargo.toml --dep-info aarch64-apple-darwin/release/cowshed.d --output {args.outputDir}"
+            "command": "./node_modules/.bin/napi build --release --bin cowshed --target aarch64-apple-darwin --manifest-path crates/cowshed-cli/Cargo.toml --package cowshed-cli --output-dir {args.outputDir} && node \"$(realpath ../../../node_modules/@smoothbricks/nx-plugin)/../build-inputs/dist/ts/bin/smoo-nx-build-inputs.js\" --manifest-path crates/cowshed-cli/Cargo.toml --dep-info aarch64-apple-darwin/release/cowshed.d --output {args.outputDir}"
           }
         }
       },
@@ -439,12 +439,12 @@
           "outputDir": ".cache/bin/darwin-x64",
           "timeoutMs": 1200000,
           "killAfterMs": 10000,
-          "command": "napi build --bin cowshed --target x86_64-apple-darwin --manifest-path crates/cowshed-cli/Cargo.toml --package cowshed-cli --output-dir {args.outputDir} && node \"$(realpath ../../../node_modules/@smoothbricks/nx-plugin)/../build-inputs/dist/ts/bin/smoo-nx-build-inputs.js\" --manifest-path crates/cowshed-cli/Cargo.toml --dep-info x86_64-apple-darwin/debug/cowshed.d --output {args.outputDir}"
+          "command": "./node_modules/.bin/napi build --bin cowshed --target x86_64-apple-darwin --manifest-path crates/cowshed-cli/Cargo.toml --package cowshed-cli --output-dir {args.outputDir} && node \"$(realpath ../../../node_modules/@smoothbricks/nx-plugin)/../build-inputs/dist/ts/bin/smoo-nx-build-inputs.js\" --manifest-path crates/cowshed-cli/Cargo.toml --dep-info x86_64-apple-darwin/debug/cowshed.d --output {args.outputDir}"
         },
         "configurations": {
           "production": {
             "outputDir": "dist/bin/darwin-x64",
-            "command": "napi build --release --bin cowshed --target x86_64-apple-darwin --manifest-path crates/cowshed-cli/Cargo.toml --package cowshed-cli --output-dir {args.outputDir} && node \"$(realpath ../../../node_modules/@smoothbricks/nx-plugin)/../build-inputs/dist/ts/bin/smoo-nx-build-inputs.js\" --manifest-path crates/cowshed-cli/Cargo.toml --dep-info x86_64-apple-darwin/release/cowshed.d --output {args.outputDir}"
+            "command": "./node_modules/.bin/napi build --release --bin cowshed --target x86_64-apple-darwin --manifest-path crates/cowshed-cli/Cargo.toml --package cowshed-cli --output-dir {args.outputDir} && node \"$(realpath ../../../node_modules/@smoothbricks/nx-plugin)/../build-inputs/dist/ts/bin/smoo-nx-build-inputs.js\" --manifest-path crates/cowshed-cli/Cargo.toml --dep-info x86_64-apple-darwin/release/cowshed.d --output {args.outputDir}"
           }
         }
       },
@@ -575,12 +575,12 @@
           "outputDir": ".cache/helper/darwin-arm64/debug",
           "timeoutMs": 1200000,
           "killAfterMs": 10000,
-          "command": "napi build --bin cowshed-helper --target aarch64-apple-darwin --manifest-path crates/cowshed-helper/Cargo.toml --package cowshed-helper --output-dir {args.outputDir} && node \"$(realpath ../../../node_modules/@smoothbricks/nx-plugin)/../build-inputs/dist/ts/bin/smoo-nx-build-inputs.js\" --manifest-path crates/cowshed-helper/Cargo.toml --dep-info aarch64-apple-darwin/debug/cowshed-helper.d --output {args.outputDir}"
+          "command": "./node_modules/.bin/napi build --bin cowshed-helper --target aarch64-apple-darwin --manifest-path crates/cowshed-helper/Cargo.toml --package cowshed-helper --output-dir {args.outputDir} && node \"$(realpath ../../../node_modules/@smoothbricks/nx-plugin)/../build-inputs/dist/ts/bin/smoo-nx-build-inputs.js\" --manifest-path crates/cowshed-helper/Cargo.toml --dep-info aarch64-apple-darwin/debug/cowshed-helper.d --output {args.outputDir}"
         },
         "configurations": {
           "production": {
             "outputDir": ".cache/helper/darwin-arm64/release",
-            "command": "napi build --release --bin cowshed-helper --target aarch64-apple-darwin --manifest-path crates/cowshed-helper/Cargo.toml --package cowshed-helper --output-dir {args.outputDir} && node \"$(realpath ../../../node_modules/@smoothbricks/nx-plugin)/../build-inputs/dist/ts/bin/smoo-nx-build-inputs.js\" --manifest-path crates/cowshed-helper/Cargo.toml --dep-info aarch64-apple-darwin/release/cowshed-helper.d --output {args.outputDir}"
+            "command": "./node_modules/.bin/napi build --release --bin cowshed-helper --target aarch64-apple-darwin --manifest-path crates/cowshed-helper/Cargo.toml --package cowshed-helper --output-dir {args.outputDir} && node \"$(realpath ../../../node_modules/@smoothbricks/nx-plugin)/../build-inputs/dist/ts/bin/smoo-nx-build-inputs.js\" --manifest-path crates/cowshed-helper/Cargo.toml --dep-info aarch64-apple-darwin/release/cowshed-helper.d --output {args.outputDir}"
           }
         }
       },
@@ -620,12 +620,12 @@
           "outputDir": ".cache/helper/darwin-x64/debug",
           "timeoutMs": 1200000,
           "killAfterMs": 10000,
-          "command": "napi build --bin cowshed-helper --target x86_64-apple-darwin --manifest-path crates/cowshed-helper/Cargo.toml --package cowshed-helper --output-dir {args.outputDir} && node \"$(realpath ../../../node_modules/@smoothbricks/nx-plugin)/../build-inputs/dist/ts/bin/smoo-nx-build-inputs.js\" --manifest-path crates/cowshed-helper/Cargo.toml --dep-info x86_64-apple-darwin/debug/cowshed-helper.d --output {args.outputDir}"
+          "command": "./node_modules/.bin/napi build --bin cowshed-helper --target x86_64-apple-darwin --manifest-path crates/cowshed-helper/Cargo.toml --package cowshed-helper --output-dir {args.outputDir} && node \"$(realpath ../../../node_modules/@smoothbricks/nx-plugin)/../build-inputs/dist/ts/bin/smoo-nx-build-inputs.js\" --manifest-path crates/cowshed-helper/Cargo.toml --dep-info x86_64-apple-darwin/debug/cowshed-helper.d --output {args.outputDir}"
         },
         "configurations": {
           "production": {
             "outputDir": ".cache/helper/darwin-x64/release",
-            "command": "napi build --release --bin cowshed-helper --target x86_64-apple-darwin --manifest-path crates/cowshed-helper/Cargo.toml --package cowshed-helper --output-dir {args.outputDir} && node \"$(realpath ../../../node_modules/@smoothbricks/nx-plugin)/../build-inputs/dist/ts/bin/smoo-nx-build-inputs.js\" --manifest-path crates/cowshed-helper/Cargo.toml --dep-info x86_64-apple-darwin/release/cowshed-helper.d --output {args.outputDir}"
+            "command": "./node_modules/.bin/napi build --release --bin cowshed-helper --target x86_64-apple-darwin --manifest-path crates/cowshed-helper/Cargo.toml --package cowshed-helper --output-dir {args.outputDir} && node \"$(realpath ../../../node_modules/@smoothbricks/nx-plugin)/../build-inputs/dist/ts/bin/smoo-nx-build-inputs.js\" --manifest-path crates/cowshed-helper/Cargo.toml --dep-info x86_64-apple-darwin/release/cowshed-helper.d --output {args.outputDir}"
           }
         }
       },

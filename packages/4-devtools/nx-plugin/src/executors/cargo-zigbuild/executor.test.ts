@@ -5,9 +5,10 @@ import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { BUILD_INPUTS_FILE, type BuildInputRecord, cargoBuildInputs } from '@smoothbricks/build-inputs';
 import { outsideTreesTmpdir } from '@smoothbricks/cargo-retain/testing/outside-trees';
-import { createCpuPool } from '../bounded-exec/cpu-pool.js';
+import { createCpuPool, takeParentCpuTokens } from '../bounded-exec/cpu-pool.js';
+import { deriveCargoLockIds } from '../bounded-exec/native-fixture-compile.js';
 import { readInheritedCpuPool } from '../bounded-exec/pool-environment.js';
-import {
+import cargoZigbuildExecutor, {
   acquireZigbuildCpuPool,
   artifactFile,
   buildInputsOf,
@@ -356,4 +357,118 @@ describe('cargo-zigbuild executor', () => {
     expect({ status: child.status, stdout: child.stdout }, child.stderr).toEqual({ status: 0, stdout: 'false' });
   });
   //#endregion smoo/cowshed!n/a-closed-sub-pool-leaves-its-holder-whole
+
+  it('snapshots built artifact and dep-info under the Cargo lock before release so subsequent overwrites cannot corrupt output, and segregates debug vs release history', async () => {
+    await inTemporaryDirectory(async (root) => {
+      execFileSync('git', ['init', '-q', root]);
+      await mkdir(join(root, 'crates', 'cli', 'src'), { recursive: true });
+      await mkdir(join(root, 'fake-bin'), { recursive: true });
+      await writeFile(join(root, '.gitignore'), 'target/\n.nx/\ndist/\nfake-bin/\n');
+      await writeFile(join(root, 'Cargo.toml'), '[workspace]\nmembers = ["crates/cli"]\nresolver = "2"\n');
+      await writeFile(join(root, 'Cargo.lock'), 'version = 3\n\n[[package]]\nname = "cli"\nversion = "0.1.0"\n');
+      await writeFile(
+        join(root, 'crates', 'cli', 'Cargo.toml'),
+        '[package]\nname = "cli"\nversion = "0.1.0"\nedition = "2021"\n',
+      );
+      await writeFile(join(root, 'crates', 'cli', 'src', 'main.rs'), 'fn main() {}\n');
+
+      const builtRel = 'target/x86_64-unknown-linux-musl/release/cli';
+      const builtPath = join(root, builtRel);
+      const depPath = `${builtPath}.d`;
+      const manifestPath = join(root, 'crates', 'cli', 'Cargo.toml');
+      const fakeZigbuild = join(root, 'fake-bin', 'cargo-zigbuild');
+      const artifactMsg = artifactLine({
+        manifest: manifestPath,
+        kind: ['bin'],
+        name: 'cli',
+        filenames: [builtPath],
+        executable: builtPath,
+      });
+      await writeFile(
+        fakeZigbuild,
+        [
+          '#!/bin/sh',
+          'set -eu',
+          `mkdir -p ${JSON.stringify(dirname(builtPath))}`,
+          `printf 'GOOD-SNAPSHOT-BYTES' > ${JSON.stringify(builtPath)}`,
+          `printf '%s: %s\\n' ${JSON.stringify(builtPath)} ${JSON.stringify(join(root, 'crates/cli/src/main.rs'))} > ${JSON.stringify(depPath)}`,
+          `printf '%s\\n' ${JSON.stringify(artifactMsg)}`,
+        ].join('\n'),
+        { mode: 0o755 },
+      );
+
+      const made = await createCpuPool(4, new Promise<void>(() => {}), { bytes: 32 * 1024 ** 3, source: 'test' });
+      if (!made.ok) throw new Error(made.error);
+      const inherited = readInheritedCpuPool(made.pool.environment);
+      if (inherited === null) throw new Error('expected inherited pool');
+
+      const savedEnv = {
+        PATH: process.env.PATH,
+        BOUNDED_EXEC_CPU_POOL: process.env.BOUNDED_EXEC_CPU_POOL,
+        BOUNDED_EXEC_CPU_TOKENS: process.env.BOUNDED_EXEC_CPU_TOKENS,
+        CARGO_MAKEFLAGS: process.env.CARGO_MAKEFLAGS,
+        MAKEFLAGS: process.env.MAKEFLAGS,
+        NX_TASK_TARGET_PROJECT: process.env.NX_TASK_TARGET_PROJECT,
+        NX_TASK_TARGET_TARGET: process.env.NX_TASK_TARGET_TARGET,
+        NX_TASK_TARGET_CONFIGURATION: process.env.NX_TASK_TARGET_CONFIGURATION,
+      };
+      try {
+        Object.assign(process.env, made.pool.environment, {
+          PATH: `${join(root, 'fake-bin')}:${savedEnv.PATH ?? ''}`,
+          NX_TASK_TARGET_PROJECT: 'cli',
+          NX_TASK_TARGET_TARGET: 'cli-x64-linux',
+          NX_TASK_TARGET_CONFIGURATION: 'production',
+        });
+
+        // Start a conflicting release lock waiter that corrupts `builtPath` the INSTANT the Cargo lock is released!
+        const releaseLock = deriveCargoLockIds({
+          buildDirectory: join(root, 'target'),
+          targetDirectory: join(root, 'target'),
+          profileDir: 'release',
+          targetTriple: 'x86_64-unknown-linux-musl',
+        });
+        const executorPromise = cargoZigbuildExecutor(
+          {
+            target: 'x86_64-unknown-linux-musl',
+            manifestPath: 'crates/cli/Cargo.toml',
+            package: 'cli',
+            bin: 'cli',
+            release: true,
+            output: 'dist/bin/linux-x64/cli',
+          },
+          { root },
+        );
+
+        // Once the executor releases the lock, this waiter immediately overwrites the target artifact.
+        const corrupter = takeParentCpuTokens(inherited, 1, null, {
+          task: 'post-lock-overwriter',
+          lockIds: releaseLock,
+        }).then(async (grant) => {
+          if (grant.granted) {
+            try {
+              await writeFile(builtPath, 'CORRUPTED-AFTER-LOCK');
+            } catch {
+              // Target may not exist if waiter won first.
+            } finally {
+              grant.release();
+            }
+          }
+        });
+
+        const [res] = await Promise.all([executorPromise, corrupter]);
+        expect(res.success).toBe(true);
+        // Published bytes MUST come from the private snapshot captured under the Cargo lock!
+        expect(await readFile(join(root, 'dist/bin/linux-x64/cli'), 'utf8')).toBe('GOOD-SNAPSHOT-BYTES');
+        // Verdict directory must segregate configuration (`cli:cli-x64-linux:production`).
+        const verdictFiles = await readdir(join(root, '.nx', 'workspace-data', 'bounded-exec'));
+        expect(verdictFiles.some((name) => name.includes('production'))).toBe(true);
+      } finally {
+        for (const [k, v] of Object.entries(savedEnv)) {
+          if (v === undefined) delete process.env[k];
+          else process.env[k] = v;
+        }
+        await made.pool.close();
+      }
+    });
+  });
 });

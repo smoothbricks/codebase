@@ -1,6 +1,7 @@
 import { spawn } from 'node:child_process';
 import { existsSync, readFileSync, realpathSync } from 'node:fs';
-import { chmod, copyFile, mkdir, rename } from 'node:fs/promises';
+import { chmod, copyFile, mkdir, mkdtemp, rename, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import path from 'node:path';
 import {
   type BuildInputProducer,
@@ -262,13 +263,14 @@ export function buildInputsOf(
   manifestPath: string,
   cargo: CargoLockResolve,
   producer?: BuildInputProducer,
+  depInfoOverride?: string,
 ): Result<BuildInputRecord, string> {
   const directory = path.dirname(manifestPath);
   const workspaceRoot = gitWorkspaceRoot(directory);
   if (workspaceRoot === null) {
     return { ok: false, error: `${directory} is not in a Git work tree, so no input can be named` };
   }
-  const depInfo = depInfoPath(built);
+  const depInfo = depInfoOverride ?? depInfoPath(built);
   if (!existsSync(depInfo)) {
     return { ok: false, error: `${depInfo} does not exist: cargo wrote no dep-info beside ${built}` };
   }
@@ -304,6 +306,8 @@ export async function publishArtifact(
   writeBuildInputs(directory, inputs);
 }
 
+const ZIGBUILD_TIMEOUT_MS = 1_200_000;
+
 export default async function cargoZigbuildExecutor(
   options: CargoZigbuildOptions,
   context: CargoZigbuildContext,
@@ -314,12 +318,16 @@ export default async function cargoZigbuildExecutor(
   const artifact = zigbuildArtifact(options);
   const args = zigbuildArgs(options, manifestPath);
   const command = `cargo-zigbuild ${args.join(' ')}`;
-  const taskId = producer === undefined ? undefined : `${producer.project}:${producer.target}`;
+  const profileDir = options.release === true ? 'release' : 'debug';
+  // Segregate debug vs release history explicitly via configuration/profile suffix.
+  const taskId =
+    producer === undefined
+      ? undefined
+      : `${producer.project}:${producer.target}:${producer.configuration ?? profileDir}`;
   const buildEnv = zigbuildEnv(process.env, options.target);
   const inherited = readInheritedCpuPool(buildEnv);
   const crateDir = path.dirname(manifestPath);
-  const dirs = resolveCargoDirectories(crateDir, context.root, buildEnv);
-  const profileDir = options.release === true ? 'release' : 'debug';
+  const dirs = resolveCargoDirectories(crateDir, context.root, buildEnv, { manifestPath });
   const triple = cargoTriple(options.target);
   const lockIds = deriveCargoLockIds({
     buildDirectory: dirs.buildDirectory,
@@ -339,86 +347,124 @@ export default async function cargoZigbuildExecutor(
     });
   const verdictDir = taskDirectory(workspaceDataDirectoryForWorkspace(context.root), costKey);
 
+  // Cancel the compile tree cleanly on SIGINT/SIGTERM/SIGHUP.
+  const cancelController = new AbortController();
+  const onSignal = (): void => cancelController.abort();
+  process.on('SIGINT', onSignal);
+  process.on('SIGTERM', onSignal);
+  process.on('SIGHUP', onSignal);
+
   let built: string | null = null;
   let stdoutParseError: unknown = null;
-  const compileResult = await runMeasuredCompile({
-    label: taskId ?? `cargo-zigbuild:${options.package}:${triple}`,
-    workload: 'rust-build',
-    demandJobs: inherited?.tokens ?? physicalCores(),
-    cwd: crateDir,
-    env: buildEnv,
-    inherited,
-    lockIds,
-    verdictDirectory: verdictDir,
-    setCargoBuildJobs: true,
-    appendStderr: (chunk) => process.stderr.write(chunk),
-    spawnTarget: () => ({
-      file: 'cargo-zigbuild',
-      args,
-      onStdoutLine: (line) => {
-        if (stdoutParseError !== null) return;
-        try {
-          built = artifactFile(line, manifestPath, artifact) ?? built;
-        } catch (error) {
-          stdoutParseError = error;
+  let snapshotDir: string | null = null;
+  let snappedArtifact: string | null = null;
+  let snappedDepInfo: string | null = null;
+
+  try {
+    const compileResult = await runMeasuredCompile({
+      label: taskId ?? `cargo-zigbuild:${options.package}:${triple}:${profileDir}`,
+      workload: 'rust-build',
+      demandJobs: inherited?.tokens ?? physicalCores(),
+      cwd: crateDir,
+      env: buildEnv,
+      inherited,
+      lockIds,
+      timeoutMs: ZIGBUILD_TIMEOUT_MS,
+      verdictDirectory: verdictDir,
+      setCargoBuildJobs: true,
+      withdrawn: cancelController.signal,
+      appendStderr: (chunk) => process.stderr.write(chunk),
+      spawnTarget: () => ({
+        file: 'cargo-zigbuild',
+        args,
+        onStdoutLine: (line) => {
+          if (stdoutParseError !== null) return;
+          try {
+            built = artifactFile(line, manifestPath, artifact) ?? built;
+          } catch (error) {
+            stdoutParseError = error;
+          }
+        },
+      }),
+      // Capture a private snapshot of the built artifact + dep-info WHILE still holding the Cargo lock
+      // so a subsequent Cargo build on the same target directory cannot overwrite bytes before publication!
+      onBeforeRelease: async () => {
+        if (stdoutParseError !== null || built === null) return;
+        snapshotDir = await mkdtemp(path.join(tmpdir(), 'smoo-zigbuild-snap-'));
+        const snapArt = path.join(snapshotDir, path.basename(built));
+        await copyFile(built, snapArt);
+        snappedArtifact = snapArt;
+        const srcDepInfo = depInfoPath(built);
+        if (existsSync(srcDepInfo)) {
+          const snapDep = path.join(snapshotDir, path.basename(srcDepInfo));
+          await copyFile(srcDepInfo, snapDep);
+          snappedDepInfo = snapDep;
         }
       },
-    }),
-  });
+    });
 
-  if (stdoutParseError !== null) {
-    throw stdoutParseError;
-  }
+    if (stdoutParseError !== null) {
+      throw stdoutParseError;
+    }
 
-  if (!compileResult.ok) {
-    if (compileResult.error?.startsWith('ENOENT:') === true) {
+    if (!compileResult.ok) {
+      if (compileResult.error?.startsWith('ENOENT:') === true) {
+        console.error(
+          `${command}: cargo-zigbuild is not on PATH, which every managed devenv shell carries; run the target in the ` +
+            "checkout's shell: direnv exec <checkout> nx run <project>:<target>",
+        );
+        return { success: false };
+      }
+      if (
+        compileResult.error?.startsWith('cowshed: cpu-pool') === true ||
+        compileResult.error?.startsWith('cowshed: cpu pool') === true
+      ) {
+        console.error(`${command}: ${compileResult.error}; refusing to run the command`);
+        return { success: false };
+      }
       console.error(
-        `${command}: cargo-zigbuild is not on PATH, which every managed devenv shell carries; run the target in the ` +
-          "checkout's shell: direnv exec <checkout> nx run <project>:<target>",
+        `${command}: ${compileResult.error ?? `exited with ${compileResult.signal ?? `status ${compileResult.exitCode}`}`}`,
       );
+      const remedy = missingRustStdRemedy(command, options.target, await rustLibdir(options.target));
+      if (remedy !== null) console.error(remedy);
       return { success: false };
     }
-    if (
-      compileResult.error?.startsWith('cowshed: cpu-pool') === true ||
-      compileResult.error?.startsWith('cowshed: cpu pool') === true
-    ) {
-      console.error(`${command}: ${compileResult.error}; refusing to run the command`);
+
+    if (built === null || snappedArtifact === null) {
+      const wanted = artifact.kind === 'bin' ? `binary ${artifact.name}` : 'cdylib';
+      console.error(`${command}: cargo reported no ${wanted} artifact for ${options.package} at ${manifestPath}`);
       return { success: false };
     }
-    console.error(`${command}: exited with ${compileResult.signal ?? `status ${compileResult.exitCode}`}`);
-    const remedy = missingRustStdRemedy(command, options.target, await rustLibdir(options.target));
-    if (remedy !== null) console.error(remedy);
-    return { success: false };
-  }
 
-  if (built === null) {
-    const wanted = artifact.kind === 'bin' ? `binary ${artifact.name}` : 'cdylib';
-    console.error(`${command}: cargo reported no ${wanted} artifact for ${options.package} at ${manifestPath}`);
-    return { success: false };
+    // From the dep-info snapshotted under the Cargo lock, before the artifact is published: a build whose inputs cannot
+    // be named leaves the output as it was, and bytes written by a later build cannot corrupt this publication.
+    const publishStartedAt = Date.now();
+    let cargo: CargoLockResolve;
+    try {
+      cargo = await readCargoResolve(manifestPath, context.root);
+    } catch (error) {
+      if (!(error instanceof CargoMetadataError)) throw error;
+      console.error(`${command}: ${error.message}`);
+      return { success: false };
+    }
+    const inputs = buildInputsOf(built, manifestPath, cargo, producer, snappedDepInfo ?? undefined);
+    if (!inputs.ok) {
+      console.error(`${command}: ${inputs.error}`);
+      return { success: false };
+    }
+    await publishArtifact(snappedArtifact, output, artifact, inputs.value);
+    const publishMs = Date.now() - publishStartedAt;
+    process.stderr.write(
+      `cowshed: cargo-zigbuild published task=${taskId ?? options.package} queue_wait_ms=${compileResult.queueWaitMs} tokens=${compileResult.grantedTokens ?? 'ungranted'}/${compileResult.wantJobs} cargo_ms=${compileResult.compileMs} publish_ms=${publishMs} peak_bytes=${compileResult.peakBytes ?? 'unmeasured'}\n`,
+    );
+    console.log(`${path.relative(context.root, built)} -> ${path.relative(context.root, output)}`);
+    return { success: true };
+  } finally {
+    process.removeListener('SIGINT', onSignal);
+    process.removeListener('SIGTERM', onSignal);
+    process.removeListener('SIGHUP', onSignal);
+    if (snapshotDir !== null) {
+      await rm(snapshotDir, { recursive: true, force: true }).catch(() => {});
+    }
   }
-
-  // From the dep-info cargo just wrote, before the artifact is copied: a build whose inputs cannot be named leaves the
-  // output as it was, and a source edited while the artifact is copied is not recorded with its new bytes. The resolve
-  // is the one the task's key was computed from (readCargoResolve), so the record states the key's lockfile closure.
-  const publishStartedAt = Date.now();
-  let cargo: CargoLockResolve;
-  try {
-    cargo = await readCargoResolve(manifestPath, context.root);
-  } catch (error) {
-    if (!(error instanceof CargoMetadataError)) throw error;
-    console.error(`${command}: ${error.message}`);
-    return { success: false };
-  }
-  const inputs = buildInputsOf(built, manifestPath, cargo, producer);
-  if (!inputs.ok) {
-    console.error(`${command}: ${inputs.error}`);
-    return { success: false };
-  }
-  await publishArtifact(built, output, artifact, inputs.value);
-  const publishMs = Date.now() - publishStartedAt;
-  process.stderr.write(
-    `cowshed: cargo-zigbuild published task=${taskId ?? options.package} queue_wait_ms=${compileResult.queueWaitMs} tokens=${compileResult.grantedTokens ?? 'ungranted'}/${compileResult.wantJobs} cargo_ms=${compileResult.compileMs} publish_ms=${publishMs} peak_bytes=${compileResult.peakBytes ?? 'unmeasured'}\n`,
-  );
-  console.log(`${path.relative(context.root, built)} -> ${path.relative(context.root, output)}`);
-  return { success: true };
 }

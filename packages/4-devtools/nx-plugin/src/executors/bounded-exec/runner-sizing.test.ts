@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'bun:test';
 import { spawnSync } from 'node:child_process';
+import { mbxLeaf } from './mbx-pool.js';
 import {
   CPU_TOKENS_ENV,
   grantedSizing,
@@ -511,5 +512,26 @@ describe("a reserved leaf's runner on its mbx grant", () => {
     expect(run({ kind: 'bun-parallel', want: 8 }, 'bun test --parallel', '12')).toBe(
       'bun test --parallel=8 | tokens=8 rust= nextest=\n',
     );
+  });
+
+  it('classifies all six inferred/declared macOS release napi commands as cargo runners in runnerDemand and mbxLeaf', () => {
+    const macReleaseCommands = [
+      // 1-2: inferred package-rooted macOS addons (arm64 + x64)
+      './node_modules/.bin/napi build --release --platform --no-js --dts cowshed.darwin-arm64.d.ts --target aarch64-apple-darwin --manifest-path crates/cowshed-napi/Cargo.toml --package cowshed-napi --package-json-path package.json --output-dir dist/native/darwin-arm64',
+      './node_modules/.bin/napi build --release --platform --no-js --dts cowshed.darwin-x64.d.ts --target x86_64-apple-darwin --manifest-path crates/cowshed-napi/Cargo.toml --package cowshed-napi --package-json-path package.json --output-dir dist/native/darwin-x64',
+      // 3-4: declared cowshed macOS CLI release builds (arm64 + x64)
+      './node_modules/.bin/napi build --release --bin cowshed --target aarch64-apple-darwin --manifest-path crates/cowshed-cli/Cargo.toml --package cowshed-cli --output-dir dist/bin/darwin-arm64',
+      './node_modules/.bin/napi build --release --bin cowshed --target x86_64-apple-darwin --manifest-path crates/cowshed-cli/Cargo.toml --package cowshed-cli --output-dir dist/bin/darwin-x64',
+      // 5-6: declared cowshed macOS helper release builds (arm64 + x64)
+      './node_modules/.bin/napi build --release --bin cowshed-helper --target aarch64-apple-darwin --manifest-path crates/cowshed-helper/Cargo.toml --package cowshed-helper --output-dir .cache/helper/darwin-arm64/release',
+      './node_modules/.bin/napi build --release --bin cowshed-helper --target x86_64-apple-darwin --manifest-path crates/cowshed-helper/Cargo.toml --package cowshed-helper --output-dir .cache/helper/darwin-x64/release',
+      // Plus repo-rooted macOS addon (procinfo)
+      'packages/0-foundation/procinfo/node_modules/.bin/napi build --release --platform --no-js --dts procinfo.darwin-arm64.d.ts --target aarch64-apple-darwin --manifest-path packages/0-foundation/procinfo/crates/procinfo-napi/Cargo.toml --package procinfo-napi --package-json-path packages/0-foundation/procinfo/package.json --output-dir packages/0-foundation/procinfo/dist/native/darwin-arm64',
+    ];
+    for (const cmd of macReleaseCommands) {
+      const demand = runnerDemand(cmd, undefined, 18, {});
+      expect(demand.kind, cmd).toBe('cargo');
+      expect(mbxLeaf({ priority: 'low' }, demand, cmd, false), cmd).toEqual({ kind: 'cargo' });
+    }
   });
 });

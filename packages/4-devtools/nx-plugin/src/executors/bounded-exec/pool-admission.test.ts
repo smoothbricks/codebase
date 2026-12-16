@@ -420,5 +420,5 @@ it('fits explicit affine and proportional memory models with floorKiB and enforc
     holders: 1,
     alone: false,
   });
-  expect(blockedByZeroByteHolder).toEqual({ grants: [], waiting: 'memory' });
+  expect(blockedByZeroByteHolder).toEqual({ grants: [], waiting: 'memory', needsCpu: false });
 });

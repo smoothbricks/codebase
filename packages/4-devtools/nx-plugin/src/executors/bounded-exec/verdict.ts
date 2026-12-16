@@ -605,7 +605,7 @@ function parsePeakHistory(value: unknown): readonly PeakObservation[] | undefine
     if (
       !(typeof jobs === 'number' && Number.isSafeInteger(jobs) && jobs >= 1) ||
       !(typeof peakBytes === 'number' && Number.isSafeInteger(peakBytes) && peakBytes > 0) ||
-      !(source === 'tree' || source === 'rusage') ||
+      !(source === 'tree' || source === 'rusage' || source === 'rusage-fallback') ||
       typeof enforcedJobs !== 'boolean'
     ) {
       return 'malformed';
