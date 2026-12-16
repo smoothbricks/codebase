@@ -582,22 +582,20 @@ export async function planDeclaredLinks(root: string, options?: LinkGitSourcesOp
 
   // Group declarations that resolve through smoo.gitSources by sibling repository alias so each
   // pinned repository commit is shallow-fetched, built, and sealed at most once per workspace.
-  const gitSubpathsByAlias = new Map<string, Set<string>>();
+  const installedPackages = gitSources.size > 0 ? indexInstalledPackages(root, trees) : undefined;
+  const gitSubpathsByAlias = new Map<GitSourceAlias, Set<string>>();
   for (const { name, directory: relative, snapshot } of declared) {
     if (typeof snapshot === 'string') continue;
     const matched = matchDeclaredGitSource(relative, gitSources);
     if (matched === undefined) continue;
     const source = declaredTarget(root, anchor, relative);
     if (!frozenGit && unavailableReason(source) === null) continue;
-    const installedAnywhere = trees.some(
-      (tree) => lstatSync(path.join(root, tree, name), { throwIfNoEntry: false }) !== undefined,
-    );
-    if (!installedAnywhere) continue;
+    if (installedPackages === undefined || !installedPackages.has(name)) continue;
     const set = gitSubpathsByAlias.get(matched.alias) ?? new Set<string>();
     set.add(matched.subpath);
     gitSubpathsByAlias.set(matched.alias, set);
   }
-  const materializedSlices = new Map<string, { readonly id: string; readonly root: string }>();
+  const materializedSlices = new Map<GitSourceAlias, { readonly id: string; readonly root: string }>();
   for (const [alias, subpaths] of gitSubpathsByAlias) {
     const gs = gitSources.get(alias);
     if (gs !== undefined && subpaths.size > 0) {
@@ -1612,6 +1610,8 @@ function writeDeclaredRecord(root: string, recorded: ReadonlyMap<string, Declare
   }
 }
 
+export type GitSourceAlias = string & { readonly __brand: 'GitSourceAlias' };
+
 export interface GitSourceDeclaration {
   readonly remote: string;
   readonly rev: string;
@@ -1620,6 +1620,344 @@ export interface GitSourceDeclaration {
 const GIT_SOURCE_ALIAS = /^[A-Za-z0-9._-]+$/;
 const GIT_COMMIT_OID = /^[0-9a-f]{40}$/;
 const GIT_SOURCE_RECEIPT = '.git-source-slice.json';
+
+/** @establish Validates a sibling repository alias for smoo.gitSources. */
+function isGitSourceAlias(candidate: string): candidate is GitSourceAlias {
+  return GIT_SOURCE_ALIAS.test(candidate) && candidate !== '.' && candidate !== '..';
+}
+
+type JsonObjectMap = ReadonlyMap<string, JsonValue>;
+
+type JsonValue =
+  | { readonly kind: 'null' }
+  | { readonly kind: 'bool'; readonly value: boolean }
+  | { readonly kind: 'num'; readonly value: number }
+  | { readonly kind: 'str'; readonly value: string }
+  | { readonly kind: 'arr'; readonly items: readonly JsonValue[] }
+  | { readonly kind: 'obj'; readonly fields: JsonObjectMap };
+
+interface JsonTokenResult {
+  readonly value: JsonValue;
+  readonly next: number;
+}
+
+function jsonObjectFields(value: JsonValue | undefined): JsonObjectMap | undefined {
+  return value?.kind === 'obj' ? value.fields : undefined;
+}
+
+function jsonArrayItems(value: JsonValue | undefined): readonly JsonValue[] | undefined {
+  return value?.kind === 'arr' ? value.items : undefined;
+}
+
+function jsonStringValue(value: JsonValue | undefined): string | undefined {
+  return value?.kind === 'str' ? value.value : undefined;
+}
+
+function jsonNumberValue(value: JsonValue | undefined): number | undefined {
+  return value?.kind === 'num' ? value.value : undefined;
+}
+
+function jsonField(fields: JsonObjectMap | undefined, key: string): JsonValue | undefined {
+  return fields?.get(key);
+}
+
+function advanceJsonTriviaOnce(text: string, pos: number, allowJsonc: boolean): number {
+  const ch = text.charCodeAt(pos);
+  if (ch === 0x20 || ch === 0x09 || ch === 0x0a || ch === 0x0d) return pos + 1;
+  if (allowJsonc && ch === 0x2f && pos + 1 < text.length) {
+    const next = text.charCodeAt(pos + 1);
+    if (next === 0x2f) {
+      const nl = text.indexOf('\n', pos + 2);
+      return nl === -1 ? text.length : nl + 1;
+    }
+    if (next === 0x2a) {
+      const close = text.indexOf('*/', pos + 2);
+      if (close === -1) throw new SyntaxError('unterminated JSONC block comment');
+      return close + 2;
+    }
+  }
+  return pos;
+}
+
+function skipJsonTrivia(text: string, start: number, allowJsonc: boolean): number {
+  let pos = start;
+  while (pos < text.length) {
+    const next = advanceJsonTriviaOnce(text, pos, allowJsonc);
+    if (next === pos) break;
+    pos = next;
+  }
+  return pos;
+}
+
+function hexDigitValue(ch: number): number {
+  if (ch >= 0x30 && ch <= 0x39) return ch - 0x30;
+  if (ch >= 0x61 && ch <= 0x66) return ch - 0x61 + 10;
+  if (ch >= 0x41 && ch <= 0x46) return ch - 0x41 + 10;
+  return -1;
+}
+
+function parseJsonHex4(text: string, start: number): number {
+  if (start + 4 > text.length) throw new SyntaxError('truncated unicode escape in JSON string');
+  const d0 = hexDigitValue(text.charCodeAt(start));
+  const d1 = hexDigitValue(text.charCodeAt(start + 1));
+  const d2 = hexDigitValue(text.charCodeAt(start + 2));
+  const d3 = hexDigitValue(text.charCodeAt(start + 3));
+  if (d0 < 0 || d1 < 0 || d2 < 0 || d3 < 0) throw new SyntaxError('invalid unicode escape in JSON string');
+  return (d0 << 12) | (d1 << 8) | (d2 << 4) | d3;
+}
+
+function decodeJsonEscape(text: string, escPos: number): { readonly decoded: string; readonly next: number } {
+  if (escPos >= text.length) throw new SyntaxError('unterminated escape in JSON string');
+  switch (text.charCodeAt(escPos)) {
+    case 0x22:
+      return { decoded: '"', next: escPos + 1 };
+    case 0x5c:
+      return { decoded: '\\', next: escPos + 1 };
+    case 0x2f:
+      return { decoded: '/', next: escPos + 1 };
+    case 0x62:
+      return { decoded: '\b', next: escPos + 1 };
+    case 0x66:
+      return { decoded: '\f', next: escPos + 1 };
+    case 0x6e:
+      return { decoded: '\n', next: escPos + 1 };
+    case 0x72:
+      return { decoded: '\r', next: escPos + 1 };
+    case 0x74:
+      return { decoded: '\t', next: escPos + 1 };
+    case 0x75: {
+      const code = parseJsonHex4(text, escPos + 1);
+      if (
+        code >= 0xd800 &&
+        code <= 0xdbff &&
+        escPos + 11 <= text.length &&
+        text.charCodeAt(escPos + 5) === 0x5c &&
+        text.charCodeAt(escPos + 6) === 0x75
+      ) {
+        const low = parseJsonHex4(text, escPos + 7);
+        if (low >= 0xdc00 && low <= 0xdfff) {
+          return {
+            decoded: String.fromCodePoint(((code - 0xd800) << 10) + (low - 0xdc00) + 0x10000),
+            next: escPos + 11,
+          };
+        }
+      }
+      return { decoded: String.fromCharCode(code), next: escPos + 5 };
+    }
+    default:
+      throw new SyntaxError('invalid escape character in JSON string');
+  }
+}
+
+function parseJsonStringToken(text: string, quoteStart: number): { readonly value: string; readonly next: number } {
+  const chunks: string[] = [];
+  let chunkStart = quoteStart + 1;
+  let pos = chunkStart;
+  while (pos < text.length) {
+    const ch = text.charCodeAt(pos);
+    if (ch === 0x22) {
+      if (chunks.length === 0) return { value: text.slice(chunkStart, pos), next: pos + 1 };
+      if (pos > chunkStart) chunks.push(text.slice(chunkStart, pos));
+      return { value: chunks.join(''), next: pos + 1 };
+    }
+    if (ch < 0x20) throw new SyntaxError('unescaped control character in JSON string');
+    if (ch === 0x5c) {
+      if (pos > chunkStart) chunks.push(text.slice(chunkStart, pos));
+      const escaped = decodeJsonEscape(text, pos + 1);
+      chunks.push(escaped.decoded);
+      pos = escaped.next;
+      chunkStart = pos;
+      continue;
+    }
+    pos += 1;
+  }
+  throw new SyntaxError('unterminated JSON string');
+}
+
+function scanJsonDigits(text: string, start: number): number {
+  let pos = start;
+  while (pos < text.length) {
+    const ch = text.charCodeAt(pos);
+    if (ch < 0x30 || ch > 0x39) break;
+    pos += 1;
+  }
+  return pos;
+}
+
+function parseJsonNumberToken(text: string, start: number): { readonly value: number; readonly next: number } {
+  let pos = start;
+  if (text.charCodeAt(pos) === 0x2d) pos += 1;
+  if (pos >= text.length) throw new SyntaxError('invalid JSON number');
+  const firstDigit = text.charCodeAt(pos);
+  if (firstDigit === 0x30) {
+    pos += 1;
+    if (pos < text.length) {
+      const nextCh = text.charCodeAt(pos);
+      if (nextCh >= 0x30 && nextCh <= 0x39) throw new SyntaxError('leading zero in JSON number');
+    }
+  } else if (firstDigit >= 0x31 && firstDigit <= 0x39) {
+    pos = scanJsonDigits(text, pos + 1);
+  } else {
+    throw new SyntaxError('invalid JSON number');
+  }
+  if (pos < text.length && text.charCodeAt(pos) === 0x2e) {
+    const fracStart = pos + 1;
+    const fracEnd = scanJsonDigits(text, fracStart);
+    if (fracEnd === fracStart) throw new SyntaxError('missing fractional digits in JSON number');
+    pos = fracEnd;
+  }
+  if (pos < text.length) {
+    const expCh = text.charCodeAt(pos);
+    if (expCh === 0x65 || expCh === 0x45) {
+      pos += 1;
+      if (pos < text.length && (text.charCodeAt(pos) === 0x2b || text.charCodeAt(pos) === 0x2d)) pos += 1;
+      const expEnd = scanJsonDigits(text, pos);
+      if (expEnd === pos) throw new SyntaxError('missing exponent digits in JSON number');
+      pos = expEnd;
+    }
+  }
+  const parsed = Number(text.slice(start, pos));
+  if (!Number.isFinite(parsed)) throw new SyntaxError('non-finite JSON number');
+  return { value: parsed, next: pos };
+}
+
+function parseJsonArrayToken(text: string, openPos: number, allowJsonc: boolean): JsonTokenResult {
+  let pos = skipJsonTrivia(text, openPos + 1, allowJsonc);
+  const items: JsonValue[] = [];
+  if (pos < text.length && text.charCodeAt(pos) === 0x5d) {
+    return { value: { kind: 'arr', items }, next: pos + 1 };
+  }
+  while (pos < text.length) {
+    const elem = parseJsonValueToken(text, pos, allowJsonc);
+    items.push(elem.value);
+    pos = skipJsonTrivia(text, elem.next, allowJsonc);
+    if (pos >= text.length) break;
+    const sep = text.charCodeAt(pos);
+    if (sep === 0x5d) return { value: { kind: 'arr', items }, next: pos + 1 };
+    if (sep !== 0x2c) throw new SyntaxError('expected comma or closing bracket in JSON array');
+    pos = skipJsonTrivia(text, pos + 1, allowJsonc);
+    if (allowJsonc && pos < text.length && text.charCodeAt(pos) === 0x5d) {
+      return { value: { kind: 'arr', items }, next: pos + 1 };
+    }
+  }
+  throw new SyntaxError('unterminated JSON array');
+}
+
+function parseJsonObjectToken(text: string, openPos: number, allowJsonc: boolean): JsonTokenResult {
+  let pos = skipJsonTrivia(text, openPos + 1, allowJsonc);
+  const fields = new Map<string, JsonValue>();
+  if (pos < text.length && text.charCodeAt(pos) === 0x7d) {
+    return { value: { kind: 'obj', fields }, next: pos + 1 };
+  }
+  while (pos < text.length) {
+    if (text.charCodeAt(pos) !== 0x22) throw new SyntaxError('expected JSON object property name');
+    const keyTok = parseJsonStringToken(text, pos);
+    pos = skipJsonTrivia(text, keyTok.next, allowJsonc);
+    if (pos >= text.length || text.charCodeAt(pos) !== 0x3a) {
+      throw new SyntaxError('expected colon after JSON property name');
+    }
+    pos = skipJsonTrivia(text, pos + 1, allowJsonc);
+    const valTok = parseJsonValueToken(text, pos, allowJsonc);
+    fields.set(keyTok.value, valTok.value);
+    pos = skipJsonTrivia(text, valTok.next, allowJsonc);
+    if (pos >= text.length) break;
+    const sep = text.charCodeAt(pos);
+    if (sep === 0x7d) return { value: { kind: 'obj', fields }, next: pos + 1 };
+    if (sep !== 0x2c) throw new SyntaxError('expected comma or closing brace in JSON object');
+    pos = skipJsonTrivia(text, pos + 1, allowJsonc);
+    if (allowJsonc && pos < text.length && text.charCodeAt(pos) === 0x7d) {
+      return { value: { kind: 'obj', fields }, next: pos + 1 };
+    }
+  }
+  throw new SyntaxError('unterminated JSON object');
+}
+
+function parseJsonValueToken(text: string, pos: number, allowJsonc: boolean): JsonTokenResult {
+  if (pos >= text.length) throw new SyntaxError('unexpected end of JSON input');
+  const ch = text.charCodeAt(pos);
+  if (ch === 0x7b) return parseJsonObjectToken(text, pos, allowJsonc);
+  if (ch === 0x5b) return parseJsonArrayToken(text, pos, allowJsonc);
+  if (ch === 0x22) {
+    const str = parseJsonStringToken(text, pos);
+    return { value: { kind: 'str', value: str.value }, next: str.next };
+  }
+  if (ch === 0x74 && text.startsWith('true', pos)) {
+    return { value: { kind: 'bool', value: true }, next: pos + 4 };
+  }
+  if (ch === 0x66 && text.startsWith('false', pos)) {
+    return { value: { kind: 'bool', value: false }, next: pos + 5 };
+  }
+  if (ch === 0x6e && text.startsWith('null', pos)) {
+    return { value: { kind: 'null' }, next: pos + 4 };
+  }
+  if (ch === 0x2d || (ch >= 0x30 && ch <= 0x39)) {
+    const num = parseJsonNumberToken(text, pos);
+    return { value: { kind: 'num', value: num.value }, next: num.next };
+  }
+  throw new SyntaxError(`unexpected JSON token at offset ${pos}`);
+}
+
+function parseJsonDocument(text: string, allowJsonc: boolean): JsonValue {
+  const start = text.charCodeAt(0) === 0xfeff ? 1 : 0;
+  const pos = skipJsonTrivia(text, start, allowJsonc);
+  const parsed = parseJsonValueToken(text, pos, allowJsonc);
+  const end = skipJsonTrivia(text, parsed.next, allowJsonc);
+  if (end !== text.length) throw new SyntaxError('unexpected trailing content in JSON document');
+  return parsed.value;
+}
+
+function describeInvalidJsonScalar(value: JsonValue | undefined): string {
+  if (value === undefined) return 'undefined';
+  switch (value.kind) {
+    case 'str':
+      return JSON.stringify(value.value);
+    case 'num':
+      return String(value.value);
+    case 'bool':
+      return String(value.value);
+    case 'null':
+      return 'null';
+    case 'arr':
+      return '[...]';
+    case 'obj':
+      return '{...}';
+    default: {
+      const exhaustive: never = value;
+      return String(exhaustive);
+    }
+  }
+}
+
+function collectScopedInstalledPackages(scopeDir: string, scopeName: string, installed: Set<string>): void {
+  for (const entry of directoryEntries(scopeDir)) {
+    installed.add(`${scopeName}/${entry.name}`);
+  }
+}
+
+function collectTreeInstalledPackages(treeDir: string, installed: Set<string>): void {
+  for (const entry of directoryEntries(treeDir)) {
+    if (entry.name.startsWith('.')) continue;
+    if (entry.name.startsWith('@')) {
+      const scopeDir = path.join(treeDir, entry.name);
+      if (
+        entry.isDirectory() ||
+        (entry.isSymbolicLink() && statSync(scopeDir, { throwIfNoEntry: false })?.isDirectory() === true)
+      ) {
+        collectScopedInstalledPackages(scopeDir, entry.name, installed);
+      }
+      continue;
+    }
+    installed.add(entry.name);
+  }
+}
+
+function indexInstalledPackages(root: string, trees: readonly string[]): Set<string> {
+  const installed = new Set<string>();
+  for (const tree of trees) {
+    collectTreeInstalledPackages(path.join(root, tree), installed);
+  }
+  return installed;
+}
 
 interface GitSourceSliceCensusEntry {
   readonly path: string;
@@ -1632,7 +1970,7 @@ interface GitSourceSliceCensusEntry {
 interface GitSourceSliceReceipt {
   readonly version: 1;
   readonly id: string;
-  readonly alias: string;
+  readonly alias: GitSourceAlias;
   readonly remote: string;
   readonly rev: string;
   readonly platform: string;
@@ -1640,31 +1978,34 @@ interface GitSourceSliceReceipt {
   readonly census: readonly GitSourceSliceCensusEntry[];
 }
 
-export function readDeclaredGitSources(root: string): ReadonlyMap<string, GitSourceDeclaration> {
+export function readDeclaredGitSources(root: string): ReadonlyMap<GitSourceAlias, GitSourceDeclaration> {
   const manifestPath = path.join(root, 'package.json');
-  const manifest: unknown = JSON.parse(readFileSync(manifestPath, 'utf8'));
-  const smoo = typeof manifest === 'object' && manifest !== null ? Reflect.get(manifest, 'smoo') : undefined;
-  const raw = typeof smoo === 'object' && smoo !== null ? Reflect.get(smoo, 'gitSources') : undefined;
-  if (raw === undefined) return new Map();
-  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
+  const manifest = jsonObjectFields(parseJsonDocument(readFileSync(manifestPath, 'utf8'), false));
+  const smoo = jsonObjectFields(jsonField(manifest, 'smoo'));
+  const rawVal = jsonField(smoo, 'gitSources');
+  if (rawVal === undefined) return new Map();
+  const raw = jsonObjectFields(rawVal);
+  if (raw === undefined) {
     throw new Error(`${manifestPath}: smoo.gitSources must map sibling repository aliases to { remote, rev }`);
   }
-  const sources = new Map<string, GitSourceDeclaration>();
-  for (const [alias, entry] of Object.entries(raw)) {
-    if (!GIT_SOURCE_ALIAS.test(alias) || alias === '.' || alias === '..') {
+  const sources = new Map<GitSourceAlias, GitSourceDeclaration>();
+  for (const [alias, entryVal] of raw) {
+    if (!isGitSourceAlias(alias)) {
       throw new Error(`${manifestPath}: smoo.gitSources key ${JSON.stringify(alias)} is not a valid sibling alias`);
     }
-    if (typeof entry !== 'object' || entry === null || Array.isArray(entry)) {
+    const entry = jsonObjectFields(entryVal);
+    if (entry === undefined) {
       throw new Error(`${manifestPath}: smoo.gitSources.${alias} must be an object with remote and rev`);
     }
-    const remote: unknown = Reflect.get(entry, 'remote');
-    const rev: unknown = Reflect.get(entry, 'rev');
-    if (typeof remote !== 'string' || remote.trim().length === 0 || /\s/.test(remote)) {
+    const remote = jsonStringValue(jsonField(entry, 'remote'));
+    if (remote === undefined || remote.trim().length === 0 || /\s/.test(remote)) {
       throw new Error(`${manifestPath}: smoo.gitSources.${alias}.remote must be a non-empty Git remote URL`);
     }
-    if (typeof rev !== 'string' || !GIT_COMMIT_OID.test(rev)) {
+    const revVal = jsonField(entry, 'rev');
+    const rev = jsonStringValue(revVal);
+    if (rev === undefined || !GIT_COMMIT_OID.test(rev)) {
       throw new Error(
-        `${manifestPath}: smoo.gitSources.${alias}.rev must be 40 lowercase hex digits, got ${JSON.stringify(rev)}`,
+        `${manifestPath}: smoo.gitSources.${alias}.rev must be 40 lowercase hex digits, got ${describeInvalidJsonScalar(revVal)}`,
       );
     }
     sources.set(alias, { remote, rev });
@@ -1683,14 +2024,15 @@ export function hasDeclaredGitSources(root: string): boolean {
 
 function matchDeclaredGitSource(
   relativeDirectory: string,
-  gitSources: ReadonlyMap<string, GitSourceDeclaration>,
-): { readonly alias: string; readonly subpath: string; readonly gitSource: GitSourceDeclaration } | undefined {
+  gitSources: ReadonlyMap<GitSourceAlias, GitSourceDeclaration>,
+): { readonly alias: GitSourceAlias; readonly subpath: string; readonly gitSource: GitSourceDeclaration } | undefined {
   const normalized = path.posix.normalize(relativeDirectory.replaceAll('\\', '/'));
   if (!normalized.startsWith('../') || normalized.startsWith('../../')) return undefined;
   const rest = normalized.slice(3);
   const slash = rest.indexOf('/');
   if (slash <= 0) return undefined;
   const alias = rest.slice(0, slash);
+  if (!isGitSourceAlias(alias)) return undefined;
   const subpath = rest.slice(slash + 1);
   if (subpath.length === 0 || subpath === '.' || subpath === '..' || subpath.startsWith('../')) return undefined;
   const gitSource = gitSources.get(alias);
@@ -1767,28 +2109,38 @@ function withDirectoryLock<T>(lockDir: string, action: () => T): T {
   }
 }
 
+function verifyGitSourceCensusItem(directory: string, itemVal: JsonValue): boolean {
+  const item = jsonObjectFields(itemVal);
+  if (item === undefined) return false;
+  const rel = jsonStringValue(jsonField(item, 'path'));
+  const entryType = jsonStringValue(jsonField(item, 'type'));
+  if (rel === undefined || !containsPath(directory, path.join(directory, rel))) return false;
+  const full = path.join(directory, rel);
+  const st = lstatSync(full, { throwIfNoEntry: false });
+  if (st === undefined) return false;
+  if (entryType === 'symlink') {
+    const linkText = jsonStringValue(jsonField(item, 'linkText'));
+    return linkText !== undefined && st.isSymbolicLink() && readlinkSync(full) === linkText;
+  }
+  if (entryType === 'file') {
+    const expectedSha = jsonStringValue(jsonField(item, 'sha256'));
+    return expectedSha !== undefined && st.isFile() && sha256HexOf(readFileSync(full)) === expectedSha;
+  }
+  return false;
+}
+
 function verifyGitSourceSlice(directory: string, expectedId: string): boolean {
   try {
-    const raw: unknown = JSON.parse(readFileSync(path.join(directory, GIT_SOURCE_RECEIPT), 'utf8'));
-    if (typeof raw !== 'object' || raw === null) return false;
-    if (Reflect.get(raw, 'version') !== 1 || Reflect.get(raw, 'id') !== expectedId) return false;
-    const census: unknown = Reflect.get(raw, 'census');
-    if (!Array.isArray(census)) return false;
+    const raw = jsonObjectFields(
+      parseJsonDocument(readFileSync(path.join(directory, GIT_SOURCE_RECEIPT), 'utf8'), false),
+    );
+    if (raw === undefined) return false;
+    if (jsonNumberValue(jsonField(raw, 'version')) !== 1) return false;
+    if (jsonStringValue(jsonField(raw, 'id')) !== expectedId) return false;
+    const census = jsonArrayItems(jsonField(raw, 'census'));
+    if (census === undefined) return false;
     for (const item of census) {
-      if (typeof item !== 'object' || item === null) return false;
-      const rel: unknown = Reflect.get(item, 'path');
-      const kind: unknown = Reflect.get(item, 'type');
-      if (typeof rel !== 'string' || !containsPath(directory, path.join(directory, rel))) return false;
-      const full = path.join(directory, rel);
-      const st = lstatSync(full, { throwIfNoEntry: false });
-      if (st === undefined) return false;
-      if (kind === 'symlink') {
-        if (!st.isSymbolicLink() || readlinkSync(full) !== Reflect.get(item, 'linkText')) return false;
-      } else if (kind === 'file') {
-        if (!st.isFile() || sha256HexOf(readFileSync(full)) !== Reflect.get(item, 'sha256')) return false;
-      } else {
-        return false;
-      }
+      if (!verifyGitSourceCensusItem(directory, item)) return false;
     }
     return true;
   } catch {
@@ -1864,9 +2216,9 @@ function providerBuildEnvironment(
   delete env.GIT_DIR;
   delete env.GIT_WORK_TREE;
   delete env.GIT_INDEX_FILE;
-  for (const key of Object.keys(env)) {
-    if (key.startsWith('DEVENV_') || key.startsWith('DIRENV_') || key.startsWith('COWSHED_')) {
-      delete env[key];
+  for (const envKey of Object.keys(env)) {
+    if (envKey.startsWith('DEVENV_') || envKey.startsWith('DIRENV_') || envKey.startsWith('COWSHED_')) {
+      delete env[envKey];
     }
   }
   const consumerResolved = path.resolve(consumerRoot);
@@ -1897,48 +2249,254 @@ function resolveConsumerBunCache(root: string): string | null {
   return realpathOrNull(result.stdout.trim());
 }
 
+function collectTsconfigExtends(
+  extVal: JsonValue | undefined,
+  baseDir: string,
+  visit: (candidate: string) => void,
+): void {
+  if (extVal === undefined) return;
+  const items: readonly JsonValue[] = extVal.kind === 'arr' ? extVal.items : [extVal];
+  for (const entry of items) {
+    const spec = jsonStringValue(entry);
+    if (spec !== undefined && (spec.startsWith('./') || spec.startsWith('../'))) {
+      const resolved = path.resolve(baseDir, spec);
+      visit(path.extname(resolved) === '.json' ? resolved : `${resolved}.json`);
+    }
+  }
+}
+
+function collectTsconfigReferences(
+  refsVal: JsonValue | undefined,
+  baseDir: string,
+  visit: (candidate: string) => void,
+): void {
+  const refs = jsonArrayItems(refsVal);
+  if (refs === undefined) return;
+  for (const ref of refs) {
+    const refPath = jsonStringValue(jsonField(jsonObjectFields(ref), 'path'));
+    if (refPath !== undefined && (refPath.startsWith('./') || refPath.startsWith('../'))) {
+      const resolved = path.resolve(baseDir, refPath);
+      visit(
+        lstatSync(resolved, { throwIfNoEntry: false })?.isDirectory() ? path.join(resolved, 'tsconfig.json') : resolved,
+      );
+    }
+  }
+}
+
 function collectTsconfigFiles(configFile: string, worktree: string): string[] {
   if (!existsSync(configFile)) return [];
+  const seen = new Set<string>();
   const collected: string[] = [];
-  const visit = (file: string) => {
-    if (!containsPath(worktree, file) || collected.includes(file) || !existsSync(file)) return;
+  const visit = (file: string): void => {
+    if (!containsPath(worktree, file) || seen.has(file) || !existsSync(file)) return;
+    seen.add(file);
     collected.push(file);
-    let parsed: unknown;
+    let parsed: JsonObjectMap | undefined;
     try {
-      parsed = Bun.JSONC.parse(readFileSync(file, 'utf8'));
+      parsed = jsonObjectFields(parseJsonDocument(readFileSync(file, 'utf8'), true));
     } catch {
       return;
     }
-    if (!isObject(parsed)) return;
-    const ext: unknown = Reflect.get(parsed, 'extends');
-    for (const item of Array.isArray(ext) ? ext : ext !== undefined ? [ext] : []) {
-      if (typeof item === 'string' && (item.startsWith('./') || item.startsWith('../'))) {
-        const resolved = path.resolve(path.dirname(file), item);
-        visit(path.extname(resolved) === '.json' ? resolved : `${resolved}.json`);
-      }
-    }
-    const refs: unknown = Reflect.get(parsed, 'references');
-    if (Array.isArray(refs)) {
-      for (const ref of refs) {
-        const refPath: unknown = isObject(ref) ? Reflect.get(ref, 'path') : undefined;
-        if (typeof refPath === 'string' && (refPath.startsWith('./') || refPath.startsWith('../'))) {
-          const resolved = path.resolve(path.dirname(file), refPath);
-          visit(
-            lstatSync(resolved, { throwIfNoEntry: false })?.isDirectory()
-              ? path.join(resolved, 'tsconfig.json')
-              : resolved,
-          );
-        }
-      }
-    }
+    if (parsed === undefined) return;
+    const baseDir = path.dirname(file);
+    collectTsconfigExtends(jsonField(parsed, 'extends'), baseDir, visit);
+    collectTsconfigReferences(jsonField(parsed, 'references'), baseDir, visit);
   };
   visit(configFile);
   return collected;
 }
 
+interface ManifestFilesSummary {
+  readonly hasFilesList: boolean;
+  readonly allStrings: boolean;
+  readonly patterns: readonly string[];
+  readonly publishesDist: boolean;
+}
+
+interface WorkspacePackageSummary {
+  readonly dir: string;
+  readonly manifestName: string | undefined;
+  readonly pkgName: string;
+  readonly project: string;
+  readonly hasCargoThreadFfi: boolean;
+  readonly files: ManifestFilesSummary;
+  readonly hasBuildScript: boolean;
+}
+
+function summarizeManifestFiles(filesVal: JsonValue | undefined): ManifestFilesSummary {
+  const items = jsonArrayItems(filesVal);
+  if (items === undefined || items.length === 0) {
+    return { hasFilesList: false, allStrings: true, patterns: [], publishesDist: false };
+  }
+  const patterns: string[] = [];
+  let allStrings = true;
+  let publishesDist = false;
+  for (const item of items) {
+    const entry = jsonStringValue(item);
+    if (entry === undefined) {
+      allStrings = false;
+      continue;
+    }
+    patterns.push(entry);
+    if (entry === 'dist' || entry.startsWith('dist/')) {
+      publishesDist = true;
+    }
+  }
+  return { hasFilesList: true, allStrings, patterns, publishesDist };
+}
+
+function readWorkspacePackageSummary(pkgDir: string): WorkspacePackageSummary {
+  const pkgObj = jsonObjectFields(parseJsonDocument(readFileSync(path.join(pkgDir, 'package.json'), 'utf8'), false));
+  const manifestName = jsonStringValue(jsonField(pkgObj, 'name'));
+  const pkgName = manifestName ?? pkgDir;
+  const nxObj = jsonObjectFields(jsonField(pkgObj, 'nx'));
+  const nxName = jsonStringValue(jsonField(nxObj, 'name'));
+  const project = nxName !== undefined && nxName.length > 0 ? nxName : pkgName;
+  const nxTargets = jsonObjectFields(jsonField(nxObj, 'targets'));
+  const hasCargoThreadFfi = jsonField(nxTargets, 'cargo-thread-ffi') !== undefined;
+  const files = summarizeManifestFiles(jsonField(pkgObj, 'files'));
+  const scripts = jsonObjectFields(jsonField(pkgObj, 'scripts'));
+  const hasBuildScript = jsonStringValue(jsonField(scripts, 'build')) !== undefined;
+  return {
+    dir: pkgDir,
+    manifestName,
+    pkgName,
+    project,
+    hasCargoThreadFfi,
+    files,
+    hasBuildScript,
+  };
+}
+
+function enqueueLinkedWorkspacePackages(
+  currentDir: string,
+  canonicalWorktree: string,
+  visited: Set<string>,
+  queue: string[],
+): void {
+  for (const linkRel of packageLinks(currentDir, 'node_modules')) {
+    const target = realpathOrNull(path.join(currentDir, linkRel));
+    if (target === null || visited.has(target) || !containsPath(canonicalWorktree, target)) continue;
+    const relToRoot = path.relative(canonicalWorktree, target);
+    if (!relToRoot.startsWith(`node_modules${path.sep}`) && existsSync(path.join(target, 'package.json'))) {
+      queue.push(target);
+    }
+  }
+}
+
+type SliceNode =
+  { readonly type: 'file'; readonly source: string } | { readonly type: 'symlink'; readonly linkText: string };
+
+interface SliceCollector {
+  readonly canonicalWorktree: string;
+  readonly bunCache: string | null;
+  readonly nodes: Map<string, SliceNode>;
+  readonly addedBunStoreEntries: Set<string>;
+}
+
+function addSliceFile(collector: SliceCollector, absFile: string): void {
+  const rel = path.relative(collector.canonicalWorktree, absFile);
+  if (containsPath(collector.canonicalWorktree, absFile) && rel !== '') {
+    collector.nodes.set(rel, { type: 'file', source: absFile });
+  }
+}
+
+function addSliceFiles(collector: SliceCollector, absFiles: readonly string[]): void {
+  for (const absFile of absFiles) {
+    addSliceFile(collector, absFile);
+  }
+}
+
+function recordSliceSymlink(
+  collector: SliceCollector,
+  fullLink: string,
+  externalMode: 'keep-raw' | 'skip-external',
+): void {
+  const rel = path.relative(collector.canonicalWorktree, fullLink);
+  const target = realpathOrNull(fullLink);
+  if (target !== null && collector.bunCache !== null && containsPath(collector.bunCache, target)) {
+    collector.nodes.set(rel, { type: 'symlink', linkText: target });
+    return;
+  }
+  if (target !== null && containsPath(collector.canonicalWorktree, target)) {
+    const targetRel = path.relative(collector.canonicalWorktree, target);
+    const segs = targetRel.split(path.sep);
+    if (segs[0] === 'node_modules' && segs[1] === '.bun' && segs[2] !== undefined) {
+      walkBunStoreEntry(collector, path.join(collector.canonicalWorktree, 'node_modules', '.bun', segs[2]));
+    }
+    collector.nodes.set(rel, {
+      type: 'symlink',
+      linkText: path.relative(path.dirname(rel), targetRel),
+    });
+    return;
+  }
+  if (externalMode === 'keep-raw') {
+    collector.nodes.set(rel, { type: 'symlink', linkText: readlinkSync(fullLink) });
+  }
+}
+
+function walkBunStoreDir(collector: SliceCollector, dir: string): void {
+  for (const item of directoryEntries(dir)) {
+    const full = path.join(dir, item.name);
+    if (item.isSymbolicLink()) {
+      recordSliceSymlink(collector, full, 'keep-raw');
+    } else if (item.isDirectory()) {
+      walkBunStoreDir(collector, full);
+    } else if (item.isFile()) {
+      addSliceFile(collector, full);
+    }
+  }
+}
+
+function walkBunStoreEntry(collector: SliceCollector, entryRoot: string): void {
+  if (collector.addedBunStoreEntries.has(entryRoot) || !existsSync(entryRoot)) return;
+  collector.addedBunStoreEntries.add(entryRoot);
+  walkBunStoreDir(collector, entryRoot);
+}
+
+function walkUnpackedWorkspacePackage(collector: SliceCollector, dir: string): void {
+  for (const item of directoryEntries(dir)) {
+    if (item.name === 'node_modules' || item.name === '.git' || item.name === 'target') continue;
+    const full = path.join(dir, item.name);
+    if (item.isDirectory()) walkUnpackedWorkspacePackage(collector, full);
+    else if (item.isFile()) addSliceFile(collector, full);
+  }
+}
+
+function collectPackageNodeModulesLinks(collector: SliceCollector, pkgDir: string): void {
+  for (const linkRel of packageLinks(pkgDir, 'node_modules')) {
+    recordSliceSymlink(collector, path.join(pkgDir, linkRel), 'skip-external');
+  }
+}
+
+function sealWorkspacePackageIntoSlice(collector: SliceCollector, summary: WorkspacePackageSummary): void {
+  addSliceFile(collector, path.join(summary.dir, 'package.json'));
+  if (summary.files.hasFilesList) {
+    if (!summary.files.allStrings) {
+      throw new SnapshotRefusal(
+        `source-linked ${summary.pkgName} at ${summary.dir} has no declared source/output file closure`,
+      );
+    }
+    addSliceFiles(
+      collector,
+      packedFiles(summary.dir, {
+        name: summary.manifestName,
+        files: summary.files.patterns,
+      }),
+    );
+  } else {
+    walkUnpackedWorkspacePackage(collector, summary.dir);
+  }
+  const distRecord = path.join(summary.dir, 'dist', BUILD_INPUTS_FILE);
+  if (existsSync(distRecord)) addSliceFile(collector, distRecord);
+  addSliceFiles(collector, cachedBuildInputRecords(summary.dir));
+  addSliceFiles(collector, collectTsconfigFiles(path.join(summary.dir, 'tsconfig.json'), collector.canonicalWorktree));
+  collectPackageNodeModulesLinks(collector, summary.dir);
+}
+
 function ensureGitSourceRepoSlice(
   consumerRoot: string,
-  alias: string,
+  alias: GitSourceAlias,
   gitSource: GitSourceDeclaration,
   subpaths: readonly string[],
 ): { readonly id: string; readonly root: string } {
@@ -2045,16 +2603,10 @@ function ensureGitSourceRepoSlice(
       const current = pendingWorkspaceDirs.pop();
       if (current === undefined || workspacePkgDirs.has(current)) continue;
       workspacePkgDirs.add(current);
-      for (const linkRel of packageLinks(current, 'node_modules')) {
-        const target = realpathOrNull(path.join(current, linkRel));
-        if (target === null || !containsPath(canonicalWorktree, target)) continue;
-        const relToRoot = path.relative(canonicalWorktree, target);
-        if (!relToRoot.startsWith(`node_modules${path.sep}`) && existsSync(path.join(target, 'package.json'))) {
-          pendingWorkspaceDirs.push(target);
-        }
-      }
+      enqueueLinkedWorkspacePackages(current, canonicalWorktree, workspacePkgDirs, pendingWorkspaceDirs);
     }
 
+    const packageSummaries: WorkspacePackageSummary[] = [];
     const nxProjectsToBuild = new Set<string>();
     const extraNxTargets = new Set<string>();
     const scriptBuildDirs: string[] = [];
@@ -2062,39 +2614,26 @@ function ensureGitSourceRepoSlice(
     const testRuntimeOnly = process.env.SMOO_TEST_RUNTIME_ONLY === 'true';
 
     for (const pkgDir of workspacePkgDirs) {
-      const pkgJson: unknown = JSON.parse(readFileSync(path.join(pkgDir, 'package.json'), 'utf8'));
-      const pkgObj = isObject(pkgJson) ? pkgJson : {};
-      const pkgName = typeof Reflect.get(pkgObj, 'name') === 'string' ? String(Reflect.get(pkgObj, 'name')) : pkgDir;
-      const nxField = Reflect.get(pkgObj, 'nx');
-      const nxName = isObject(nxField) ? Reflect.get(nxField, 'name') : undefined;
-      const project = typeof nxName === 'string' && nxName.length > 0 ? nxName : pkgName;
-      const nxTargets =
-        isObject(nxField) && isObject(Reflect.get(nxField, 'targets')) ? Reflect.get(nxField, 'targets') : undefined;
-      const filesField = Reflect.get(pkgObj, 'files');
-      const publishesDist =
-        Array.isArray(filesField) &&
-        filesField.some((entry) => typeof entry === 'string' && (entry === 'dist' || entry.startsWith('dist/')));
+      const summary = readWorkspacePackageSummary(pkgDir);
+      packageSummaries.push(summary);
       const needsBuild =
-        (publishesDist && !existsSync(path.join(pkgDir, 'dist'))) || staleBuilds(pkgName, pkgDir).length > 0;
+        (summary.files.publishesDist && !existsSync(path.join(pkgDir, 'dist'))) ||
+        staleBuilds(summary.pkgName, pkgDir).length > 0;
       if (needsBuild) {
         if (isNxProvider) {
-          nxProjectsToBuild.add(project);
-        } else {
-          const scripts = Reflect.get(pkgObj, 'scripts');
-          if (isObject(scripts) && typeof Reflect.get(scripts, 'build') === 'string') {
-            scriptBuildDirs.push(pkgDir);
-          }
+          nxProjectsToBuild.add(summary.project);
+        } else if (summary.hasBuildScript) {
+          scriptBuildDirs.push(pkgDir);
         }
       }
       if (
         isNxProvider &&
-        isObject(nxTargets) &&
-        Reflect.get(nxTargets, 'cargo-thread-ffi') !== undefined &&
+        summary.hasCargoThreadFfi &&
         !testRuntimeOnly &&
         hasExecutableOnPath('cargo') &&
         !existsSync(path.join(worktree, '.cache', 'lmao-thread-ffi'))
       ) {
-        extraNxTargets.add(`${project}:cargo-thread-ffi`);
+        extraNxTargets.add(`${summary.project}:cargo-thread-ffi`);
       }
     }
 
@@ -2203,118 +2742,39 @@ function ensureGitSourceRepoSlice(
     }
 
     // Seal the slice into consumer .cache/linked-snapshots/<sliceId>
-    const bunCache = resolveConsumerBunCache(consumerRoot);
-    type SliceNode =
-      { readonly type: 'file'; readonly source: string } | { readonly type: 'symlink'; readonly linkText: string };
-    const nodes = new Map<string, SliceNode>();
-    const addedBunStoreEntries = new Set<string>();
-
-    const addFile = (absFile: string) => {
-      const rel = path.relative(canonicalWorktree, absFile);
-      if (containsPath(canonicalWorktree, absFile) && rel !== '') {
-        nodes.set(rel, { type: 'file', source: absFile });
-      }
-    };
-    const walkBunStoreEntry = (entryRoot: string) => {
-      if (addedBunStoreEntries.has(entryRoot) || !existsSync(entryRoot)) return;
-      addedBunStoreEntries.add(entryRoot);
-      const walk = (dir: string) => {
-        for (const item of directoryEntries(dir)) {
-          const full = path.join(dir, item.name);
-          const rel = path.relative(canonicalWorktree, full);
-          if (item.isSymbolicLink()) {
-            const target = realpathOrNull(full);
-            if (target !== null && bunCache !== null && containsPath(bunCache, target)) {
-              nodes.set(rel, { type: 'symlink', linkText: target });
-            } else if (target !== null && containsPath(canonicalWorktree, target)) {
-              const targetRel = path.relative(canonicalWorktree, target);
-              const segs = targetRel.split(path.sep);
-              if (segs[0] === 'node_modules' && segs[1] === '.bun' && segs[2] !== undefined) {
-                walkBunStoreEntry(path.join(canonicalWorktree, 'node_modules', '.bun', segs[2]));
-              }
-              nodes.set(rel, { type: 'symlink', linkText: path.relative(path.dirname(rel), targetRel) });
-            } else {
-              nodes.set(rel, { type: 'symlink', linkText: readlinkSync(full) });
-            }
-          } else if (item.isDirectory()) {
-            walk(full);
-          } else if (item.isFile()) {
-            addFile(full);
-          }
-        }
-      };
-      walk(entryRoot);
+    const collector: SliceCollector = {
+      canonicalWorktree,
+      bunCache: resolveConsumerBunCache(consumerRoot),
+      nodes: new Map<string, SliceNode>(),
+      addedBunStoreEntries: new Set<string>(),
     };
 
-    addFile(path.join(canonicalWorktree, 'package.json'));
+    addSliceFile(collector, path.join(canonicalWorktree, 'package.json'));
 
     for (const subpath of subpaths) {
       const normalized = subpath.split('/').join(path.sep);
       const segs = normalized.split(path.sep);
       if (segs[0] === 'node_modules' && segs[1] === '.bun' && segs[2] !== undefined) {
-        walkBunStoreEntry(path.join(canonicalWorktree, 'node_modules', '.bun', segs[2]));
+        walkBunStoreEntry(collector, path.join(canonicalWorktree, 'node_modules', '.bun', segs[2]));
       }
     }
 
-    for (const pkgDir of workspacePkgDirs) {
-      addFile(path.join(pkgDir, 'package.json'));
-      const manifest: unknown = JSON.parse(readFileSync(path.join(pkgDir, 'package.json'), 'utf8'));
-      const manifestObj = isObject(manifest) ? manifest : {};
-      const filesField = Reflect.get(manifestObj, 'files');
-      if (Array.isArray(filesField) && filesField.length > 0) {
-        for (const file of packedFiles(pkgDir, {
-          name: Reflect.get(manifestObj, 'name'),
-          files: filesField,
-        })) {
-          addFile(file);
-        }
-      } else {
-        const walkPkg = (dir: string) => {
-          for (const item of directoryEntries(dir)) {
-            if (item.name === 'node_modules' || item.name === '.git' || item.name === 'target') continue;
-            const full = path.join(dir, item.name);
-            if (item.isDirectory()) walkPkg(full);
-            else if (item.isFile()) addFile(full);
-          }
-        };
-        walkPkg(pkgDir);
-      }
-      const distRecord = path.join(pkgDir, 'dist', BUILD_INPUTS_FILE);
-      if (existsSync(distRecord)) addFile(distRecord);
-      for (const cacheRecord of cachedBuildInputRecords(pkgDir)) addFile(cacheRecord);
-      for (const tsconfig of collectTsconfigFiles(path.join(pkgDir, 'tsconfig.json'), canonicalWorktree)) {
-        addFile(tsconfig);
-      }
-      for (const linkRel of packageLinks(pkgDir, 'node_modules')) {
-        const fullLink = path.join(pkgDir, linkRel);
-        const rel = path.relative(canonicalWorktree, fullLink);
-        const target = realpathOrNull(fullLink);
-        if (target === null) continue;
-        if (bunCache !== null && containsPath(bunCache, target)) {
-          nodes.set(rel, { type: 'symlink', linkText: target });
-        } else if (containsPath(canonicalWorktree, target)) {
-          const targetRel = path.relative(canonicalWorktree, target);
-          const segs = targetRel.split(path.sep);
-          if (segs[0] === 'node_modules' && segs[1] === '.bun' && segs[2] !== undefined) {
-            walkBunStoreEntry(path.join(canonicalWorktree, 'node_modules', '.bun', segs[2]));
-          }
-          nodes.set(rel, { type: 'symlink', linkText: path.relative(path.dirname(rel), targetRel) });
-        }
-      }
+    for (const summary of packageSummaries) {
+      sealWorkspacePackageIntoSlice(collector, summary);
     }
 
     const ffiDir = path.join(canonicalWorktree, '.cache', 'lmao-thread-ffi');
     if (existsSync(ffiDir)) {
       for (const entry of directoryEntries(ffiDir)) {
         const full = path.join(ffiDir, entry.name);
-        if (entry.isFile()) addFile(full);
+        if (entry.isFile()) addSliceFile(collector, full);
       }
     }
 
     const incoming = mkdtempSync(path.join(store, '.incoming-git-'));
     try {
       const census: GitSourceSliceCensusEntry[] = [];
-      for (const [rel, node] of [...nodes.entries()].sort(([a], [b]) => a.localeCompare(b))) {
+      for (const [rel, node] of [...collector.nodes.entries()].sort(([a], [b]) => a.localeCompare(b))) {
         const dst = path.join(incoming, rel);
         mkdirSync(path.dirname(dst), { recursive: true });
         if (node.type === 'symlink') {
