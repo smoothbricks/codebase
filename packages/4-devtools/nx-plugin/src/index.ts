@@ -11,6 +11,7 @@ import {
   type CreateNodesV2,
   type PostTasksExecution,
   type PreTasksExecution,
+  type ProjectGraph,
   type ProjectGraphExternalNode,
   readJsonFile,
   type TargetConfiguration,
@@ -101,6 +102,7 @@ import {
   scriptcTargetName,
   typecheckCommand,
   typedConfigDirectories,
+  validateInferredNativeTestOverride,
   watchCommandFromTestCommand,
 } from './inference.js';
 import { extractOxlintJsonJsPlugins } from './managed-files/oxlint-config.js';
@@ -1584,6 +1586,7 @@ function createNodesHandler(hostPlatform: NapiPlatform | null): CreateNodesHandl
     const tidyMode = resolveTidyLintMode(context.workspaceRoot);
     const hasBunToolchainNamedInput = context.nxJsonConfiguration.namedInputs?.bunToolchain !== undefined;
     const parsedTsconfigs = new Map<string, unknown>();
+    const nativeTestExpectations = new Map<string, InferredNativeTestExpectation>();
 
     await Promise.all(
       projectConfigurationFiles.map(async (packageJsonPath) => {
@@ -1611,6 +1614,7 @@ function createNodesHandler(hostPlatform: NapiPlatform | null): CreateNodesHandl
               tidyMode,
               hasBunToolchainNamedInput,
               parsedTsconfigs,
+              nativeTestExpectations,
             ),
           ]);
         } catch (error) {
@@ -1639,6 +1643,7 @@ function createNodesHandler(hostPlatform: NapiPlatform | null): CreateNodesHandl
     if (errors.length > 0) {
       throw new AggregateCreateNodesError(errors, results);
     }
+    inferredNativeTestExpectations.set(realpathSync(context.workspaceRoot), nativeTestExpectations);
 
     return results;
   };
@@ -1702,6 +1707,60 @@ export const createDependencies: CreateDependencies = (options, context) => [
   ...bunVersionAliasDependencies(context.externalNodes ?? {}),
 ];
 
+interface InferredNativeTestExpectation {
+  readonly cargoArgs: readonly string[];
+  readonly cwd: string | undefined;
+}
+
+const inferredNativeTestExpectations = new Map<string, Map<string, InferredNativeTestExpectation>>();
+
+/**
+ * Post-merge guard enforcing that `project.json` or `targetDefaults` overrides on inferred
+ * Cargo `bounded-exec` runners cannot silently diverge from the inferred package selection or
+ * Cargo workspace `cwd`.
+ */
+function refuseDivergentNativeTestOverrides(graph: ProjectGraph, workspaceRoot: string): void {
+  const expectations = inferredNativeTestExpectations.get(realpathSync(workspaceRoot));
+  if (expectations === undefined || expectations.size === 0) return;
+  for (const node of Object.values(graph.nodes)) {
+    const projectRoot = node.data.root;
+    const projectName = node.name;
+    for (const [targetName, target] of Object.entries(node.data.targets ?? {})) {
+      const expected = expectations.get(`${projectRoot}:${targetName}`);
+      if (expected === undefined || target.executor !== BOUNDED_EXEC_EXECUTOR) continue;
+      const resolveCwd = (rawCwd: string, name: string): string =>
+        resolveNxTokensInOptions({ cwd: rawCwd }, { root: projectRoot, name: projectName }, name).cwd || '.';
+      const rawOptions = isRawTargetOptionWrapper(target) ? target.options : undefined;
+      const optionFacts = rawOptions === undefined ? undefined : extractDeclaredOptionFacts(rawOptions);
+      validateInferredNativeTestOverride({
+        projectRoot,
+        targetName,
+        location: 'options',
+        inferredCargoArgs: expected.cargoArgs,
+        inferredCwd: expected.cwd,
+        overrideNativeTest: optionFacts?.nativeTest,
+        overrideCwd: optionFacts?.cwd,
+        resolveCwd,
+      });
+      if (isRawTargetConfigurationsHolder(target)) {
+        for (const [cfgName, cfgRaw] of Object.entries(target.configurations)) {
+          const cfgFacts = extractDeclaredOptionFacts(cfgRaw);
+          validateInferredNativeTestOverride({
+            projectRoot,
+            targetName,
+            location: `configurations.${cfgName}`,
+            inferredCargoArgs: expected.cargoArgs,
+            inferredCwd: expected.cwd,
+            overrideNativeTest: cfgFacts.nativeTest,
+            overrideCwd: cfgFacts.cwd,
+            resolveCwd,
+          });
+        }
+      }
+    }
+  }
+}
+
 /**
  * Nx invokes this only after merging inferred/declarative targets and every plugin's project dependencies.
  * When this plugin's own node pass failed, Nx keeps a partial graph whose targets take Nx's fallback outputs,
@@ -1712,6 +1771,7 @@ export const createMetadata: CreateMetadata = (graph, _options, context) => {
   refuseOverlappingOutputs(graph, context.workspaceRoot);
   refuseBuildTestDependencies(graph, context.workspaceRoot);
   refuseUndeclaredImports(graph);
+  refuseDivergentNativeTestOverrides(graph, context.workspaceRoot);
   return {};
 };
 
@@ -1943,6 +2003,7 @@ async function createProjectTargets(
   tidyMode: TidyLintMode,
   hasBunToolchainNamedInput: boolean,
   parsedTsconfigs: Map<string, unknown>,
+  nativeTestExpectations: Map<string, InferredNativeTestExpectation>,
 ) {
   const projectRoot = dirname(packageJsonPath);
   const absoluteProjectRoot = join(workspaceRoot, projectRoot);
@@ -2263,6 +2324,19 @@ async function createProjectTargets(
       hasTestScript: typeof packageJson.scripts?.test === 'string',
       hasExistingTestTarget: targets.test !== undefined,
     });
+    for (const [name, target] of Object.entries(cargoInference.targets)) {
+      if (
+        target.executor === BOUNDED_EXEC_EXECUTOR &&
+        target.options !== undefined &&
+        'nativeTest' in target.options &&
+        target.options.nativeTest !== undefined
+      ) {
+        nativeTestExpectations.set(`${projectRoot}:${name}`, {
+          cargoArgs: [...target.options.nativeTest.cargoArgs],
+          cwd: 'cwd' in target.options && typeof target.options.cwd === 'string' ? target.options.cwd : undefined,
+        });
+      }
+    }
     Object.assign(targets, cargoInference.targets);
     validationTargets.push(...cargoInference.validationTargets);
   }

@@ -22,7 +22,7 @@ import { prepareCargoFixture } from './__tests__/cargo-fixture.js';
 import { cargoClosureInputs, cargoCrateClosureInputs, indexedCargoSources } from './cargo-closure-input.js';
 import { readCargoResolve, resolutionIndexOf } from './cargo-source-hash.js';
 import { cargoPackagesTestInputs, cargoProducerOutputInputs } from './cargo-workspace.js';
-import { createNodesV2ForPlatform } from './index.js';
+import { createMetadata, createNodesV2ForPlatform } from './index.js';
 import {
   boundedTestDefaults,
   boundedTimeoutDefaults,
@@ -46,6 +46,7 @@ import {
   inferTypescriptTargets,
   isBuildOutputPackageJson,
   isManagedPackageJsonSource,
+  normalizeDirectoryIdentity,
   packageExportsLiveTypeScript,
   planProjectLintCommands,
   posixDirname,
@@ -1159,6 +1160,41 @@ describe('@smoothbricks/nx-plugin/model and /inference contracts', () => {
           selectionArgs: ['-E', 'package(serial-crate)'],
         },
       });
+
+      // Equivalent cwd spellings with trailing slashes (`./`, `packages/nested-cargo/`, `{projectRoot}/`) must pass!
+      expect(normalizeDirectoryIdentity('./')).toBe('.');
+      expect(normalizeDirectoryIdentity('packages/nested-cargo/')).toBe('packages/nested-cargo');
+      expect(normalizeDirectoryIdentity('./packages/nested-cargo///')).toBe('packages/nested-cargo');
+      writeFileSync(
+        join(workspaceRoot, 'packages/nested-cargo/package.json'),
+        JSON.stringify({
+          name: '@merge/nested-cargo',
+          nx: {
+            targets: {
+              'cargo-test-normal-crate': {
+                executor: BOUNDED_EXEC_EXECUTOR,
+                options: {
+                  cwd: '{projectRoot}/',
+                  nativeTest: { cargoArgs: ['-p', 'normal-crate', '--all-features'] },
+                },
+                configurations: {
+                  trailing: { cwd: 'packages/nested-cargo/' },
+                },
+              },
+            },
+          },
+        }),
+      );
+      const trailingResults = await createNodes(
+        ['package.json', 'packages/nested-cargo/package.json'],
+        {},
+        { workspaceRoot, nxJsonConfiguration: {} },
+      );
+      expect(
+        trailingResults.find(([file]) => file === 'packages/nested-cargo/package.json')?.[1].projects?.[
+          'packages/nested-cargo'
+        ]?.targets?.['cargo-test-normal-crate']?.options,
+      ).toMatchObject({ cwd: '{projectRoot}/' });
     } finally {
       rmSync(workspaceRoot, { recursive: true, force: true });
     }
@@ -1236,6 +1272,94 @@ describe('@smoothbricks/nx-plugin/model and /inference contracts', () => {
         'configurations.alt',
         'other-workspace',
       ]);
+
+      // (f) Post-merge project.json / targetDefaults overrides validated in createMetadata:
+      // package.json is clean, so createNodesV2 succeeds and records inferred expectations;
+      // then Nx merges project.json overrides before calling createMetadata.
+      writeFileSync(join(workspaceRoot, 'package.json'), JSON.stringify({ name: '@mismatch/root', private: true }));
+      const cleanResults = await createNodes(['package.json'], {}, { workspaceRoot, nxJsonConfiguration: {} });
+      const inferredRoot = cleanResults.find(([file]) => file === 'package.json')?.[1].projects?.['.'];
+      expect(inferredRoot?.targets?.['cargo-test-a']).toBeDefined();
+      const baseTarget = inferredRoot?.targets?.['cargo-test-a'];
+      const makeMergedGraph = (mergedTarget: NonNullable<typeof baseTarget>): ProjectGraph => ({
+        nodes: {
+          '@mismatch/root': {
+            name: '@mismatch/root',
+            type: 'app',
+            data: {
+              root: '.',
+              name: '@mismatch/root',
+              targets: {
+                ...inferredRoot?.targets,
+                'cargo-test-a': mergedTarget,
+              },
+            },
+          },
+        },
+        externalNodes: {},
+        dependencies: { '@mismatch/root': [] },
+      });
+      const metadataCtx = { workspaceRoot, nxJsonConfiguration: {} };
+
+      // Equivalent trailing-slash cwd (`./`) + same package selection passes createMetadata!
+      expect(
+        createMetadata(
+          makeMergedGraph({
+            ...baseTarget,
+            options: {
+              ...(baseTarget?.options ?? {}),
+              cwd: './',
+              nativeTest: { cargoArgs: ['-p', 'a', '--all-features'] },
+            },
+          }),
+          undefined,
+          metadataCtx,
+        ),
+      ).toEqual({});
+
+      // Late project.json override switching package selection to `-p b` refuses!
+      expect(() =>
+        createMetadata(
+          makeMergedGraph({
+            ...baseTarget,
+            options: {
+              ...(baseTarget?.options ?? {}),
+              nativeTest: { cargoArgs: ['-p', 'b'] },
+            },
+          }),
+          undefined,
+          metadataCtx,
+        ),
+      ).toThrow(/cargo-test-a.*-p b.*-p a/);
+
+      // Late project.json override switching cwd to another Cargo workspace refuses!
+      expect(() =>
+        createMetadata(
+          makeMergedGraph({
+            ...baseTarget,
+            options: {
+              ...(baseTarget?.options ?? {}),
+              cwd: 'other-workspace',
+            },
+          }),
+          undefined,
+          metadataCtx,
+        ),
+      ).toThrow(/cargo-test-a.*other-workspace/);
+
+      // Late project.json configuration-only override switching package selection refuses!
+      expect(() =>
+        createMetadata(
+          makeMergedGraph({
+            ...baseTarget,
+            configurations: {
+              alt: { nativeTest: { cargoArgs: ['-p', 'b'] } },
+            },
+          }),
+          undefined,
+          metadataCtx,
+        ),
+      ).toThrow(/cargo-test-a.*configurations\.alt.*-p b/);
     } finally {
       rmSync(workspaceRoot, { recursive: true, force: true });
     }
@@ -1314,6 +1438,9 @@ describe('@smoothbricks/nx-plugin/model and /inference contracts', () => {
       writeFileSync(join(workspaceRoot, 'crates/a/b/in-tree-schema.txt'), 'in-tree-v1\n');
       writeFileSync(join(workspaceRoot, 'crates/a/b/schema.txt'), 'schema-v1\n');
       writeFileSync(join(workspaceRoot, 'crates/a/b/gen.txt'), 'gen-v1\n');
+      // Unrelated sibling whose literal filename uses glob metacharacters (`[g]en.txt`):
+      // must NOT produce `!crates/a/b/[g]en.txt` that would match protected `crates/a/b/gen.txt`!
+      writeFileSync(join(workspaceRoot, 'crates/a/b/[g]en.txt'), 'bracket-sibling\n');
       writeFileSync(join(workspaceRoot, 'crates/a/b/extra.txt'), 'unrelated\n');
       writeFileSync(join(workspaceRoot, 'crates/a/b/src/lib.rs'), 'pub fn b() {}\n');
       writeFileSync(
@@ -1354,6 +1481,7 @@ describe('@smoothbricks/nx-plugin/model and /inference contracts', () => {
         'crates/a/b/in-tree-schema.txt',
         'crates/a/b/schema.txt',
         'crates/a/b/gen.txt',
+        'crates/a/b/[g]en.txt',
         'crates/a/b/extra.txt',
         'crates/a/b/src/lib.rs',
         'crates/a/b/c/Cargo.toml',
@@ -1364,6 +1492,7 @@ describe('@smoothbricks/nx-plugin/model and /inference contracts', () => {
       const matched = filterUsingGlobPatterns('.', workspaceFiles, nxPatterns)
         .map((entry) => entry.file)
         .sort();
+      expect(nxPatterns).not.toContain('!crates/a/b/[g]en.txt');
       expect(matched).toContain('crates/a/b/in-tree-schema.txt');
       expect(matched).toContain('crates/a/b/gen.txt');
       expect(matched).toContain('crates/a/b/schema.txt');
@@ -1411,6 +1540,41 @@ describe('@smoothbricks/nx-plugin/model and /inference contracts', () => {
       })
       .sort();
     expect([...TTSC_PREPARE_HOST_OUTPUT_GLOBS].sort()).toEqual(derivedGlobs);
+
+    // Also prove against the actual emitted JS import graph in `dist/` when built.
+    const distDir = resolve(srcDir, '../dist');
+    const execScheduleDistDir = resolve(srcDir, '../../exec-schedule/dist');
+    const emittedEntry = join(distDir, 'bin/smoo-nx-prepare-ttsc-hosts.js');
+    if (existsSync(emittedEntry)) {
+      const emittedVisited = new Set<string>();
+      const emittedQueue = [emittedEntry];
+      const jsImportPattern = /(?:import|export)\s+(?:[\s\S]*?\s+from\s+)?['"]([^'"]+)['"]/g;
+      while (emittedQueue.length > 0) {
+        const current = emittedQueue.shift();
+        if (current === undefined || emittedVisited.has(current)) continue;
+        emittedVisited.add(current);
+        const js = readFileSync(current, 'utf8');
+        for (const match of js.matchAll(jsImportPattern)) {
+          const spec = match[1];
+          if (spec === undefined || spec.startsWith('node:')) continue;
+          if (spec === '@smoothbricks/exec-schedule/runner-sizing') {
+            emittedQueue.push(join(execScheduleDistDir, 'runner-sizing.js'));
+          } else if (spec.startsWith('./') || spec.startsWith('../')) {
+            const target = resolve(dirname(current), spec);
+            if (existsSync(target)) emittedQueue.push(target);
+          }
+        }
+      }
+      const emittedGlobs = [...emittedVisited]
+        .map((absPath) => {
+          const rel = absPath.startsWith(`${distDir}/`)
+            ? absPath.slice(distDir.length + 1)
+            : absPath.slice(execScheduleDistDir.length + 1);
+          return `**/dist/${rel}`;
+        })
+        .sort();
+      expect([...TTSC_PREPARE_HOST_OUTPUT_GLOBS].sort()).toEqual(emittedGlobs);
+    }
 
     const workspaceRoot = mkdtempSync(join(tmpdir(), 'sb-ttsc-host-helper-hash-'));
     try {

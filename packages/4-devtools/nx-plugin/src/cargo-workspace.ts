@@ -403,17 +403,11 @@ export interface CargoPackageTestInputsOptions {
  * content, not by time: a Rust source's include scan by Nx's hash of it
  * (`compiledInFiles`), so a recomputation reads only the sources that changed.
  */
-export interface IndexedDirectoryChildren {
-  readonly directFiles: readonly string[];
-  readonly childDirs: readonly string[];
-}
-
 export interface CargoInputsCache {
   readonly manifests: Map<string, Promise<TomlTable>>;
   readonly nestedCrateDirs: Map<string, string[]>;
   readonly compiledInFiles: Map<string, CompiledCargoInput[]>;
   readonly results: Map<string, Promise<string[]>>;
-  readonly indexedChildrenByDir: WeakMap<CargoSourceIndex, Map<string, IndexedDirectoryChildren>>;
 }
 
 export function createCargoInputsCache(): CargoInputsCache {
@@ -422,9 +416,16 @@ export function createCargoInputsCache(): CargoInputsCache {
     nestedCrateDirs: new Map(),
     compiledInFiles: new Map(),
     results: new Map(),
-    indexedChildrenByDir: new WeakMap(),
   };
 }
+
+interface IndexedDirectoryChildren {
+  readonly directFiles: readonly string[];
+  readonly childDirs: readonly string[];
+}
+
+const EXCLUDE_GLOB_META = /[*?[\]{}()!,]/;
+const indexedChildrenBySource = new WeakMap<CargoSourceIndex, Map<string, IndexedDirectoryChildren>>();
 
 function buildIndexedChildrenMap(nxRoot: string, sources: CargoSourceIndex): Map<string, IndexedDirectoryChildren> {
   const mutable = new Map<string, { directFiles: Set<string>; childDirs: Set<string> }>();
@@ -670,15 +671,25 @@ async function deriveCargoPackagesTestInputs(
     }
     return false;
   };
-  let childrenMap = cache.indexedChildrenByDir.get(sources);
-  if (childrenMap === undefined) {
-    childrenMap = buildIndexedChildrenMap(nxRoot, sources);
-    cache.indexedChildrenByDir.set(sources, childrenMap);
-  }
   const emptyChildren: IndexedDirectoryChildren = { directFiles: [], childDirs: [] };
-  const indexedChildrenOf = (absoluteSubtree: string): IndexedDirectoryChildren =>
-    childrenMap.get(absoluteSubtree) ?? emptyChildren;
+  const indexedChildrenOf = (absoluteSubtree: string): IndexedDirectoryChildren => {
+    let childrenMap = indexedChildrenBySource.get(sources);
+    if (childrenMap === undefined) {
+      childrenMap = buildIndexedChildrenMap(nxRoot, sources);
+      indexedChildrenBySource.set(sources, childrenMap);
+    }
+    return childrenMap.get(absoluteSubtree) ?? emptyChildren;
+  };
+  const hasGlobMetacharacters = (absolutePath: string): boolean => {
+    const rel = relative(nxRoot, absolutePath).split(sep).join('/');
+    return EXCLUDE_GLOB_META.test(rel);
+  };
   const excludeUnselectedSubtree = (absoluteSubtree: string, relSubtree: string): void => {
+    if (hasGlobMetacharacters(absoluteSubtree)) {
+      // A literal directory name containing glob metacharacters (e.g. `[d]`) could match a
+      // different protected sibling if emitted as a negative glob; stay conservatively inclusive.
+      return;
+    }
     if (!hasProtectedDescendant(absoluteSubtree, relSubtree)) {
       exclusions.add(`!${inputPath(absoluteSubtree)}/**`);
       return;
@@ -696,7 +707,7 @@ async function deriveCargoPackagesTestInputs(
     } else {
       for (const fileName of directFiles) {
         const fileAbs = join(absoluteSubtree, fileName);
-        if (!protectedFiles.has(fileAbs)) {
+        if (!protectedFiles.has(fileAbs) && !hasGlobMetacharacters(fileAbs)) {
           exclusions.add(`!${inputPath(fileAbs)}`);
         }
       }

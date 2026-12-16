@@ -1590,6 +1590,63 @@ function describeCargoPackageSelection(selection: CargoPackageSelection): string
 }
 
 /**
+ * Canonical workspace-relative directory identity for `cwd` equivalence (`.` === `./`,
+ * `packages/demo` === `packages/demo/`). Preserves leading `/` for root paths while stripping
+ * non-root trailing slashes.
+ */
+export function normalizeDirectoryIdentity(dir: string): string {
+  let normalized = posixNormalize(dir);
+  while (normalized.length > 1 && normalized.endsWith('/')) {
+    normalized = normalized.slice(0, -1);
+  }
+  return normalized === '' ? '.' : normalized;
+}
+
+export interface ValidateInferredNativeTestOverrideInput {
+  readonly projectRoot: string;
+  readonly targetName: string;
+  readonly location: string;
+  readonly inferredCargoArgs: readonly string[];
+  readonly inferredCwd: string | undefined;
+  readonly overrideNativeTest: NativeTestOptions | undefined;
+  readonly overrideCwd: string | undefined;
+  readonly resolveCwd?: (rawCwd: string, targetName: string) => string;
+}
+
+/**
+ * Shared validator enforcing that an override (from `package.json`, `project.json`, or
+ * `targetDefaults`, in base `options` or any `configurations.<name>`) does not diverge from an
+ * inferred Cargo runner's package selection or Cargo workspace `cwd`.
+ */
+export function validateInferredNativeTestOverride(input: ValidateInferredNativeTestOverrideInput): void {
+  const { projectRoot, targetName, location, inferredCargoArgs, inferredCwd, overrideNativeTest, overrideCwd } = input;
+  const resolveCwd = input.resolveCwd ?? ((rawCwd: string) => rawCwd);
+  if (overrideNativeTest !== undefined) {
+    const inferredSelection = extractCargoPackageSelection(inferredCargoArgs);
+    const declaredSelection = extractCargoPackageSelection(overrideNativeTest.cargoArgs);
+    if (!sameCargoPackageSelection(inferredSelection, declaredSelection)) {
+      throw new Error(
+        `${projectRoot}: target "${targetName}" (${location}) overrides nativeTest.cargoArgs package selection ` +
+          `(${describeCargoPackageSelection(declaredSelection)}) in a way that diverges from the inferred ` +
+          `runner's Cargo closure (${describeCargoPackageSelection(inferredSelection)}); keep the inferred ` +
+          'package selection or declare a separate custom target name so cache inputs and lock scopes stay sound',
+      );
+    }
+  }
+  if (overrideCwd !== undefined && inferredCwd !== undefined) {
+    const normalizedInferredCwd = normalizeDirectoryIdentity(inferredCwd);
+    const resolvedOverrideCwd = normalizeDirectoryIdentity(resolveCwd(overrideCwd, targetName) || '.');
+    if (resolvedOverrideCwd !== normalizedInferredCwd) {
+      throw new Error(
+        `${projectRoot}: target "${targetName}" (${location}) overrides cwd to "${resolvedOverrideCwd}", which ` +
+          `diverges from the inferred Cargo runner workspace "${normalizedInferredCwd}"; keep the inferred cwd or ` +
+          'declare a separate custom target name so cache inputs and lock scopes stay sound',
+      );
+    }
+  }
+}
+
+/**
  * Pure merge pass for declared `bounded-exec` targets carrying `options.nativeTest`, preserving
  * compatible inferred options (`cwd`, `parallelism`, bounds, `env`), refusing package-selection
  * or Cargo-workspace `cwd` changes (whether base or configuration-level, and whether `executor`
@@ -1618,45 +1675,31 @@ export function applyDeclaredNativeTestTargets(
       existingTarget?.options !== undefined &&
       'cwd' in existingTarget.options &&
       typeof existingTarget.options.cwd === 'string'
-        ? posixNormalize(existingTarget.options.cwd)
+        ? existingTarget.options.cwd
         : undefined;
     if (inferredNativeTest !== undefined) {
-      const inferredSelection = extractCargoPackageSelection(inferredNativeTest.cargoArgs);
-      const validateOverride = (
-        location: string,
-        overrideNativeTest: NativeTestOptions | undefined,
-        overrideCwd: string | undefined,
-      ): void => {
-        if (overrideNativeTest !== undefined) {
-          const declaredSelection = extractCargoPackageSelection(overrideNativeTest.cargoArgs);
-          if (!sameCargoPackageSelection(inferredSelection, declaredSelection)) {
-            throw new Error(
-              `${projectRoot}: target "${name}" (${location}) overrides nativeTest.cargoArgs package selection ` +
-                `(${describeCargoPackageSelection(declaredSelection)}) in a way that diverges from the inferred ` +
-                `runner's Cargo closure (${describeCargoPackageSelection(inferredSelection)}); keep the inferred ` +
-                'package selection or declare a separate custom target name so cache inputs and lock scopes stay sound',
-            );
-          }
-        }
-        if (overrideCwd !== undefined && inferredCwd !== undefined) {
-          const resolvedOverrideCwd = posixNormalize(resolveCwd(overrideCwd, name) || '.');
-          if (resolvedOverrideCwd !== inferredCwd) {
-            throw new Error(
-              `${projectRoot}: target "${name}" (${location}) overrides cwd to "${resolvedOverrideCwd}", which ` +
-                `diverges from the inferred Cargo runner workspace "${inferredCwd}"; keep the inferred cwd or ` +
-                'declare a separate custom target name so cache inputs and lock scopes stay sound',
-            );
-          }
-        }
-      };
-      validateOverride(
-        'options',
-        declared.nativeTestOptions?.nativeTest ?? declared.options?.nativeTest,
-        declared.nativeTestOptions?.cwd ?? declared.options?.cwd,
-      );
+      validateInferredNativeTestOverride({
+        projectRoot,
+        targetName: name,
+        location: 'options',
+        inferredCargoArgs: inferredNativeTest.cargoArgs,
+        inferredCwd,
+        overrideNativeTest: declared.nativeTestOptions?.nativeTest ?? declared.options?.nativeTest,
+        overrideCwd: declared.nativeTestOptions?.cwd ?? declared.options?.cwd,
+        resolveCwd,
+      });
       if (declared.configurations !== undefined) {
         for (const [cfgName, cfgFacts] of Object.entries(declared.configurations)) {
-          validateOverride(`configurations.${cfgName}`, cfgFacts.nativeTest, cfgFacts.cwd);
+          validateInferredNativeTestOverride({
+            projectRoot,
+            targetName: name,
+            location: `configurations.${cfgName}`,
+            inferredCargoArgs: inferredNativeTest.cargoArgs,
+            inferredCwd,
+            overrideNativeTest: cfgFacts.nativeTest,
+            overrideCwd: cfgFacts.cwd,
+            resolveCwd,
+          });
         }
       }
     }
