@@ -54,6 +54,7 @@ import {
   type Disjoint,
   type DurationMs,
   type DurationMsTag,
+  type EventFd,
   type ExactByteLength,
   type HasAspect,
   hasMinByteLength,
@@ -153,12 +154,14 @@ import {
   type Steady,
   type StrictlySorted,
   type StripAspects,
+  type TcpListenerFd,
   type UInt32,
   type UInt64,
   type UnblockedNetworkPort,
   type UnblockedPort,
   type UniformDistribution,
   type UniqueKeys,
+  type UnixDgramFd,
   type UnixListenerFd,
   type UnixSocketFd,
   type Utf8,
@@ -1250,6 +1253,9 @@ describe('@smoothbricks/aspects POSIX handle brands & sound portable admission g
     type _StripFd = AssertTrue<IsExact<StripAspects<PosixFd>, number>>;
     type _StripUnixSocket = AssertTrue<IsExact<StripAspects<UnixSocketFd>, number>>;
     type _StripUnixListener = AssertTrue<IsExact<StripAspects<UnixListenerFd>, number>>;
+    type _StripUnixDgram = AssertTrue<IsExact<StripAspects<UnixDgramFd>, number>>;
+    type _StripTcpListener = AssertTrue<IsExact<StripAspects<TcpListenerFd>, number>>;
+    type _StripEventFd = AssertTrue<IsExact<StripAspects<EventFd>, number>>;
     type _StripSharedMem = AssertTrue<IsExact<StripAspects<SharedMemFd>, number>>;
     type _StripLock = AssertTrue<IsExact<StripAspects<LockFd>, number>>;
     type _StripPidFd = AssertTrue<IsExact<StripAspects<PidFd>, number>>;
@@ -1279,6 +1285,9 @@ describe('@smoothbricks/aspects POSIX handle brands & sound portable admission g
     const acceptFd = (fd: PosixFd): number => fd;
     const acceptSocket = (fd: UnixSocketFd): number => fd;
     const acceptListener = (fd: UnixListenerFd): number => fd;
+    const acceptUnixDgram = (fd: UnixDgramFd): number => fd;
+    const acceptTcpListener = (fd: TcpListenerFd): number => fd;
+    const acceptEventFd = (fd: EventFd): number => fd;
     const acceptShm = (fd: SharedMemFd): number => fd;
     const acceptLock = (fd: LockFd): number => fd;
     const acceptPidFd = (fd: PidFd): number => fd;
@@ -1296,6 +1305,9 @@ describe('@smoothbricks/aspects POSIX handle brands & sound portable admission g
       fd: PosixFd,
       unixSock: UnixSocketFd,
       unixListener: UnixListenerFd,
+      unixDgram: UnixDgramFd,
+      tcpListener: TcpListenerFd,
+      eventFd: EventFd,
       shmFd: SharedMemFd,
       lockFd: LockFd,
       pFd: PidFd,
@@ -1322,6 +1334,9 @@ describe('@smoothbricks/aspects POSIX handle brands & sound portable admission g
       // Specialized fd subtypes and PortablePosixSignal widen cleanly with zero casts.
       acceptFd(unixSock);
       acceptFd(unixListener);
+      acceptFd(unixDgram);
+      acceptFd(tcpListener);
+      acceptFd(eventFd);
       acceptFd(shmFd);
       acceptFd(lockFd);
       acceptFd(pFd);
@@ -1395,6 +1410,12 @@ describe('@smoothbricks/aspects POSIX handle brands & sound portable admission g
       acceptFd(rawNum);
       // @ts-expect-error raw number cannot be passed where UnixSocketFd is expected
       acceptSocket(rawNum);
+      // @ts-expect-error raw number cannot be passed where UnixDgramFd is expected
+      acceptUnixDgram(rawNum);
+      // @ts-expect-error raw number cannot be passed where TcpListenerFd is expected
+      acceptTcpListener(rawNum);
+      // @ts-expect-error raw number cannot be passed where EventFd is expected
+      acceptEventFd(rawNum);
       // @ts-expect-error raw number cannot be passed where ChildPid is expected
       acceptPid(rawNum);
       // @ts-expect-error raw number cannot be passed where PosixSignal is expected
@@ -1408,6 +1429,12 @@ describe('@smoothbricks/aspects POSIX handle brands & sound portable admission g
       acceptSocket(fd);
       // @ts-expect-error PosixFd cannot be passed where UnixListenerFd is expected
       acceptListener(fd);
+      // @ts-expect-error PosixFd cannot be passed where UnixDgramFd is expected
+      acceptUnixDgram(fd);
+      // @ts-expect-error PosixFd cannot be passed where TcpListenerFd is expected
+      acceptTcpListener(fd);
+      // @ts-expect-error PosixFd cannot be passed where EventFd is expected
+      acceptEventFd(fd);
       // @ts-expect-error PosixFd cannot be passed where SharedMemFd is expected
       acceptShm(fd);
       // @ts-expect-error PosixFd cannot be passed where LockFd is expected
@@ -1425,6 +1452,24 @@ describe('@smoothbricks/aspects POSIX handle brands & sound portable admission g
       acceptPidFd(lockFd);
       // @ts-expect-error PidFd is NOT assignable to SharedMemFd
       acceptShm(pFd);
+      // @ts-expect-error UnixListenerFd is NOT assignable to TcpListenerFd
+      acceptTcpListener(unixListener);
+      // @ts-expect-error TcpListenerFd is NOT assignable to UnixListenerFd
+      acceptListener(tcpListener);
+      // @ts-expect-error TcpListenerFd is NOT assignable to UnixSocketFd
+      acceptSocket(tcpListener);
+      // @ts-expect-error UnixDgramFd is NOT assignable to UnixSocketFd
+      acceptSocket(unixDgram);
+      // @ts-expect-error UnixSocketFd is NOT assignable to UnixDgramFd
+      acceptUnixDgram(unixSock);
+      // @ts-expect-error EventFd is NOT assignable to PidFd
+      acceptPidFd(eventFd);
+      // @ts-expect-error PidFd is NOT assignable to EventFd
+      acceptEventFd(pFd);
+      // @ts-expect-error EventFd is NOT assignable to UnixDgramFd
+      acceptUnixDgram(eventFd);
+      // @ts-expect-error UnixDgramFd is NOT assignable to TcpListenerFd
+      acceptTcpListener(unixDgram);
 
       // @ts-expect-error ChildPid is NOT assignable to PosixFd
       acceptFd(pid);
@@ -1443,6 +1488,9 @@ describe('@smoothbricks/aspects POSIX handle brands & sound portable admission g
       _StripFd,
       _StripUnixSocket,
       _StripUnixListener,
+      _StripUnixDgram,
+      _StripTcpListener,
+      _StripEventFd,
       _StripSharedMem,
       _StripLock,
       _StripPidFd,
@@ -1492,7 +1540,10 @@ describe('@smoothbricks/aspects POSIX handle brands & sound portable admission g
       true,
       true,
       true,
+      true,
+      true,
+      true,
     ];
-    expect(posixTypeProofs).toHaveLength(26);
+    expect(posixTypeProofs).toHaveLength(29);
   });
 });

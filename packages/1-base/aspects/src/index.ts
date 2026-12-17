@@ -136,6 +136,7 @@ export {
   asPosixAbsPath,
   asPosixFd,
   type ChildPid,
+  type EventFd,
   isNonNegativeInt32,
   isPortablePosixSignal,
   isPosixAbsPath,
@@ -160,6 +161,8 @@ export {
   type PosixFd,
   type PosixSignal,
   type SharedMemFd,
+  type TcpListenerFd,
+  type UnixDgramFd,
   type UnixListenerFd,
   type UnixSocketFd,
 } from './posix.js';

@@ -11,10 +11,11 @@
  *   (`PosixFd` integer range, `PosixAbsPath` syntax, and the 7 universally
  *   portable POSIX signal numbers identical across Linux, macOS, and BSD).
  * - Specialized kernel resource & ownership handles (`UnixSocketFd`,
- *   `UnixListenerFd`, `SharedMemFd`, `LockFd`, `PidFd`, `ChildPid`,
- *   `MmapSharedView`) carry OS/kernel provenance and are minted ONLY at their
- *   syscall / OS-leaf boundaries (such as `@scriptc/experimental`), never by
- *   pure numeric predicates.
+ *   `UnixListenerFd`, `UnixDgramFd`, `TcpListenerFd`, `EventFd`,
+ *   `SharedMemFd`, `LockFd`, `PidFd`, `ChildPid`, `MmapSharedView`) carry
+ *   OS/kernel provenance and are minted ONLY at their syscall / OS-leaf
+ *   boundaries (such as `@scriptc/experimental`), never by pure numeric
+ *   predicates.
  * - Target-OS-varying signal numbers such as `SIGUSR1` (`10` on Linux, `30` on
  *   Darwin) are intentionally omitted here and provided by target-aware OS
  *   layers (`@scriptc/experimental`).
@@ -55,6 +56,24 @@ export type UnixSocketFd = number & PosixBrand<'PosixFd' | 'UnixSocketFd'>;
  * Minted solely at its syscall / OS-leaf boundary, never by a pure numeric predicate.
  */
 export type UnixListenerFd = number & PosixBrand<'PosixFd' | 'UnixListenerFd'>;
+
+/**
+ * Unix domain datagram socket descriptor (`PosixFd` subtype, e.g. `AF_UNIX SOCK_DGRAM`).
+ * Minted solely at its syscall / OS-leaf boundary, never by a pure numeric predicate.
+ */
+export type UnixDgramFd = number & PosixBrand<'PosixFd' | 'UnixDgramFd'>;
+
+/**
+ * Bound/listening TCP socket descriptor (`PosixFd` subtype, `AF_INET` or `AF_INET6` `SOCK_STREAM`).
+ * Minted solely at its syscall / OS-leaf boundary, never by a pure numeric predicate.
+ */
+export type TcpListenerFd = number & PosixBrand<'PosixFd' | 'TcpListenerFd'>;
+
+/**
+ * Linux `eventfd(2)` counter descriptor (`PosixFd` subtype).
+ * Minted solely at its syscall / OS-leaf boundary, never by a pure numeric predicate.
+ */
+export type EventFd = number & PosixBrand<'PosixFd' | 'EventFd'>;
 
 /**
  * Anonymous shared-memory file descriptor (`PosixFd` subtype, e.g. `memfd_create` / `shm_open`).
