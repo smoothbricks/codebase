@@ -1174,7 +1174,7 @@ export function createWasmSpanBuffer<T extends LogSchema>(
     _scopeValues,
     _opMetadata,
     _callsiteMetadata,
-    _vocabularyGeneration: _opMetadata._physicalLayoutPlan?.vocabularyGeneration ?? getVocabularyGeneration(),
+    _vocabularyGeneration: getVocabularyGeneration(),
   });
 }
 
@@ -1239,7 +1239,7 @@ export function createWasmChildSpanBuffer<T extends LogSchema>(
     _scopeValues,
     _opMetadata,
     _callsiteMetadata,
-    _vocabularyGeneration: _opMetadata._physicalLayoutPlan?.vocabularyGeneration ?? getVocabularyGeneration(),
+    _vocabularyGeneration: getVocabularyGeneration(),
   });
 
   return child;

@@ -364,6 +364,28 @@ describe('runtime vocabulary dense decoding', () => {
     );
   });
 
+  it('captures vocabulary fragments registered after tracer creation when opening new spans', async () => {
+    const tracer = new TestTracer(opContext, createTestTracerOptions());
+    const lateBinding = registerVocabularyFragment(makeFragment(['late imported module literal']));
+
+    await tracer.trace('late-vocab-root', async (ctx) => {
+      await ctx.span('late-vocab-child', (child) => {
+        const logger = requireDenseTemplateLogger(child);
+        logger._infoTemplate(lateBinding[0]);
+        return child.ok(null);
+      });
+      return ctx.ok(null);
+    });
+
+    const root = tracer.rootBuffers[0];
+    using lease = convertSpanTreeToLeasedArrowTable(root);
+    const table = lease.table;
+    const messageColumn = table.getChild('message');
+    if (!messageColumn) throw new Error('Arrow table did not contain message column');
+    const messages = Array.from({ length: table.numRows }, (_, index) => messageColumn.get(index));
+    expect(messages).toContain('late imported module literal');
+  });
+
   it('deduplicates repeated registration without a new observable generation', () => {
     const fragment = makeFragment(['single registration owner']);
     const firstBinding = registerVocabularyFragment(fragment);

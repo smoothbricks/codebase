@@ -1064,7 +1064,7 @@ export function createSpanBuffer<T extends LogSchema>(
     opMetadata,
     opMetadata,
     traceRoot,
-    metadataPlan?.vocabularyGeneration ?? getVocabularyGeneration(),
+    getVocabularyGeneration(),
   );
   traceRoot._topology.registerRoot(buffer);
   return buffer;
@@ -1150,7 +1150,7 @@ export function createChildSpanBuffer<T extends LogSchema>(
     callsiteMetadata, // callsiteMetadata - CALLER's op metadata (for row 0)
     opMetadata, // opMetadata - EXECUTING op metadata (for rows 1+)
     parentBuffer._traceRoot, // traceRoot from parent
-    opMetadata._physicalLayoutPlan?.vocabularyGeneration ?? getVocabularyGeneration(),
+    getVocabularyGeneration(),
   );
 
   parentBuffer._traceRoot._topology.registerChild(parentBuffer, childBuffer);
