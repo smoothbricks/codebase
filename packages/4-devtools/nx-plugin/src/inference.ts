@@ -839,6 +839,10 @@ export function bunTestCommandLoadsTtscPreloadFromFs(fs: WorkspaceFs, command: s
  * Pure walk over {@link WorkspaceFs} collecting package-local host tsconfigs (`tsconfig.json`, `tsconfig.lib.json`, `tsconfig.test.json`)
  * without crossing into nested workspace packages or ignored directories.
  */
+function isNestedWorkspaceProjectFromFs(fs: WorkspaceFs, dir: string): boolean {
+  return fs.exists(posixJoin(dir, 'package.json')) || fs.exists(posixJoin(dir, 'project.json'));
+}
+
 export function collectPackageHostTsconfigPathsFromFs(fs: WorkspaceFs, projectRoot: string): string[] {
   const found: string[] = [];
   const normalizedRoot = posixNormalize(projectRoot);
@@ -847,11 +851,44 @@ export function collectPackageHostTsconfigPathsFromFs(fs: WorkspaceFs, projectRo
       if (entry.isDirectory) {
         if (TTSC_HOST_TSCONFIG_SKIP_DIRS.has(entry.name)) continue;
         const childDir = posixJoin(dir, entry.name);
-        if (dir !== normalizedRoot && fs.exists(posixJoin(childDir, 'package.json'))) continue;
+        if (dir !== normalizedRoot && isNestedWorkspaceProjectFromFs(fs, childDir)) continue;
         visit(childDir);
       } else if (entry.isFile && TTSC_HOST_TSCONFIG_NAMES.has(entry.name)) {
         found.push(posixJoin(dir, entry.name));
       }
+    }
+  };
+  visit(normalizedRoot);
+  return found.sort();
+}
+
+/**
+ * Pure walk over {@link WorkspaceFs} collecting library/root host tsconfigs (`tsconfig.lib.json`
+ * preferred over `tsconfig.json` per directory, matching `@smoothbricks/validation/bun/preload`'s
+ * `LIB_FIRST` resolution) inside a live-TypeScript workspace dependency without crossing into
+ * nested workspace packages/projects or ignored directories.
+ */
+export function collectLiveDepHostTsconfigPathsFromFs(fs: WorkspaceFs, depRoot: string): string[] {
+  const found: string[] = [];
+  const normalizedRoot = posixNormalize(depRoot);
+  const visit = (dir: string): void => {
+    let hasLibConfig = false;
+    let hasRootConfig = false;
+    for (const entry of fs.readdir(dir)) {
+      if (entry.isDirectory) {
+        if (TTSC_HOST_TSCONFIG_SKIP_DIRS.has(entry.name)) continue;
+        const childDir = posixJoin(dir, entry.name);
+        if (dir !== normalizedRoot && isNestedWorkspaceProjectFromFs(fs, childDir)) continue;
+        visit(childDir);
+      } else if (entry.isFile) {
+        if (entry.name === 'tsconfig.lib.json') hasLibConfig = true;
+        else if (entry.name === 'tsconfig.json') hasRootConfig = true;
+      }
+    }
+    if (hasLibConfig) {
+      found.push(posixJoin(dir, 'tsconfig.lib.json'));
+    } else if (hasRootConfig) {
+      found.push(posixJoin(dir, 'tsconfig.json'));
     }
   };
   visit(normalizedRoot);
@@ -985,20 +1022,26 @@ export function discoverTtscHostPlanFromFs(
     if (!packageExportsLiveTypeScript(depManifest.exports)) continue;
 
     liveDepPackageJsons.push(depManifestPath);
-    for (const candidateName of ['tsconfig.lib.json', 'tsconfig.json'] as const) {
-      const candidatePath = posixJoin(depDir, candidateName);
-      if (fs.exists(candidatePath)) {
-        depConfigs.push({
-          cwd: depDir,
-          tsconfig: candidateName,
-          workspacePath: candidatePath,
-        });
-        break;
-      }
+    for (const candidatePath of collectLiveDepHostTsconfigPathsFromFs(fs, depDir)) {
+      depConfigs.push({
+        cwd: depDir,
+        tsconfig: posixRelative(depDir, candidatePath),
+        workspacePath: candidatePath,
+      });
     }
   }
 
-  depConfigs.sort((left, right) => (left.cwd < right.cwd ? -1 : left.cwd > right.cwd ? 1 : 0));
+  depConfigs.sort((left, right) =>
+    left.cwd < right.cwd
+      ? -1
+      : left.cwd > right.cwd
+        ? 1
+        : left.tsconfig < right.tsconfig
+          ? -1
+          : left.tsconfig > right.tsconfig
+            ? 1
+            : 0,
+  );
   liveDepPackageJsons.sort((left, right) => (left < right ? -1 : left > right ? 1 : 0));
   return { ownConfigs, depConfigs, liveDepPackageJsons };
 }

@@ -139,6 +139,7 @@ runs:
       env:
         NX_CACHE_BIND: /var/cache/ci/nx
         CI_CAS_BIND: /var/cache/ci/cas
+        TTSC_GO_CACHE_BIND: ${{ env.TTSC_GO_CACHE_DIR || '/var/cache/ci/ttsc/go-build' }}
         NX_CACHE_REPO: ${{ github.repository }}
         CACHE_SCOPE: ${{ inputs.cache-scope || github.job }}
         SCOPE_REF: ${{ github.event.pull_request.number || github.ref }}
@@ -191,12 +192,18 @@ runs:
           ci_cas_root="$NX_CACHE_BIND/cas"
           mkdir -p "$ci_cas_root"
         fi
+        ttsc_go_cache_dir="${TTSC_GO_CACHE_BIND:-$ci_cas_root/ttsc-go-build}"
+        if ! mkdir -p "$ttsc_go_cache_dir" 2>/dev/null; then
+          ttsc_go_cache_dir="$ci_cas_root/ttsc-go-build"
+          mkdir -p "$ttsc_go_cache_dir"
+        fi
         {
           echo "NX_CACHE_DIRECTORY=$NX_CACHE_ROOT/cache"
           echo "NX_WORKSPACE_DATA_DIRECTORY=$NX_CACHE_ROOT/workspace-data"
           # Content-addressed build caches are safe to share across concurrent
           # workflows and pull requests on the same host runner.
           echo "CI_CAS_ROOT=$ci_cas_root"
+          echo "TTSC_GO_CACHE_DIR=$ttsc_go_cache_dir"
           # Nx's own eviction. It drops artifacts and their DB rows together, so
           # never age this tree out with tmpfiles: deleting artifacts alone is a
           # silent miss, but deleting the DB orphans every artifact.
@@ -204,6 +211,7 @@ runs:
         } >> "$GITHUB_ENV"
         echo "nx cache   : $NX_CACHE_ROOT"
         echo "ci cas     : $ci_cas_root"
+        echo "ttsc gocache: $ttsc_go_cache_dir"
     # Host runners keep devenv's state on the shared bind, next to the Nx cache:
     # .devenv (eval SQLite, gc roots, profile) and .direnv survive the job, so
     # the next job on this host evaluates nothing and downloads nothing. The

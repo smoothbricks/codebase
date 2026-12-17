@@ -799,8 +799,15 @@ fn retention_inspection_failure_is_not_an_empty_host() {
     let home = scratch_home("retention-inspection-error");
     let executable =
         HostStableExecutable::new(&home, COWSHED_BINARY_NAME).expect("host-stable path");
-    let library = home.join("Library");
-    fs::write(&library, b"not a directory").expect("blocked ancestor");
+    let first_component = executable
+        .path()
+        .strip_prefix(&home)
+        .expect("under home")
+        .components()
+        .next()
+        .expect("ancestor component");
+    let blocked_ancestor = home.join(first_component);
+    fs::write(&blocked_ancestor, b"not a directory").expect("blocked ancestor");
     let mut executor = LaunchdExecutor::new(NativeFilesystem::new(), NativeLaunchctlCommand);
 
     assert_eq!(
@@ -809,7 +816,7 @@ fn retention_inspection_failure_is_not_an_empty_host() {
     );
     retain_previous_executable(&mut executor, &executable)
         .expect_err("inspection failure must abort retention");
-    assert_eq!(fs::read(&library).unwrap(), b"not a directory");
+    assert_eq!(fs::read(&blocked_ancestor).unwrap(), b"not a directory");
     fs::remove_dir_all(&home).unwrap();
 }
 

@@ -211,7 +211,7 @@ describe('host CI mutable cache isolation', () => {
       const locateStep = scopedSteps[0];
       if (locateStep === undefined) throw new Error('missing locate step');
       const run = locateStep.slice(locateStep.indexOf('      run: |\n') + '      run: |\n'.length);
-      const readCasRoot = (cacheScope: string, scopeRef: string): string => {
+      const readSharedCaches = (cacheScope: string, scopeRef: string): { cas: string; ttscGo: string } => {
         const githubEnv = join(bind, `github-env-${cacheScope}-${scopeRef}`);
         const result = Bun.spawnSync([BASH, '-ceu', run], {
           cwd: bind,
@@ -219,6 +219,7 @@ describe('host CI mutable cache isolation', () => {
             ...process.env,
             NX_CACHE_BIND: join(bind, 'nx'),
             CI_CAS_BIND: join(bind, 'cas'),
+            TTSC_GO_CACHE_BIND: join(bind, 'ttsc', 'go-build'),
             NX_CACHE_REPO: 'example/app',
             CACHE_SCOPE: cacheScope,
             SCOPE_REF: scopeRef,
@@ -233,16 +234,26 @@ describe('host CI mutable cache isolation', () => {
           },
         });
         expect(result.exitCode, result.stderr.toString()).toBe(0);
-        const value = /^CI_CAS_ROOT=(.+)$/m.exec(readFileSync(githubEnv, 'utf8'))?.[1];
-        if (value === undefined) throw new Error('setup-devenv omitted CI_CAS_ROOT');
-        return value;
+        const exported = readFileSync(githubEnv, 'utf8');
+        const cas = /^CI_CAS_ROOT=(.+)$/m.exec(exported)?.[1];
+        const ttscGo = /^TTSC_GO_CACHE_DIR=(.+)$/m.exec(exported)?.[1];
+        if (cas === undefined) throw new Error('setup-devenv omitted CI_CAS_ROOT');
+        if (ttscGo === undefined) throw new Error('setup-devenv omitted TTSC_GO_CACHE_DIR');
+        return { cas, ttscGo };
       };
-      expect(readCasRoot('leg-a', '101')).toBe(join(bind, 'cas'));
-      expect(readCasRoot('leg-b', '202')).toBe(join(bind, 'cas'));
+      expect(readSharedCaches('leg-a', '101')).toEqual({
+        cas: join(bind, 'cas'),
+        ttscGo: join(bind, 'ttsc', 'go-build'),
+      });
+      expect(readSharedCaches('leg-b', '202')).toEqual({
+        cas: join(bind, 'cas'),
+        ttscGo: join(bind, 'ttsc', 'go-build'),
+      });
 
-      // When CI_CAS_BIND sits under an unwritable parent (e.g. root-owned /var/cache/ci),
-      // fall back cleanly to $NX_CACHE_BIND/cas.
+      // When CI_CAS_BIND / TTSC_GO_CACHE_BIND sit under an unwritable parent (e.g. root-owned /var/cache/ci),
+      // fall back cleanly to $NX_CACHE_BIND/cas (and $ci_cas_root/ttsc-go-build).
       const unwritableCas = join(bind, 'blocked-file', 'cas');
+      const unwritableTtscGo = join(bind, 'blocked-file', 'ttsc', 'go-build');
       await Bun.write(join(bind, 'blocked-file'), 'not-a-dir');
       const fallbackEnv = join(bind, 'github-env-fallback');
       const fallback = Bun.spawnSync([BASH, '-ceu', run], {
@@ -251,6 +262,7 @@ describe('host CI mutable cache isolation', () => {
           ...process.env,
           NX_CACHE_BIND: join(bind, 'nx'),
           CI_CAS_BIND: unwritableCas,
+          TTSC_GO_CACHE_BIND: unwritableTtscGo,
           NX_CACHE_REPO: 'example/app',
           CACHE_SCOPE: 'fallback',
           SCOPE_REF: '303',
@@ -265,7 +277,9 @@ describe('host CI mutable cache isolation', () => {
         },
       });
       expect(fallback.exitCode, fallback.stderr.toString()).toBe(0);
-      expect(/^CI_CAS_ROOT=(.+)$/m.exec(readFileSync(fallbackEnv, 'utf8'))?.[1]).toBe(join(bind, 'nx', 'cas'));
+      const fallbackExported = readFileSync(fallbackEnv, 'utf8');
+      expect(/^CI_CAS_ROOT=(.+)$/m.exec(fallbackExported)?.[1]).toBe(join(bind, 'nx', 'cas'));
+      expect(/^TTSC_GO_CACHE_DIR=(.+)$/m.exec(fallbackExported)?.[1]).toBe(join(bind, 'nx', 'cas', 'ttsc-go-build'));
     } finally {
       rmSync(bind, { recursive: true, force: true });
     }

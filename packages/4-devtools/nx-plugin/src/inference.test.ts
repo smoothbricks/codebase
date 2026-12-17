@@ -29,6 +29,7 @@ import {
   bunTestCommandLoadsTtscPreloadFromFs,
   cargoFetchInputs,
   cargoRuntimeVersionSuffix,
+  collectLiveDepHostTsconfigPathsFromFs,
   collectPackageHostTsconfigPathsFromFs,
   detectTtscPreloadedTestTargets,
   discoverGoModuleFromFs,
@@ -505,7 +506,23 @@ describe('@smoothbricks/nx-plugin/model and /inference contracts', () => {
       'packages/app/sub/tsconfig.json': '{}',
       'packages/app/sub/nested/package.json': '{}',
       'packages/app/sub/nested/tsconfig.json': '{}',
+      'packages/app/sub/nested-project/project.json': '{}',
+      'packages/app/sub/nested-project/tsconfig.json': '{}',
       'packages/app/.cache/tsconfig.json': '{}',
+      'packages/app/package.json': JSON.stringify({
+        name: '@test/app',
+        dependencies: { '@test/dep': 'workspace:*' },
+      }),
+      'packages/dep/package.json': JSON.stringify({
+        name: '@test/dep',
+        exports: { '.': { development: './src/index.ts', default: './dist/index.js' } },
+      }),
+      'packages/dep/tsconfig.json': '{}',
+      'packages/dep/tsconfig.lib.json': '{}',
+      'packages/dep/tsconfig.test.json': '{}',
+      'packages/dep/managed/raw/tsconfig.lib.json': '{}',
+      'packages/dep/scripts/consumer/project.json': '{}',
+      'packages/dep/scripts/consumer/tsconfig.json': '{}',
     });
     expect(bunTestCommandLoadsTtscPreloadFromFs(ttscFs, 'bun test --timeout=0', 'packages/app')).toBe(true);
     expect(
@@ -515,6 +532,26 @@ describe('@smoothbricks/nx-plugin/model and /inference contracts', () => {
       'packages/app/sub/tsconfig.json',
       'packages/app/tsconfig.lib.json',
       'packages/app/tsconfig.test.json',
+    ]);
+    expect(collectLiveDepHostTsconfigPathsFromFs(ttscFs, 'packages/dep')).toEqual([
+      'packages/dep/managed/raw/tsconfig.lib.json',
+      'packages/dep/tsconfig.lib.json',
+    ]);
+    expect(
+      discoverTtscHostPlanFromFs(ttscFs, 'packages/app', (fromDir, depName) =>
+        fromDir === 'packages/app' && depName === '@test/dep' ? 'packages/dep' : null,
+      ).depConfigs,
+    ).toEqual([
+      {
+        cwd: 'packages/dep',
+        tsconfig: 'managed/raw/tsconfig.lib.json',
+        workspacePath: 'packages/dep/managed/raw/tsconfig.lib.json',
+      },
+      {
+        cwd: 'packages/dep',
+        tsconfig: 'tsconfig.lib.json',
+        workspacePath: 'packages/dep/tsconfig.lib.json',
+      },
     ]);
     expect(packageExportsLiveTypeScript({ scriptc: './src/index.ts', types: './dist/index.d.ts' })).toBe(true);
     expect(packageExportsLiveTypeScript({ types: './dist/index.d.ts', import: './dist/index.js' })).toBe(false);
