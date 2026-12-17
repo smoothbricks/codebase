@@ -272,22 +272,23 @@ async function makePackageBinsExecutable(cwd: string, outputs: readonly string[]
  */
 const VERBOSE_SUMMARY = /^\/\/ [^:]+: tsconfig=.* cwd=(.*?) (?:sites=\d+ )?emit=true(?: .*)?$/;
 const VERBOSE_COUNT = /^\/\/ [^:]+: emitted=(\d+) files$/;
+const VERBOSE_ENV_INPUTS = /^\/\/ [^:]+: environment inputs=\[.*\]$/;
 const VERBOSE_FILE = /^ {2}\+ (.+)$/;
 
-/** ttsc's `--verbose` output, read: the files its emit named, and the rest of the output to show as ttsc wrote it. */
+/** ttsc's `--verbose` output, read: the files its emit named, and any non-verbose output to keep. */
 export interface VerboseEmit {
   readonly emitted: ReadonlySet<string>;
   readonly output: string;
 }
 
 /**
- * Reads the emitted-file list of ttsc's `--verbose` summary. ttsc's own host and its direct-tsgo lane
- * (cmd/ttsc/build.go, BuildExecution `verboseBuildSummary`), its utility-plugin host (utility/host.go, given the
- * header and list by the managed ttsc patch) and a plugin's own transform host (typia's `ttsc-typia`) all print it
- * in one shape under their own label: a header `// <label>: tsconfig=<config> cwd=<cwd>
- * … emit=true …`, then `// <label>: emitted=<count> files`, then one `  + <path>` line per file, relative to that
- * cwd. Pruning trusts this list, so output without one, or a list longer or shorter than its count, is refused rather
- * than read as an emit that produced nothing.
+ * Reads the emitted-file list of ttsc's `--verbose` summary and strips the `--verbose` bookkeeping lines
+ * (`tsconfig=`, `emitted=`, `  + <path>`, `environment inputs=`) that this executor opted into solely to
+ * prune stale outputs. ttsc's own host and its direct-tsgo lane (cmd/ttsc/build.go, BuildExecution
+ * `verboseBuildSummary`), its utility-plugin host (utility/host.go, given the header and list by the managed
+ * ttsc patch) and a plugin's own transform host (typia's `ttsc-typia`) all print it in one shape under their
+ * own label. Pruning trusts this list, so output without one, or a list longer or shorter than its count, is
+ * refused rather than read as an emit that produced nothing.
  */
 export function readVerboseEmit(stdout: string): VerboseEmit {
   const emitted = new Set<string>();
@@ -297,28 +298,33 @@ export function readVerboseEmit(stdout: string): VerboseEmit {
   let cwd: string | null = null;
   for (let index = 0; index < lines.length; index += 1) {
     const line = lines[index] ?? '';
-    output.push(line);
     const header = VERBOSE_SUMMARY.exec(line);
     if (header !== null) {
       cwd = header[1] ?? null;
       continue;
     }
     const count = VERBOSE_COUNT.exec(line);
-    if (count === null || cwd === null) continue;
-    const expected = Number(count[1]);
-    for (let listed = 0; listed < expected; listed += 1) {
-      index += 1;
-      const file = VERBOSE_FILE.exec(lines[index] ?? '')?.[1];
-      if (file === undefined) {
-        throw new Error(`ttsc --verbose: the summary counts ${expected} emitted files but lists ${listed}`);
+    if (count !== null && cwd !== null) {
+      const expected = Number(count[1]);
+      for (let listed = 0; listed < expected; listed += 1) {
+        index += 1;
+        const file = VERBOSE_FILE.exec(lines[index] ?? '')?.[1];
+        if (file === undefined) {
+          throw new Error(`ttsc --verbose: the summary counts ${expected} emitted files but lists ${listed}`);
+        }
+        emitted.add(resolve(cwd, file));
       }
-      emitted.add(resolve(cwd, file));
+      if (VERBOSE_FILE.test(lines[index + 1] ?? '')) {
+        throw new Error(`ttsc --verbose: the summary counts ${expected} emitted files but lists more`);
+      }
+      summaries += 1;
+      cwd = null;
+      continue;
     }
-    if (VERBOSE_FILE.test(lines[index + 1] ?? '')) {
-      throw new Error(`ttsc --verbose: the summary counts ${expected} emitted files but lists more`);
+    if (VERBOSE_ENV_INPUTS.test(line)) {
+      continue;
     }
-    summaries += 1;
-    cwd = null;
+    output.push(line);
   }
   if (summaries === 0) throw new Error('ttsc --verbose: the emit printed no emitted-file summary');
   return { emitted, output: output.join('\n') };

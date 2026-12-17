@@ -19,6 +19,7 @@
 
 import type { Aspect, WithAspect } from './brands.js';
 import type { Ascii, HexLower, NoAsciiUpper, NoC0Control, NoJsonEscape, NoPercentOrPlus, Utf8 } from './bytes.js';
+import { assertAspect } from './contracts.js';
 import type { NonEmpty } from './memory.js';
 
 // ── Representation & Format Aspect Tags ──────────────────────────────────────
@@ -37,7 +38,7 @@ export type RawBytes = 'RawBytes';
  */
 export type EncodedText<Format extends string = string> = string extends Format
   ? 'EncodedText'
-  : `EncodedText(${Format})`;
+  : 'EncodedText' | `EncodedText(${Format})`;
 
 /** Standard lowercase or canonical hexadecimal text encoding. */
 export type HexEncoded = EncodedText<'hex'>;
@@ -384,4 +385,45 @@ export function isNormalizedRelPath(value: string): value is NormalizedRelPathSt
     }
   }
   return true;
+}
+
+// ── Checked Admission Helpers ────────────────────────────────────────────────
+
+/** Checked admission helper returning `HexLowerString` or throwing `RangeError`. */
+export function asHexLowerString(value: string, message = 'Expected canonical lowercase hex string'): HexLowerString {
+  return assertAspect(value, isHexLowerString, message);
+}
+
+/** Checked admission helper returning `Base64String` or throwing `RangeError`. */
+export function asBase64String(value: string, message = 'Expected canonical padded Base64 string'): Base64String {
+  return assertAspect(value, isBase64String, message);
+}
+
+/** Checked admission helper returning `Base64UrlString` or throwing `RangeError`. */
+export function asBase64UrlString(
+  value: string,
+  message = 'Expected canonical unpadded Base64url string',
+): Base64UrlString {
+  return assertAspect(value, isBase64UrlString, message);
+}
+
+/** Checked admission helper returning `Base32LowerString` or throwing `RangeError`. */
+export function asBase32LowerString(
+  value: string,
+  message = 'Expected canonical unpadded lowercase Base32 string',
+): Base32LowerString {
+  return assertAspect(value, isBase32LowerString, message);
+}
+
+/** Checked admission helper returning `Nix32String` or throwing `RangeError`. */
+export function asNix32String(value: string, message = 'Expected canonical Nix32 string'): Nix32String {
+  return assertAspect(value, isNix32String, message);
+}
+
+/** Checked admission helper returning `NormalizedRelPathString` or throwing `RangeError`. */
+export function asNormalizedRelPath(
+  value: string,
+  message = 'Expected normalized POSIX relative path',
+): NormalizedRelPathString {
+  return assertAspect(value, isNormalizedRelPath, message);
 }

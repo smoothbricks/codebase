@@ -506,7 +506,7 @@ describe('@smoothbricks/nx-plugin TypeScript emit build input record', () => {
 });
 
 describe('ttsc --verbose summary', () => {
-  it('names the emitted files from the summary cwd of any host, keeps the other output, and refuses a list it cannot trust', () => {
+  it('names the emitted files from the summary cwd of any host, strips --verbose bookkeeping, keeps other output, and refuses a list it cannot trust', () => {
     const summary = [
       'checked',
       '// ttsc: tsconfig=/w/p/tsconfig.lib.json cwd=/w/p sites=0 emit=true',
@@ -517,14 +517,24 @@ describe('ttsc --verbose summary', () => {
     ].join('\n');
     const read = readVerboseEmit(summary);
     expect([...read.emitted].sort()).toEqual(['/w/p/dist/a.d.ts', '/w/p/dist/a.js']);
-    expect(read.output).toBe(
-      'checked\n// ttsc: tsconfig=/w/p/tsconfig.lib.json cwd=/w/p sites=0 emit=true\n// ttsc: emitted=2 files\n',
-    );
+    expect(read.output).toBe('checked\n');
     expect(() => readVerboseEmit(summary.replace('emitted=2', 'emitted=3'))).toThrow('ttsc --verbose');
     expect(() => readVerboseEmit('checked\n')).toThrow('ttsc --verbose');
     const typia = readVerboseEmit(
       '// ttsc-typia build: tsconfig=/w/q/tsconfig.json cwd=/w/q emit=true rewrite=typia\n// ttsc-typia build: emitted=1 files\n  + dist/index.js\n',
     );
     expect([...typia.emitted]).toEqual(['/w/q/dist/index.js']);
+    expect(typia.output).toBe('');
+    const utility = readVerboseEmit(
+      [
+        '// ttsc utility: tsconfig=/w/u/tsconfig.lib.json cwd=/w/u emit=true plugins=2',
+        '// ttsc utility: emitted=1 files',
+        '  + dist/index.js',
+        '// ttsc utility: environment inputs=["NODE_ENV"]',
+        '',
+      ].join('\n'),
+    );
+    expect([...utility.emitted]).toEqual(['/w/u/dist/index.js']);
+    expect(utility.output).toBe('');
   });
 });

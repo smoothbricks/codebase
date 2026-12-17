@@ -25,7 +25,13 @@ import type {
 } from '@scriptc/experimental';
 import {
   type Aligned,
+  asBase32LowerString,
+  asBase64String,
+  asBase64UrlString,
   type Ascii,
+  asHexLowerString,
+  asNix32String,
+  asNormalizedRelPath,
   type Aspect,
   ASPECT_PACKAGE_NAME,
   ASPECT_SPEC_VERSION,
@@ -1669,10 +1675,55 @@ describe('encoding, canonicality, injectivity, and normalized-path aspects', () 
       HasAspect<Base32LowerString, Base32Encoded>,
       HasAspect<Nix32String, Nix32Encoded>,
       HasAspect<HexLowerString, HexEncoded>,
+      HasAspect<HexLowerString, EncodedText>,
+      HasAspect<Blake3Hex, EncodedText>,
+      HasAspect<Base64String, EncodedText>,
+      HasAspect<Base64UrlString, EncodedText>,
+      HasAspect<Base32LowerString, EncodedText>,
+      HasAspect<Nix32String, EncodedText>,
       HasAspect<CanonicalBytes, RawBytes>,
       HasAspect<CanonicalBytes, CanonicalEncoding>,
       HasAspect<Aspect<string, NormalizedRelPath>, NormalizedRelPath>,
-    ] = [true, true, true, true, true, true, true, true, true, true, true, true, true, true, true];
-    expect(proofs).toHaveLength(15);
+    ] = [
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+    ];
+    expect(proofs).toHaveLength(21);
+  });
+
+  it('checked admission helpers narrow valid encodings and throw RangeError on invalid inputs', () => {
+    expect<string>(asHexLowerString('deadbeef')).toBe('deadbeef');
+    expect(() => asHexLowerString('DEADBEEF')).toThrow(RangeError);
+    expect<string>(asBase64String('Zm9v')).toBe('Zm9v');
+    expect(() => asBase64String('Zm9!')).toThrow(RangeError);
+    expect<string>(asBase64UrlString('Zm9v')).toBe('Zm9v');
+    expect(() => asBase64UrlString('Zm9v=')).toThrow(RangeError);
+    expect<string>(asBase32LowerString('mzxw6')).toBe('mzxw6');
+    expect(() => asBase32LowerString('MZXW6')).toThrow(RangeError);
+    expect<string>(asNix32String('0123456789abcdfghijklmnpqrsvwxyz')).toBe('0123456789abcdfghijklmnpqrsvwxyz');
+    expect(() => asNix32String('error')).toThrow(RangeError);
+    expect<string>(asNormalizedRelPath('packages/1-base/aspects/src/encoding.ts')).toBe(
+      'packages/1-base/aspects/src/encoding.ts',
+    );
+    expect(() => asNormalizedRelPath('../escape')).toThrow(RangeError);
   });
 });

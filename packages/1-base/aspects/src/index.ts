@@ -72,6 +72,12 @@ export {
   type UniformDistribution,
 } from './digests.js';
 export {
+  asBase32LowerString,
+  asBase64String,
+  asBase64UrlString,
+  asHexLowerString,
+  asNix32String,
+  asNormalizedRelPath,
   type Base32Encoded,
   type Base32LowerString,
   type Base64Encoded,
