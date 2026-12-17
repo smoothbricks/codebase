@@ -7853,7 +7853,9 @@ async fn directory_managed_install_restores_developer_links_before_nx_and_cleans
         &mut service,
         [
             "exec", "links", "--", "/bin/sh", "-c",
-            &format!("bun install --ignore-scripts && {closure_probe} && node_modules/.bin/nx show projects --json"),
+            // Keep Nx in-process (NX_DAEMON=false) so the covered probe does not leave a kept
+            // developer-linked daemon socket alive for the unlinked absolute-bypass probe below.
+            &format!("bun install --ignore-scripts && {closure_probe} && NX_DAEMON=false node_modules/.bin/nx show projects --json"),
         ],
     )
     .await;
@@ -7872,10 +7874,10 @@ async fn directory_managed_install_restores_developer_links_before_nx_and_cleans
         serde_json::to_string(&nx.to_string_lossy()).unwrap(),
     ).replace('\'', "'\\''");
     let bypass = format!(
-        "{} install --ignore-scripts && node -e '{guard}' && node_modules/.bin/nx show projects --json",
+        "{} install --ignore-scripts && node -e '{guard}' && NX_DAEMON=false node_modules/.bin/nx show projects --json",
         bun.display(),
     );
-    let (exit, stdout, _) = run(
+    let (exit, stdout, bypass_stderr) = run(
         &mut service,
         ["exec", "links", "--", "/bin/sh", "-c", &bypass],
     )
@@ -7883,7 +7885,9 @@ async fn directory_managed_install_restores_developer_links_before_nx_and_cleans
     assert_ne!(
         exit.unwrap_or(-1),
         0,
-        "absolute bypass is not chained-command coverage"
+        "absolute bypass is not chained-command coverage (stdout={}, stderr={})",
+        String::from_utf8_lossy(&stdout),
+        String::from_utf8_lossy(&bypass_stderr),
     );
     assert!(String::from_utf8_lossy(&stdout).contains("bypass replaced"));
     assert_eq!(

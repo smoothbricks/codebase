@@ -956,7 +956,11 @@ ${renderRunsOnLine(options.runsOn)}
       id-token: ${options.remoteCache?.auth === 'oidc' ? 'write' : 'none'}
     outputs:
       mode: ${githubExpression('steps.version.outputs.mode')}
-      release-sha: ${githubExpression('steps.release-state.outputs.sha')}
+      release-sha: ${githubExpression('steps.release-state.outputs.sha')}${
+        hasLinuxCrossMacosVerify(options)
+          ? `\n      macos-has-uncached: ${githubExpression('steps.macos-verify-plan.outputs.has-uncached')}`
+          : ''
+      }
     env:
       LMAO_GIT_REVISION: ${githubExpression('github.sha')}
       GH_TOKEN: ${githubExpression('github.token')}${remoteCacheJobEnv(options, 'internal')}${cargoCredentialsJobEnv(options)}${privateNpmInstallJobEnv(options)}
@@ -982,7 +986,11 @@ ${renderMacosPlatformSteps(options)}`
   publish-on-linux:
     needs: [${publishJobNeeds(options).join(', ')}]
 ${publishJobRunsOnLine(options)}
-    timeout-minutes: 90
+    timeout-minutes: 90${
+      hasLinuxCrossMacosVerify(options)
+        ? `\n    if: ${githubExpression("!cancelled() && needs.linux-release-candidate.result == 'success' && (needs.macos-verify.result == 'success' || needs.macos-verify.result == 'skipped')")}`
+        : ''
+    }
     permissions:
       contents: write
       id-token: write
@@ -1125,12 +1133,13 @@ function renderLinuxReleaseCandidateSteps(
           '',
           `      # Step ${stepNumber++}`,
           '      - name: 📋 Plan macOS platform test manifest',
+          '        id: macos-verify-plan',
           hasCrossTests
             ? "        if: steps.version.outputs.mode != 'none'"
             : "        if: steps.platform-outputs.outputs.projects != ''",
           '        working-directory: .',
           '        run:',
-          `          node node_modules/@smoothbricks/nx-plugin/dist/bin/smoo-nx-platform-test-runner.js plan --target aarch64-apple-darwin --source-sha "${githubExpression('github.sha')}" --projects "${githubExpression('steps.platform-outputs.outputs.projects')}"${archiveArgs}${goTestArgs} --output "${githubExpression('runner.temp')}/macos-platform-outputs/platform-test-manifest.json" --stage-runner "${githubExpression('runner.temp')}/macos-platform-outputs/platform-test-runner.mjs"`,
+          `          node node_modules/@smoothbricks/nx-plugin/dist/bin/smoo-nx-platform-test-runner.js plan --target aarch64-apple-darwin --source-sha "${githubExpression('github.sha')}" --runtime-tag "${macosRuntimeTag(options)}" --github-output "$GITHUB_OUTPUT" --projects "${githubExpression('steps.platform-outputs.outputs.projects')}"${archiveArgs}${goTestArgs} --output "${githubExpression('runner.temp')}/macos-platform-outputs/platform-test-manifest.json" --stage-runner "${githubExpression('runner.temp')}/macos-platform-outputs/platform-test-runner.mjs"`,
         );
       }
     } else if (step.kind === PublishWorkflowStepKind.Build) {
@@ -1337,8 +1346,9 @@ function renderMacosPlatformSteps(options: PublishWorkflowDefinitionOptions): st
       '',
       `      # Step ${stepNumber++}`,
       '      - name: 📋 Plan macOS platform test manifest',
+      '        id: macos-verify-plan',
       '        run:',
-      `          node node_modules/@smoothbricks/nx-plugin/dist/bin/smoo-nx-platform-test-runner.js plan --target aarch64-apple-darwin --source-sha "${githubExpression('github.sha')}" --projects "${githubExpression('steps.platform-outputs.outputs.projects')}" --output "${githubExpression('runner.temp')}/macos-platform-outputs/platform-test-manifest.json"`,
+      `          node node_modules/@smoothbricks/nx-plugin/dist/bin/smoo-nx-platform-test-runner.js plan --target aarch64-apple-darwin --source-sha "${githubExpression('github.sha')}" --runtime-tag "${macosRuntimeTag(options)}" --github-output "$GITHUB_OUTPUT" --projects "${githubExpression('steps.platform-outputs.outputs.projects')}" --output "${githubExpression('runner.temp')}/macos-platform-outputs/platform-test-manifest.json"`,
     );
   }
   if (options.platformProducer?.kind !== 'linux-cross') {
@@ -1641,6 +1651,7 @@ ${macosRunsOnLine(options)}
     permissions:
       contents: read
       id-token: ${options.remoteCache?.auth === 'oidc' ? 'write' : 'none'}
+    if: ${githubExpression("needs.linux-release-candidate.result == 'success' && needs.linux-release-candidate.outputs.mode != 'none' && needs.linux-release-candidate.outputs.macos-has-uncached != 'false'")}
     env:
       LMAO_GIT_REVISION: ${githubExpression('github.sha')}
       GH_TOKEN: ${githubExpression('github.token')}${remoteCacheJobEnv(options, 'public')}${privateNpmInstallJobEnv(options)}
@@ -1699,6 +1710,15 @@ ${artifactStepLines(options.actionsProvider, '📥 Download Linux-built release 
 /** The macOS jobs' runner: smoo.github.macosRunsOn, or macos-latest. */
 function macosRunsOnLine(options: PublishWorkflowDefinitionOptions): string {
   return options.macosRunsOn === undefined ? '    runs-on: macos-latest' : renderRunsOnLine(options.macosRunsOn);
+}
+
+/** Deterministic runtime tag matching `ci-workflow.ts` so CI and Publish share remote macOS verdicts. */
+function macosRuntimeTag(options: PublishWorkflowDefinitionOptions): string {
+  return options.macosRunsOn === undefined
+    ? 'macos-latest'
+    : Array.isArray(options.macosRunsOn)
+      ? options.macosRunsOn.join(',')
+      : options.macosRunsOn;
 }
 
 function renderMacosJobHeaderLines(options: PublishWorkflowDefinitionOptions): string {

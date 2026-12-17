@@ -405,6 +405,7 @@ function collectPlatformBinaries(
 }
 
 const RUNTIME_DIGEST_FILES = [
+  'bun.lock',
   'tooling/direnv/devenv.lock',
   'tooling/direnv/devenv.nix',
   'tooling/direnv/devenv.smoo.nix',
@@ -414,7 +415,17 @@ const RUNTIME_DIGEST_FILES = [
   'packages/6-platform/cowshed/scripts/apfs-test-root.ts',
 ] as const;
 
-const TS_TEST_HASH_SKIP_DIRS = new Set(['node_modules', '.cache', 'target', 'crates', '.git']);
+const TS_TEST_HASH_SKIP_DIRS = new Set([
+  'node_modules',
+  '.cache',
+  'target',
+  'crates',
+  '.git',
+  '.nx',
+  '.devenv',
+  '.cowshed',
+]);
+const PLATFORM_DIST_DIR_RE = /^(?:darwin|linux|win32)-/;
 const DEFAULT_REMOTE_CACHE_HEAD_TIMEOUT_MS = 5_000;
 const DEFAULT_REMOTE_CACHE_PUT_TIMEOUT_MS = 10_000;
 const DEFAULT_REMOTE_CACHE_CONCURRENCY = 16;
@@ -456,6 +467,22 @@ function computeRuntimeEnvironmentDigest(
       hash.update(`file=${rel}:${digest}\0`);
     }
   }
+  const patchesDir = path.resolve(workspaceRoot, 'patches');
+  if (existsSync(patchesDir)) {
+    try {
+      const patchEntries = readdirSync(patchesDir, { withFileTypes: true })
+        .filter((entry) => entry.isFile() && entry.name.endsWith('.patch'))
+        .sort((a, b) => a.name.localeCompare(b.name));
+      for (const entry of patchEntries) {
+        const digest = hashFileSha256(path.join(patchesDir, entry.name));
+        if (digest !== null) {
+          hash.update(`patch=${entry.name}:${digest}\0`);
+        }
+      }
+    } catch {
+      // ignore unreadable patches directory
+    }
+  }
   return hash.digest('hex');
 }
 
@@ -464,6 +491,7 @@ function collectDirectoryFileDigests(
   relPrefix: string,
   skipDirs: ReadonlySet<string>,
   out: string[],
+  targetPlatformDir?: string,
 ): void {
   if (!existsSync(baseDir)) return;
   let entries;
@@ -473,12 +501,19 @@ function collectDirectoryFileDigests(
     return;
   }
   for (const entry of entries) {
-    if (entry.name.startsWith('.') && entry.name !== '.config') continue;
+    if (entry.name === '.DS_Store') continue;
     const absPath = path.join(baseDir, entry.name);
     const relPath = relPrefix.length > 0 ? `${relPrefix}/${entry.name}` : entry.name;
     if (entry.isDirectory()) {
       if (skipDirs.has(entry.name)) continue;
-      collectDirectoryFileDigests(absPath, relPath, skipDirs, out);
+      if (
+        targetPlatformDir !== undefined &&
+        PLATFORM_DIST_DIR_RE.test(entry.name) &&
+        entry.name !== targetPlatformDir
+      ) {
+        continue;
+      }
+      collectDirectoryFileDigests(absPath, relPath, skipDirs, out, targetPlatformDir);
       continue;
     }
     if (!entry.isFile()) continue;
@@ -489,15 +524,47 @@ function collectDirectoryFileDigests(
   }
 }
 
-function hashProjectDirForVerification(workspaceRoot: string, projectRoot: string, cache: Map<string, string>): string {
-  const cached = cache.get(projectRoot);
+function hashProjectDirForVerification(
+  workspaceRoot: string,
+  projectRoot: string,
+  cache: Map<string, string>,
+  targetPlatformDir?: string,
+): string {
+  const cacheKey = `${projectRoot}|${targetPlatformDir ?? ''}`;
+  const cached = cache.get(cacheKey);
   if (cached !== undefined) return cached;
   const absRoot = path.resolve(workspaceRoot, projectRoot || '.');
   const entries: string[] = [];
-  collectDirectoryFileDigests(absRoot, '', TS_TEST_HASH_SKIP_DIRS, entries);
+  collectDirectoryFileDigests(absRoot, '', TS_TEST_HASH_SKIP_DIRS, entries, targetPlatformDir);
   const digest = makePlatformTestCacheKey(['project-tree', projectRoot, ...entries]);
-  cache.set(projectRoot, digest);
+  cache.set(cacheKey, digest);
   return digest;
+}
+
+function hashWorkspaceDistForVerification(
+  workspaceRoot: string,
+  projects: Readonly<Record<string, MinimalProjectNode>>,
+  targetPlatformDir: string,
+): string {
+  const entries: string[] = [];
+  const seenDistDirs = new Set<string>();
+  for (const projectName of Object.keys(projects).sort()) {
+    const node = projects[projectName];
+    if (node === undefined) continue;
+    const projectRoot = node.root.split('\\').join('/').replace(/^\.\//, '').replace(/\/$/, '');
+    if (projectRoot.length === 0 || projectRoot === '.') continue;
+    const relDist = `${projectRoot}/dist`;
+    if (seenDistDirs.has(relDist)) continue;
+    seenDistDirs.add(relDist);
+    collectDirectoryFileDigests(
+      path.resolve(workspaceRoot, relDist),
+      relDist,
+      TS_TEST_HASH_SKIP_DIRS,
+      entries,
+      targetPlatformDir,
+    );
+  }
+  return makePlatformTestCacheKey(['workspace-dist', targetPlatformDir, ...entries]);
 }
 
 function hashGoTestManifestCacheKey(
@@ -958,6 +1025,10 @@ export function planPlatformTestManifest(input: PlanPlatformTestManifestInput): 
     return cacheKey === undefined ? entry : { ...entry, cacheKey };
   });
 
+  const workspaceDistDigest =
+    tsTests.length > 0 ? hashWorkspaceDistForVerification(input.workspaceRoot, input.projects, dirName) : '';
+  const extraBinaryDigests = binaryCheckDigests.filter((item) => !item.includes('/dist/'));
+
   const hashedTsTests: PlatformTsTestEntry[] = tsTests.map((entry) => {
     const node = input.projects[entry.project];
     const projectRoot = (node?.root ?? entry.cwd.replace(/\/src$/, '')).split('\\').join('/').replace(/^\.\//, '');
@@ -971,7 +1042,14 @@ export function planPlatformTestManifest(input: PlanPlatformTestManifestInput): 
                 projectRoot === ''),
           )?.path
         : undefined;
-    const projectTreeDigest = hashProjectDirForVerification(input.workspaceRoot, projectRoot, projectTreeCache);
+    const matchingAddonDigest =
+      matchingAddon !== undefined ? (hashFileSha256(path.resolve(input.workspaceRoot, matchingAddon)) ?? '') : '';
+    const projectTreeDigest = hashProjectDirForVerification(
+      input.workspaceRoot,
+      projectRoot,
+      projectTreeCache,
+      dirName,
+    );
     const cacheKey = makePlatformTestCacheKey([
       'ts-test',
       runtimeDigest,
@@ -982,8 +1060,10 @@ export function planPlatformTestManifest(input: PlanPlatformTestManifestInput): 
       entry.command,
       JSON.stringify(entry.env ?? {}),
       matchingAddon ?? '',
+      matchingAddonDigest,
       projectTreeDigest,
-      ...binaryCheckDigests,
+      workspaceDistDigest,
+      ...extraBinaryDigests,
     ]);
     return {
       ...entry,

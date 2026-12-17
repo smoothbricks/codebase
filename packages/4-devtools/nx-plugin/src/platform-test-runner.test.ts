@@ -599,4 +599,80 @@ test('gets NAPI_RS_NATIVE_LIBRARY_PATH', () => {
       rmSync(root, { recursive: true, force: true });
     }
   });
+
+  test('re-keys ts-test verdicts on bun.lock, patches/*.patch, upstream workspace dist/, and dotfiles while ignoring foreign-platform dist bins and selectedProjects subsets', () => {
+    const root = mkdtempSync(path.join(tmpdir(), 'smoo-ptr-ts-key-soundness-'));
+    try {
+      mkdirSync(path.join(root, 'patches'), { recursive: true });
+      mkdirSync(path.join(root, 'packages/1-base/aspects/dist'), { recursive: true });
+      mkdirSync(path.join(root, 'packages/4-devtools/demo/src'), { recursive: true });
+      mkdirSync(path.join(root, 'packages/4-devtools/demo/dist/bin/darwin-arm64'), { recursive: true });
+      mkdirSync(path.join(root, 'packages/4-devtools/demo/dist/bin/linux-x64'), { recursive: true });
+      mkdirSync(path.join(root, 'packages/4-devtools/other/dist/bin/darwin-arm64'), { recursive: true });
+
+      writeFileSync(path.join(root, 'bun.lock'), 'lock-v1\n');
+      writeFileSync(path.join(root, 'patches/ttsc@0.40.1.patch'), 'patch-v1\n');
+      writeFileSync(path.join(root, 'packages/1-base/aspects/dist/index.js'), 'export const v = 1;\n');
+      writeFileSync(path.join(root, 'packages/4-devtools/demo/src/demo.test.ts'), 'export {};\n');
+      writeFileSync(path.join(root, 'packages/4-devtools/demo/.env.test'), 'A=1\n');
+      const darwinBin = path.join(root, 'packages/4-devtools/demo/dist/bin/darwin-arm64/demo');
+      const linuxBin = path.join(root, 'packages/4-devtools/demo/dist/bin/linux-x64/demo');
+      const otherBin = path.join(root, 'packages/4-devtools/other/dist/bin/darwin-arm64/other');
+      writeFileSync(darwinBin, 'darwin-v1');
+      writeFileSync(linuxBin, 'linux-v1');
+      writeFileSync(otherBin, 'other-v1');
+      chmodSync(darwinBin, 0o755);
+      chmodSync(linuxBin, 0o755);
+      chmodSync(otherBin, 0o755);
+
+      const projects = {
+        aspects: { root: 'packages/1-base/aspects', targets: {} },
+        demo: {
+          root: 'packages/4-devtools/demo',
+          targets: { test: { options: { command: 'bun test --timeout=0' } } },
+        },
+        other: { root: 'packages/4-devtools/other', targets: {} },
+      };
+
+      const keyFor = (selectedProjects?: readonly string[]) =>
+        planPlatformTestManifest({
+          workspaceRoot: root,
+          targetTriple: 'aarch64-apple-darwin',
+          runtimeTag: 'macos-latest',
+          projects,
+          ...(selectedProjects === undefined ? {} : { selectedProjects }),
+        }).tsTests[0]?.cacheKey;
+
+      const baseKey = keyFor();
+      expect(baseKey?.startsWith(PLATFORM_TEST_CACHE_KEY_PREFIX)).toBe(true);
+      // CI (all projects) and Publish (--projects demo) must produce identical ts-test keys.
+      expect(keyFor(['demo'])).toBe(baseKey);
+
+      // Foreign-platform dist/bin/linux-x64 changes must NOT perturb darwin-arm64 keys.
+      writeFileSync(linuxBin, 'linux-v2');
+      expect(keyFor()).toBe(baseKey);
+
+      // Upstream workspace dist/ change MUST re-key demo:test.
+      writeFileSync(path.join(root, 'packages/1-base/aspects/dist/index.js'), 'export const v = 2;\n');
+      const afterUpstreamDist = keyFor();
+      expect(afterUpstreamDist).not.toBe(baseKey);
+
+      // bun.lock change MUST re-key demo:test.
+      writeFileSync(path.join(root, 'bun.lock'), 'lock-v2\n');
+      const afterLock = keyFor();
+      expect(afterLock).not.toBe(afterUpstreamDist);
+
+      // patches/*.patch change MUST re-key demo:test.
+      writeFileSync(path.join(root, 'patches/ttsc@0.40.1.patch'), 'patch-v2\n');
+      const afterPatch = keyFor();
+      expect(afterPatch).not.toBe(afterLock);
+
+      // Dotfile inside project root MUST re-key demo:test.
+      writeFileSync(path.join(root, 'packages/4-devtools/demo/.env.test'), 'A=2\n');
+      const afterDotfile = keyFor();
+      expect(afterDotfile).not.toBe(afterPatch);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
 });

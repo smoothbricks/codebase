@@ -1002,6 +1002,7 @@ const MACOS_VERIFY_GLOBAL_EXACT = new Set([
 const MACOS_VERIFY_GLOBAL_PREFIXES = [
   '.github/actions/',
   'tooling/direnv/',
+  'packages/4-devtools/nx-plugin/managed/raw/tooling/direnv/',
   '.cargo/',
   'patches/',
   'packages/4-devtools/cli/src/github-ci/',

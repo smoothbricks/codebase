@@ -1707,6 +1707,20 @@ describe('githubCiMacosVerifyNeeded', () => {
     );
     expect(globalChange.needed).toBe(true);
 
+    const managedDirenvChange = await githubCiMacosVerifyNeeded(
+      '/repo',
+      {},
+      {
+        environment: { GITHUB_EVENT_NAME: 'push', NX_BASE: 'aaaa1111', NX_HEAD: 'bbbb2222' },
+        readChangedFiles: async () => [
+          'packages/4-devtools/nx-plugin/managed/raw/tooling/direnv/github-actions-bootstrap.sh',
+        ],
+        readAffectedProjects: async () => [],
+        readProjectTargets: async () => sampleProjects,
+      },
+    );
+    expect(managedDirenvChange.needed).toBe(true);
+
     const nxError = await githubCiMacosVerifyNeeded(
       '/repo',
       {},

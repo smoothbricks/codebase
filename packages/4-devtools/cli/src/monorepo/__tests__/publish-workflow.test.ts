@@ -2519,11 +2519,20 @@ it('linux-cross collapses into linux-release-candidate and auto-enables test-run
     );
     expect(planStep?.['working-directory']).toBe('.');
     expect(planStep?.run).toContain('--stage-runner');
+    expect(planStep?.run).toContain('--runtime-tag "macos-latest"');
+    expect(planStep?.run).toContain('--github-output "$GITHUB_OUTPUT"');
+    expect(rendered).toContain('macos-has-uncached: ${{ steps.macos-verify-plan.outputs.has-uncached }}');
 
     const verify = parsed.jobs['macos-verify'];
     expect(verify?.needs).toEqual(['linux-release-candidate']);
     expect(verify?.['runs-on']).toBe('macos-latest');
     expect(verify?.['timeout-minutes']).toBe(30);
+    expect(rendered).toContain(
+      "if: ${{ needs.linux-release-candidate.result == 'success' && needs.linux-release-candidate.outputs.mode != 'none' && needs.linux-release-candidate.outputs.macos-has-uncached != 'false' }}",
+    );
+    expect(rendered).toContain(
+      "if: ${{ !cancelled() && needs.linux-release-candidate.result == 'success' && (needs.macos-verify.result == 'success' || needs.macos-verify.result == 'skipped') }}",
+    );
     const setupStep = verify?.steps.find((s) => s.uses === './.github/actions/setup-devenv');
     expect(setupStep?.with?.['test-runtime-only']).toBe(true);
     expect(verify?.steps.some((s) => s.run?.includes('github-actions-bootstrap.sh verify-macos-apply'))).toBe(true);
