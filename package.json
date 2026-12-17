@@ -14,6 +14,7 @@
   "devDependencies": {
     "@nx/expo": "24.1.1",
     "@nx/js": "24.1.1",
+    "@smoothbricks/lmao-ttsc": "workspace:*",
     "@smoothbricks/nx-plugin": "workspace:*",
     "@smoothbricks/ttsc-lint-anti-slop": "workspace:*",
     "@swc-node/register": "1.12.1",

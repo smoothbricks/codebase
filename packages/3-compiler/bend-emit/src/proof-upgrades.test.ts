@@ -632,29 +632,29 @@ def sum_acc(+n: Nat, +acc: Nat) -> Nat:
     case 0n:
       acc
     case 1n+p:
-      sum_acc(p, Nat.add(acc, 1n))
+      sum_acc(p, Nat.add(acc, 2n))
 
-law sum_acc_is_add:
+law sum_acc_is_double:
   for +n: Nat
   for +acc: Nat
-  {sum_acc(n, acc) == Nat.add(n, acc) : Nat}
+  {sum_acc(n, acc) == Nat.add(Nat.mul(2n, n), acc) : Nat}
 `,
     );
     const book = await checkBendFile(modelPath);
     const rsMod = book.emit({
       target: { kind: 'rust-module', modelName: 'tco.bend', flags: [] },
       functions: ['sum_acc'],
-      laws: ['sum_acc_is_add'],
+      laws: ['sum_acc_is_double'],
     });
     const tsMod = book.emit({
       target: { kind: 'ts-module', modelName: 'tco.bend', flags: [] },
       functions: ['sum_acc'],
-      laws: ['sum_acc_is_add'],
+      laws: ['sum_acc_is_double'],
     });
     const goMod = book.emit({
       target: { kind: 'go-module', modelName: 'tco.bend', flags: [] },
       functions: ['sum_acc'],
-      laws: ['sum_acc_is_add'],
+      laws: ['sum_acc_is_double'],
     });
     if (rsMod.kind !== 'module' || tsMod.kind !== 'module' || goMod.kind !== 'module') {
       throw new Error('expected modules');
@@ -670,7 +670,7 @@ law sum_acc_is_add:
       join(dir, 'tco_main.rs'),
       `mod model;
 fn main() {
-  assert_eq!(model::sum_acc(100_000, 7), 100_007);
+  assert_eq!(model::sum_acc(100_000, 7), 200_007);
 }
 `,
     );
@@ -681,7 +681,7 @@ fn main() {
     writeFileSync(
       join(dir, 'tco_main.ts'),
       `import { sum_acc } from './model.ts';
-if (sum_acc(100_000, 7) !== 100_007) process.exit(1);
+if (sum_acc(100_000, 7) !== 200_007) process.exit(1);
 `,
     );
     expect(sh('bun', ['tco_main.ts'], dir).code).toBe(0);
@@ -692,7 +692,7 @@ if (sum_acc(100_000, 7) !== 100_007) process.exit(1);
       `package bendmodel
 import "testing"
 func TestDeepTCO(t *testing.T) {
-  if got := Fn_sum_acc(100000, 7); got != 100007 {
+  if got := Fn_sum_acc(100000, 7); got != 200007 {
     t.Fatalf("got %d", got)
   }
 }

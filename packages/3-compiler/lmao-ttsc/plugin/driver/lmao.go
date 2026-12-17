@@ -57,6 +57,23 @@ func init() {
 	driver.RegisterPlugin(plugin{})
 }
 
+// ApplyProgram runs the LMAO read-only analysis pass for host binaries that link
+// this package directly alongside sibling transform plugins.
+func ApplyProgram(prog *driver.Program, ctx driver.PluginContext) error {
+	return (plugin{}).ApplyProgram(prog, ctx)
+}
+
+// CheckProgram runs the LMAO read-only check pass without retaining emit state.
+func CheckProgram(prog *driver.Program, ctx driver.PluginContext) error {
+	return (plugin{}).CheckProgram(prog, ctx)
+}
+
+// EmitTransform returns the per-file LMAO EmitTransform for host binaries that
+// link this package directly alongside sibling transform plugins.
+func EmitTransform(ctx driver.PluginContext) (driver.PluginTransform, error) {
+	return (plugin{}).EmitTransform(ctx)
+}
+
 // plugin implements driver.ProgramPlugin, driver.CheckingProgramPlugin, and
 // driver.EmitTransformPlugin for @smoothbricks/lmao-ttsc.
 //

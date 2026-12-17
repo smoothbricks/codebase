@@ -42,6 +42,8 @@
     "plugin.cjs",
     "plugin.d.cts",
     "plugin",
+    "!plugin/go.work",
+    "!plugin/go.work.sum",
     "!**/*.tsbuildinfo"
   ],
   "dependencies": {

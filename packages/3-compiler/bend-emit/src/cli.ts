@@ -183,6 +183,11 @@ export async function run(argv: readonly string[]): Promise<void> {
   const rustPath = opt('--rust-module');
   const tsPath = opt('--ts-module');
   const stsPath = opt('--sts-module');
+  const rawNatRepr = optRequired('--nat-repr');
+  if (rawNatRepr !== '' && rawNatRepr !== 'u32' && rawNatRepr !== 'u64' && rawNatRepr !== 'f64') {
+    throw new Error(`bend-emit refuses: --nat-repr must be u32, u64, or f64, got ${JSON.stringify(rawNatRepr)}`);
+  }
+  const natRepr: 'u32' | 'u64' | 'f64' | undefined = rawNatRepr === '' ? undefined : rawNatRepr;
   const goPath = opt('--go-module');
   const bendRtLibPath = optRequired('--bendrt-lib');
   const cModulePath = optRequired('--c-module');
@@ -309,6 +314,7 @@ export async function run(argv: readonly string[]): Promise<void> {
             kind: moduleKind,
             modelName,
             flags: filteredFlags,
+            ...(natRepr !== undefined ? { natRepr } : {}),
           }
         : { kind: 'all', stem },
     modelName,

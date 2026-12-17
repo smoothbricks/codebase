@@ -892,3 +892,111 @@ test('CLI --bendrt-lib accepts --c-prefix without requiring an outdir or --c-hea
     }
   });
 });
+
+test('bend-emit lowers structural Peano add/min/max + tail-rec plus, emits --nat-repr u32 NoThrow UInt32, and unboxes nullary enums', async () => {
+  await withTempDir(async (dir) => {
+    const bendPath = join(dir, 'fast_kernel.bend');
+    const stsPath = join(dir, 'fast_kernel.sts.ts');
+    writeFileSync(
+      bendPath,
+      `import Base
+
+type Phase is Data:
+  Init{}
+  Running{}
+  Finished{}
+
+def peano_add(+a: Nat, b: Nat) -> Nat:
+  match a:
+    case 0n:
+      b
+    case 1n+p:
+      1n+peano_add(p, b)
+
+def tail_plus(+a: Nat, +b: Nat) -> Nat:
+  match a:
+    case 0n:
+      b
+    case 1n+p:
+      tail_plus(p, 1n+b)
+
+def peano_min(+a: Nat, +b: Nat) -> Nat:
+  match a b:
+    case 0n _:
+      0n
+    case 1n+_ 0n:
+      0n
+    case 1n+p 1n+q:
+      1n+peano_min(p, q)
+
+def peano_max(+a: Nat, +b: Nat) -> Nat:
+  match a b:
+    case 0n b0:
+      b0
+    case 1n+p 0n:
+      1n+p
+    case 1n+p 1n+q:
+      1n+peano_max(p, q)
+
+def floor_cost(+n: Nat, +r: Nat) -> Nat:
+  peano_add(7n, peano_min(tail_plus(11n, n), peano_max(n, r)))
+
+def step_phase(+p: Phase) -> Phase:
+  match p:
+    case Init{}:
+      Running{}
+    case Running{}:
+      Finished{}
+    case Finished{}:
+      Finished{}
+
+def div_const(+x: U32) -> U32:
+  U32.div(x, 8)
+`,
+      'utf8',
+    );
+
+    await run([
+      bendPath,
+      '--fns',
+      'floor_cost,step_phase,div_const',
+      '--code-only',
+      '--nat-repr',
+      'u32',
+      '--sts-module',
+      stsPath,
+    ]);
+
+    const src = readFileSync(stsPath, 'utf8');
+    // Structural add/plus/min/max lowered to O(1) primitives (no recursive calls).
+    expect(src).toContain('return nat_add(7, nat_min(nat_add(11,');
+    expect(src).toContain('nat_min(');
+    expect(src).toContain('nat_max(');
+    expect(src).not.toContain('peano_add(');
+    expect(src).not.toContain('peano_min(');
+    expect(src).not.toContain('peano_max(');
+    // --nat-repr u32 emits UInt32 + NoThrow with zero 2^48 throw checks.
+    expect(src).toContain('export function floor_cost(n_');
+    expect(src).toContain('): NoThrow<UInt32>');
+    expect(src).not.toContain('Nat past 2^48');
+    // Nullary enum Phase is unboxed to integer tags 0 | 1 | 2.
+    expect(src).toContain('export type Phase = (0 | 1 | 2) & Int32 & BoundedInt<0, 2>;');
+    expect(src).toContain('switch (p_');
+    expect(src).toContain('case 0:');
+    expect(src).not.toContain('{ $: "Init" }');
+    // NonZero constant divisor lowers to u32_div_nz.
+    expect(src).toContain('u32_div_nz(');
+    expect(strictTypeErrors(stsPath)).toEqual([]);
+
+    const mod: unknown = await import(stsPath);
+    const floorCost = getExportFn(mod, 'floor_cost');
+    const stepPhase = getExportFn(mod, 'step_phase');
+    const divConst = getExportFn(mod, 'div_const');
+    expect(floorCost(5, 20)).toBe(23);
+    expect(floorCost(100, 10)).toBe(107);
+    expect(stepPhase(0)).toBe(1);
+    expect(stepPhase(1)).toBe(2);
+    expect(stepPhase(2)).toBe(2);
+    expect(divConst(64)).toBe(8);
+  });
+});

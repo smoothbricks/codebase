@@ -21,6 +21,9 @@
     "plugins": [
       {
         "transform": "@smoothbricks/ttsc-lint-anti-slop/ttsc-plugin"
+      },
+      {
+        "transform": "@smoothbricks/lmao-ttsc/ttsc-plugin"
       }
     ]
   }

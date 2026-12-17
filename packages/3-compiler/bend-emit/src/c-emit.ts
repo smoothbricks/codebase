@@ -15,7 +15,8 @@ import { dirname, join, resolve } from 'node:path';
 export type CAdtTy = { k: 'adt'; name: string; args: CTy[] };
 export type CTy = { k: 'nat' } | { k: 'u32' } | { k: 'bool' } | { k: 'list'; el: CTy } | CAdtTy;
 export type CRel = '==' | '!=' | '<=' | '<' | '>=' | '>';
-export type CNatBinOp = 'add' | 'sub' | 'mul' | 'div' | 'mod' | 'bit_and' | 'bit_or' | 'bit_xor' | 'shl' | 'shr';
+export type CNatBinOp =
+  'add' | 'sub' | 'mul' | 'div' | 'mod' | 'min' | 'max' | 'bit_and' | 'bit_or' | 'bit_xor' | 'shl' | 'shr';
 export type CNatUnOp = 'double' | 'popcount' | 'ctz_z0' | 'ctz_z64';
 export type CU32BinOp = 'add' | 'sub' | 'mul' | 'div' | 'mod' | 'bit_and' | 'bit_or' | 'bit_xor' | 'min' | 'max';
 export type CU32UnOp = 'inc' | 'not' | 'shl1' | 'shr1';
@@ -399,6 +400,12 @@ function cNatHelpers(ops: ReadonlySet<CNatBinOp | CNatUnOp>): string {
     parts.push(
       'static inline uint64_t bend_nat_mod(uint64_t a, uint64_t b) {\n  return b == UINT64_C(0) ? a : (a % b);\n}',
     );
+  }
+  if (ops.has('min')) {
+    parts.push('static inline uint64_t bend_nat_min(uint64_t a, uint64_t b) {\n  return a < b ? a : b;\n}');
+  }
+  if (ops.has('max')) {
+    parts.push('static inline uint64_t bend_nat_max(uint64_t a, uint64_t b) {\n  return a < b ? b : a;\n}');
   }
   if (ops.has('bit_and')) {
     parts.push('static inline uint64_t bend_nat_bit_and(uint64_t a, uint64_t b) {\n  return a & b;\n}');
