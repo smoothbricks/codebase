@@ -38,6 +38,7 @@ import path from 'node:path';
 import typia from 'typia';
 
 export const PLATFORM_TEST_MANIFEST_FILENAME = 'platform-test-manifest.json';
+export const PLATFORM_TEST_CACHE_KEY_PREFIX = 'ptr-v1-';
 
 export type TargetBinaryFormat = 'macho' | 'elf';
 export type TargetArch = 'arm64' | 'x64';
@@ -55,6 +56,8 @@ export interface PlatformNextestArchiveEntry {
   readonly extraArgs?: readonly string[];
   readonly idleTimeoutMs?: number;
   readonly killAfterMs?: number;
+  /** Content-addressed remote-cache key for this archive's native pass verdict. */
+  readonly cacheKey?: string;
 }
 
 export interface PlatformTsTestEntry {
@@ -67,6 +70,10 @@ export interface PlatformTsTestEntry {
   readonly env?: Readonly<Record<string, string>>;
   readonly idleTimeoutMs?: number;
   readonly killAfterMs?: number;
+  /** Workspace-relative path to the matched native addon (preserved even if its binary-check is cached). */
+  readonly nativeAddonPath?: string;
+  /** Content-addressed remote-cache key for this test target's native pass verdict. */
+  readonly cacheKey?: string;
 }
 
 export interface PlatformGoTestManifestEntry {
@@ -75,6 +82,8 @@ export interface PlatformGoTestManifestEntry {
   /** Path to `go-tests.json` manifest written by `smoo-nx-go-test-build`, relative to workspace root. */
   readonly manifestPath: string;
   readonly timeoutMs?: number;
+  /** Content-addressed remote-cache key for this Go test manifest's native pass verdict. */
+  readonly cacheKey?: string;
 }
 
 export interface PlatformBinaryCheckEntry {
@@ -84,6 +93,8 @@ export interface PlatformBinaryCheckEntry {
   readonly expectedFormat: TargetBinaryFormat;
   /** Optional argv to smoke-execute when running on a matching native host. */
   readonly smokeArgs?: readonly string[];
+  /** Content-addressed remote-cache key for this binary check's native pass verdict. */
+  readonly cacheKey?: string;
 }
 
 export interface PlatformTestManifest {
@@ -92,15 +103,29 @@ export interface PlatformTestManifest {
   readonly targetArch: TargetArch;
   readonly targetFormat: TargetBinaryFormat;
   readonly sourceSha?: string;
+  readonly runtimeTag?: string;
+  /** Number of items already satisfied by the remote cache during planning. */
+  readonly cachedItemCount?: number;
+  /** Number of executable test items (nextest/go/ts) already satisfied by remote cache. */
+  readonly cachedTestCount?: number;
   readonly nextestArchives: readonly PlatformNextestArchiveEntry[];
   readonly goTestManifests?: readonly PlatformGoTestManifestEntry[];
   readonly tsTests: readonly PlatformTsTestEntry[];
   readonly binaryChecks: readonly PlatformBinaryCheckEntry[];
 }
 
+export interface MinimalProjectTargetOptions {
+  readonly command?: string;
+  readonly cwd?: string;
+  readonly env?: Readonly<Record<string, string>>;
+  readonly nativeTest?: object | boolean;
+  readonly idleTimeoutMs?: number;
+  readonly killAfterMs?: number;
+}
+
 export interface MinimalProjectTarget {
   readonly executor?: string;
-  readonly options?: Readonly<Record<string, unknown>>;
+  readonly options?: MinimalProjectTargetOptions;
 }
 
 export interface MinimalProjectNode {
@@ -115,6 +140,8 @@ export interface PlanPlatformTestManifestInput {
   /** Project names to include; empty or omitted selects all projects in `projects`. */
   readonly selectedProjects?: readonly string[];
   readonly sourceSha?: string;
+  /** Runner OS / environment label folded into per-item cache keys (e.g. `macos-latest`). */
+  readonly runtimeTag?: string;
   /** Optional relative paths to cross-built nextest archives to include. */
   readonly nextestArchives?: readonly {
     readonly project: string;
@@ -157,6 +184,21 @@ export interface PlatformTestVerdict {
   readonly items: readonly PlatformTestItemVerdict[];
 }
 
+export interface PlatformTestRemoteCacheConfig {
+  readonly server: string;
+  readonly token?: string;
+  readonly timeoutMs?: number;
+  readonly concurrency?: number;
+}
+
+export interface PrunePlatformTestManifestResult {
+  readonly manifest: PlatformTestManifest;
+  readonly cacheEnabled: boolean;
+  readonly totalItems: number;
+  readonly cachedItems: number;
+  readonly uncachedItems: number;
+}
+
 export interface RunPlatformTestManifestOptions {
   readonly workspaceRoot: string;
   readonly env?: NodeJS.ProcessEnv;
@@ -174,6 +216,12 @@ export interface RunPlatformTestManifestOptions {
    * Failing closed prevents native verification legs from silently degrading to Mach-O header checks.
    */
   readonly allowBinaryChecksOnly?: boolean;
+  /**
+   * Remote verdict cache configuration for writeback after each native passing item.
+   * Defaults to auto-resolving `NX_SELF_HOSTED_REMOTE_CACHE_SERVER` from `env` / `process.env`.
+   * Pass `false` to disable remote cache writes.
+   */
+  readonly remoteCache?: PlatformTestRemoteCacheConfig | false;
 }
 
 const PLATFORM_TS_TEST_TARGETS = new Set([
@@ -197,14 +245,16 @@ export function parseTargetTripleMeta(triple: string): {
   return { arch, format, dirName };
 }
 
-function resolveInterpolatedCwd(rawCwd: unknown, projectRoot: string): string {
+function resolveInterpolatedCwd(rawCwd: string | undefined, projectRoot: string): string {
   if (typeof rawCwd !== 'string' || rawCwd.trim().length === 0) {
     return projectRoot || '.';
   }
   return rawCwd.replaceAll('{projectRoot}', projectRoot).replaceAll('{workspaceRoot}', '.').replace(/^\.\//, '') || '.';
 }
 
-function extractStringRecord(raw: unknown): Readonly<Record<string, string>> | undefined {
+function extractStringRecord(
+  raw: Readonly<Record<string, string>> | undefined,
+): Readonly<Record<string, string>> | undefined {
   if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return undefined;
   const out: Record<string, string> = {};
   let count = 0;
@@ -352,6 +402,334 @@ function collectPlatformBinaries(
     walk(path.resolve(workspaceRoot, relDir));
   }
   return results;
+}
+
+const RUNTIME_DIGEST_FILES = [
+  'tooling/direnv/devenv.lock',
+  'tooling/direnv/devenv.nix',
+  'tooling/direnv/devenv.smoo.nix',
+  'tooling/direnv/devenv-release.json',
+  '.config/nextest.toml',
+  'packages/4-devtools/nx-plugin/nextest.toml',
+  'packages/6-platform/cowshed/scripts/apfs-test-root.ts',
+] as const;
+
+const TS_TEST_HASH_SKIP_DIRS = new Set(['node_modules', '.cache', 'target', 'crates', '.git']);
+const DEFAULT_REMOTE_CACHE_HEAD_TIMEOUT_MS = 5_000;
+const DEFAULT_REMOTE_CACHE_PUT_TIMEOUT_MS = 10_000;
+const DEFAULT_REMOTE_CACHE_CONCURRENCY = 16;
+
+function hashFileSha256(absPath: string): string | null {
+  if (!existsSync(absPath)) return null;
+  try {
+    const st = statSync(absPath);
+    if (!st.isFile()) return null;
+    return createHash('sha256').update(readFileSync(absPath)).digest('hex');
+  } catch {
+    return null;
+  }
+}
+
+function makePlatformTestCacheKey(parts: readonly string[]): string {
+  const hash = createHash('sha256');
+  for (const part of parts) {
+    hash.update(String(part.length));
+    hash.update(':');
+    hash.update(part);
+    hash.update('\0');
+  }
+  return `${PLATFORM_TEST_CACHE_KEY_PREFIX}${hash.digest('hex')}`;
+}
+
+function computeRuntimeEnvironmentDigest(
+  workspaceRoot: string,
+  targetTriple: string,
+  runtimeTag: string | undefined,
+): string {
+  const hash = createHash('sha256');
+  hash.update('platform-test-runner-cache-v1\0');
+  hash.update(`triple=${targetTriple}\0`);
+  hash.update(`runtimeTag=${runtimeTag ?? ''}\0`);
+  for (const rel of RUNTIME_DIGEST_FILES) {
+    const digest = hashFileSha256(path.resolve(workspaceRoot, rel));
+    if (digest !== null) {
+      hash.update(`file=${rel}:${digest}\0`);
+    }
+  }
+  return hash.digest('hex');
+}
+
+function collectDirectoryFileDigests(
+  baseDir: string,
+  relPrefix: string,
+  skipDirs: ReadonlySet<string>,
+  out: string[],
+): void {
+  if (!existsSync(baseDir)) return;
+  let entries;
+  try {
+    entries = readdirSync(baseDir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name));
+  } catch {
+    return;
+  }
+  for (const entry of entries) {
+    if (entry.name.startsWith('.') && entry.name !== '.config') continue;
+    const absPath = path.join(baseDir, entry.name);
+    const relPath = relPrefix.length > 0 ? `${relPrefix}/${entry.name}` : entry.name;
+    if (entry.isDirectory()) {
+      if (skipDirs.has(entry.name)) continue;
+      collectDirectoryFileDigests(absPath, relPath, skipDirs, out);
+      continue;
+    }
+    if (!entry.isFile()) continue;
+    const digest = hashFileSha256(absPath);
+    if (digest !== null) {
+      out.push(`${relPath}=${digest}`);
+    }
+  }
+}
+
+function hashProjectDirForVerification(workspaceRoot: string, projectRoot: string, cache: Map<string, string>): string {
+  const cached = cache.get(projectRoot);
+  if (cached !== undefined) return cached;
+  const absRoot = path.resolve(workspaceRoot, projectRoot || '.');
+  const entries: string[] = [];
+  collectDirectoryFileDigests(absRoot, '', TS_TEST_HASH_SKIP_DIRS, entries);
+  const digest = makePlatformTestCacheKey(['project-tree', projectRoot, ...entries]);
+  cache.set(projectRoot, digest);
+  return digest;
+}
+
+function hashGoTestManifestCacheKey(
+  workspaceRoot: string,
+  runtimeDigest: string,
+  targetTriple: string,
+  entry: PlatformGoTestManifestEntry,
+  projectRoot: string | undefined,
+  projectTreeCache: Map<string, string>,
+): string | undefined {
+  const absManifest = path.resolve(workspaceRoot, entry.manifestPath);
+  const manifestDigest = hashFileSha256(absManifest);
+  if (manifestDigest === null) return undefined;
+  let raw: unknown;
+  try {
+    raw = JSON.parse(readFileSync(absManifest, 'utf8'));
+  } catch {
+    return undefined;
+  }
+  const checked = validatePrebuiltGoTestsManifest(raw);
+  if (!checked.success || checked.data.tests.length === 0) return undefined;
+  const baseDir = path.dirname(absManifest);
+  const parts: string[] = [
+    'go-test',
+    runtimeDigest,
+    targetTriple,
+    entry.project,
+    entry.target,
+    entry.manifestPath,
+    manifestDigest,
+  ];
+  for (const testBin of checked.data.tests) {
+    const binDigest = hashFileSha256(path.resolve(baseDir, testBin.binary));
+    if (binDigest === null) return undefined;
+    parts.push(`bin:${testBin.importPath}:${testBin.dir}:${binDigest}`);
+  }
+  if (projectRoot !== undefined) {
+    parts.push(`proj:${hashProjectDirForVerification(workspaceRoot, projectRoot, projectTreeCache)}`);
+  }
+  return makePlatformTestCacheKey(parts);
+}
+
+/**
+ * Resolves the self-hosted remote cache endpoint from `NX_SELF_HOSTED_REMOTE_CACHE_SERVER`
+ * and optional `NX_SELF_HOSTED_REMOTE_CACHE_ACCESS_TOKEN`. Returns `null` when unset or invalid.
+ */
+export function resolvePlatformTestRemoteCacheConfig(
+  env: Readonly<NodeJS.ProcessEnv> = process.env,
+): PlatformTestRemoteCacheConfig | null {
+  const rawServer = env['NX_SELF_HOSTED_REMOTE_CACHE_SERVER']?.trim();
+  if (!rawServer) return null;
+  const normalized = rawServer.replace(/\/+$/, '');
+  if (!normalized.startsWith('http://') && !normalized.startsWith('https://')) {
+    return null;
+  }
+  const token = env['NX_SELF_HOSTED_REMOTE_CACHE_ACCESS_TOKEN']?.trim();
+  return {
+    server: normalized,
+    ...(token && token.length > 0 ? { token } : {}),
+  };
+}
+
+function countManifestItems(manifest: PlatformTestManifest): { total: number; executableTests: number } {
+  const executableTests =
+    manifest.nextestArchives.length + (manifest.goTestManifests?.length ?? 0) + manifest.tsTests.length;
+  return {
+    total: manifest.binaryChecks.length + executableTests,
+    executableTests,
+  };
+}
+
+async function headRemoteCacheKey(config: PlatformTestRemoteCacheConfig, key: string): Promise<boolean> {
+  const url = `${config.server}/v1/cache/${encodeURIComponent(key)}`;
+  const headers: Record<string, string> = {};
+  if (config.token !== undefined && config.token.length > 0) {
+    headers['Authorization'] = `Bearer ${config.token}`;
+  }
+  try {
+    const res = await fetch(url, {
+      method: 'HEAD',
+      headers,
+      signal: AbortSignal.timeout(config.timeoutMs ?? DEFAULT_REMOTE_CACHE_HEAD_TIMEOUT_MS),
+    });
+    return res.status === 200;
+  } catch {
+    return false;
+  }
+}
+
+interface PlatformTestRemoteVerdictPayload {
+  readonly v: 1;
+  readonly kind: PlatformTestItemVerdict['kind'];
+  readonly id: string;
+  readonly targetTriple: string;
+  readonly hostPlatform: NodeJS.Platform;
+  readonly hostArch: string;
+  readonly ok: true;
+  readonly durationMs: number;
+}
+
+async function putRemoteCacheVerdict(
+  config: PlatformTestRemoteCacheConfig,
+  key: string,
+  payload: PlatformTestRemoteVerdictPayload,
+): Promise<{ stored: boolean; warning?: string }> {
+  const url = `${config.server}/v1/cache/${encodeURIComponent(key)}`;
+  const body = Buffer.from(`${JSON.stringify(payload)}\n`, 'utf8');
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/octet-stream',
+    'Content-Length': String(body.byteLength),
+  };
+  if (config.token !== undefined && config.token.length > 0) {
+    headers['Authorization'] = `Bearer ${config.token}`;
+  }
+  try {
+    const res = await fetch(url, {
+      method: 'PUT',
+      headers,
+      body,
+      signal: AbortSignal.timeout(config.timeoutMs ?? DEFAULT_REMOTE_CACHE_PUT_TIMEOUT_MS),
+    });
+    if (res.status === 200 || res.status === 201 || res.status === 204 || res.status === 409) {
+      return { stored: true };
+    }
+    return { stored: false, warning: `HTTP ${String(res.status)}` };
+  } catch (error) {
+    return { stored: false, warning: error instanceof Error ? error.message : String(error) };
+  }
+}
+
+async function probeRemoteCacheKeys(
+  config: PlatformTestRemoteCacheConfig,
+  keys: readonly string[],
+): Promise<ReadonlySet<string>> {
+  const uniqueKeys = [...new Set(keys)];
+  const hits = new Set<string>();
+  if (uniqueKeys.length === 0) return hits;
+  const concurrency = Math.max(1, Math.min(config.concurrency ?? DEFAULT_REMOTE_CACHE_CONCURRENCY, uniqueKeys.length));
+  let cursor = 0;
+  const worker = async (): Promise<void> => {
+    while (true) {
+      const idx = cursor;
+      cursor += 1;
+      const key = uniqueKeys[idx];
+      if (key === undefined) return;
+      if (await headRemoteCacheKey(config, key)) {
+        hits.add(key);
+      }
+    }
+  };
+  await Promise.all(Array.from({ length: concurrency }, () => worker()));
+  return hits;
+}
+
+/**
+ * Queries the remote Nx cache (`HEAD /v1/cache/<cacheKey>`) for every planned item
+ * carrying a `cacheKey` and drops already-verified items from the manifest. Fails
+ * closed on network/auth errors (treating any non-200 response as a cache miss).
+ */
+export async function prunePlatformTestManifestWithRemoteCache(
+  manifest: PlatformTestManifest,
+  options: {
+    readonly env?: Readonly<NodeJS.ProcessEnv>;
+    readonly remoteCache?: PlatformTestRemoteCacheConfig | null;
+  } = {},
+): Promise<PrunePlatformTestManifestResult> {
+  const before = countManifestItems(manifest);
+  const config =
+    options.remoteCache !== undefined ? options.remoteCache : resolvePlatformTestRemoteCacheConfig(options.env);
+  if (config === null || before.total === 0) {
+    return {
+      manifest,
+      cacheEnabled: config !== null,
+      totalItems: before.total,
+      cachedItems: manifest.cachedItemCount ?? 0,
+      uncachedItems: before.total,
+    };
+  }
+
+  const keys: string[] = [];
+  for (const c of manifest.binaryChecks) {
+    if (c.cacheKey !== undefined) keys.push(c.cacheKey);
+  }
+  for (const a of manifest.nextestArchives) {
+    if (a.cacheKey !== undefined) keys.push(a.cacheKey);
+  }
+  for (const g of manifest.goTestManifests ?? []) {
+    if (g.cacheKey !== undefined) keys.push(g.cacheKey);
+  }
+  for (const t of manifest.tsTests) {
+    if (t.cacheKey !== undefined) keys.push(t.cacheKey);
+  }
+
+  const hits = await probeRemoteCacheKeys(config, keys);
+  const binaryChecks = manifest.binaryChecks.filter((c) => c.cacheKey === undefined || !hits.has(c.cacheKey));
+  const nextestArchives = manifest.nextestArchives.filter((a) => a.cacheKey === undefined || !hits.has(a.cacheKey));
+  const goTestManifests = (manifest.goTestManifests ?? []).filter(
+    (g) => g.cacheKey === undefined || !hits.has(g.cacheKey),
+  );
+  const tsTests = manifest.tsTests.filter((t) => t.cacheKey === undefined || !hits.has(t.cacheKey));
+
+  const droppedBinary = manifest.binaryChecks.length - binaryChecks.length;
+  const droppedNextest = manifest.nextestArchives.length - nextestArchives.length;
+  const droppedGo = (manifest.goTestManifests?.length ?? 0) - goTestManifests.length;
+  const droppedTs = manifest.tsTests.length - tsTests.length;
+  const droppedTests = droppedNextest + droppedGo + droppedTs;
+  const droppedTotal = droppedBinary + droppedTests;
+
+  const cachedItemCount = (manifest.cachedItemCount ?? 0) + droppedTotal;
+  const cachedTestCount = (manifest.cachedTestCount ?? 0) + droppedTests;
+  const pruned: PlatformTestManifest = {
+    version: 1,
+    targetTriple: manifest.targetTriple,
+    targetArch: manifest.targetArch,
+    targetFormat: manifest.targetFormat,
+    ...(manifest.sourceSha === undefined ? {} : { sourceSha: manifest.sourceSha }),
+    ...(manifest.runtimeTag === undefined ? {} : { runtimeTag: manifest.runtimeTag }),
+    ...(cachedItemCount > 0 ? { cachedItemCount } : {}),
+    ...(cachedTestCount > 0 ? { cachedTestCount } : {}),
+    nextestArchives,
+    ...(goTestManifests.length === 0 ? {} : { goTestManifests }),
+    tsTests,
+    binaryChecks,
+  };
+  const after = countManifestItems(pruned);
+  return {
+    manifest: pruned,
+    cacheEnabled: true,
+    totalItems: before.total,
+    cachedItems: droppedTotal,
+    uncachedItems: after.total,
+  };
 }
 
 export function planPlatformTestManifest(input: PlanPlatformTestManifestInput): PlatformTestManifest {
@@ -519,7 +897,100 @@ export function planPlatformTestManifest(input: PlanPlatformTestManifestInput): 
   }
 
   const binaryScanDirs = input.binaryRoots !== undefined ? input.binaryRoots : autoBinaryRoots;
-  const binaryChecks = collectPlatformBinaries(input.workspaceRoot, binaryScanDirs, arch, format);
+  const rawBinaryChecks = collectPlatformBinaries(input.workspaceRoot, binaryScanDirs, arch, format);
+  const runtimeDigest = computeRuntimeEnvironmentDigest(input.workspaceRoot, input.targetTriple, input.runtimeTag);
+  const projectTreeCache = new Map<string, string>();
+  const binaryCheckDigests: string[] = [];
+
+  const binaryChecks: PlatformBinaryCheckEntry[] = rawBinaryChecks.map((check) => {
+    const fileDigest = hashFileSha256(path.resolve(input.workspaceRoot, check.path));
+    if (fileDigest === null) return check;
+    binaryCheckDigests.push(`${check.path}=${fileDigest}`);
+    const cacheKey = makePlatformTestCacheKey([
+      'binary-check',
+      runtimeDigest,
+      input.targetTriple,
+      check.path,
+      check.expectedArch,
+      check.expectedFormat,
+      JSON.stringify(check.smokeArgs ?? []),
+      fileDigest,
+    ]);
+    return { ...check, cacheKey };
+  });
+
+  const hashedNextestArchives: PlatformNextestArchiveEntry[] = nextestArchives.map((entry) => {
+    const archiveDigest = hashFileSha256(path.resolve(input.workspaceRoot, entry.archivePath));
+    if (archiveDigest === null) return entry;
+    const toolConfigDigest =
+      entry.toolConfigPath !== undefined
+        ? (hashFileSha256(path.resolve(input.workspaceRoot, entry.toolConfigPath)) ?? '')
+        : '';
+    const cwdNextestConfigDigest =
+      hashFileSha256(path.resolve(input.workspaceRoot, entry.cwd, '.config/nextest.toml')) ?? '';
+    const cacheKey = makePlatformTestCacheKey([
+      'nextest-archive',
+      runtimeDigest,
+      input.targetTriple,
+      entry.project,
+      entry.target,
+      entry.cwd,
+      entry.archivePath,
+      entry.toolConfigPath ?? '',
+      JSON.stringify(entry.extraArgs ?? []),
+      archiveDigest,
+      toolConfigDigest,
+      cwdNextestConfigDigest,
+    ]);
+    return { ...entry, cacheKey };
+  });
+
+  const hashedGoTestManifests: PlatformGoTestManifestEntry[] = goTestManifests.map((entry) => {
+    const node = input.projects[entry.project];
+    const cacheKey = hashGoTestManifestCacheKey(
+      input.workspaceRoot,
+      runtimeDigest,
+      input.targetTriple,
+      entry,
+      node?.root,
+      projectTreeCache,
+    );
+    return cacheKey === undefined ? entry : { ...entry, cacheKey };
+  });
+
+  const hashedTsTests: PlatformTsTestEntry[] = tsTests.map((entry) => {
+    const node = input.projects[entry.project];
+    const projectRoot = (node?.root ?? entry.cwd.replace(/\/src$/, '')).split('\\').join('/').replace(/^\.\//, '');
+    const matchingAddon =
+      entry.target === 'napi-test'
+        ? binaryChecks.find(
+            (check) =>
+              check.path.endsWith('.node') &&
+              (check.path.startsWith(`${projectRoot}/`) ||
+                check.path.includes(`/${entry.project}/`) ||
+                projectRoot === ''),
+          )?.path
+        : undefined;
+    const projectTreeDigest = hashProjectDirForVerification(input.workspaceRoot, projectRoot, projectTreeCache);
+    const cacheKey = makePlatformTestCacheKey([
+      'ts-test',
+      runtimeDigest,
+      input.targetTriple,
+      entry.project,
+      entry.target,
+      entry.cwd,
+      entry.command,
+      JSON.stringify(entry.env ?? {}),
+      matchingAddon ?? '',
+      projectTreeDigest,
+      ...binaryCheckDigests,
+    ]);
+    return {
+      ...entry,
+      ...(matchingAddon === undefined ? {} : { nativeAddonPath: matchingAddon }),
+      cacheKey,
+    };
+  });
 
   return {
     version: 1,
@@ -527,9 +998,10 @@ export function planPlatformTestManifest(input: PlanPlatformTestManifestInput): 
     targetArch: arch,
     targetFormat: format,
     ...(input.sourceSha === undefined ? {} : { sourceSha: input.sourceSha }),
-    nextestArchives,
-    ...(goTestManifests.length === 0 ? {} : { goTestManifests }),
-    tsTests,
+    ...(input.runtimeTag === undefined ? {} : { runtimeTag: input.runtimeTag }),
+    nextestArchives: hashedNextestArchives,
+    ...(hashedGoTestManifests.length === 0 ? {} : { goTestManifests: hashedGoTestManifests }),
+    tsTests: hashedTsTests,
     binaryChecks,
   };
 }
@@ -791,26 +1263,74 @@ export async function runPlatformTestManifest(
   const log = (msg: string): void => {
     if (!quiet) console.log(msg);
   };
+  const remoteCache =
+    options.remoteCache === false
+      ? null
+      : options.remoteCache !== undefined
+        ? options.remoteCache
+        : resolvePlatformTestRemoteCacheConfig(baseEnv);
+  let remoteCacheWarned = false;
+  let remoteCacheStoredCount = 0;
 
-  for (const check of manifest.binaryChecks) {
-    log(`[platform-test-runner] binary-check ${check.path} (${check.expectedFormat}/${check.expectedArch})`);
-    const verdict = await runBinaryCheck(check, options.workspaceRoot, baseEnv, hostPlatform, hostArch, quiet);
-    items.push(verdict);
-    if (!verdict.ok && failFast) break;
-  }
-
-  const shouldContinue = (): boolean => !failFast || items.every((item) => item.ok);
   const canExecuteNative =
     ((manifest.targetFormat === 'macho' && hostPlatform === 'darwin') ||
       (manifest.targetFormat === 'elf' && hostPlatform === 'linux')) &&
     ((manifest.targetArch === 'arm64' && hostArch === 'arm64') ||
       (manifest.targetArch === 'x64' && hostArch === 'x64'));
 
+  const recordRemoteCachePass = async (
+    cacheKey: string | undefined,
+    verdict: PlatformTestItemVerdict,
+  ): Promise<void> => {
+    if (remoteCache === null || !canExecuteNative || cacheKey === undefined || !verdict.ok || verdict.skipped) {
+      return;
+    }
+    const stored = await putRemoteCacheVerdict(remoteCache, cacheKey, {
+      v: 1,
+      kind: verdict.kind,
+      id: verdict.id,
+      targetTriple: manifest.targetTriple,
+      hostPlatform,
+      hostArch,
+      ok: true,
+      durationMs: verdict.durationMs,
+    });
+    if (stored.stored) {
+      remoteCacheStoredCount += 1;
+    } else if (!remoteCacheWarned) {
+      remoteCacheWarned = true;
+      log(`[platform-test-runner] remote cache write skipped (${stored.warning ?? 'unavailable'}); continuing`);
+    }
+  };
+
+  for (const check of manifest.binaryChecks) {
+    log(`[platform-test-runner] binary-check ${check.path} (${check.expectedFormat}/${check.expectedArch})`);
+    const verdict = await runBinaryCheck(check, options.workspaceRoot, baseEnv, hostPlatform, hostArch, quiet);
+    items.push(verdict);
+    await recordRemoteCachePass(check.cacheKey, verdict);
+    if (!verdict.ok && failFast) break;
+  }
+
+  const shouldContinue = (): boolean => !failFast || items.every((item) => item.ok);
+
   if (shouldContinue()) {
     if (canExecuteNative && hostPlatform === 'darwin' && manifest.nextestArchives.length > 0) {
-      const existingArchives = manifest.nextestArchives
-        .map((archive) => path.resolve(options.workspaceRoot, archive.archivePath))
-        .filter((absPath) => existsSync(absPath));
+      const sweepSearchSet = new Set<string>();
+      for (const archive of manifest.nextestArchives) {
+        const absPath = path.resolve(options.workspaceRoot, archive.archivePath);
+        if (existsSync(absPath)) sweepSearchSet.add(absPath);
+        const parentDir = path.dirname(absPath);
+        if (existsSync(parentDir)) {
+          try {
+            for (const entry of readdirSync(parentDir)) {
+              if (entry.endsWith('.tar.zst')) sweepSearchSet.add(path.join(parentDir, entry));
+            }
+          } catch {
+            // ignore unreadable parent dir
+          }
+        }
+      }
+      const existingArchives = [...sweepSearchSet];
       if (existingArchives.length > 0) {
         await prepareDarwinNextestRuntime(
           options.workspaceRoot,
@@ -880,14 +1400,16 @@ export async function runPlatformTestManifest(
         quiet,
         timeoutMs: archive.idleTimeoutMs,
       });
-      items.push({
+      const nextestVerdict: PlatformTestItemVerdict = {
         kind: 'nextest-archive',
         id,
         ok: res.exitCode === 0,
         durationMs: res.durationMs,
         exitCode: res.exitCode,
         ...(res.exitCode === 0 ? {} : { detail: `cargo-nextest exited with ${String(res.exitCode)}` }),
-      });
+      };
+      items.push(nextestVerdict);
+      await recordRemoteCachePass(archive.cacheKey, nextestVerdict);
       if (res.exitCode !== 0 && failFast) break;
     }
   }
@@ -909,6 +1431,7 @@ export async function runPlatformTestManifest(
       }
       const verdict = await runGoTestManifestEntry(goEntry, options.workspaceRoot, baseEnv, quiet, log);
       items.push(verdict);
+      await recordRemoteCachePass(goEntry.cacheKey, verdict);
       if (!verdict.ok && failFast) break;
     }
   }
@@ -932,13 +1455,15 @@ export async function runPlatformTestManifest(
       const testEnv: NodeJS.ProcessEnv = { ...baseEnv, ...tsTest.env };
       if (tsTest.target === 'napi-test' && !testEnv['NAPI_RS_NATIVE_LIBRARY_PATH']) {
         const projectRoot = tsTest.cwd.replace(/\/src$/, '');
-        const matchingAddon = manifest.binaryChecks.find(
-          (check) =>
-            check.path.endsWith('.node') &&
-            (check.path.startsWith(`${projectRoot}/`) || check.path.includes(`/${tsTest.project}/`)),
-        );
-        if (matchingAddon !== undefined) {
-          testEnv['NAPI_RS_NATIVE_LIBRARY_PATH'] = path.resolve(options.workspaceRoot, matchingAddon.path);
+        const matchingAddonPath =
+          tsTest.nativeAddonPath ??
+          manifest.binaryChecks.find(
+            (check) =>
+              check.path.endsWith('.node') &&
+              (check.path.startsWith(`${projectRoot}/`) || check.path.includes(`/${tsTest.project}/`)),
+          )?.path;
+        if (matchingAddonPath !== undefined) {
+          testEnv['NAPI_RS_NATIVE_LIBRARY_PATH'] = path.resolve(options.workspaceRoot, matchingAddonPath);
         }
       }
       log(`[platform-test-runner] ts-test ${id} (${tsTest.cwd}): ${tsTest.command}`);
@@ -949,20 +1474,25 @@ export async function runPlatformTestManifest(
         quiet,
         timeoutMs: tsTest.idleTimeoutMs,
       });
-      items.push({
+      const tsVerdict: PlatformTestItemVerdict = {
         kind: 'ts-test',
         id,
         ok: res.exitCode === 0,
         durationMs: res.durationMs,
         exitCode: res.exitCode,
         ...(res.exitCode === 0 ? {} : { detail: `command exited with ${String(res.exitCode)}` }),
-      });
+      };
+      items.push(tsVerdict);
+      await recordRemoteCachePass(tsTest.cacheKey, tsVerdict);
       if (res.exitCode !== 0 && failFast) break;
     }
   }
 
   const executableTestCount =
-    manifest.nextestArchives.length + (manifest.goTestManifests?.length ?? 0) + manifest.tsTests.length;
+    manifest.nextestArchives.length +
+    (manifest.goTestManifests?.length ?? 0) +
+    manifest.tsTests.length +
+    (manifest.cachedTestCount ?? 0);
   if (
     canExecuteNative &&
     manifest.binaryChecks.length > 0 &&
@@ -989,6 +1519,9 @@ export async function runPlatformTestManifest(
     items,
   };
 
+  if (remoteCacheStoredCount > 0) {
+    log(`[platform-test-runner] stored ${String(remoteCacheStoredCount)} verified pass verdict(s) in remote cache`);
+  }
   if (options.verdictPath !== undefined) {
     mkdirSync(path.dirname(options.verdictPath), { recursive: true });
     writeFileSync(options.verdictPath, `${JSON.stringify(verdict, null, 2)}\n`, 'utf8');

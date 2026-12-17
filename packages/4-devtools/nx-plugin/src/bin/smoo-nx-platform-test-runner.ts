@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { spawnSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { appendFileSync, chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import typia from 'typia';
@@ -9,6 +9,7 @@ import {
   type MinimalProjectNode,
   planPlatformTestManifest,
   PLATFORM_TEST_MANIFEST_FILENAME,
+  prunePlatformTestManifestWithRemoteCache,
   readPlatformTestManifest,
   renderPlatformTestRunnerScript,
   runPlatformTestManifest,
@@ -190,24 +191,59 @@ async function main(): Promise<void> {
     const { projects, nativeProjects } = discoverWorkspaceProjects(workspaceRoot, readArg(rest, '--graph'));
     const effectiveProjects =
       selectedProjects !== undefined ? selectedProjects : nativeProjects.length > 0 ? nativeProjects : undefined;
-    const manifest = planPlatformTestManifest({
+    const runtimeTag = readArg(rest, '--runtime-tag');
+    const disableRemoteCache = rest.includes('--no-remote-cache');
+    const githubOutputPath = readArg(rest, '--github-output');
+    const rawManifest = planPlatformTestManifest({
       workspaceRoot,
       targetTriple,
       projects,
       ...(effectiveProjects === undefined ? {} : { selectedProjects: effectiveProjects }),
       ...(readArg(rest, '--source-sha') === undefined ? {} : { sourceSha: readArg(rest, '--source-sha') }),
+      ...(runtimeTag === undefined || runtimeTag.length === 0 ? {} : { runtimeTag }),
       ...(archiveSpecs.length === 0 ? {} : { nextestArchives: archiveSpecs }),
       ...(goTestSpecs.length === 0 ? {} : { goTestManifests: goTestSpecs }),
       ...(binaryRoots === undefined ? {} : { binaryRoots }),
     });
+    const pruned = disableRemoteCache
+      ? {
+          manifest: rawManifest,
+          cacheEnabled: false,
+          totalItems:
+            rawManifest.binaryChecks.length +
+            rawManifest.nextestArchives.length +
+            (rawManifest.goTestManifests?.length ?? 0) +
+            rawManifest.tsTests.length,
+          cachedItems: 0,
+          uncachedItems:
+            rawManifest.binaryChecks.length +
+            rawManifest.nextestArchives.length +
+            (rawManifest.goTestManifests?.length ?? 0) +
+            rawManifest.tsTests.length,
+        }
+      : await prunePlatformTestManifestWithRemoteCache(rawManifest, { env: process.env });
+    const manifest = pruned.manifest;
     writePlatformTestManifest(path.resolve(outputPath), manifest);
     const stageRunnerPath = readArg(rest, '--stage-runner');
     if (stageRunnerPath !== undefined && stageRunnerPath.length > 0) {
       stageStandaloneRunner(stageRunnerPath);
     }
+    if (pruned.cacheEnabled) {
+      console.log(
+        `[platform-test-runner] remote cache: ${String(pruned.cachedItems)}/${String(pruned.totalItems)} verified item(s) cached, ${String(pruned.uncachedItems)} remaining to run on ${targetTriple}`,
+      );
+    }
     console.log(
       `planned ${manifest.binaryChecks.length} binary check(s), ${manifest.nextestArchives.length} nextest archive(s), ${manifest.goTestManifests?.length ?? 0} Go test manifest(s), ${manifest.tsTests.length} TS test target(s) -> ${outputPath}`,
     );
+    if (githubOutputPath !== undefined && githubOutputPath.length > 0) {
+      const hasUncached = pruned.uncachedItems > 0;
+      appendFileSync(
+        githubOutputPath,
+        `has-uncached=${String(hasUncached)}\ncached-count=${String(pruned.cachedItems)}\nuncached-count=${String(pruned.uncachedItems)}\n`,
+        'utf8',
+      );
+    }
     return;
   }
 
@@ -242,6 +278,7 @@ async function main(): Promise<void> {
     const failFast = rest.includes('--fail-fast');
     const quiet = rest.includes('--quiet');
     const allowBinaryChecksOnly = rest.includes('--allow-binary-checks-only');
+    const disableRemoteCache = rest.includes('--no-remote-cache');
     const manifest = readPlatformTestManifest(manifestPath);
     const verdict = await runPlatformTestManifest(manifest, {
       workspaceRoot,
@@ -249,6 +286,7 @@ async function main(): Promise<void> {
       failFast,
       quiet,
       allowBinaryChecksOnly,
+      ...(disableRemoteCache ? { remoteCache: false } : {}),
     });
     const passed = verdict.items.filter((i) => i.ok && !i.skipped).length;
     const skipped = verdict.items.filter((i) => i.skipped).length;

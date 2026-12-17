@@ -39,7 +39,9 @@ jobs:
     # authenticated remote cache read can run there.
     if: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
     outputs:
-      macos-verify-needed: ${{ steps.macos-verify-check.outputs.needed }}
+      macos-verify-needed:
+        ${{ steps.macos-verify-check.outputs.needed == 'true' && steps.macos-verify-plan.outputs.has-uncached != 'false'
+        }}
     env:
       GH_TOKEN: ${{ github.token }}
       NX_SELF_HOSTED_REMOTE_CACHE_SERVER: ${{ vars.NX_REMOTE_CACHE_SERVER }}
@@ -133,12 +135,13 @@ jobs:
 
       # Step 15
       - name: 📋 Plan macOS verification manifest
+        id: macos-verify-plan
         if: steps.macos-verify-check.outputs.needed == 'true'
         working-directory: .
         run:
           node node_modules/@smoothbricks/nx-plugin/dist/bin/smoo-nx-platform-test-runner.js plan --target
-          aarch64-apple-darwin --source-sha "${{ github.sha }}" --archive
-          "@workspace:.cache/nextest/archive-aarch64-apple-darwin" --go-tests
+          aarch64-apple-darwin --source-sha "${{ github.sha }}" --runtime-tag "macos-latest" --github-output
+          "$GITHUB_OUTPUT" --archive "@workspace:.cache/nextest/archive-aarch64-apple-darwin" --go-tests
           "lmao-ttsc:packages/3-compiler/lmao-ttsc/.cache/go-tests-aarch64-apple-darwin/go-tests.json" --go-tests
           "ttsc-lint-anti-slop:packages/3-compiler/ttsc-lint-anti-slop/.cache/go-tests-aarch64-apple-darwin/go-tests.json"
           --output "${{ runner.temp }}/ci-macos-verify/platform-test-manifest.json" --stage-runner "${{ runner.temp
@@ -146,7 +149,9 @@ jobs:
 
       # Step 16
       - name: 📤 Upload macOS verification outputs
-        if: success() && steps.macos-verify-check.outputs.needed == 'true'
+        if:
+          success() && steps.macos-verify-check.outputs.needed == 'true' && steps.macos-verify-plan.outputs.has-uncached
+          != 'false'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ci-macos-verify-${{ github.run_id }}

@@ -7,6 +7,8 @@ import typia from 'typia';
 import {
   applyCollectedOutputsZeroNx,
   planPlatformTestManifest,
+  PLATFORM_TEST_CACHE_KEY_PREFIX,
+  prunePlatformTestManifestWithRemoteCache,
   readPlatformTestManifest,
   renderPlatformTestRunnerScript,
   runPlatformTestManifest,
@@ -140,12 +142,12 @@ describe('@smoothbricks/nx-plugin/platform-test-runner', () => {
         },
       });
       expect(manifest.tsTests).toEqual([
-        {
+        expect.objectContaining({
           project: 'demo',
           target: 'napi-test',
           cwd: 'packages/demo/src',
           command: 'bun test --config=../bunfig.napi-test.toml --timeout=0 native.test.ts',
-        },
+        }),
       ]);
     } finally {
       rmSync(root, { recursive: true, force: true });
@@ -443,6 +445,157 @@ test('gets NAPI_RS_NATIVE_LIBRARY_PATH', () => {
         expect.objectContaining({ kind: 'go-test', id: 'go-mod:go-cross-test-x86_64-unknown-linux-gnu', ok: true }),
       ]);
     } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test('prunes already-verified items via remote cache HEAD, writes back passing verdicts via PUT, and re-runs only mutated items', async () => {
+    const root = mkdtempSync(path.join(tmpdir(), 'smoo-ptr-remote-cache-'));
+    const store = new Map<string, Uint8Array>();
+    let headCount = 0;
+    let putCount = 0;
+    const server = Bun.serve({
+      port: 0,
+      hostname: '127.0.0.1',
+      async fetch(req) {
+        if (req.method === 'HEAD') {
+          headCount += 1;
+        }
+        if (req.headers.get('authorization') !== 'Bearer test-token') {
+          return new Response('unauthorized', { status: 401 });
+        }
+        const url = new URL(req.url);
+        const match = /^\/v1\/cache\/([A-Za-z0-9_-]+)$/.exec(url.pathname);
+        if (!match?.[1]) return new Response('bad key', { status: 400 });
+        const key = match[1];
+        if (req.method === 'HEAD') {
+          return new Response(null, { status: store.has(key) ? 200 : 404 });
+        }
+        if (req.method === 'PUT') {
+          putCount += 1;
+          if (store.has(key)) return new Response('exists', { status: 409 });
+          store.set(key, new Uint8Array(await req.arrayBuffer()));
+          return new Response('ok', { status: 200 });
+        }
+        return new Response('method not allowed', { status: 405 });
+      },
+    });
+    try {
+      const goDirA = path.join(root, 'packages/go-a/.cache/go-tests-x86_64-unknown-linux-gnu');
+      const goDirB = path.join(root, 'packages/go-b/.cache/go-tests-x86_64-unknown-linux-gnu');
+      mkdirSync(goDirA, { recursive: true });
+      mkdirSync(goDirB, { recursive: true });
+      const binA = path.join(goDirA, 'a.test');
+      const binB = path.join(goDirB, 'b.test');
+      writeFileSync(binA, '#!/bin/sh\nexit 0\n');
+      writeFileSync(binB, '#!/bin/sh\nexit 0\n');
+      chmodSync(binA, 0o755);
+      chmodSync(binB, 0o755);
+      writeFileSync(
+        path.join(goDirA, 'go-tests.json'),
+        JSON.stringify({ version: 1, tests: [{ binary: 'a.test', dir: '.', importPath: 'demo/a' }] }),
+      );
+      writeFileSync(
+        path.join(goDirB, 'go-tests.json'),
+        JSON.stringify({ version: 1, tests: [{ binary: 'b.test', dir: '.', importPath: 'demo/b' }] }),
+      );
+
+      const remoteEnv: NodeJS.ProcessEnv = {
+        NX_SELF_HOSTED_REMOTE_CACHE_SERVER: server.url.origin,
+        NX_SELF_HOSTED_REMOTE_CACHE_ACCESS_TOKEN: 'test-token',
+      };
+      const projects = {
+        'go-a': { root: 'packages/go-a', targets: {} },
+        'go-b': { root: 'packages/go-b', targets: {} },
+      };
+
+      // 1. Cold plan: both items have cacheKey and 0 are cached.
+      const plan1 = planPlatformTestManifest({
+        workspaceRoot: root,
+        targetTriple: 'x86_64-unknown-linux-gnu',
+        runtimeTag: 'linux-test-v1',
+        projects,
+      });
+      expect(plan1.goTestManifests).toHaveLength(2);
+      for (const entry of plan1.goTestManifests ?? []) {
+        expect(entry.cacheKey?.startsWith(PLATFORM_TEST_CACHE_KEY_PREFIX)).toBe(true);
+      }
+      const pruned1 = await prunePlatformTestManifestWithRemoteCache(plan1, { env: remoteEnv });
+      expect(pruned1.cacheEnabled).toBe(true);
+      expect(pruned1.cachedItems).toBe(0);
+      expect(pruned1.uncachedItems).toBe(2);
+
+      // 2. Native run executes both items and PUTs both pass verdicts to the remote cache.
+      const verdict1 = await runPlatformTestManifest(pruned1.manifest, {
+        workspaceRoot: root,
+        hostPlatform: 'linux',
+        hostArch: 'x64',
+        env: remoteEnv,
+        quiet: true,
+      });
+      expect(verdict1.ok).toBe(true);
+      expect(verdict1.items).toHaveLength(2);
+      expect(putCount).toBe(2);
+      expect(store.size).toBe(2);
+
+      // 3. Warm plan with identical inputs: 100% cached -> 0 items left to run!
+      const plan2 = planPlatformTestManifest({
+        workspaceRoot: root,
+        targetTriple: 'x86_64-unknown-linux-gnu',
+        runtimeTag: 'linux-test-v1',
+        projects,
+      });
+      const pruned2 = await prunePlatformTestManifestWithRemoteCache(plan2, { env: remoteEnv });
+      expect(pruned2.cachedItems).toBe(2);
+      expect(pruned2.uncachedItems).toBe(0);
+      expect(pruned2.manifest.goTestManifests).toBeUndefined();
+      expect(pruned2.manifest.cachedItemCount).toBe(2);
+      expect(pruned2.manifest.cachedTestCount).toBe(2);
+
+      // 4. Mutate only go-b -> only go-b is uncached; go-a stays skipped!
+      writeFileSync(binB, '#!/bin/sh\n# v2\nexit 0\n');
+      chmodSync(binB, 0o755);
+      const plan3 = planPlatformTestManifest({
+        workspaceRoot: root,
+        targetTriple: 'x86_64-unknown-linux-gnu',
+        runtimeTag: 'linux-test-v1',
+        projects,
+      });
+      const pruned3 = await prunePlatformTestManifestWithRemoteCache(plan3, { env: remoteEnv });
+      expect(pruned3.cachedItems).toBe(1);
+      expect(pruned3.uncachedItems).toBe(1);
+      expect(pruned3.manifest.goTestManifests?.map((g) => g.project)).toEqual(['go-b']);
+
+      const verdict3 = await runPlatformTestManifest(pruned3.manifest, {
+        workspaceRoot: root,
+        hostPlatform: 'linux',
+        hostArch: 'x64',
+        env: remoteEnv,
+        quiet: true,
+      });
+      expect(verdict3.ok).toBe(true);
+      expect(verdict3.items.map((i) => i.id)).toEqual(['go-b:go-cross-test-x86_64-unknown-linux-gnu']);
+      expect(store.size).toBe(3);
+
+      // 5. Auth failure / read-only token fails closed on plan (runs all) and never fails run on PUT 401.
+      const badEnv: NodeJS.ProcessEnv = {
+        NX_SELF_HOSTED_REMOTE_CACHE_SERVER: server.url.origin,
+        NX_SELF_HOSTED_REMOTE_CACHE_ACCESS_TOKEN: 'wrong-token',
+      };
+      const prunedFailClosed = await prunePlatformTestManifestWithRemoteCache(plan3, { env: badEnv });
+      expect(prunedFailClosed.cachedItems).toBe(0);
+      expect(prunedFailClosed.uncachedItems).toBe(2);
+      const verdictFailClosed = await runPlatformTestManifest(prunedFailClosed.manifest, {
+        workspaceRoot: root,
+        hostPlatform: 'linux',
+        hostArch: 'x64',
+        env: badEnv,
+        quiet: true,
+      });
+      expect(verdictFailClosed.ok).toBe(true);
+      expect(headCount).toBeGreaterThanOrEqual(8);
+    } finally {
+      await server.stop(true);
       rmSync(root, { recursive: true, force: true });
     }
   });

@@ -399,7 +399,9 @@ function renderMainJobOutputs(options: CiWorkflowDefinitionOptions): string {
     entries.push(`      deployment-stage: ${githubExpression('steps.deploy.outputs.stage')}`);
   }
   if (hasCiLinuxCrossMacosVerify(options)) {
-    entries.push(`      macos-verify-needed: ${githubExpression('steps.macos-verify-check.outputs.needed')}`);
+    entries.push(
+      `      macos-verify-needed: ${githubExpression("steps.macos-verify-check.outputs.needed == 'true' && steps.macos-verify-plan.outputs.has-uncached != 'false'")}`,
+    );
   }
   if (entries.length === 0) return '';
   return `    outputs:\n${entries.join('\n')}\n`;
@@ -639,12 +641,19 @@ function yamlLinesForStep(step: CiWorkflowStep, options: CiWorkflowDefinitionOpt
       const goTestArgs = darwinGoCrossTestManifests(options)
         .map((manifest) => ` --go-tests "${manifest.project}:${manifest.path}"`)
         .join('');
+      const runtimeTag =
+        options.macosRunsOn === undefined
+          ? 'macos-latest'
+          : Array.isArray(options.macosRunsOn)
+            ? options.macosRunsOn.join(',')
+            : options.macosRunsOn;
       return [
         `      - name: ${step.name}`,
+        '        id: macos-verify-plan',
         "        if: steps.macos-verify-check.outputs.needed == 'true'",
         '        working-directory: .',
         '        run:',
-        `          node node_modules/@smoothbricks/nx-plugin/dist/bin/smoo-nx-platform-test-runner.js plan --target aarch64-apple-darwin --source-sha "${githubExpression('github.sha')}"${archiveArgs}${goTestArgs} --output "${githubExpression('runner.temp')}/ci-macos-verify/platform-test-manifest.json" --stage-runner "${githubExpression('runner.temp')}/ci-macos-verify/platform-test-runner.mjs"`,
+        `          node node_modules/@smoothbricks/nx-plugin/dist/bin/smoo-nx-platform-test-runner.js plan --target aarch64-apple-darwin --source-sha "${githubExpression('github.sha')}" --runtime-tag "${runtimeTag}" --github-output "$GITHUB_OUTPUT"${archiveArgs}${goTestArgs} --output "${githubExpression('runner.temp')}/ci-macos-verify/platform-test-manifest.json" --stage-runner "${githubExpression('runner.temp')}/ci-macos-verify/platform-test-runner.mjs"`,
       ];
     }
     case CiWorkflowStepKind.UploadMacosVerifyOutputs:
@@ -659,7 +668,7 @@ function yamlLinesForStep(step: CiWorkflowStep, options: CiWorkflowDefinitionOpt
           'retention-days: 1',
           'include-hidden-files: true',
         ],
-        "success() && steps.macos-verify-check.outputs.needed == 'true'",
+        "success() && steps.macos-verify-check.outputs.needed == 'true' && steps.macos-verify-plan.outputs.has-uncached != 'false'",
       );
     case CiWorkflowStepKind.ManagedFilesCheck:
       // Runs on every event, pull requests included: the package policies fail the job, since

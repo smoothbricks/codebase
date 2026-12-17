@@ -1422,7 +1422,11 @@ describe('renderCiWorkflowYaml with cross-built test archives', () => {
     expect(planStep?.['working-directory']).toBe('.');
     expect(planStep?.run).toContain('--stage-runner');
     expect(parsed.jobs.main?.steps.some((s) => s.run?.includes('smoo github-ci macos-verify-needed'))).toBe(true);
-    expect(rendered).toContain('macos-verify-needed: ${{ steps.macos-verify-check.outputs.needed }}');
+    expect(rendered).toContain(
+      "macos-verify-needed: ${{ steps.macos-verify-check.outputs.needed == 'true' && steps.macos-verify-plan.outputs.has-uncached != 'false' }}",
+    );
+    expect(planStep?.run).toContain('--runtime-tag "macos-latest"');
+    expect(planStep?.run).toContain('--github-output "$GITHUB_OUTPUT"');
     expect(rendered).toContain(
       "if: ${{ needs.main.result == 'success' && needs.main.outputs.macos-verify-needed == 'true' }}",
     );
