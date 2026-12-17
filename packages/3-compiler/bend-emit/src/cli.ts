@@ -14,6 +14,17 @@ import {
   verifyNegativeCounterexample,
 } from './emit.js';
 
+function resolveScriptcTypesImport(outPath: string): string {
+  const dir = dirname(outPath);
+  if (existsSync(join(dir, '@scriptc', 'types', 'index.d.ts'))) {
+    return './@scriptc/types/index.d.ts';
+  }
+  if (existsSync(join(dir, '..', '@scriptc', 'types', 'index.d.ts'))) {
+    return '../@scriptc/types/index.d.ts';
+  }
+  return '@scriptc/types';
+}
+
 function writeFileIfChanged(filePath: string, content: string): boolean {
   mkdirSync(dirname(filePath), { recursive: true });
   if (existsSync(filePath)) {
@@ -315,6 +326,9 @@ export async function run(argv: readonly string[]): Promise<void> {
             modelName,
             flags: filteredFlags,
             ...(natRepr !== undefined ? { natRepr } : {}),
+            ...(moduleKind === 'sts-module' || moduleKind === 'ts-module'
+              ? { scriptcTypesImport: resolveScriptcTypesImport(modulePath) }
+              : {}),
           }
         : { kind: 'all', stem },
     modelName,

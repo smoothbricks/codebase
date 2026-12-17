@@ -3340,12 +3340,11 @@ function stsTy(t: Ty, ctx: StsEmitCtx): string {
   }
 }
 
-function stsAmbientTypes(): string {
+function stsAmbientTypes(scriptcTypesImport: string): string {
   return (
-    'import type { Int32, NoThrow } from "@scriptc/types";\n' +
+    `import type { Int32, NoThrow } from ${JSON.stringify(scriptcTypesImport)};\n` +
     'export type { Int32, NoThrow };\n' +
     'declare const ASPECT_BRAND: unique symbol;\n' +
-    'export type Aspect<T, Tags extends string> = T & { readonly [ASPECT_BRAND]: { readonly [K in Tags]: true } };\n' +
     'export type BoundedInt<Min extends number, Max extends number> = { readonly [ASPECT_BRAND]: { readonly BoundedInt: readonly [Min, Max] } };\n' +
     'export type NonZero = { readonly [ASPECT_BRAND]: { readonly NonZero: true } };\n' +
     'export type NonEscaping = { readonly [ASPECT_BRAND]: { readonly NonEscaping: true } };\n' +
@@ -3710,16 +3709,19 @@ function emitSts(
     readonly negativeChecks: readonly string[];
     readonly exportedNames: ReadonlySet<string>;
     readonly natRepr?: StsNatRepr;
+    readonly scriptcTypesImport?: string;
   },
 ): string {
   const natRepr: StsNatRepr = meta.natRepr ?? 'f64';
   const nullaryAdts = new Map<string, Map<string, number>>();
-  for (const a of p.adts) {
-    const ctors = adtCtors(a);
-    if (ctors.length > 0 && ctors.every((c) => c.fields.length === 0)) {
-      const tagMap = new Map<string, number>();
-      ctors.forEach((c, idx) => tagMap.set(c.name, idx));
-      nullaryAdts.set(tyName(a), tagMap);
+  if (natRepr === 'u32') {
+    for (const a of p.adts) {
+      const ctors = adtCtors(a);
+      if (ctors.length > 0 && ctors.every((c) => c.fields.length === 0)) {
+        const tagMap = new Map<string, number>();
+        ctors.forEach((c, idx) => tagMap.set(c.name, idx));
+        nullaryAdts.set(tyName(a), tagMap);
+      }
     }
   }
   const ctx: StsEmitCtx = { natRepr, nullaryAdts };
@@ -3732,7 +3734,7 @@ function emitSts(
   o += `// Proven laws: ${meta.provenLaws.length > 0 ? meta.provenLaws.join(', ') : 'none'}\n`;
   o += `// Negative counterexample checks: ${meta.negativeChecks.length > 0 ? meta.negativeChecks.join(', ') : 'none'}\n`;
   o += `// ${meta.emittedBy}`;
-  o += stsAmbientTypes();
+  o += stsAmbientTypes(meta.scriptcTypesImport ?? '@scriptc/types');
   o += `export const BEND_MODEL_NAME: string = ${JSON.stringify(meta.modelName)};\n`;
   o += `export const BEND_CLOSURE_DIGEST: string = ${JSON.stringify(meta.closureDigest)};\n`;
   o += `export const BEND_PROVEN_LAWS: readonly string[] = [${meta.provenLaws.map((l) => JSON.stringify(l)).join(', ')}];\n`;
@@ -4349,6 +4351,7 @@ type Target =
   | {
       readonly kind: 'rust-module' | 'ts-module' | 'sts-module' | 'go-module';
       readonly natRepr?: 'u32' | 'u64' | 'f64';
+      readonly scriptcTypesImport?: string;
       readonly modelName: string;
       readonly flags: readonly string[];
     }
@@ -5016,6 +5019,7 @@ function emitBook({
         negativeChecks: negativeChecks.map((c) => `${c.kind}:${c.rejectedDef}`),
         exportedNames: k.exported,
         natRepr: target.natRepr ?? 'f64',
+        ...(target.scriptcTypesImport !== undefined ? { scriptcTypesImport: target.scriptcTypesImport } : {}),
       },
     );
     const manifest = buildManifest([{ kind: target.kind, digest: blake3Hex(source) }]);

@@ -1009,3 +1009,45 @@ def div_const(+x: U32) -> U32:
     expect(divConst(64)).toBe(8);
   });
 });
+
+test('default --sts-module preserves tagged nullary ADTs, omits colliding Aspect, and prefers sibling @scriptc/types shim', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'bend-emit-sts-local-shim-'));
+  try {
+    const localTypes = join(dir, '@scriptc', 'types');
+    mkdirSync(localTypes, { recursive: true });
+    writeFileSync(join(localTypes, 'index.d.ts'), 'export type Int32 = number;\nexport type NoThrow<T> = T;\n', 'utf8');
+    const bendPath = join(dir, 'enum_compat.bend');
+    const stsPath = join(dir, 'enum_compat.sts.ts');
+    writeFileSync(
+      bendPath,
+      [
+        'import Base',
+        '',
+        'type Route is Data:',
+        '  Local{}',
+        '  Remote{}',
+        '',
+        'def pick(+use_remote: Bool) -> Route:',
+        '  match use_remote:',
+        '    case True{}:',
+        '      Remote{}',
+        '    case False{}:',
+        '      Local{}',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+    await run([bendPath, '--fns', 'pick', '--code-only', '--sts-module', stsPath]);
+    const src = readFileSync(stsPath, 'utf8');
+    expect(src).toContain('import type { Int32, NoThrow } from "./@scriptc/types/index.d.ts";');
+    expect(src).not.toContain('export type Aspect<');
+    expect(src).toContain('{ readonly $: "Local" } | { readonly $: "Remote" }');
+    expect(strictTypeErrors(stsPath)).toEqual([]);
+    const mod: unknown = await import(stsPath);
+    const pick = getExportFn(mod, 'pick');
+    expect(pick(true)).toEqual({ $: 'Remote' });
+    expect(pick(false)).toEqual({ $: 'Local' });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
