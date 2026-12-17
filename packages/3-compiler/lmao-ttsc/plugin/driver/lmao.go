@@ -239,6 +239,7 @@ func collectProgramCompilation(prog *driver.Program, options compilerOptions) (*
 		t := file.transformer
 		t.collectOptimizations(t.file.AsNode(), false)
 		t.destructures = t.collectDestructuredRewrites(t.file.AsNode())
+		t.collectTestTraceDiagnostics()
 		compilation.files[t.file] = &collectedFile{transformer: t}
 	}
 	if err := collector.diagnosticError(); err != nil {
