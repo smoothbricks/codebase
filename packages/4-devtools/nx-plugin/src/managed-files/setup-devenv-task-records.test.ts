@@ -3,7 +3,7 @@ import { afterEach, describe, expect, test } from 'bun:test';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { setupDevenvInputNames, setupDevenvSteps } from '../__tests__/setup-devenv-steps.js';
+import { resolveBootstrapStepRun, setupDevenvInputNames, setupDevenvSteps } from '../__tests__/setup-devenv-steps.js';
 
 const locate = setupDevenvSteps().find((step) =>
   String(step.get('name')).includes('Locate the Nx cache on the shared bind'),
@@ -44,25 +44,28 @@ function locateNxCache(bind: string, event: Event): string {
   if (!locate) throw new Error('setup-devenv has no step that locates the Nx cache on the shared bind');
   const workflow = event.workflow ?? 'CI';
   const githubEnv = join(bind, `github-env-${stepRuns++}`);
-  const result = Bun.spawnSync(['bash', '--noprofile', '--norc', '-eo', 'pipefail', '-c', String(locate.get('run'))], {
-    cwd: bind,
-    env: {
-      ...process.env,
-      NX_CACHE_BIND: join(bind, 'nx'),
-      NX_CACHE_REPO: 'example/app',
-      NX_CACHE_LANE: workflow,
-      SCOPE_REF: event.ref,
-      BASE_REF: event.base,
-      RECORDS_WORKFLOW: event.records?.workflow ?? '',
-      RECORDS_JOB: event.records?.job ?? '',
-      GITHUB_WORKFLOW: workflow,
-      GITHUB_JOB: event.job ?? 'main',
-      CACHE_SCOPE: event.cacheScope || event.job || 'main',
-      RUNNER_OS: 'Linux',
-      RUNNER_ARCH: 'X64',
-      GITHUB_ENV: githubEnv,
+  const result = Bun.spawnSync(
+    ['bash', '--noprofile', '--norc', '-eo', 'pipefail', '-c', resolveBootstrapStepRun(String(locate.get('run')))],
+    {
+      cwd: bind,
+      env: {
+        ...process.env,
+        NX_CACHE_BIND: join(bind, 'nx'),
+        NX_CACHE_REPO: 'example/app',
+        NX_CACHE_LANE: workflow,
+        SCOPE_REF: event.ref,
+        BASE_REF: event.base,
+        RECORDS_WORKFLOW: event.records?.workflow ?? '',
+        RECORDS_JOB: event.records?.job ?? '',
+        GITHUB_WORKFLOW: workflow,
+        GITHUB_JOB: event.job ?? 'main',
+        CACHE_SCOPE: event.cacheScope || event.job || 'main',
+        RUNNER_OS: 'Linux',
+        RUNNER_ARCH: 'X64',
+        GITHUB_ENV: githubEnv,
+      },
     },
-  });
+  );
   expect(result.exitCode, result.stderr.toString()).toBe(0);
   const workspaceData = /^NX_WORKSPACE_DATA_DIRECTORY=(.+)$/m.exec(readFileSync(githubEnv, 'utf8'))?.[1];
   if (workspaceData === undefined) throw new Error(`the step handed the job no workspace data: ${githubEnv}`);

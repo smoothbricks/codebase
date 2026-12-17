@@ -1469,23 +1469,7 @@ function renderFinalLinuxPublishSteps(options: PublishWorkflowDefinitionOptions)
     '',
     `      # Step ${stepNumber++}`,
     '      - name: ♻️ Restore validated release state',
-    '        env:',
-    `          EXPECTED_RELEASE_SHA: ${githubExpression('needs.linux-release-candidate.outputs.release-sha')}`,
-    '        run: |',
-    '          set -euo pipefail',
-    `          state="${githubExpression('runner.temp')}/publish-artifacts/publish-release-state-${githubExpression('github.run_id')}"`,
-    '          actual="$(cat "$state/release-head")"',
-    '          if [ -z "$EXPECTED_RELEASE_SHA" ] || [ "$actual" != "$EXPECTED_RELEASE_SHA" ]; then',
-    '            echo "Release state does not match the validated candidate SHA." >&2',
-    '            exit 1',
-    '          fi',
-    '          git bundle verify "$state/release-state.bundle"',
-    '          git fetch "$state/release-state.bundle" HEAD --tags',
-    '          if [ "$(git rev-parse FETCH_HEAD)" != "$EXPECTED_RELEASE_SHA" ]; then',
-    '            echo "Release bundle HEAD does not match the validated candidate SHA." >&2',
-    '            exit 1',
-    '          fi',
-    '          git reset --hard "$EXPECTED_RELEASE_SHA"',
+    `        run: smoo github-ci restore-release-state --dir "${githubExpression('runner.temp')}/publish-artifacts/publish-release-state-${githubExpression('github.run_id')}" --expected-sha "${githubExpression('needs.linux-release-candidate.outputs.release-sha')}"`,
   );
   lines.push(
     '',
@@ -1642,7 +1626,9 @@ function renderMacosVerifyJob(options: PublishWorkflowDefinitionOptions): string
   const mode = 'needs.linux-release-candidate.outputs.mode';
   const releaseSha = githubExpression('needs.linux-release-candidate.outputs.release-sha');
   const macosArtifacts = macosPlatformArtifactNames(options);
-  const macosCurrentArgs = macosArtifacts.map((name) => `"${temp}/verify-artifacts/${name}/current"`).join(' ');
+  const macosCurrentArgs = macosArtifacts
+    .map((name) => `--optional-dir "${temp}/verify-artifacts/${name}/current"`)
+    .join(' ');
   const primaryArtifact = `${temp}/verify-artifacts/${macosArtifacts[0]}`;
   const primaryManifest = `${primaryArtifact}/platform-test-manifest.json`;
   const primaryRunner = `${primaryArtifact}/platform-test-runner.mjs`;
@@ -1686,32 +1672,21 @@ ${artifactStepLines(options.actionsProvider, '📥 Download Linux-built release 
       - name: 📦 Apply verified build and macOS outputs
         if: ${mode} != 'none'
         working-directory: .
-        run: |
-          set -euo pipefail
-          if [ -f "${primaryRunner}" ] && [ -f "${primaryManifest}" ]; then
-            node "${primaryRunner}" apply --source-sha "${releaseSha}" "${temp}/verify-artifacts/publish-release-outputs-${runId}"
-            if [ -f "${primaryArtifact}/current/manifest.json" ]; then
-              node "${primaryRunner}" apply --source-sha "${githubExpression('github.sha')}" ${macosCurrentArgs}
-            fi${
-              (options.crossTestArchives ?? []).some((a) => a.triple.endsWith('-apple-darwin'))
-                ? `\n            node "${primaryRunner}" apply --source-sha "${releaseSha}" "${primaryArtifact}/cross-tests"`
-                : ''
-            }${
-              (options.goCrossTestManifests ?? []).some((m) => m.triple.endsWith('-apple-darwin'))
-                ? `\n            node "${primaryRunner}" apply --source-sha "${releaseSha}" "${primaryArtifact}/go-tests"`
-                : ''
-            }
-          fi
+        run: ./tooling/direnv/github-actions-bootstrap.sh verify-macos-apply --runner "${primaryRunner}" --manifest "${primaryManifest}" --source-sha "${releaseSha}" --optional-source-sha "${githubExpression('github.sha')}" ${macosCurrentArgs} "${temp}/verify-artifacts/publish-release-outputs-${runId}"${
+          (options.crossTestArchives ?? []).some((a) => a.triple.endsWith('-apple-darwin'))
+            ? ` "${primaryArtifact}/cross-tests"`
+            : ''
+        }${
+          (options.goCrossTestManifests ?? []).some((m) => m.triple.endsWith('-apple-darwin'))
+            ? ` "${primaryArtifact}/go-tests"`
+            : ''
+        }
 
       # Step 6
       - name: 🧪 Verify macOS binaries and platform tests
         if: ${mode} != 'none'
         working-directory: .
-        run: |
-          set -euo pipefail
-          if [ -f "${primaryRunner}" ] && [ -f "${primaryManifest}" ]; then
-            bun "${primaryRunner}" run --manifest "${primaryManifest}"
-          fi
+        run: ./tooling/direnv/github-actions-bootstrap.sh verify-macos-run --runner "${primaryRunner}" --manifest "${primaryManifest}"
 
       # Step 7
       - name: 🧹 Cleanup and cache Nix/devenv
@@ -1897,12 +1872,13 @@ function platformProducerPreflightStepLines(producer: PlatformProducer): string[
   if (!producer.preflight.trim()) {
     throw new Error('Linux cross-platform production requires a nonempty toolchain preflight command.');
   }
+  const preflightLines = producer.preflight.split('\n');
   return [
     '      - name: Check cross-platform toolchain prerequisites',
     '        working-directory: .',
-    '        run: |',
-    '          set -euo pipefail',
-    ...producer.preflight.split('\n').map((line) => `          ${line}`),
+    ...(preflightLines.length === 1
+      ? [`        run: ${preflightLines[0]}`]
+      : ['        run: |', '          set -euo pipefail', ...preflightLines.map((line) => `          ${line}`)]),
   ];
 }
 

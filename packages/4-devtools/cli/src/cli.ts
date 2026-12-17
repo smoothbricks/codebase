@@ -722,6 +722,30 @@ function buildProgram(): Command {
         await githubCiNxDeploy(await findRepoRoot(), options);
       },
     );
+  githubCi
+    .command('collect-macos-verify')
+    .requiredOption('--out-dir <directory>', 'directory to collect macOS verification outputs into')
+    .option('--cross-tests <targets>', 'comma-separated Darwin cross-test archive targets')
+    .option('--go-tests <targets>', 'comma-separated Darwin Go cross-test build targets')
+    .action(async (options: { outDir: string; crossTests?: string; goTests?: string }) => {
+      const { githubCiCollectMacosVerify } = await import('./github-ci/index.js');
+      await githubCiCollectMacosVerify(await findRepoRoot(), options);
+    });
+  githubCi
+    .command('restore-release-state')
+    .requiredOption('--dir <directory>', 'directory containing release-head and release-state.bundle')
+    .requiredOption('--expected-sha <sha>', 'validated candidate release commit SHA')
+    .action(async (options: { dir: string; expectedSha: string }) => {
+      const { githubCiRestoreReleaseState } = await import('./github-ci/index.js');
+      await githubCiRestoreReleaseState(await findRepoRoot(), options.dir, options.expectedSha);
+    });
+  githubCi
+    .command('push-managed-files')
+    .description('Commit and push regenerated managed files and ensure the review PR exists')
+    .action(async () => {
+      const { githubCiPushManagedFiles } = await import('./github-ci/index.js');
+      await githubCiPushManagedFiles(await findRepoRoot());
+    });
 
   const pr = program.command('pr').description('Work with GitHub pull requests');
   pr.command('resolve [pr]')

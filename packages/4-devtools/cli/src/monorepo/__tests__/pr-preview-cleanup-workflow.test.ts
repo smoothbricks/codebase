@@ -314,7 +314,7 @@ describe('PR preview cleanup workflow', () => {
     it('clones them after checkout and before setup-devenv, whose shell resolves path inputs on them', () => {
       const rendered = renderPrPreviewCleanupWorkflowYaml({ sourceCheckouts });
       const clone = rendered.indexOf(
-        'git clone --filter=blob:none https://git.example.test/shared.git "$root/../shared"',
+        './github-actions-bootstrap.sh checkout-sibling-sources --checkout ../shared https://git.example.test/shared.git',
       );
 
       expect(clone).toBeGreaterThan(rendered.indexOf('uses: actions/checkout'));
@@ -371,7 +371,7 @@ describe('PR preview cleanup workflow', () => {
     it('runs the Cargo credential step before the sibling clone and setup-devenv, exactly as the CI jobs do', () => {
       const ci = renderCiWorkflowYaml({ ...deployingCi, cargoCredentials, sourceCheckouts });
       const cleanup = renderPrPreviewCleanupWorkflowYaml({ cargoCredentials, sourceCheckouts });
-      const rewrite = cleanup.indexOf('url.http://10.89.0.1:3000/.insteadOf');
+      const rewrite = cleanup.indexOf('--rewrite http://10.89.0.1:3000/ https://git.example.net/');
 
       // That step writes git configuration into GITHUB_ENV (a credential helper, the runner proxy and
       // the rewrite onto the internal mirror) which later git commands in the job read, so this sibling
@@ -380,7 +380,9 @@ describe('PR preview cleanup workflow', () => {
       // which replaces that configuration, so it gets no helper, proxy or rewrite.
       expect(preflightLines(cleanup)).toEqual(preflightLines(ci));
       expect(rewrite).toBeGreaterThan(-1);
-      expect(rewrite).toBeLessThan(cleanup.indexOf('git clone --filter=blob:none https://git.example.net/org/shared'));
+      expect(rewrite).toBeLessThan(
+        cleanup.indexOf('./github-actions-bootstrap.sh checkout-sibling-sources --checkout ../shared'),
+      );
     });
 
     it('carries the Cargo tokens at job level as the CI jobs do, so setup-devenv can resolve them', () => {

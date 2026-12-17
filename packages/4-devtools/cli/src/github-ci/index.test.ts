@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'bun:test';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { chmod, mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -8,9 +9,12 @@ import type { ProjectTargets } from '../nx/index.js';
 import {
   expandNxTargetDependencyRuns,
   expandNxTargetRuns,
+  githubCiCollectMacosVerify,
   githubCiNxDeploy,
   githubCiNxRunMany,
   type GithubCiNxRunManyDependencies,
+  githubCiPushManagedFiles,
+  githubCiRestoreReleaseState,
   githubCommitStatusesWritable,
   githubStepUrlForJobs,
   nxRunManyArgs,
@@ -1484,5 +1488,133 @@ describe('previewUrlsForStage', () => {
     expect(() => previewUrlsForStage(['https://app.staging.example.com'], 'pr9')).toThrow(
       'preview URL template "https://app.staging.example.com" must contain {stage}',
     );
+  });
+});
+
+describe('githubCiCollectMacosVerify', () => {
+  it('collects build, arm64 macOS production targets, and optional cross/go test targets into subdirectories', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'smoo-collect-macos-'));
+    try {
+      const seen: Array<{ args: string[]; root: string }> = [];
+      const projects = [
+        {
+          project: 'app',
+          root: 'packages/app',
+          targets: [
+            'build',
+            'cli-arm64-macos',
+            'cargo-cross-test-archive-aarch64-apple-darwin',
+            'go-cross-test-build-aarch64-apple-darwin',
+          ],
+          targetOutputs: new Map([
+            ['build', []],
+            ['cli-arm64-macos', []],
+            ['cargo-cross-test-archive-aarch64-apple-darwin', []],
+            ['go-cross-test-build-aarch64-apple-darwin', []],
+          ]),
+        },
+      ];
+      // Initialize a tiny git repo so readGitHeadSha succeeds when collectOutputs writes manifests.
+      expect(Bun.spawnSync(['git', 'init'], { cwd: dir }).exitCode).toBe(0);
+      expect(Bun.spawnSync(['git', 'config', 'user.name', 'Test'], { cwd: dir }).exitCode).toBe(0);
+      expect(Bun.spawnSync(['git', 'config', 'user.email', 'test@example.com'], { cwd: dir }).exitCode).toBe(0);
+      writeFileSync(join(dir, 'README.md'), 'hi\n');
+      expect(Bun.spawnSync(['git', 'add', 'README.md'], { cwd: dir }).exitCode).toBe(0);
+      expect(Bun.spawnSync(['git', 'commit', '-m', 'init'], { cwd: dir }).exitCode).toBe(0);
+
+      const outDir = join(dir, 'out');
+      await githubCiCollectMacosVerify(
+        dir,
+        {
+          outDir,
+          crossTests: 'cargo-cross-test-archive-aarch64-apple-darwin',
+          goTests: 'go-cross-test-build-aarch64-apple-darwin',
+        },
+        {
+          readProjectTargets: async () => projects,
+          runNx: async (args, root) => {
+            seen.push({ args, root });
+          },
+        },
+      );
+
+      expect(seen.map((entry) => entry.args)).toEqual([
+        ['run-many', '-t', 'build', '--projects=app', '--parallel=100%'],
+        ['run-many', '-t', 'cli-arm64-macos', '--projects=app', '--configuration=production', '--parallel=100%'],
+        ['run-many', '-t', 'cargo-cross-test-archive-aarch64-apple-darwin', '--projects=app', '--parallel=100%'],
+        ['run-many', '-t', 'go-cross-test-build-aarch64-apple-darwin', '--projects=app', '--parallel=100%'],
+      ]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('githubCiRestoreReleaseState', () => {
+  it('verifies release-head and restores a bundled commit and rejects a mismatched SHA', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'smoo-restore-release-'));
+    try {
+      const repo = join(dir, 'repo');
+      const stateDir = join(dir, 'state');
+      mkdirSync(repo, { recursive: true });
+      mkdirSync(stateDir, { recursive: true });
+      expect(Bun.spawnSync(['git', 'init'], { cwd: repo }).exitCode).toBe(0);
+      expect(Bun.spawnSync(['git', 'config', 'user.name', 'Test'], { cwd: repo }).exitCode).toBe(0);
+      expect(Bun.spawnSync(['git', 'config', 'user.email', 'test@example.com'], { cwd: repo }).exitCode).toBe(0);
+      writeFileSync(join(repo, 'a.txt'), 'v1\n');
+      expect(Bun.spawnSync(['git', 'add', 'a.txt'], { cwd: repo }).exitCode).toBe(0);
+      expect(Bun.spawnSync(['git', 'commit', '-m', 'v1'], { cwd: repo }).exitCode).toBe(0);
+      const baseSha = Bun.spawnSync(['git', 'rev-parse', 'HEAD'], { cwd: repo }).stdout.toString().trim();
+
+      writeFileSync(join(repo, 'a.txt'), 'v2\n');
+      expect(Bun.spawnSync(['git', 'add', 'a.txt'], { cwd: repo }).exitCode).toBe(0);
+      expect(Bun.spawnSync(['git', 'commit', '-m', 'v2'], { cwd: repo }).exitCode).toBe(0);
+      const releaseSha = Bun.spawnSync(['git', 'rev-parse', 'HEAD'], { cwd: repo }).stdout.toString().trim();
+      expect(
+        Bun.spawnSync(['git', 'bundle', 'create', join(stateDir, 'release-state.bundle'), 'HEAD', '--tags'], {
+          cwd: repo,
+        }).exitCode,
+      ).toBe(0);
+      writeFileSync(join(stateDir, 'release-head'), `${releaseSha}\n`);
+
+      // Reset back to baseSha and restore via githubCiRestoreReleaseState.
+      expect(Bun.spawnSync(['git', 'reset', '--hard', baseSha], { cwd: repo }).exitCode).toBe(0);
+      await expect(githubCiRestoreReleaseState(repo, stateDir, baseSha)).rejects.toThrow(
+        'Release state does not match the validated candidate SHA.',
+      );
+      await githubCiRestoreReleaseState(repo, stateDir, releaseSha);
+      expect(Bun.spawnSync(['git', 'rev-parse', 'HEAD'], { cwd: repo }).stdout.toString().trim()).toBe(releaseSha);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('githubCiPushManagedFiles', () => {
+  it('returns cleanly when the repository has no drift and fails closed when workflow edits lack MANAGED_FILES_TOKEN on github.com', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'smoo-push-managed-'));
+    try {
+      expect(Bun.spawnSync(['git', 'init'], { cwd: dir }).exitCode).toBe(0);
+      expect(Bun.spawnSync(['git', 'config', 'user.name', 'Test'], { cwd: dir }).exitCode).toBe(0);
+      expect(Bun.spawnSync(['git', 'config', 'user.email', 'test@example.com'], { cwd: dir }).exitCode).toBe(0);
+      writeFileSync(join(dir, 'README.md'), 'clean\n');
+      expect(Bun.spawnSync(['git', 'add', 'README.md'], { cwd: dir }).exitCode).toBe(0);
+      expect(Bun.spawnSync(['git', 'commit', '-m', 'init'], { cwd: dir }).exitCode).toBe(0);
+
+      // Clean tree is a no-op.
+      await expect(githubCiPushManagedFiles(dir, {})).resolves.toBeUndefined();
+
+      // Workflow change without MANAGED_FILES_TOKEN on github.com fails before pushing.
+      mkdirSync(join(dir, '.github', 'workflows'), { recursive: true });
+      writeFileSync(join(dir, '.github', 'workflows', 'ci.yml'), 'name: CI\n');
+      await expect(
+        githubCiPushManagedFiles(dir, {
+          GITHUB_SERVER_URL: 'https://github.com',
+          MANAGED_FILES_TOKEN_CONFIGURED: 'false',
+        }),
+      ).rejects.toThrow('MANAGED_FILES_TOKEN is required to push workflow updates.');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

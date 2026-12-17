@@ -1339,10 +1339,9 @@ describe('publish workflow definition', () => {
       for (const machinery of ['GITHUB_ENV', '/dev/urandom', 'smoo_env_']) {
         expect({ shape, machinery, emitted: run.includes(machinery) }).toEqual({ shape, machinery, emitted: false });
       }
-      // Only the independent Cargo credential helper, a different mechanism, may write GITHUB_ENV in this job.
+      // No workflow step inlines GITHUB_ENV writes directly (Cargo credentials delegate to github-actions-bootstrap.sh).
       const writers = steps.filter((step) => step.run?.includes('GITHUB_ENV')).map((step) => step.name);
-      const helper = (options.cargoCredentials?.gitOrigins?.length ?? 0) > 0 ? ['Prepare Cargo credentials'] : [];
-      expect({ shape, writers }).toEqual({ shape, writers: helper });
+      expect({ shape, writers }).toEqual({ shape, writers: [] });
 
       // The preflight really runs in a shell under its own step env, and real Node processes honor the NODE_OPTIONS
       // preload under every env the job renders.
@@ -2527,8 +2526,8 @@ it('linux-cross collapses into linux-release-candidate and auto-enables test-run
     expect(verify?.['timeout-minutes']).toBe(30);
     const setupStep = verify?.steps.find((s) => s.uses === './.github/actions/setup-devenv');
     expect(setupStep?.with?.['test-runtime-only']).toBe(true);
-    expect(verify?.steps.some((s) => s.run?.includes('platform-test-runner.mjs" apply'))).toBe(true);
-    expect(verify?.steps.some((s) => s.run?.includes('platform-test-runner.mjs" run --manifest'))).toBe(true);
+    expect(verify?.steps.some((s) => s.run?.includes('github-actions-bootstrap.sh verify-macos-apply'))).toBe(true);
+    expect(verify?.steps.some((s) => s.run?.includes('github-actions-bootstrap.sh verify-macos-run'))).toBe(true);
     expect(parsed.jobs['publish-on-linux']?.needs).toEqual(['linux-release-candidate', 'macos-verify']);
   }
 

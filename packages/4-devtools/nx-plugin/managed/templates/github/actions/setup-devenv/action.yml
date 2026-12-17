@@ -55,84 +55,18 @@ runs:
     # This action is intentionally post-checkout only. Repo-local actions do not
     # exist before actions/checkout has populated the working tree.
 
-    # Runner image/profile owns paths (NIX_REMOTE, /var/cache/ci/*). Detect here
-    # so every workflow can `uses: setup-devenv` without forking step graphs.
     - name: 🔎 Runner kind
       id: runner-kind
       shell: bash
-      run: |
-        if [ "${NIX_REMOTE:-}" = daemon ] && [ -d /var/cache/ci ]; then
-          echo "host=true" >> "$GITHUB_OUTPUT"
-          echo "host-nix runner (shared store + /var/cache/ci)"
-        else
-          echo "host=false" >> "$GITHUB_OUTPUT"
-          echo "ephemeral runner (install Nix + GH caches)"
-        fi
+      run: ./tooling/direnv/github-actions-bootstrap.sh runner-kind
 
-    # Nx names its cache metadata DB after the machine identity
-    # (.nx/workspace-data/<machine-id>-v3.db) and refuses artifacts written by a
-    # different machine. Each Linux runner instance is a fresh clone that
-    # generates its own id on first boot, so a restored DB is never the file Nx
-    # opens: measured, every artifact came back unrecognized and the transfer
-    # was wasted. GitHub's hosted images ship one baked id, which is why the
-    # same wiring works there.
-    #
-    # Pin the id on Linux, then keep the cache on the shared mutable bind
-    # instead of shipping it through the Actions cache. One host is then one
-    # cache with one identity, which is the only arrangement Nx trusts.
-    # Artifacts AND metadata must move together: the DB alone is where "Nx
-    # recognizes this" lives. Darwin has a stable native identity and no
-    # /etc/machine-id, so it skips the pin (and the sudo) entirely — the
-    # Linux-only gate below is on runner.os, not on host detection, because
-    # Darwin host jobs take the same host branch.
-    #
-    # /etc/machine-id is a plain writable file on the Linux hosts, not a mount
-    # point. The durable home for this is the runner image; doing it per job
-    # keeps the fix in one managed place until then.
     - name: 🧠 Pin the machine id (Linux hosts only)
       if: steps.runner-kind.outputs.host == 'true' && runner.os == 'Linux'
       shell: bash
       env:
-        # Any valid 32-char lowercase hex; only its stability across instances
-        # matters. Shared fleet-wide on purpose — see the cache trust model in
-        # the CI workflow's save step.
         FLEET_MACHINE_ID: 5cbb1f9a4d2e4f0f8b6a3c7d9e150246
-      run: |
-        printf '%s\n' "$FLEET_MACHINE_ID" | sudo tee /etc/machine-id >/dev/null
-        echo "machine id : $(cat /etc/machine-id)"
+      run: ./tooling/direnv/github-actions-bootstrap.sh pin-machine-id
 
-    # Nx cache location on the shared bind: common to every host runner.
-    # Scoped per workflow, and it has to be. workspace-data is not a cache:
-    # it holds project-graph.json, file-map.json and nx_files for ONE
-    # checkout. It cannot be split from the artifacts either -- Nx rejects
-    # cache artifacts it has no DB row for ("Unrecognized Cache Artifacts"),
-    # and that DB lives in workspace-data. Since CI and Publish sit in
-    # different concurrency groups they run simultaneously on one host, so a
-    # repository-wide tree let one workflow rewrite the other's graph state
-    # mid-read. Per workflow alone is not enough either: CI's concurrency
-    # group is per pull request (by number), or per ref for pushes, so
-    # separate PRs and jobs run at once and must never share mutable graph
-    # or eval state. The scope hashes that same identity, not github.ref: a
-    # merged close carries the base branch's ref, so two pull requests'
-    # cleanups merged a minute apart would share one scope while running in
-    # different concurrency groups.
-    # Hash the exact identity (not a lossy path slug); keep cache artifacts
-    # and their metadata DB together, warm across runs of the same pull
-    # request or ref and job.
-    #
-    # A scope starts from the task records of other pushes. Each bounded-exec
-    # leaf is charged its task's last recorded memory peak
-    # (specs/cowshed/05_gateway.md, "Without mbx, every Nx run budgets
-    # itself"), and a task whose record the scope lacks is charged nothing, so
-    # the scope's first run of it admits the leaf on CPU tokens alone. A pull
-    # request starts from its base branch's pushes, which the same workflow and
-    # job run in the base's scope. A workflow whose tests are another
-    # workflow's (a release's are CI's) names that workflow and job in
-    # records-workflow and records-job, and starts from the pushes to its own
-    # ref there. A scope that holds no record of a task takes a copy of the
-    # last one its starting scope holds (its verdict.json, nothing beside it),
-    # and its own runs replace it. The copy is the record itself, never a
-    # second store.
     - name: 📂 Locate the Nx cache on the shared bind
       if: steps.runner-kind.outputs.host == 'true'
       shell: bash
@@ -143,109 +77,11 @@ runs:
         NX_CACHE_REPO: ${{ github.repository }}
         CACHE_SCOPE: ${{ inputs.cache-scope || github.job }}
         SCOPE_REF: ${{ github.event.pull_request.number || github.ref }}
-        # A pull request's base branch, whose pushes run under refs/heads/<it>;
-        # empty for a push.
         BASE_REF: ${{ github.base_ref }}
-        # The workflow and job whose pushes keep the records this scope starts
-        # from, when they are not this workflow's and job's; empty for both.
         RECORDS_WORKFLOW: ${{ inputs.records-workflow }}
         RECORDS_JOB: ${{ inputs.records-job }}
-      run: |
-        if [[ ! "$CACHE_SCOPE" =~ ^[a-zA-Z0-9_./-]+$ ]]; then
-          printf '%s\n' 'cache-scope must be a single-line job or matrix identity (letters, digits, _ . / -)' >&2
-          exit 2
-        fi
-        # A workflow's directory under the shared bind: its name, slugged.
-        lane_of() { printf '%s' "$1" | tr '[:upper:]' '[:lower:]' | tr -cs 'a-z0-9._-' '-'; }
-        # The cache root of workflow $1, job or matrix identity $2, and ref $3.
-        scope_root() {
-          lane=$(lane_of "$1")
-          scope=$(printf '%s\0%s\0%s\0%s\0%s' "$1" "$3" "$2" "$RUNNER_OS" "$RUNNER_ARCH" | git hash-object --stdin)
-          printf '%s' "$NX_CACHE_BIND/$NX_CACHE_REPO/${lane:-default}/$scope"
-        }
-        NX_CACHE_ROOT=$(scope_root "$GITHUB_WORKFLOW" "$CACHE_SCOPE" "$SCOPE_REF")
-        records="$NX_CACHE_ROOT/workspace-data/bounded-exec"
-        from_workflow=${RECORDS_WORKFLOW:-$GITHUB_WORKFLOW}
-        from_ref=${BASE_REF:+refs/heads/$BASE_REF}
-        from_ref=${from_ref:-$SCOPE_REF}
-        from=$(scope_root "$from_workflow" "${RECORDS_JOB:-$CACHE_SCOPE}" "$from_ref")
-        if [ "$from" != "$NX_CACHE_ROOT" ]; then
-          copied=0
-          for verdict in "$from"/workspace-data/bounded-exec/*/verdict.json; do
-            [ -e "$verdict" ] || continue
-            task=$(basename "$(dirname "$verdict")")
-            [ -e "$records/$task/verdict.json" ] && continue
-            mkdir -p "$records/$task"
-            # A task that starts again in the scope it came from clears its record first: one gone since the
-            # listing has none to give.
-            if cp "$verdict" "$records/$task/verdict.json"; then
-              copied=$((copied + 1))
-            elif [ -e "$verdict" ]; then
-              exit 1
-            fi
-          done
-          if [ "$copied" -gt 0 ]; then echo "task records: $copied from the $from_workflow scope of $from_ref"; fi
-        fi
-        ci_cas_root="${CI_CAS_BIND:-$(dirname "$NX_CACHE_BIND")/cas}"
-        mkdir -p "$NX_CACHE_ROOT/cache" "$NX_CACHE_ROOT/workspace-data"
-        if ! mkdir -p "$ci_cas_root" 2>/dev/null; then
-          ci_cas_root="$NX_CACHE_BIND/cas"
-          mkdir -p "$ci_cas_root"
-        fi
-        ttsc_go_cache_dir="${TTSC_GO_CACHE_BIND:-$ci_cas_root/ttsc-go-build}"
-        if ! mkdir -p "$ttsc_go_cache_dir" 2>/dev/null; then
-          ttsc_go_cache_dir="$ci_cas_root/ttsc-go-build"
-          mkdir -p "$ttsc_go_cache_dir"
-        fi
-        {
-          echo "NX_CACHE_DIRECTORY=$NX_CACHE_ROOT/cache"
-          echo "NX_WORKSPACE_DATA_DIRECTORY=$NX_CACHE_ROOT/workspace-data"
-          # Content-addressed build caches are safe to share across concurrent
-          # workflows and pull requests on the same host runner.
-          echo "CI_CAS_ROOT=$ci_cas_root"
-          echo "TTSC_GO_CACHE_DIR=$ttsc_go_cache_dir"
-          # Nx's own eviction. It drops artifacts and their DB rows together, so
-          # never age this tree out with tmpfiles: deleting artifacts alone is a
-          # silent miss, but deleting the DB orphans every artifact.
-          echo "NX_MAX_CACHE_SIZE=20GB"
-        } >> "$GITHUB_ENV"
-        echo "nx cache   : $NX_CACHE_ROOT"
-        echo "ci cas     : $ci_cas_root"
-        echo "ttsc gocache: $ttsc_go_cache_dir"
-    # Host runners keep devenv's state on the shared bind, next to the Nx cache:
-    # .devenv (eval SQLite, gc roots, profile) and .direnv survive the job, so
-    # the next job on this host evaluates nothing and downloads nothing. The
-    # Actions cache segment below is the ephemeral runners' substitute for this.
-    # Scoped per workflow, pull request (by number) or ref for pushes, job and
-    # platform, like Nx: separate PR runs and jobs can overlap, and one
-    # eval-cache.db must have only one writer. Not per github.ref: a merged
-    # close carries the base branch's ref, so two pull requests' cleanups
-    # would share this state and the second's bind mount below would shadow
-    # the first's workspace.
-    #
-    # The eval cache keys on canonical absolute paths, and act's host executor
-    # checks out under <cache>/<random 8 chars>/hostexecutor - a new path every
-    # job by design (act/runner/run_context.go: MustRandName), so a restored
-    # cache could never match. The workspace is therefore bind-mounted at a
-    # stable path (a symlink would not do: Nix canonicalises) and devenv is
-    # evaluated from there. DEVENV_WORKDIR names the path the devenv steps use.
-    # Later steps start in the checkout, but the shell environment they inherit
-    # names the stable path (PATH, NX_WORKSPACE_ROOT_PATH), so Nx and every task
-    # it runs see the workspace there.
-    # The mount target is the instance's own /work, not the shared bind: only
-    # the path's spelling must be stable, and a bind onto the idmapped cache
-    # dataset failed inside the job (move_mount: ENOENT) where a container-fs
-    # target does not. An instance that already ran a job of this scope still
-    # holds that job's bind at the stable path, onto a checkout the runner has
-    # since deleted, and a bind over it fails with ENOENT too. Binds stack there
-    # when an earlier job's checkout outlived it. On Linux the step detaches
-    # each first, lazily: a process an earlier job left behind may still hold
-    # it. A detach that fails leaves the bind to the kernel's answer below.
-    # If the mount is still refused the job goes on from the checkout: devenv
-    # evaluates again, and every task sees the checkout's path instead of the
-    # stable one. That can change verdicts, not just cost: Biome's scanner skips
-    # every path with a .cache component, and act's default checkout lies under
-    # ~/.cache/act, so lint loaded no nested .gitignore and checked build output.
+      run: ./tooling/direnv/github-actions-bootstrap.sh locate-nx-cache
+
     - name: 📂 Locate devenv state on the shared bind
       if: steps.runner-kind.outputs.host == 'true'
       shell: bash
@@ -255,42 +91,8 @@ runs:
         DEVENV_STATE_JOB: ${{ github.job }}
         CACHE_SCOPE: ${{ inputs.cache-scope || github.job }}
         SCOPE_REF: ${{ github.event.pull_request.number || github.ref }}
-      run: |
-        if [[ ! "$CACHE_SCOPE" =~ ^[a-zA-Z0-9_./-]+$ ]]; then
-          printf '%s\n' 'cache-scope must be a single-line job or matrix identity (letters, digits, _ . / -)' >&2
-          exit 2
-        fi
-        lane=$(printf '%s' "$DEVENV_STATE_LANE" | tr '[:upper:]' '[:lower:]' | tr -cs 'a-z0-9._-' '-')
-        scope=$(printf '%s\0%s\0%s\0%s\0%s' "$GITHUB_WORKFLOW" "$SCOPE_REF" "$CACHE_SCOPE" "$RUNNER_OS" "$RUNNER_ARCH" | git hash-object --stdin)
-        root="/var/cache/ci/devenv/$DEVENV_STATE_REPO/${lane:-default}/$DEVENV_STATE_JOB/$scope"
-        mkdir -p "$root/.devenv" "$root/.direnv"
-        rm -rf tooling/direnv/.devenv tooling/direnv/.direnv
-        ln -s "$root/.devenv" tooling/direnv/.devenv
-        ln -s "$root/.direnv" tooling/direnv/.direnv
-        stable="/work/$DEVENV_STATE_REPO/${lane:-default}/$DEVENV_STATE_JOB/$scope"
-        while [ "$RUNNER_OS" = Linux ] && mountpoint -q "$stable"; do
-          echo "detaching an earlier job's bind at $stable"
-          sudo umount --lazy "$stable" || break
-        done
-        if mkdir -p "$stable" && sudo mount --bind "$GITHUB_WORKSPACE" "$stable"; then
-          echo "DEVENV_WORKDIR=$stable" >> "$GITHUB_ENV"
-          echo "CI_DEVENV_WORKSPACE_MOUNT=$stable" >> "$GITHUB_ENV"
-          echo "devenv state: $root (workspace bind-mounted at $stable)"
-        else
-          echo "DEVENV_WORKDIR=$GITHUB_WORKSPACE" >> "$GITHUB_ENV"
-          echo "::warning::stable devenv path unavailable (bind mount refused); devenv and every task run from the checkout at $GITHUB_WORKSPACE"
-          echo "devenv state: $root (workspace at $GITHUB_WORKSPACE)"
-        fi
+      run: ./tooling/direnv/github-actions-bootstrap.sh locate-devenv-state
 
-    # Host runners keep the Cargo target directory on the shared bind as well, so a job reuses every unit its scope's
-    # last job compiled instead of building the dependency graph again. The scope is the Nx cache's (workflow, pull
-    # request or ref, job, platform): a publish and a CI run never share a mutable target, and two runs of one scope
-    # that overlap take turns on Cargo's own build-directory lock. The bind lands on the workspace path tasks see
-    # (DEVENV_WORKDIR, set above), not the checkout under it: a bind of the checkout carries no submount, so a target
-    # bound beneath it would be invisible at the stable path. A fresh checkout gives every source a new mtime, which
-    # Cargo's mtime freshness reads as changed, so a reused target is judged by file checksums instead
-    # (CARGO_UNSTABLE_CHECKSUM_FRESHNESS, a nightly key the managed toolchain carries). A refused bind leaves the job
-    # its checkout's own target/, built cold.
     - name: 📂 Locate the Cargo target on the shared bind
       if: steps.runner-kind.outputs.host == 'true' && hashFiles('Cargo.lock') != ''
       shell: bash
@@ -300,82 +102,23 @@ runs:
         CARGO_TARGET_LANE: ${{ github.workflow }}
         CACHE_SCOPE: ${{ inputs.cache-scope || github.job }}
         SCOPE_REF: ${{ github.event.pull_request.number || github.ref }}
-      run: |
-        if [[ ! "$CACHE_SCOPE" =~ ^[a-zA-Z0-9_./-]+$ ]]; then
-          printf '%s\n' 'cache-scope must be a single-line job or matrix identity (letters, digits, _ . / -)' >&2
-          exit 2
-        fi
-        lane=$(printf '%s' "$CARGO_TARGET_LANE" | tr '[:upper:]' '[:lower:]' | tr -cs 'a-z0-9._-' '-')
-        scope=$(printf '%s\0%s\0%s\0%s\0%s' "$GITHUB_WORKFLOW" "$SCOPE_REF" "$CACHE_SCOPE" "$RUNNER_OS" "$RUNNER_ARCH" | git hash-object --stdin)
-        root="$CARGO_TARGET_BIND/$CARGO_TARGET_REPO/${lane:-default}/$scope"
-        target="$DEVENV_WORKDIR/target"
-        if mkdir -p "$root" "$target" && sudo mount --bind "$root" "$target"; then
-          echo "CARGO_UNSTABLE_CHECKSUM_FRESHNESS=true" >> "$GITHUB_ENV"
-          echo "CI_CARGO_TARGET_MOUNT=$target" >> "$GITHUB_ENV"
-          echo "cargo target: $root (bound at $target)"
-        else
-          echo "::warning::cargo target bind refused; this job builds $target from cold"
-        fi
+      run: ./tooling/direnv/github-actions-bootstrap.sh locate-cargo-target
+
     - name: 📂 Devenv runs in the checkout
       if: steps.runner-kind.outputs.host != 'true'
       shell: bash
       run: echo "DEVENV_WORKDIR=$GITHUB_WORKSPACE" >> "$GITHUB_ENV"
 
-    # GitHub's hosted Ubuntu images promise only 14 GB free and fill the rest of
-    # the disk with toolchains a Nix-built shell never uses. The store can need
-    # more: the largest measured is 17.1 GB unpacked, and a restore or save also
-    # holds its 4.9 GB archive in RUNNER_TEMP. A 2-vCPU runner ran out of disk
-    # with about 15 GB of store on it, and nothing had printed free space.
-    # Delete those trees, most GiB per second first, until / has 32 GiB free.
-    # That is an estimate: the store at its peak with its archive, node_modules
-    # and build scratch, plus a few GiB of margin; the df lines record what a
-    # run really had. A runner that already has it deletes nothing, and the
-    # Android SDK, which alone takes minutes to delete, goes only when the rest
-    # was not enough.
-    # What goes stays gone for the rest of the job: a later actions/setup-*
-    # step downloads its runtime instead of finding it in the tool cache, a
-    # pwsh step loses the image's PowerShell modules (pwsh itself stays), and
-    # a step that runs the image's .NET, GHCup, Swift or Android SDK directly
-    # fails. Only a runner that started short of space deletes anything, so
-    # such a step would fail on some runs and pass on others.
-    # Synchronous on purpose: a background rm would race the store extraction
-    # for space and disk I/O. A failed delete warns and the job goes on: this
-    # is an optimisation, never a gate. Self-hosted machines keep everything.
     - name: 🧹 Free runner disk
       if: steps.runner-kind.outputs.host != 'true' && runner.os == 'Linux' && runner.environment == 'github-hosted'
       shell: bash
-      run: |
-        want_kib=$((32 * 1024 * 1024))
-        free_kib() { df -k --output=avail / | tail -n 1 | tr -d ' '; }
-        df -h /
-        for dir in /usr/share/swift /usr/local/share/powershell /usr/local/.ghcup \
-          /usr/share/dotnet "${AGENT_TOOLSDIRECTORY:-}" /usr/local/lib/android; do
-          [ "$(free_kib)" -lt "$want_kib" ] || break
-          [ -n "$dir" ] && [ -d "$dir" ] || continue
-          start=$SECONDS
-          if sudo rm -rf "$dir"; then
-            echo "removed $dir in $((SECONDS - start)) s"
-          else
-            echo "::warning::could not remove $dir; going on without its space"
-          fi
-        done
-        df -h /
+      run: ./tooling/direnv/github-actions-bootstrap.sh free-disk
 
-    # Devenv segment (own key): tooling/direnv/.devenv + .direnv — includes
-    # nix-eval-cache.db. Independent of the store cache; restored on ephemeral
-    # runners whether or not the store cache hit. Missing store paths are fine:
-    # devenv verifies shell drv/out exist on eval-cache hit and invalidates +
-    # re-evals / realizes when GC removed them. Packages still come from host
-    # store, the store cache, or Cachix — this blob only skips evaluation.
     - name: 🧊 Cache devenv and direnv
       id: devenv-cache
       if: steps.runner-kind.outputs.host != 'true'
       uses: ./.github/actions/cache-nix-devenv
 
-    # Single-user Nix unpacked into /nix in seconds: no installer volume, no
-    # daemon, no sudo. keep-outputs/keep-derivations make the garbage collection
-    # before a cache save keep the shell's derivations, so a restored eval cache
-    # still finds them.
     - name: ❄️ Install Nix
       if: steps.runner-kind.outputs.host != 'true'
       uses: nixbuild/nix-quick-install-action@e0ea8f6061c766e5c1d927cea8be769a1c5108a9 # v36
@@ -385,45 +128,6 @@ runs:
           keep-derivations = true
           keep-env-derivations = true
 
-    # The store itself, restored as files: /nix/store plus the Nix database,
-    # merged into the fresh install. The save after the shell build collects
-    # garbage down to the live closure and saves when the primary key missed.
-    #
-    # CONTENT ONLY — never the Nix profiles. `~/.nix-profile` and
-    # ~/.local/state/nix/profiles are mutable places whose whole job is to be
-    # gcroots, and restoring a previous run's copies over a freshly installed
-    # single-user Nix de-roots the Nix binary that is currently running. The save
-    # then garbage-collects it and cache-nix-action's own `nix --version`
-    # probe fails, at which point it skips the upload and still reports the step
-    # as a success — so the store cache silently stops being written and every
-    # later run pays a cold shell. Measured exactly that way: run 34371205556
-    # logged `nix (Nix) 2.34.7`, freed 2.7 GiB, then `nix: command not found`,
-    # and no `Cache saved` line for this key ever appeared.
-    #
-    # It only surfaced now because it needs a restore-prefix fallback rather than
-    # a cold store or an exact hit: a matching key restores profiles consistent
-    # with the store, while the diet rotated the key and pulled the previous
-    # store's profiles onto a different Nix.
-    #
-    # Dropping them costs nothing and buys determinism. devenv's closure still
-    # arrives inside /nix, so install-devenv's `nix profile add` of the locked
-    # rev is a link rather than a download, and the devenv in play is the one
-    # devenv.lock names instead of whichever run last populated the prefix.
-    #
-    # The key is two hashes: the pins (devenv.lock, devenv.yaml), then the files
-    # that choose and override packages on top of them (devenv.nix,
-    # devenv.smoo.nix, the nixpkgs overlay). The restore prefix ends after the
-    # pins, so a miss falls back only to a store saved from the same pins. Once
-    # nixpkgs or devenv moved, a store built from other pins is mostly dead
-    # weight that still costs its full unpacked size: measured, a pull request
-    # whose pins differed from the default branch's restored 7.55 GB, then
-    # fetched the same 1319 paths as a cold run, and the runner ran out of
-    # disk. The overlay is hashed itself because devenv.lock locks it as a
-    # relative path with no narHash: an overlay edit moved neither the lock nor
-    # the key, so every later run got an exact hit on a stale store that was
-    # never saved again. nix-v7 keeps the bare nix-v6- prefix of the old layout
-    # from restoring a store saved under this one. The lookup, the restore and
-    # the save below all read the key from this step.
     - name: 🔑 Nix store key
       id: nix-store-key
       if: steps.runner-kind.outputs.host != 'true'
@@ -433,14 +137,8 @@ runs:
         RESTORE_PREFIX: ${{ runner.os }}-${{ runner.arch }}-nix-v7${{ inputs.test-runtime-only == 'true' && '-test-runtime' || '' }}-${{ hashFiles('tooling/direnv/devenv.lock', 'tooling/direnv/devenv.yaml') }}-
         # prettier-ignore
         SHELL_FILES: ${{ hashFiles('tooling/direnv/devenv.nix', 'tooling/direnv/devenv.smoo.nix', 'tooling/direnv/nixpkgs-overlay/**') }}
-      run: |
-        echo "restore-prefix=$RESTORE_PREFIX" >> "$GITHUB_OUTPUT"
-        echo "primary=$RESTORE_PREFIX$SHELL_FILES" >> "$GITHUB_OUTPUT"
+      run: ./tooling/direnv/github-actions-bootstrap.sh nix-store-key
 
-    # A store-only job asks only whether the cache holds this shell's store. When
-    # it does, the lookup is the whole job: nothing is restored, and every step
-    # below is skipped. The steps below read its hit as their gate; in any other
-    # job the lookup does not run and its hit is empty.
     - name: 🔎 Look up the Nix store
       id: nix-store-lookup
       if: steps.runner-kind.outputs.host != 'true' && inputs.store-only == 'true'
@@ -463,23 +161,10 @@ runs:
         primary-key: ${{ steps.nix-store-key.outputs.primary }}
         restore-prefixes-first-match: ${{ steps.nix-store-key.outputs.restore-prefix }}
 
-    # cache-nix-action unpacks through sudo, so the directory it creates on the
-    # way to ~/.cache/nix, ~/.cache itself, belongs to root. Every later step runs
-    # as the runner, and the first one that makes something there (smoo's
-    # cargo-fetch stamp under ~/.cache/smoo) fails with EACCES. ~/.cache/nix inside
-    # it stays the runner's.
     - name: 🏠 Give ~/.cache back to the runner
       if: steps.runner-kind.outputs.host != 'true' && steps.nix-store-lookup.outputs.hit-primary-key != 'true'
       shell: bash
-      run: |
-        mkdir -p "$HOME/.cache"
-        if [ -O "$HOME/.cache" ]; then
-          echo "$HOME/.cache is already the runner's"
-        else
-          ls -ld "$HOME/.cache"
-          sudo chown "$(id -u):$(id -g)" "$HOME/.cache"
-          echo "gave ~/.cache to $(id -un)"
-        fi
+      run: ./tooling/direnv/github-actions-bootstrap.sh restore-home-cache
 
     - name: ⚡ Enable Cachix
       if: steps.runner-kind.outputs.host != 'true' && steps.nix-store-lookup.outputs.hit-primary-key != 'true'
@@ -487,123 +172,11 @@ runs:
       with:
         name: devenv
 
-    # Must run AFTER `cachix use devenv` above: cachix rewrites ~/.config/nix/nix.conf
-    # with only cache.nixos.org + devenv.cachix.org, wiping any earlier extra-substituters.
-    # Wire nix.cache (or SMOO_NIX_CACHE_URL) as an extra Nix binary cache and
-    # configure tooling/direnv/nix-post-build-hook.sh so ephemeral runners
-    # substitute prebuilt closures AND stream newly built derivations mid-build
-    # instead of losing work on timeouts.
     - name: 🔑 Configure Nix binary cache
       if: steps.runner-kind.outputs.host != 'true' && steps.nix-store-lookup.outputs.hit-primary-key != 'true'
       shell: bash
-      run: |
-        nix_conf="${XDG_CONFIG_HOME:-$HOME/.config}/nix/nix.conf"
-        mkdir -p "$(dirname "$nix_conf")"
+      run: ./tooling/direnv/github-actions-bootstrap.sh configure-nix-cache
 
-        pinned_substituters=""
-        pinned_keys=""
-        if [ -f tooling/direnv/nix-binary-cache.sh ]; then
-          # shellcheck source=/dev/null
-          . ./tooling/direnv/nix-binary-cache.sh
-          pinned_substituters="${SMOO_NIX_EXTRA_SUBSTITUTERS:-}"
-          pinned_keys="${SMOO_NIX_EXTRA_TRUSTED_PUBLIC_KEYS:-}"
-        fi
-        if [ -n "$pinned_substituters" ] && [ -n "$pinned_keys" ]; then
-          {
-            echo "extra-substituters = ${pinned_substituters}"
-            echo "extra-trusted-public-keys = ${pinned_keys}"
-          } >> "$nix_conf"
-        fi
-
-        nix_cache_url="${SMOO_NIX_CACHE_URL:-}"
-        remote_server="${NX_SELF_HOSTED_REMOTE_CACHE_SERVER:-}"
-        if [ -z "$nix_cache_url" ] && [ -n "$remote_server" ]; then
-          case "$remote_server" in
-            *"://nx."*) nix_cache_url="$(printf '%s' "$remote_server" | sed 's|://nx\.|://nix.|')" ;;
-          esac
-        fi
-        if [ -z "$nix_cache_url" ] && [ -n "$pinned_substituters" ]; then
-          nix_cache_url="${pinned_substituters%% *}"
-        fi
-        if [ -z "$nix_cache_url" ]; then
-          exit 0
-        fi
-        nix_cache_url="${nix_cache_url%/}"
-
-        if [ -z "$pinned_keys" ]; then
-          pub_key="$(curl -fsSL --max-time 10 "${nix_cache_url}/public-key" 2>/dev/null | tr -d '\r\n' || true)"
-          if [ -n "$pub_key" ]; then
-            {
-              echo "extra-substituters = ${nix_cache_url}"
-              echo "extra-trusted-public-keys = ${pub_key}"
-            } >> "$nix_conf"
-          fi
-        fi
-
-        if [ -n "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ] && [ -n "${ACTIONS_ID_TOKEN_REQUEST_TOKEN:-}" ]; then
-          auth_origin="${NX_SELF_HOSTED_REMOTE_CACHE_OIDC_AUDIENCE:-${remote_server:-$nix_cache_url}}"
-          auth_origin="${auth_origin%/}"
-          sep='?'
-          case "$ACTIONS_ID_TOKEN_REQUEST_URL" in *\?*) sep='&' ;; esac
-          oidc_json="$(curl -fsSL --max-time 15 \
-            -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
-            "${ACTIONS_ID_TOKEN_REQUEST_URL}${sep}audience=${auth_origin}" 2>/dev/null || true)"
-          oidc_token=""
-          if [ -n "$oidc_json" ] && command -v python3 >/dev/null 2>&1; then
-            oidc_token="$(printf '%s' "$oidc_json" | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d.get("value",""), end="")' 2>/dev/null || true)"
-          elif [ -n "$oidc_json" ] && command -v node >/dev/null 2>&1; then
-            oidc_token="$(printf '%s' "$oidc_json" | node -e 'const d=JSON.parse(require("fs").readFileSync(0,"utf8")); process.stdout.write(typeof d?.value==="string"?d.value:"");' 2>/dev/null || true)"
-          fi
-          if [ -n "$oidc_token" ]; then
-            echo "::add-mask::$oidc_token"
-            exch_body="$(mktemp)"
-            exch_code="$(curl -sS --max-time 15 -o "$exch_body" -w '%{http_code}' \
-              -X POST -H "Authorization: Bearer $oidc_token" \
-              "${auth_origin}/v1/auth/oidc-exchange" 2>/dev/null || echo "000")"
-            session_token=""
-            if [ "$exch_code" = "200" ]; then
-              if command -v python3 >/dev/null 2>&1; then
-                session_token="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d.get("token",""), end="")' "$exch_body" 2>/dev/null || true)"
-              elif command -v node >/dev/null 2>&1; then
-                session_token="$(node -e 'const d=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")); process.stdout.write(typeof d?.token==="string"?d.token:"");' "$exch_body" 2>/dev/null || true)"
-              fi
-            fi
-            rm -f "$exch_body"
-            nix_token="${session_token:-$oidc_token}"
-            echo "::add-mask::$nix_token"
-            token_file="$RUNNER_TEMP/smoo-nix-cache-token"
-            netrc_file="$RUNNER_TEMP/smoo-nix-netrc"
-            umask 077
-            printf '%s\n' "$nix_token" > "$token_file"
-            nix_host="${nix_cache_url#*://}"
-            nix_host="${nix_host%%/*}"
-            printf 'machine %s login oauth2 password %s\n' "$nix_host" "$nix_token" > "$netrc_file"
-            echo "netrc-file = ${netrc_file}" >> "$nix_conf"
-            hook_src="$GITHUB_WORKSPACE/tooling/direnv/nix-post-build-hook.sh"
-            if [ -x "$hook_src" ]; then
-              # Stage outside $GITHUB_WORKSPACE so historical checkouts (e.g. release
-              # repair-pending switching to an older commit before this hook existed)
-              # never delete the file out from under nix.conf.
-              hook_path="$RUNNER_TEMP/smoo-nix-post-build-hook.sh"
-              cp -L "$hook_src" "$hook_path"
-              chmod 0755 "$hook_path"
-              echo "post-build-hook = ${hook_path}" >> "$nix_conf"
-            fi
-            {
-              echo "SMOO_NIX_CACHE_URL=${nix_cache_url}"
-              echo "SMOO_NIX_CACHE_TOKEN_FILE=${token_file}"
-            } >> "$GITHUB_ENV"
-            echo "configured Nix binary cache ${nix_cache_url} with OIDC netrc + mid-build post-build-hook"
-          fi
-        fi
-
-    # A host runner's devenv belongs to its image, so install-devenv accepts
-    # whatever is on PATH there. On an ephemeral runner it is held to
-    # devenv.lock's rev. The store cache once restored ~/.nix-profile, and a
-    # prefix match handed the job the CLI of whichever run last populated the
-    # key, which outlived a lock bump until the check existed. It now restores
-    # no profiles, and only a store saved from the same pins (devenv.lock,
-    # devenv.yaml).
     - name: 🧰 Install devenv
       if: steps.nix-store-lookup.outputs.hit-primary-key != 'true'
       shell: bash
@@ -612,84 +185,22 @@ runs:
         SMOO_HOST_RUNNER: ${{ steps.runner-kind.outputs.host }}
       run: ./github-actions-bootstrap.sh install-devenv
 
-    # node_modules + ttsc plugin binaries: GH Actions cache on ephemeral runners.
-    # Host runners keep those under the /var/cache/ci bind (bun / ttsc env).
     - name: 📦 Cache node_modules
       if: steps.runner-kind.outputs.host != 'true' && steps.nix-store-lookup.outputs.hit-primary-key != 'true'
       uses: ./.github/actions/cache-node-modules
 
-    # Only the restore is here: save-nix-devenv saves the plugins when the job ends, after the tasks that run later
-    # have compiled theirs too.
     - name: 🧊 Cache ttsc plugins
       if: >-
         steps.runner-kind.outputs.host != 'true' && steps.nix-store-lookup.outputs.hit-primary-key != 'true' &&
         inputs.test-runtime-only != 'true'
       uses: ./.github/actions/cache-ttsc-plugins
 
-    # smoo.remoteCache with auth: "oidc" sets NX_SELF_HOSTED_REMOTE_CACHE_SERVER without a static token.
-    # Mint ahead of Build devenv shell so smoo.gitSources postinstall provider builds also hit the remote Nx cache.
     - name: 🔑 Mint OIDC session for remote Nx cache
       if: >-
         steps.nix-store-lookup.outputs.hit-primary-key != 'true' && env.NX_SELF_HOSTED_REMOTE_CACHE_SERVER != '' &&
         env.NX_SELF_HOSTED_REMOTE_CACHE_ACCESS_TOKEN == ''
       shell: bash
-      run: |
-        if [ -z "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ] || [ -z "${ACTIONS_ID_TOKEN_REQUEST_TOKEN:-}" ]; then
-          echo "::warning::Remote cache $NX_SELF_HOSTED_REMOTE_CACHE_SERVER has no static token and GitHub Actions OIDC env is unavailable; continuing with local cache only"
-          echo "NX_SELF_HOSTED_REMOTE_CACHE_SERVER=" >> "$GITHUB_ENV"
-          echo "NX_SELF_HOSTED_REMOTE_CACHE_OIDC_AUDIENCE=" >> "$GITHUB_ENV"
-          exit 0
-        fi
-        audience="${NX_SELF_HOSTED_REMOTE_CACHE_OIDC_AUDIENCE:-$NX_SELF_HOSTED_REMOTE_CACHE_SERVER}"
-        audience="${audience%/}"
-        exchange_server="${NX_SELF_HOSTED_REMOTE_CACHE_SERVER%/}"
-        sep='?'
-        case "$ACTIONS_ID_TOKEN_REQUEST_URL" in *\?*) sep='&' ;; esac
-        oidc_json="$(curl -fsSL --max-time 15 \
-          -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
-          "${ACTIONS_ID_TOKEN_REQUEST_URL}${sep}audience=${audience}" 2>/dev/null || true)"
-        oidc_token=""
-        if [ -n "$oidc_json" ] && command -v python3 >/dev/null 2>&1; then
-          oidc_token="$(printf '%s' "$oidc_json" | python3 -c 'import json,sys; d=json.load(sys.stdin); v=d.get("value",""); print(v if isinstance(v,str) else "", end="")' 2>/dev/null || true)"
-        elif [ -n "$oidc_json" ] && command -v node >/dev/null 2>&1; then
-          oidc_token="$(printf '%s' "$oidc_json" | node -e 'const d=JSON.parse(require("fs").readFileSync(0,"utf8")); process.stdout.write(typeof d?.value==="string"?d.value:"");' 2>/dev/null || true)"
-        fi
-        if [ -z "$oidc_token" ]; then
-          echo "::warning::Failed to mint GitHub Actions OIDC token for $audience; continuing with local cache only"
-          echo "NX_SELF_HOSTED_REMOTE_CACHE_SERVER=" >> "$GITHUB_ENV"
-          echo "NX_SELF_HOSTED_REMOTE_CACHE_OIDC_AUDIENCE=" >> "$GITHUB_ENV"
-          exit 0
-        fi
-        echo "::add-mask::$oidc_token"
-        exch_body="$(mktemp)"
-        trap 'rm -f "$exch_body"' EXIT
-        exch_status="$(curl -sS --max-time 15 -o "$exch_body" -w '%{http_code}' \
-          -X POST -H "Authorization: Bearer $oidc_token" \
-          "${exchange_server}/v1/auth/oidc-exchange" 2>/dev/null || echo "000")"
-        if [ "$exch_status" = "200" ]; then
-          session_token=""
-          session_ttl="0"
-          if command -v python3 >/dev/null 2>&1; then
-            session_token="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); t=d.get("token",""); print(t if isinstance(t,str) else "", end="")' "$exch_body" 2>/dev/null || true)"
-            session_ttl="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d.get("ttlSeconds",0), end="")' "$exch_body" 2>/dev/null || echo 0)"
-          elif command -v node >/dev/null 2>&1; then
-            session_token="$(node -e 'const d=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")); process.stdout.write(typeof d?.token==="string"?d.token:"");' "$exch_body" 2>/dev/null || true)"
-            session_ttl="$(node -e 'const d=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")); process.stdout.write(String(d?.ttlSeconds??0));' "$exch_body" 2>/dev/null || echo 0)"
-          fi
-          if [ -n "$session_token" ]; then
-            echo "::add-mask::$session_token"
-            echo "NX_SELF_HOSTED_REMOTE_CACHE_ACCESS_TOKEN=$session_token" >> "$GITHUB_ENV"
-            echo "exchanged GitHub Actions OIDC token for ${session_ttl}s remote cache session on $audience"
-            exit 0
-          fi
-        fi
-        if [ "$exch_status" = "404" ] || [ "$exch_status" = "405" ]; then
-          echo "NX_SELF_HOSTED_REMOTE_CACHE_ACCESS_TOKEN=$oidc_token" >> "$GITHUB_ENV"
-          echo "minted direct GitHub Actions OIDC token for remote cache $audience"
-        else
-          echo "::warning::Remote cache OIDC session exchange on $audience failed (HTTP $exch_status); continuing with local cache only"
-          echo "NX_SELF_HOSTED_REMOTE_CACHE_SERVER=" >> "$GITHUB_ENV"
-        fi
+      run: ./tooling/direnv/github-actions-bootstrap.sh mint-nx-oidc
 
     - name: 🐚 Build devenv shell
       if: steps.nix-store-lookup.outputs.hit-primary-key != 'true'
@@ -700,63 +211,13 @@ runs:
         SMOO_TEST_RUNTIME_ONLY: ${{ inputs.test-runtime-only }}
       run: ./github-actions-bootstrap.sh build-shell
 
-    # On self-hosted NixOS runners with a loopback nix-public-signer daemon
-    # (127.0.0.1:5002), countersign this public repo's devenv profile closure
-    # with the dedicated public signing key so Harmonia serves it anonymously
-    # to ubuntu-latest, fork PRs, and contributors without touching private repos.
     - name: 🔏 Countersign public Nix closure on host
       if: >-
         steps.runner-kind.outputs.host == 'true' && steps.nix-store-lookup.outputs.hit-primary-key != 'true' &&
         inputs.test-runtime-only != 'true'
       shell: bash
-      run: |
-        if [ ! -f tooling/direnv/nix-binary-cache.sh ]; then
-          exit 0
-        fi
-        if [ -z "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ] || [ -z "${ACTIONS_ID_TOKEN_REQUEST_TOKEN:-}" ]; then
-          exit 0
-        fi
-        profile_link="${DEVENV_WORKDIR:-$PWD}/tooling/direnv/.devenv/profile"
-        if [ ! -L "$profile_link" ] && [ ! -e "$profile_link" ]; then
-          exit 0
-        fi
-        profile_path="$(realpath "$profile_link" 2>/dev/null || true)"
-        case "$profile_path" in
-          /nix/store/*) ;;
-          *) exit 0 ;;
-        esac
-        sep='?'
-        case "$ACTIONS_ID_TOKEN_REQUEST_URL" in *\?*) sep='&' ;; esac
-        oidc_json="$(curl -fsSL --max-time 10 \
-          -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
-          "${ACTIONS_ID_TOKEN_REQUEST_URL}${sep}audience=nix-public-signer" 2>/dev/null || true)"
-        oidc_token=""
-        if [ -n "$oidc_json" ] && command -v jq >/dev/null 2>&1; then
-          oidc_token="$(printf '%s' "$oidc_json" | jq -r '.value // empty' 2>/dev/null || true)"
-        elif [ -n "$oidc_json" ] && command -v python3 >/dev/null 2>&1; then
-          oidc_token="$(printf '%s' "$oidc_json" | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d.get("value",""), end="")' 2>/dev/null || true)"
-        fi
-        if [ -z "$oidc_token" ]; then
-          exit 0
-        fi
-        echo "::add-mask::$oidc_token"
-        payload="$(printf '{"paths":["%s"]}' "$profile_path")"
-        code="$(curl -sS --max-time 120 -o /dev/null -w '%{http_code}' \
-          -X POST -H "Authorization: Bearer $oidc_token" -H "Content-Type: application/json" \
-          --data "$payload" "http://127.0.0.1:5002/sign" 2>/dev/null || echo "000")"
-        if [ "$code" = "200" ]; then
-          echo "countersigned public Nix closure: $profile_path"
-        fi
-    # Saved as soon as the shell is built, whatever the rest of the job does.
-    # The combined cache-nix-action saved in its post phase, which runs only
-    # after a green job (post-if: success()), so a job that went red or hit its
-    # timeout after a cold build never saved the store it built, and every later
-    # run built it from source again. Measured on Publish run 48616467200: each
-    # macOS leg spent 64 minutes in this setup, 55 of them compiling the shell's
-    # own derivations one after another (scriptc's four runtimes 35 min, mbx and
-    # its crates 9, tsc 3.5, coreutils-tee 3.7, scriptc 2), and was cancelled at
-    # its timeout before any save. The save looks the key up first and does
-    # nothing when another job already saved it.
+      run: ./tooling/direnv/github-actions-bootstrap.sh countersign-nix-closure
+
     - name: 🧊 Save Nix store
       if: >-
         steps.runner-kind.outputs.host != 'true' && steps.nix-store-lookup.outputs.hit-primary-key != 'true' &&
@@ -769,29 +230,9 @@ runs:
         primary-key: ${{ steps.nix-store-key.outputs.primary }}
         gc-max-store-size: 1G
 
-    # smoo.mbxRemote: the job env names the mbx remote cache, and Cargo reaches it only through mbx's Cargo shim, so the
-    # shim goes first on PATH for every later step. mbx setup runs under a scratch HOME, where Linux's XDG_DATA_HOME and
-    # macOS's Application Support name the same directory, so it writes none of the runner's editor or mise
-    # configuration and the shim's path is known rather than parsed from its output. The shim records the shell's mbx.
     - name: 🦀 Route Cargo through mbx
       if: >-
         steps.nix-store-lookup.outputs.hit-primary-key != 'true' && inputs.test-runtime-only != 'true' &&
         env.MBX_REMOTE_URL != '' && hashFiles('Cargo.lock') != ''
       shell: bash
-      run: |
-        if ! mbx=$(command -v mbx); then
-          echo "::error::smoo.mbxRemote is declared but the devenv shell provides no mbx; add mbx to tooling/direnv/devenv.nix"
-          exit 1
-        fi
-        home="$RUNNER_TEMP/mbx-setup"
-        data="$home/Library/Application Support"
-        mkdir -p "$data"
-        HOME="$home" XDG_DATA_HOME="$data" XDG_CONFIG_HOME="$home/config" XDG_CACHE_HOME="$home/cache" \
-          MBX_CACHE_DIR="$home/cache/mbx" "$mbx" setup --yes
-        shim="$data/mbx/bin"
-        if [ ! -x "$shim/cargo" ]; then
-          echo "::error::$mbx setup --yes wrote no Cargo shim at $shim/cargo"
-          exit 1
-        fi
-        echo "$shim" >> "$GITHUB_PATH"
-        echo "Cargo runs through mbx ($mbx), remote $MBX_REMOTE_URL, namespace $MBX_REMOTE_NAMESPACE"
+      run: ./tooling/direnv/github-actions-bootstrap.sh route-cargo-mbx

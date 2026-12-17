@@ -480,8 +480,13 @@ describe('managed cache actions', () => {
       // are not archived, so the step after the restore drops the stamp and only an install in this checkout can
       // claim the tree current (Publish runs 39132666631 and 39143439571 skipped that install).
       expect(await readFile(stamp, 'utf8')).toBe('{}\n');
+      const bootstrap = join(REPO_ROOT, 'tooling', 'direnv', 'github-actions-bootstrap.sh');
+      const resolvedDropStamp = dropStamp.replaceAll(
+        './tooling/direnv/github-actions-bootstrap.sh',
+        `bash '${bootstrap.replaceAll("'", "'\\''")}'`,
+      );
       expect(
-        Bun.spawnSync(['bash', '-c', dropStamp], { cwd: join(temp, 'checkout'), stderr: 'inherit' }).exitCode,
+        Bun.spawnSync(['bash', '-c', resolvedDropStamp], { cwd: join(temp, 'checkout'), stderr: 'inherit' }).exitCode,
       ).toBe(0);
       await expect(readFile(stamp, 'utf8')).rejects.toThrow('ENOENT');
       expect(await readFile(manifest, 'utf8')).toBe(content);
@@ -524,7 +529,9 @@ describe('managed cache actions', () => {
 
     // A hash has a fixed length, so a prefix that ends right after it matches only stores saved from these pins.
     expect(restorePrefix).toEndWith(`-${pinsHash}-`);
-    expect(keyStep?.run).toContain('echo "primary=$RESTORE_PREFIX$SHELL_FILES"');
+    expect(keyStep?.run).toBe('./tooling/direnv/github-actions-bootstrap.sh nix-store-key');
+    const bootstrapText = await readFile(join(REPO_ROOT, 'tooling', 'direnv', 'github-actions-bootstrap.sh'), 'utf8');
+    expect(bootstrapText).toContain('echo "primary=${RESTORE_PREFIX:-}${SHELL_FILES:-}"');
     // devenv.lock locks the overlay as a path without a narHash, so only hashing it directly notices an edit.
     expect(shellFiles).toContain("'tooling/direnv/nixpkgs-overlay/**'");
     // The lookup, the restore and the save name one key, so a store saved under it is the one the next job finds.
@@ -743,7 +750,9 @@ describe('CI workflow rendering by repo shape', () => {
 
     expect(cleanup).toContain('    environment: staging\n');
     expect(cleanup).toContain('          CLOUDFLARE_API_TOKEN: ${{ secrets.CF_STAGE_TOKEN }}\n');
-    expect(cleanup).toContain('git clone --filter=blob:none https://git.example.test/shared.git "$root/../shared"');
+    expect(cleanup).toContain(
+      "./github-actions-bootstrap.sh checkout-sibling-sources --checkout ../shared https://git.example.test/shared.git '' ''",
+    );
   });
 
   it('threads the declared Cargo credentials into the preview cleanup job', () => {

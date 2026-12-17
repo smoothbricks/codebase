@@ -4,37 +4,48 @@ import { createHash } from 'node:crypto';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { setupDevenvSteps } from '../__tests__/setup-devenv-steps.js';
+import { BOOTSTRAP_SCRIPT_PATH, resolveBootstrapStepRun, setupDevenvSteps } from '../__tests__/setup-devenv-steps.js';
 import { CI_CONCURRENCY_GROUP } from './ci-workflow.js';
 
 const action = readFileSync(
   new URL('../../managed/templates/github/actions/setup-devenv/action.yml', import.meta.url),
   'utf8',
 );
-const assignments = action.split('\n').filter((line) => line.trimStart().startsWith('scope=$('));
+const bootstrap = readFileSync(BOOTSTRAP_SCRIPT_PATH, 'utf8');
 /** The steps that scope a mutable host cache, each from its `- name:` line to the next step's. */
-const scopedSteps = action.split(/\n(?= {4}- name: )/).filter((step) => step.includes('scope=$('));
+const scopedSteps = action
+  .split(/\n(?= {4}- name: )/)
+  .filter(
+    (step) =>
+      step.includes('locate-nx-cache') || step.includes('locate-devenv-state') || step.includes('locate-cargo-target'),
+  );
+const scopedStepMaps = setupDevenvSteps().filter((candidate) =>
+  String(candidate.get('name')).includes('on the shared bind'),
+);
 /** What CI's concurrency group is named after: a pull request's number, or the ref for pushes. */
 const concurrencyIdentity = CI_CONCURRENCY_GROUP.slice('CI-'.length);
 
 function scope(overrides: Record<string, string> = {}): string {
-  const assignment = assignments[1];
-  if (!assignment) throw new Error('The setup action must scope its mutable host caches');
-  const result = Bun.spawnSync(['bash', '-ceu', `${assignment}\nprintf '%s' "$scope"`], {
-    env: {
-      ...process.env,
-      GITHUB_WORKFLOW: 'CI',
-      GITHUB_REF: 'refs/pull/10/merge',
-      SCOPE_REF: '10',
-      GITHUB_JOB: 'main',
-      RUNNER_OS: 'Linux',
-      RUNNER_ARCH: 'X64',
-      ...overrides,
-      CACHE_SCOPE: overrides.CACHE_SCOPE || overrides.GITHUB_JOB || 'main',
+  const fnMatch = /host_cache_scope\(\) \{[\s\S]*?\n\}/.exec(bootstrap);
+  if (!fnMatch) throw new Error('github-actions-bootstrap.sh must define host_cache_scope');
+  const result = Bun.spawnSync(
+    ['bash', '-ceu', `${fnMatch[0]}\nhost_cache_scope "$GITHUB_WORKFLOW" "$SCOPE_REF" "$CACHE_SCOPE"`],
+    {
+      env: {
+        ...process.env,
+        GITHUB_WORKFLOW: 'CI',
+        GITHUB_REF: 'refs/pull/10/merge',
+        SCOPE_REF: '10',
+        GITHUB_JOB: 'main',
+        RUNNER_OS: 'Linux',
+        RUNNER_ARCH: 'X64',
+        ...overrides,
+        CACHE_SCOPE: overrides.CACHE_SCOPE || overrides.GITHUB_JOB || 'main',
+      },
     },
-  });
+  );
   expect(result.exitCode).toBe(0);
-  return result.stdout.toString();
+  return result.stdout.toString().trim();
 }
 
 /** Execute all three managed host steps, recording only the privileged filesystem boundary. */
@@ -50,12 +61,19 @@ function mutablePaths(cacheScope = ''): string[] {
       'ln() { printf "ln %s\n" "$*"; }',
       'mountpoint() { return 1; }',
       'sudo() { printf "sudo %s\n" "$*"; }',
+      'export -f mkdir rm ln mountpoint sudo',
     ].join('\n');
-    for (const step of setupDevenvSteps().filter((candidate) =>
-      String(candidate.get('name')).includes('on the shared bind'),
-    )) {
+    for (const step of scopedStepMaps) {
       const result = Bun.spawnSync(
-        ['bash', '--noprofile', '--norc', '-eo', 'pipefail', '-c', `${stubs}\n${String(step.get('run'))}`],
+        [
+          'bash',
+          '--noprofile',
+          '--norc',
+          '-eo',
+          'pipefail',
+          '-c',
+          `${stubs}\n${resolveBootstrapStepRun(String(step.get('run')))}`,
+        ],
         {
           cwd: bind,
           env: {
@@ -109,17 +127,17 @@ function mutablePaths(cacheScope = ''): string[] {
 
 describe('host CI mutable cache isolation', () => {
   test('Nx, devenv and the Cargo target use the same exact workflow/pull request or ref/job/platform identity', () => {
-    expect(assignments).toHaveLength(3);
+    expect(scopedSteps).toHaveLength(3);
     for (const step of scopedSteps) {
       expect(step).toContain('CACHE_SCOPE: ${{ inputs.cache-scope || github.job }}');
       expect(step).not.toMatch(/\bGITHUB_(?:WORKFLOW|JOB)=/);
     }
-    expect(assignments[1]?.trim()).toBe(assignments[2]?.trim());
-    expect(action).toContain('/${lane:-default}/$scope');
-    expect(action).toContain('/${lane:-default}/$DEVENV_STATE_JOB/$scope');
-    expect(action).toContain('NX_CACHE_DIRECTORY=$NX_CACHE_ROOT/cache');
-    expect(action).toContain('NX_WORKSPACE_DATA_DIRECTORY=$NX_CACHE_ROOT/workspace-data');
-    expect(action).toContain('root="$CARGO_TARGET_BIND/$CARGO_TARGET_REPO/${lane:-default}/$scope"');
+    expect(bootstrap).toContain('host_cache_scope()');
+    expect(bootstrap).toContain('/${lane:-default}/$scope');
+    expect(bootstrap).toContain('/${lane:-default}/$DEVENV_STATE_JOB/$scope');
+    expect(bootstrap).toContain('NX_CACHE_DIRECTORY=$nx_cache_root/cache');
+    expect(bootstrap).toContain('NX_WORKSPACE_DATA_DIRECTORY=$nx_cache_root/workspace-data');
+    expect(bootstrap).toContain('root="$cargo_target_bind/$CARGO_TARGET_REPO/${lane:-default}/$scope"');
   });
 
   // A merged close carries the base branch's ref, so hashing github.ref gave two
@@ -130,11 +148,9 @@ describe('host CI mutable cache isolation', () => {
     for (const step of scopedSteps) {
       expect(step).toContain(`\n        SCOPE_REF: ${concurrencyIdentity}\n`);
     }
-    expect(action).toContain('NX_CACHE_ROOT=$(scope_root "$GITHUB_WORKFLOW" "$CACHE_SCOPE" "$SCOPE_REF")');
-    for (const assignment of assignments.slice(1)) {
-      expect(assignment).toContain('"$SCOPE_REF"');
-      expect(assignment).not.toContain('GITHUB_REF');
-    }
+    expect(bootstrap).toContain('nx_cache_root=$(scope_root "$GITHUB_WORKFLOW" "$CACHE_SCOPE" "$SCOPE_REF")');
+    expect(bootstrap).toContain('scope=$(host_cache_scope "$GITHUB_WORKFLOW" "$SCOPE_REF" "$CACHE_SCOPE")');
+    expect(bootstrap).not.toContain('GITHUB_REF"');
   });
 
   test('pull requests merged into one base branch keep their own scopes', () => {
@@ -177,10 +193,12 @@ describe('host CI mutable cache isolation', () => {
   });
   const BASH = Bun.which('bash') ?? 'bash';
   test('unsafe cache identities refuse before a mutable path or environment write', () => {
-    for (const step of scopedSteps) {
-      const run = step.slice(step.indexOf('      run: |\n') + '      run: |\n'.length);
+    for (const step of scopedStepMaps) {
+      const run = resolveBootstrapStepRun(String(step.get('run')));
       for (const identity of ['test\nNODE_OPTIONS=bad', 'test\rbreak', 'test with space', '$(command)']) {
-        const result = Bun.spawnSync([BASH, '-ceu', run], { env: { CACHE_SCOPE: identity } });
+        const result = Bun.spawnSync([BASH, '-ceu', run], {
+          env: { PATH: process.env.PATH ?? '', CACHE_SCOPE: identity },
+        });
         expect(result.exitCode).toBe(2);
         expect(result.stderr.toString()).toContain('cache-scope must be a single-line job or matrix identity');
       }
@@ -208,9 +226,9 @@ describe('host CI mutable cache isolation', () => {
   test('exports a shared CI_CAS_ROOT across concurrent host scopes', async () => {
     const bind = mkdtempSync(join(tmpdir(), 'setup-devenv-cas-'));
     try {
-      const locateStep = scopedSteps[0];
+      const locateStep = scopedStepMaps[0];
       if (locateStep === undefined) throw new Error('missing locate step');
-      const run = locateStep.slice(locateStep.indexOf('      run: |\n') + '      run: |\n'.length);
+      const run = resolveBootstrapStepRun(String(locateStep.get('run')));
       const readSharedCaches = (cacheScope: string, scopeRef: string): { cas: string; ttscGo: string } => {
         const githubEnv = join(bind, `github-env-${cacheScope}-${scopeRef}`);
         const result = Bun.spawnSync([BASH, '-ceu', run], {

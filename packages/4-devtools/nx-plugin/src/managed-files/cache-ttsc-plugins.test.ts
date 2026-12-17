@@ -4,6 +4,7 @@ import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSyn
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import typia from 'typia';
+import { resolveBootstrapStepRun } from '../__tests__/setup-devenv-steps.js';
 
 /**
  * The managed ttsc plugin cache has two halves that meet only through the job's environment: setup restores, and the
@@ -54,9 +55,12 @@ function ambientEnvironment(): Record<string, string> {
 /** Runs a step's script the way GitHub runs a bash step. */
 function runScript(step: ActionStep, env: Record<string, string>) {
   if (step.run === undefined) throw new Error(`${step.name} has no script`);
-  const result = Bun.spawnSync(['bash', '--noprofile', '--norc', '-eo', 'pipefail', '-c', step.run], {
-    env: { ...ambientEnvironment(), ...env },
-  });
+  const result = Bun.spawnSync(
+    ['bash', '--noprofile', '--norc', '-eo', 'pipefail', '-c', resolveBootstrapStepRun(step.run)],
+    {
+      env: { ...ambientEnvironment(), ...env },
+    },
+  );
   return { status: result.exitCode, stdout: result.stdout.toString(), stderr: result.stderr.toString() };
 }
 

@@ -2,7 +2,7 @@ import { describe, expect, test } from 'bun:test';
 import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { saveNixDevenvSteps, setupDevenvSteps } from '../__tests__/setup-devenv-steps.js';
+import { resolveBootstrapStepRun, saveNixDevenvSteps, setupDevenvSteps } from '../__tests__/setup-devenv-steps.js';
 
 const locate = setupDevenvSteps().find((step) =>
   String(step.get('name')).includes('Locate devenv state on the shared bind'),
@@ -37,7 +37,7 @@ function locateDevenvState(host: Host) {
       'mkdir() { echo "mkdir $*"; }',
       'rm() { echo "rm $*"; }',
       'ln() { echo "ln $*"; }',
-      'mountpoint_calls=0',
+      'export mountpoint_calls=0',
       'mountpoint() {',
       '  echo "mountpoint $*"',
       '  mountpoint_calls=$((mountpoint_calls + 1))',
@@ -50,9 +50,18 @@ function locateDevenvState(host: Host) {
       '    mount) return "$MOUNT_STATUS" ;;',
       '  esac',
       '}',
+      'export -f mkdir rm ln mountpoint sudo',
     ].join('\n');
     const result = Bun.spawnSync(
-      ['bash', '--noprofile', '--norc', '-eo', 'pipefail', '-c', `${stubs}\n${String(locate.get('run'))}`],
+      [
+        'bash',
+        '--noprofile',
+        '--norc',
+        '-eo',
+        'pipefail',
+        '-c',
+        `${stubs}\n${resolveBootstrapStepRun(String(locate.get('run')))}`,
+      ],
       {
         cwd: dir,
         env: {
@@ -159,9 +168,23 @@ describe('the stable devenv path in setup-devenv', () => {
  */
 function releaseMounts(jobEnv: Record<string, string>, umountStatus = 0) {
   if (!release) throw new Error('save-nix-devenv has no step that releases the job-owned host cache mounts');
-  const stub = ['sudo() {', '  echo "sudo $*"', '  [ "$1" != umount ] || return "$UMOUNT_STATUS"', '}'].join('\n');
+  const stub = [
+    'sudo() {',
+    '  echo "sudo $*"',
+    '  [ "$1" != umount ] || return "$UMOUNT_STATUS"',
+    '}',
+    'export -f sudo',
+  ].join('\n');
   const result = Bun.spawnSync(
-    ['bash', '--noprofile', '--norc', '-eo', 'pipefail', '-c', `${stub}\n${String(release.get('run'))}`],
+    [
+      'bash',
+      '--noprofile',
+      '--norc',
+      '-eo',
+      'pipefail',
+      '-c',
+      `${stub}\n${resolveBootstrapStepRun(String(release.get('run')))}`,
+    ],
     { env: { PATH: process.env.PATH ?? '', UMOUNT_STATUS: String(umountStatus), ...jobEnv } },
   );
   return {

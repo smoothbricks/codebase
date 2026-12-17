@@ -1,6 +1,7 @@
 import { spawn } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { appendFile } from 'node:fs/promises';
+import { join } from 'node:path';
 import { PERMANENT_DEPLOY_TAG, stageDeploysProject, STAGING_DEPLOY_TAG } from '@smoothbricks/nx-plugin/deploy-policy';
 import { runtimeInputFailureReports } from '@smoothbricks/nx-plugin/runtime-input-policy';
 import { PLATFORM_TARGET_GLOBS, RELEASE_CONFIGURATION } from '@smoothbricks/nx-plugin/workspace-config-policy';
@@ -14,10 +15,10 @@ import {
   readSmooGithub,
 } from '../lib/json.js';
 import { remoteChild, RemoteHttpTimeoutError } from '../lib/remote-http.js';
-import { printCommandOutput, runStatus, runText } from '../lib/run.js';
+import { CliDiagnosticError, printCommandOutput, run, runResult, runStatus, runText } from '../lib/run.js';
 import { type ProjectTargets, readProjectTargets } from '../nx/index.js';
 import { type DeploymentStage, isPullRequestStage, parseDeploymentStage, pullRequestStage } from '../wrangler/stage.js';
-import { ciApiContext, ciApiRequest } from './api.js';
+import { ciApiContext, ciApiRequest, ensureCiPullRequest } from './api.js';
 import type { NxTargetRun } from './outputs.js';
 
 export interface GithubActionsEventPayload {
@@ -855,4 +856,131 @@ export function githubCommitStatusesWritable(
   // positively identified fork is skipped: incomplete payloads still attempt the
   // write and preserve the API error instead of silently hiding a permissions fault.
   return !repository || !headRepository || headRepository === repository;
+}
+
+export interface CollectMacosVerifyOptions {
+  outDir: string;
+  crossTests?: string;
+  goTests?: string;
+}
+
+export async function githubCiCollectMacosVerify(
+  root: string,
+  options: CollectMacosVerifyOptions,
+  dependencies: GithubCiNxRunManyDependencies = {},
+): Promise<void> {
+  await githubCiNxRunMany(root, { targets: 'build', collectOutputs: join(options.outDir, 'build') }, dependencies);
+  await githubCiNxRunMany(
+    root,
+    {
+      targets: '*-arm64-macos',
+      configuration: RELEASE_CONFIGURATION,
+      collectOutputs: join(options.outDir, 'macos'),
+    },
+    dependencies,
+  );
+  if (options.crossTests) {
+    await githubCiNxRunMany(
+      root,
+      { targets: options.crossTests, collectOutputs: join(options.outDir, 'cross-tests') },
+      dependencies,
+    );
+  }
+  if (options.goTests) {
+    await githubCiNxRunMany(
+      root,
+      { targets: options.goTests, collectOutputs: join(options.outDir, 'go-tests') },
+      dependencies,
+    );
+  }
+}
+
+export async function githubCiRestoreReleaseState(
+  root: string,
+  stateDir: string,
+  expectedReleaseSha: string,
+): Promise<void> {
+  const actual = readFileSync(join(stateDir, 'release-head'), 'utf8').trim();
+  if (!expectedReleaseSha || actual !== expectedReleaseSha) {
+    throw new CliDiagnosticError('Release state does not match the validated candidate SHA.');
+  }
+  const bundlePath = join(stateDir, 'release-state.bundle');
+  await run('git', ['bundle', 'verify', bundlePath], root);
+  await run('git', ['fetch', bundlePath, 'HEAD', '--tags'], root);
+  const fetchedSha = (await runText('git', ['rev-parse', 'FETCH_HEAD'], root)).trim();
+  if (fetchedSha !== expectedReleaseSha) {
+    throw new CliDiagnosticError('Release bundle HEAD does not match the validated candidate SHA.');
+  }
+  await run('git', ['reset', '--hard', expectedReleaseSha], root);
+}
+
+export async function githubCiPushManagedFiles(
+  root: string,
+  environment: NodeJS.ProcessEnv = process.env,
+): Promise<void> {
+  const status = (await runText('git', ['status', '--porcelain'], root)).trim();
+  if (!status) {
+    console.log('Managed files are in sync; nothing to do.');
+    return;
+  }
+  console.log('Pending managed-file changes:');
+  console.log(status);
+
+  const workflowChanges = (await runText('git', ['status', '--porcelain', '--', '.github/workflows'], root)).trim();
+  if (
+    workflowChanges &&
+    environment.GITHUB_SERVER_URL === 'https://github.com' &&
+    environment.MANAGED_FILES_TOKEN_CONFIGURED !== 'true'
+  ) {
+    console.error(
+      [
+        '::error title=MANAGED_FILES_TOKEN required::Managed update touches .github/workflows/* but repository secret MANAGED_FILES_TOKEN is not set.',
+        '',
+        'GitHub refuses pushes that create/update workflow files when the credentials are the default GITHUB_TOKEN / a GitHub App without the workflows permission:',
+        '  refusing to allow a GitHub App to create or update workflow ... without `workflows` permission',
+        '',
+        'Fix:',
+        '  1. Create a GitHub App (or PAT) with contents:write, pull-requests:write, workflows:write',
+        '  2. Install it on this repo',
+        '  3. Store an installation token or PAT as repository secret MANAGED_FILES_TOKEN',
+        '  4. Re-run this workflow',
+        '',
+        'Workflow files that would be updated:',
+        workflowChanges,
+      ].join('\n'),
+    );
+    throw new CliDiagnosticError('MANAGED_FILES_TOKEN is required to push workflow updates.');
+  }
+
+  await run('git', ['config', 'user.name', 'github-actions[bot]'], root);
+  await run('git', ['config', 'user.email', '41898282+github-actions[bot]@users.noreply.github.com'], root);
+  await run('git', ['switch', '-C', 'chore/managed-files'], root);
+  await run('git', ['add', '-A'], root);
+  await run('git', ['commit', '-m', 'chore: regenerate smoo-managed files'], root);
+
+  const push = await runResult('git', ['push', '--force', 'origin', 'chore/managed-files'], root);
+  if (push.exitCode !== 0) {
+    printCommandOutput(push.stdout, push.stderr);
+    if (push.stderr.includes('workflows')) {
+      console.error(
+        [
+          '',
+          '::error title=workflows permission missing::Push rejected because the token cannot update GitHub Actions workflow files.',
+          'Set repository secret MANAGED_FILES_TOKEN to a GitHub App/PAT with contents:write + pull-requests:write + workflows:write, then re-run.',
+        ].join('\n'),
+      );
+    }
+    throw new CliDiagnosticError(`git push --force origin chore/managed-files failed with exit code ${push.exitCode}`);
+  }
+
+  const base = environment.GITHUB_REF_NAME;
+  if (!base) {
+    throw new CliDiagnosticError('GITHUB_REF_NAME is required to open the managed-files pull request.');
+  }
+  await ensureCiPullRequest({
+    head: 'chore/managed-files',
+    base,
+    title: 'chore: regenerate smoo-managed files',
+    body: 'Automated refresh of smoo-managed files after drift (usually a `@smoothbricks/cli` pin bump). One persistent PR; re-runs force-push this branch in place. Review the template changes — do NOT enable auto-merge.',
+  });
 }

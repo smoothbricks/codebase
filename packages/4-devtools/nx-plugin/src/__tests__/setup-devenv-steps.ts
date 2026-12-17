@@ -1,4 +1,17 @@
 import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+
+export const BOOTSTRAP_SCRIPT_PATH = fileURLToPath(
+  new URL('../../managed/raw/tooling/direnv/github-actions-bootstrap.sh', import.meta.url),
+);
+
+/** Rewrite relative bootstrap script paths in a step `run:` command so tests can execute it from any tempdir cwd. */
+export function resolveBootstrapStepRun(run: string): string {
+  const quoted = `'${BOOTSTRAP_SCRIPT_PATH.replaceAll("'", "'\\''")}'`;
+  return run
+    .replaceAll('./tooling/direnv/github-actions-bootstrap.sh', `bash ${quoted}`)
+    .replaceAll('./github-actions-bootstrap.sh', `bash ${quoted}`);
+}
 
 /** A managed action, as the YAML parser reads it. */
 function managedAction(name: string): unknown {

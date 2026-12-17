@@ -517,19 +517,17 @@ function yamlLinesForStep(step: CiWorkflowStep, options: CiWorkflowDefinitionOpt
       return nxSmartStep(step, 'lint', 'Lint');
     case CiWorkflowStepKind.UnitTests:
       return nxSmartStep(step, 'test', 'Unit Tests');
-    case CiWorkflowStepKind.CrossToolchainPreflight:
-      // The repository's own preflight, the same one the publish workflow's
-      // cross artifact job runs — an SDK to provision, a linker to check.
-      // `working-directory: .` because this workflow's steps default to the
-      // direnv shell directory while a preflight is repository-relative.
+    case CiWorkflowStepKind.CrossToolchainPreflight: {
+      const preflightLines = crossToolchainPreflight(options);
       return [
         `      - name: ${step.name}`,
         '        working-directory: .',
         ...platformProducerStepEnvLines(options),
-        '        run: |',
-        '          set -euo pipefail',
-        ...crossToolchainPreflight(options).map((line) => `          ${line}`),
+        ...(preflightLines.length === 1
+          ? [`        run: ${preflightLines[0]}`]
+          : ['        run: |', '          set -euo pipefail', ...preflightLines.map((line) => `          ${line}`)]),
       ];
+    }
     case CiWorkflowStepKind.CrossTestArchives: {
       const targets = (
         hasCiLinuxCrossMacosVerify(options)
@@ -581,25 +579,18 @@ function yamlLinesForStep(step: CiWorkflowStep, options: CiWorkflowDefinitionOpt
     case CiWorkflowStepKind.MacosVerifyBuild: {
       const darwinArchives = darwinCrossTestArchives(options);
       const darwinGoManifests = darwinGoCrossTestManifests(options);
-      const commands = [
-        `smoo github-ci nx-run-many --targets build --collect-outputs "${githubExpression('runner.temp')}/ci-macos-verify/build"`,
-        `smoo github-ci nx-run-many --targets "*-arm64-macos" --configuration production --collect-outputs "${githubExpression('runner.temp')}/ci-macos-verify/macos"`,
-        ...(darwinArchives.length > 0
-          ? [
-              `smoo github-ci nx-run-many --targets "${darwinArchives.map((a) => cargoCrossTestArchiveTargetName(a.triple)).join(',')}" --collect-outputs "${githubExpression('runner.temp')}/ci-macos-verify/cross-tests"`,
-            ]
-          : []),
-        ...(darwinGoManifests.length > 0
-          ? [
-              `smoo github-ci nx-run-many --targets "${[...new Set(darwinGoManifests.map((m) => m.target))].join(',')}" --collect-outputs "${githubExpression('runner.temp')}/ci-macos-verify/go-tests"`,
-            ]
-          : []),
-      ];
+      const crossTestsArg =
+        darwinArchives.length > 0
+          ? ` --cross-tests "${darwinArchives.map((a) => cargoCrossTestArchiveTargetName(a.triple)).join(',')}"`
+          : '';
+      const goTestsArg =
+        darwinGoManifests.length > 0
+          ? ` --go-tests "${[...new Set(darwinGoManifests.map((m) => m.target))].join(',')}"`
+          : '';
       return [
         `      - name: ${step.name}`,
         ...platformProducerStepEnvLines(options),
-        '        run:',
-        ...commands.map((cmd, idx) => `          ${cmd}${idx < commands.length - 1 ? ' &&' : ''}`),
+        `        run: smoo github-ci collect-macos-verify --out-dir "${githubExpression('runner.temp')}/ci-macos-verify"${crossTestsArg}${goTestsArg}`,
       ];
     }
     case CiWorkflowStepKind.MacosVerifyPlan: {
@@ -710,6 +701,13 @@ function yamlLinesForStep(step: CiWorkflowStep, options: CiWorkflowDefinitionOpt
  * reaches argv, a file, the sibling's stored `.git/config`, or any other
  * host. The token itself is only ever a shell expansion of the step env.
  */
+function shellArg(value: string): string {
+  if (/^[A-Za-z0-9_./:=+@~-]+$/.test(value)) {
+    return value;
+  }
+  return `'${value.replaceAll("'", "'\\''")}'`;
+}
+
 export function sourceCheckoutsStepLines(
   step: CiWorkflowStep,
   checkouts: readonly PackageSourceCheckoutConfig[],
@@ -724,25 +722,17 @@ export function sourceCheckoutsStepLines(
       lines.push(`          ${env}: ${githubExpression(`secrets.${env}`)}`);
     }
   }
-  lines.push('        run: |');
-  lines.push('          root="$GITHUB_WORKSPACE"');
+  const args: string[] = [];
   for (const checkout of checkouts.map(normalizeSourceCheckout)) {
-    const destination = `"$root/${checkout.path}"`;
-    const auth =
-      checkout.tokenEnv === undefined
-        ? []
-        : [
-            `          key='http.${new URL(checkout.repository).origin}/.extraheader'`,
-            `          val="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$${checkout.tokenEnv}" | base64 | tr -d '\\n')"`,
-            '          GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="$key" GIT_CONFIG_VALUE_0="$val" \\',
-          ];
-    lines.push(...auth);
-    lines.push(`          git clone --filter=blob:none ${checkout.repository} ${destination}`);
-    if (checkout.ref !== undefined) {
-      lines.push(...auth);
-      lines.push(`          git -C ${destination} checkout --detach ${checkout.ref}`);
-    }
+    args.push(
+      '--checkout',
+      shellArg(checkout.path),
+      shellArg(checkout.repository),
+      shellArg(checkout.ref ?? ''),
+      shellArg(checkout.tokenEnv ?? ''),
+    );
   }
+  lines.push(`        run: ./github-actions-bootstrap.sh checkout-sibling-sources ${args.join(' ')}`);
   return lines;
 }
 
@@ -1047,101 +1037,24 @@ export function cargoCredentialStepLines(step: CiWorkflowStep, config: PackageCa
   for (const env of tokenEnvs) {
     lines.push(`          ${env}: ${githubExpression(`secrets.${env}`)}`);
   }
-  lines.push('        run: |');
+  const args: string[] = [];
   for (const env of tokenEnvs) {
-    lines.push(
-      `          : "\${${env}:?Missing ${env}; configure the repository secret before fetching Cargo dependencies}"`,
-    );
+    args.push('--require-env', shellArg(env));
   }
-  if (origins.length === 0) {
-    return lines;
-  }
-  lines.push('          helper="$RUNNER_TEMP/cargo-git-credential.sh"');
-  lines.push('          cat > "$helper" <<\'SMOO_CARGO_HELPER_EOF\'');
-  lines.push('          #!/bin/sh');
-  lines.push('          [ "$1" = get ] || exit 0');
-  lines.push('          # Host-gated credential answers for private Cargo git dependencies. The');
-  lines.push('          # token is read from the environment when git calls this helper; it is');
-  lines.push('          # never stored, echoed, or attached to any other origin.');
-  lines.push('          protocol=');
-  lines.push('          host=');
-  lines.push('          while IFS= read -r line && [ -n "$line" ]; do');
-  lines.push('            case "$line" in');
-  lines.push('              protocol=*) protocol=${line#protocol=} ;;');
-  lines.push('              host=*) host=${line#host=} ;;');
-  lines.push('            esac');
-  lines.push('          done');
-  lines.push('          key="${protocol}|${host}"');
-  lines.push('          case "$key" in');
   for (const origin of origins) {
     const url = new URL(origin.origin);
-    const host = url.host.replaceAll("'", "'\\''");
-    lines.push(
-      `            'https|${host}'${url.port === '' ? `|'https|${host}:443'` : ''})`,
-      `              printf 'username=x-access-token\\npassword=%s\\n' "$${origin.tokenEnv}" ;;`,
-    );
+    args.push('--origin', shellArg(`${url.protocol}//${url.host}`), shellArg(origin.tokenEnv));
     if (origin.internalMirror !== undefined) {
-      // Git passes helpers the rewritten URL, so the mirror answers with the
-      // same credential under its own scheme.
       const mirror = new URL(origin.internalMirror);
       const scheme = mirror.protocol === 'http:' ? 'http' : 'https';
-      const mirrorHost = mirror.host.replaceAll("'", "'\\''");
-      lines.push(
-        `            '${scheme}|${mirrorHost}'${mirror.port === '' ? `|'${scheme}|${mirror.hostname}:${scheme === 'http' ? '80' : '443'}'` : ''})`,
-        `              printf 'username=x-access-token\\npassword=%s\\n' "$${origin.tokenEnv}" ;;`,
-      );
+      args.push('--origin', shellArg(`${scheme}://${mirror.host}`), shellArg(origin.tokenEnv));
+      const mirrorBase = `${mirror.protocol}//${mirror.host}/`;
+      for (const prefix of mirrorRewritePrefixes(origin)) {
+        args.push('--rewrite', shellArg(mirrorBase), shellArg(prefix));
+      }
     }
   }
-  lines.push('            *) exit 0 ;;');
-  lines.push('          esac');
-  lines.push('          SMOO_CARGO_HELPER_EOF');
-  lines.push('          chmod 700 "$helper"');
-  lines.push('          {');
-  lines.push('            echo "CARGO_NET_GIT_FETCH_WITH_CLI=true"');
-  lines.push('            # An empty value clears any ambient credential helper (osxkeychain,');
-  lines.push('            # store) so a successful fetch cannot persist the token anywhere.');
-  lines.push('            echo "GIT_CONFIG_KEY_0=credential.helper"');
-  lines.push('            echo "GIT_CONFIG_VALUE_0="');
-  lines.push('            echo "GIT_CONFIG_KEY_1=credential.helper"');
-  lines.push('            echo "GIT_CONFIG_VALUE_1=$helper"');
-  lines.push('            # Cargo honors proxy env natively; git does not read it. Mirror the');
-  lines.push('            # runner proxy into git config so Cargo git fetches take the same');
-  lines.push('            # route instead of failing to connect. Absent on direct networks,');
-  lines.push('            # so this block is a no-op there.');
-  lines.push('            idx=2');
-  lines.push('            https_proxy_value="${HTTPS_PROXY:-${https_proxy:-}}"');
-  lines.push('            http_proxy_value="${HTTP_PROXY:-${http_proxy:-${https_proxy_value:-}}}"');
-  lines.push('            if [ -n "$https_proxy_value" ]; then');
-  lines.push('              echo "GIT_CONFIG_KEY_${idx}=https.proxy"');
-  lines.push('              echo "GIT_CONFIG_VALUE_${idx}=${https_proxy_value}"');
-  lines.push('              idx=$((idx + 1))');
-  lines.push('            fi');
-  lines.push('            if [ -n "$http_proxy_value" ]; then');
-  lines.push('              echo "GIT_CONFIG_KEY_${idx}=http.proxy"');
-  lines.push('              echo "GIT_CONFIG_VALUE_${idx}=${http_proxy_value}"');
-  lines.push('              idx=$((idx + 1))');
-  lines.push('            fi');
-  lines.push('            # Internal mirrors rewrite the declared origin prefix so runners');
-  lines.push('            # that cannot reach the public URL fetch over guest networking.');
-  if (origins.some((origin) => origin.sshOrigins !== undefined)) {
-    lines.push('            # The same forge over SSH, as Cargo and uv pin it: git matches');
-    lines.push('            # insteadOf values as literal URL prefixes, so every declared');
-    lines.push('            # spelling rewrites onto the mirror on its own line.');
-  }
-  for (const origin of origins) {
-    if (origin.internalMirror === undefined) {
-      continue;
-    }
-    const mirrorUrl = new URL(origin.internalMirror);
-    const mirrorBase = `${mirrorUrl.protocol}//${mirrorUrl.host}/`.replaceAll("'", "'\\''");
-    for (const prefix of mirrorRewritePrefixes(origin)) {
-      lines.push(`            echo "GIT_CONFIG_KEY_\${idx}=url.${mirrorBase}.insteadOf"`);
-      lines.push(`            echo "GIT_CONFIG_VALUE_\${idx}=${prefix.replaceAll("'", "'\\''")}"`);
-      lines.push('            idx=$((idx + 1))');
-    }
-  }
-  lines.push('            echo "GIT_CONFIG_COUNT=${idx}"');
-  lines.push('          } >> "$GITHUB_ENV"');
+  lines.push(`        run: ./github-actions-bootstrap.sh prepare-cargo-credentials ${args.join(' ')}`);
   return lines;
 }
 
@@ -1689,22 +1602,14 @@ ${artifactStepLines(options.actionsProvider, '📥 Download macOS verification o
       # Step 5
       - name: 📦 Apply macOS verification outputs
         working-directory: .
-        run: |
-          set -euo pipefail
-          if [ -f "${runner}" ] && [ -f "${manifest}" ]; then
-            node "${runner}" apply --source-sha "${githubExpression('github.sha')}" "${artifactDir}/build" "${artifactDir}/macos"${
-              darwinCrossTestArchives(options).length > 0 ? ` "${artifactDir}/cross-tests"` : ''
-            }${darwinGoCrossTestManifests(options).length > 0 ? ` "${artifactDir}/go-tests"` : ''}
-          fi
+        run: ./tooling/direnv/github-actions-bootstrap.sh verify-macos-apply --runner "${runner}" --manifest "${manifest}" --source-sha "${githubExpression('github.sha')}" "${artifactDir}/build" "${artifactDir}/macos"${
+          darwinCrossTestArchives(options).length > 0 ? ` "${artifactDir}/cross-tests"` : ''
+        }${darwinGoCrossTestManifests(options).length > 0 ? ` "${artifactDir}/go-tests"` : ''}
 
       # Step 6
       - name: 🧪 Verify macOS binaries and platform tests
         working-directory: .
-        run: |
-          set -euo pipefail
-          if [ -f "${runner}" ] && [ -f "${manifest}" ]; then
-            bun "${runner}" run --manifest "${manifest}"
-          fi
+        run: ./tooling/direnv/github-actions-bootstrap.sh verify-macos-run --runner "${runner}" --manifest "${manifest}"
 
       # Step 7
       - name: 🧹 Cleanup and cache Nix/devenv

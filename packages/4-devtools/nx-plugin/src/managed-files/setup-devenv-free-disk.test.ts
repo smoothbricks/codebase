@@ -2,10 +2,10 @@ import { describe, expect, test } from 'bun:test';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { setupDevenvSteps } from '../__tests__/setup-devenv-steps.js';
+import { resolveBootstrapStepRun, setupDevenvSteps } from '../__tests__/setup-devenv-steps.js';
 
 const steps = setupDevenvSteps();
-const freeDiskAt = steps.findIndex((step) => String(step.get('run') ?? '').includes('sudo rm -rf'));
+const freeDiskAt = steps.findIndex((step) => String(step.get('run') ?? '').includes('free-disk'));
 const freeDisk = steps[freeDiskAt];
 
 /**
@@ -17,12 +17,21 @@ function runFreeDisk(freeGiB: number, sudoStatus: number) {
   const tools = mkdtempSync(join(tmpdir(), 'hostedtoolcache-'));
   try {
     const stubs = [
-      'free=$((FREE_GIB * 1024 * 1024))',
+      'export free=$((FREE_GIB * 1024 * 1024))',
       'df() { if [ "$1" = -k ]; then printf "Avail\\n%s\\n" "$free"; else echo "df $*"; fi; }',
       'sudo() { echo "sudo $*"; [ "$SUDO_STATUS" = 0 ] || return "$SUDO_STATUS"; free=$((free + 40 * 1024 * 1024)); }',
+      'export -f df sudo',
     ].join('\n');
     const result = Bun.spawnSync(
-      ['bash', '--noprofile', '--norc', '-eo', 'pipefail', '-c', `${stubs}\n${String(freeDisk.get('run'))}`],
+      [
+        'bash',
+        '--noprofile',
+        '--norc',
+        '-eo',
+        'pipefail',
+        '-c',
+        `${stubs}\n${resolveBootstrapStepRun(String(freeDisk.get('run')))}`,
+      ],
       {
         env: {
           ...process.env,

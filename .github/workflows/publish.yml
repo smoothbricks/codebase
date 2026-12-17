@@ -73,9 +73,7 @@ jobs:
       # Step 3
       - name: Check cross-platform toolchain prerequisites
         working-directory: .
-        run: |
-          set -euo pipefail
-          test "$(uname -s)" = Linux && test -f tooling/direnv/devenv.smoo.nix
+        run: test "$(uname -s)" = Linux && test -f tooling/direnv/devenv.smoo.nix
 
       # Step 4. Composite action internals do not affect top-level job step
       # anchors; update these comments if top-level steps move.
@@ -342,26 +340,24 @@ jobs:
       - name: 📦 Apply verified build and macOS outputs
         if: needs.linux-release-candidate.outputs.mode != 'none'
         working-directory: .
-        run: |
-          set -euo pipefail
-          if [ -f "${{ runner.temp }}/verify-artifacts/publish-macos-outputs-${{ github.run_id }}/platform-test-runner.mjs" ] && [ -f "${{ runner.temp }}/verify-artifacts/publish-macos-outputs-${{ github.run_id }}/platform-test-manifest.json" ]; then
-            node "${{ runner.temp }}/verify-artifacts/publish-macos-outputs-${{ github.run_id }}/platform-test-runner.mjs" apply --source-sha "${{ needs.linux-release-candidate.outputs.release-sha }}" "${{ runner.temp }}/verify-artifacts/publish-release-outputs-${{ github.run_id }}"
-            if [ -f "${{ runner.temp }}/verify-artifacts/publish-macos-outputs-${{ github.run_id }}/current/manifest.json" ]; then
-              node "${{ runner.temp }}/verify-artifacts/publish-macos-outputs-${{ github.run_id }}/platform-test-runner.mjs" apply --source-sha "${{ github.sha }}" "${{ runner.temp }}/verify-artifacts/publish-macos-outputs-${{ github.run_id }}/current"
-            fi
-            node "${{ runner.temp }}/verify-artifacts/publish-macos-outputs-${{ github.run_id }}/platform-test-runner.mjs" apply --source-sha "${{ needs.linux-release-candidate.outputs.release-sha }}" "${{ runner.temp }}/verify-artifacts/publish-macos-outputs-${{ github.run_id }}/cross-tests"
-            node "${{ runner.temp }}/verify-artifacts/publish-macos-outputs-${{ github.run_id }}/platform-test-runner.mjs" apply --source-sha "${{ needs.linux-release-candidate.outputs.release-sha }}" "${{ runner.temp }}/verify-artifacts/publish-macos-outputs-${{ github.run_id }}/go-tests"
-          fi
+        run:
+          ./tooling/direnv/github-actions-bootstrap.sh verify-macos-apply --runner "${{ runner.temp
+          }}/verify-artifacts/publish-macos-outputs-${{ github.run_id }}/platform-test-runner.mjs" --manifest "${{
+          runner.temp }}/verify-artifacts/publish-macos-outputs-${{ github.run_id }}/platform-test-manifest.json"
+          --source-sha "${{ needs.linux-release-candidate.outputs.release-sha }}" --optional-source-sha "${{ github.sha
+          }}" --optional-dir "${{ runner.temp }}/verify-artifacts/publish-macos-outputs-${{ github.run_id }}/current"
+          "${{ runner.temp }}/verify-artifacts/publish-release-outputs-${{ github.run_id }}" "${{ runner.temp
+          }}/verify-artifacts/publish-macos-outputs-${{ github.run_id }}/cross-tests" "${{ runner.temp
+          }}/verify-artifacts/publish-macos-outputs-${{ github.run_id }}/go-tests"
 
       # Step 6
       - name: 🧪 Verify macOS binaries and platform tests
         if: needs.linux-release-candidate.outputs.mode != 'none'
         working-directory: .
-        run: |
-          set -euo pipefail
-          if [ -f "${{ runner.temp }}/verify-artifacts/publish-macos-outputs-${{ github.run_id }}/platform-test-runner.mjs" ] && [ -f "${{ runner.temp }}/verify-artifacts/publish-macos-outputs-${{ github.run_id }}/platform-test-manifest.json" ]; then
-            bun "${{ runner.temp }}/verify-artifacts/publish-macos-outputs-${{ github.run_id }}/platform-test-runner.mjs" run --manifest "${{ runner.temp }}/verify-artifacts/publish-macos-outputs-${{ github.run_id }}/platform-test-manifest.json"
-          fi
+        run:
+          ./tooling/direnv/github-actions-bootstrap.sh verify-macos-run --runner "${{ runner.temp
+          }}/verify-artifacts/publish-macos-outputs-${{ github.run_id }}/platform-test-runner.mjs" --manifest "${{
+          runner.temp }}/verify-artifacts/publish-macos-outputs-${{ github.run_id }}/platform-test-manifest.json"
 
       # Step 7
       - name: 🧹 Cleanup and cache Nix/devenv
@@ -455,23 +451,9 @@ jobs:
 
       # Step 8
       - name: ♻️ Restore validated release state
-        env:
-          EXPECTED_RELEASE_SHA: ${{ needs.linux-release-candidate.outputs.release-sha }}
-        run: |
-          set -euo pipefail
-          state="${{ runner.temp }}/publish-artifacts/publish-release-state-${{ github.run_id }}"
-          actual="$(cat "$state/release-head")"
-          if [ -z "$EXPECTED_RELEASE_SHA" ] || [ "$actual" != "$EXPECTED_RELEASE_SHA" ]; then
-            echo "Release state does not match the validated candidate SHA." >&2
-            exit 1
-          fi
-          git bundle verify "$state/release-state.bundle"
-          git fetch "$state/release-state.bundle" HEAD --tags
-          if [ "$(git rev-parse FETCH_HEAD)" != "$EXPECTED_RELEASE_SHA" ]; then
-            echo "Release bundle HEAD does not match the validated candidate SHA." >&2
-            exit 1
-          fi
-          git reset --hard "$EXPECTED_RELEASE_SHA"
+        run:
+          smoo github-ci restore-release-state --dir "${{ runner.temp }}/publish-artifacts/publish-release-state-${{
+          github.run_id }}" --expected-sha "${{ needs.linux-release-candidate.outputs.release-sha }}"
 
       # --- Validation ---------------------------------------------------------
 

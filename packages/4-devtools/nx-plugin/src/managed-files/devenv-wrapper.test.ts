@@ -430,10 +430,12 @@ test('nix-post-build-hook.sh fails open silently (exit 0, empty stdout/stderr) o
 
 test('setup-devenv stages nix-post-build-hook.sh under RUNNER_TEMP so historical checkouts cannot delete it', () => {
   const action = readFileSync(join(managedAssetsRoot, 'templates/github/actions/setup-devenv/action.yml'), 'utf8');
-  expect(action).toContain('hook_path="$RUNNER_TEMP/smoo-nix-post-build-hook.sh"');
-  expect(action).toContain('cp -L "$hook_src" "$hook_path"');
-  expect(action).toContain('echo "post-build-hook = ${hook_path}" >> "$nix_conf"');
-  expect(action).not.toContain('hook_path="$GITHUB_WORKSPACE/tooling/direnv/nix-post-build-hook.sh"');
+  const bootstrap = readFileSync(join(managedAssetsRoot, 'raw/tooling/direnv/github-actions-bootstrap.sh'), 'utf8');
+  expect(action).toContain('./tooling/direnv/github-actions-bootstrap.sh configure-nix-cache');
+  expect(bootstrap).toContain('hook_path="$RUNNER_TEMP/smoo-nix-post-build-hook.sh"');
+  expect(bootstrap).toContain('cp -L "$hook_src" "$hook_path"');
+  expect(bootstrap).toContain('echo "post-build-hook = ${hook_path}" >> "$nix_conf"');
+  expect(bootstrap).not.toContain('hook_path="$GITHUB_WORKSPACE/tooling/direnv/nix-post-build-hook.sh"');
 });
 
 test('nix-post-build-hook.sh uploads valid NAR and narinfo with no deriver and multiple references for both zstd and bzip2', async () => {

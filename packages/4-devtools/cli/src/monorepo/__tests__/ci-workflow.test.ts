@@ -6,6 +6,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import {
   cargoCredentialStepLines,
   type CiWorkflowDefinitionOptions,
@@ -18,6 +19,18 @@ import typia from 'typia';
 import type { PackageCargoGitOrigin } from '../../lib/json.js';
 
 const nixosRunsOn = ['nixos-latest-x64', 'self-hosted'] as const;
+const BOOTSTRAP_SCRIPT = fileURLToPath(
+  new URL('../../../../nx-plugin/managed/raw/tooling/direnv/github-actions-bootstrap.sh', import.meta.url),
+);
+function stepRunCommand(lines: readonly string[]): string {
+  const line = lines.find((candidate) => candidate.startsWith('        run: '));
+  if (!line) throw new Error(`Expected single-line run: command in step:\n${lines.join('\n')}`);
+  const quoted = `'${BOOTSTRAP_SCRIPT.replaceAll("'", "'\\''")}'`;
+  return line
+    .slice('        run: '.length)
+    .replaceAll('./github-actions-bootstrap.sh', `bash ${quoted}`)
+    .replaceAll('./tooling/direnv/github-actions-bootstrap.sh', `bash ${quoted}`);
+}
 
 function options(overrides: Partial<CiWorkflowDefinitionOptions> = {}): CiWorkflowDefinitionOptions {
   return {
@@ -194,27 +207,12 @@ describe('CI workflow definition', () => {
     expect(rendered).toContain('github.event.pull_request.head.repo.full_name == github.repository');
     expect(rendered.match(/SOURCE_READ_TOKEN: \$\{\{ secrets\.SOURCE_READ_TOKEN \}\}/g)).toHaveLength(1);
     expect(rendered).toContain(
-      'git clone --filter=blob:none https://git.example.net/codebase/smoothbricks.git "$root/../smoothbricks"',
+      './github-actions-bootstrap.sh checkout-sibling-sources --checkout ../smoothbricks https://git.example.net/codebase/smoothbricks.git abc123 SOURCE_READ_TOKEN --checkout ../vendor/consumer https://git.example.net/codebase/consumer.git def456 SOURCE_READ_TOKEN',
     );
-    expect(rendered).toContain('git -C "$root/../smoothbricks" checkout --detach abc123');
-    expect(rendered).toContain(
-      'git clone --filter=blob:none https://git.example.net/codebase/consumer.git "$root/../vendor/consumer"',
-    );
-    expect(rendered).toContain('git -C "$root/../vendor/consumer" checkout --detach def456');
-    // Credential hygiene: no token in any URL or argv; authorization is
-    // per-command env config whose key is scoped to the exact origin, so
-    // nothing leaks to other hosts or into the sibling's .git/config.
+    // Credential hygiene: no token value in any URL or argv; authorization is
+    // per-command env config inside github-actions-bootstrap.sh scoped to the exact origin.
     expect(rendered).not.toContain('x-access-token:${SOURCE_READ_TOKEN}@');
     expect(rendered).not.toMatch(/https:\/\/[^ ]*SOURCE_READ_TOKEN/);
-    expect(rendered).toContain("key='http.https://git.example.net/.extraheader'");
-    expect(rendered).toContain(
-      'val="AUTHORIZATION: basic $(printf \'x-access-token:%s\' "$SOURCE_READ_TOKEN" | base64 | tr -d \'\\n\')"',
-    );
-    const configPrefixes = rendered.match(/GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="\$key" GIT_CONFIG_VALUE_0="\$val" \\/g);
-    expect(configPrefixes).toHaveLength(4);
-    expect(rendered).toContain(
-      'GIT_CONFIG_VALUE_0="$val" \\\n          git -C "$root/../smoothbricks" checkout --detach abc123',
-    );
     expect(rendered).toContain('# Step 4. Composite action internals');
   });
 
@@ -226,7 +224,7 @@ describe('CI workflow definition', () => {
     );
 
     expect(rendered).toContain(
-      'git clone --filter=blob:none https://git.example.net/codebase/public.git "$root/../public"',
+      "./github-actions-bootstrap.sh checkout-sibling-sources --checkout ../public https://git.example.net/codebase/public.git '' ''",
     );
     expect(rendered).not.toMatch(/^\s+[A-Z][A-Z0-9_]+: \$\{\{ secrets\./m);
     expect(rendered).not.toContain('GIT_CONFIG');
@@ -264,10 +262,7 @@ describe('CI workflow definition', () => {
         { kind: CiWorkflowStepKind.CargoCredentials, name: 'Credentials', number: 3 },
         { gitOrigins: [{ origin: 'https://[::1]:8443', tokenEnv: 'SOURCE_READ_TOKEN' }] },
       );
-      const script = lines
-        .slice(lines.indexOf('        run: |') + 1)
-        .map((line) => line.slice(10))
-        .join('\n');
+      const script = stepRunCommand(lines);
       const environment = {
         ...process.env,
         RUNNER_TEMP: directory,
@@ -314,10 +309,7 @@ describe('CI workflow definition', () => {
           { kind: CiWorkflowStepKind.CargoCredentials, name: 'Credentials', number: 3 },
           { gitOrigins: [{ origin: 'https://git.example.net', tokenEnv: 'SOURCE_READ_TOKEN' }] },
         );
-        return lines
-          .slice(lines.indexOf('        run: |') + 1)
-          .map((line) => line.slice(10))
-          .join('\n');
+        return stepRunCommand(lines);
       };
       const script = scriptOf();
       const baseEnv = {
@@ -367,10 +359,7 @@ describe('CI workflow definition', () => {
           ],
         },
       );
-      const script = lines
-        .slice(lines.indexOf('        run: |') + 1)
-        .map((line) => line.slice(10))
-        .join('\n');
+      const script = stepRunCommand(lines);
       const githubEnv = join(directory, 'env');
       writeFileSync(githubEnv, '');
       const environment = {
@@ -423,10 +412,7 @@ describe('CI workflow definition', () => {
           ],
         },
       );
-      const script = lines
-        .slice(lines.indexOf('        run: |') + 1)
-        .map((line) => line.slice(10))
-        .join('\n');
+      const script = stepRunCommand(lines);
       const githubEnv = join(directory, 'env');
       writeFileSync(githubEnv, '');
       const environment = {
@@ -773,18 +759,15 @@ describe('CI workflow definition', () => {
       { kind: CiWorkflowStepKind.CargoCredentials, name: 'Credentials', number: 3 },
       definition.cargoCredentials ?? {},
     );
-    const script = lines
-      .slice(lines.indexOf('        run: |') + 1)
-      .map((line) => line.slice(10))
-      .join('\n');
-    const missing = spawnSync('sh', ['-eu', '-c', script], {
-      env: { CARGO_REGISTRIES_EXAMPLE_TOKEN: '' },
+    const script = stepRunCommand(lines);
+    const missing = spawnSync('bash', ['-eu', '-c', script], {
+      env: { PATH: process.env.PATH ?? '/usr/bin:/bin', CARGO_REGISTRIES_EXAMPLE_TOKEN: '' },
       encoding: 'utf8',
     });
     expect(missing.status).not.toBe(0);
     expect(missing.stderr).toContain('CARGO_REGISTRIES_EXAMPLE_TOKEN');
-    const present = spawnSync('sh', ['-eu', '-c', script], {
-      env: { CARGO_REGISTRIES_EXAMPLE_TOKEN: 'fixture-secret' },
+    const present = spawnSync('bash', ['-eu', '-c', script], {
+      env: { PATH: process.env.PATH ?? '/usr/bin:/bin', CARGO_REGISTRIES_EXAMPLE_TOKEN: 'fixture-secret' },
       encoding: 'utf8',
     });
     expect(present.status).toBe(0);
@@ -1212,7 +1195,7 @@ describe('renderCiWorkflowYaml with cross-built test archives', () => {
 
     expect(validate).toContain('- name: Check cross-platform toolchain prerequisites');
     expect(validate).toContain('        working-directory: .\n');
-    expect(validate).toContain('          set -euo pipefail\n          sh scripts/prepare-macos-sdk.sh');
+    expect(validate).toContain('        run: sh scripts/prepare-macos-sdk.sh');
     // Step-scoped, so Validate's host builds stay host builds: the pair appears
     // once per cross step and never in the job's own env block.
     expect(validate.match(/ACME_CROSS: "1"/g)).toHaveLength(2);
@@ -1392,7 +1375,7 @@ describe('renderCiWorkflowYaml with cross-built test archives', () => {
       >;
     }>(Bun.YAML.parse(rendered));
     expect(Object.keys(parsed.jobs)).toEqual(['main', 'macos-verify']);
-    expect(parsed.jobs.main?.steps.some((s) => s.run?.includes('--targets "*-arm64-macos"'))).toBe(true);
+    expect(parsed.jobs.main?.steps.some((s) => s.run?.includes('smoo github-ci collect-macos-verify'))).toBe(true);
     const planStep = parsed.jobs.main?.steps.find((s) => s.run?.includes('smoo-nx-platform-test-runner.js plan'));
     expect(planStep?.['working-directory']).toBe('.');
     expect(planStep?.run).toContain('--stage-runner');
@@ -1401,8 +1384,8 @@ describe('renderCiWorkflowYaml with cross-built test archives', () => {
     expect(verify?.['runs-on']).toBe('macos-latest');
     const setup = verify?.steps.find((s) => s.uses === './.github/actions/setup-devenv');
     expect(setup?.with?.['test-runtime-only']).toBe(true);
-    expect(verify?.steps.some((s) => s.run?.includes('platform-test-runner.mjs" apply'))).toBe(true);
-    expect(verify?.steps.some((s) => s.run?.includes('platform-test-runner.mjs" run --manifest'))).toBe(true);
+    expect(verify?.steps.some((s) => s.run?.includes('github-actions-bootstrap.sh verify-macos-apply'))).toBe(true);
+    expect(verify?.steps.some((s) => s.run?.includes('github-actions-bootstrap.sh verify-macos-run'))).toBe(true);
 
     const optedOut = renderCiWorkflowYaml(
       options({

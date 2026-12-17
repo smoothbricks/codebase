@@ -18,14 +18,7 @@ runs:
       id: devenv-save
       if: inputs.devenv-cache-hit != 'true'
       shell: bash
-      run: |
-        db="${GITHUB_WORKSPACE}/tooling/direnv/.devenv/nix-eval-cache.db"
-        if [[ -f "$db" ]]; then
-          echo "ready=true" >> "$GITHUB_OUTPUT"
-        else
-          echo "ready=false" >> "$GITHUB_OUTPUT"
-          echo "skip devenv save: no nix-eval-cache.db"
-        fi
+      run: ./tooling/direnv/github-actions-bootstrap.sh devenv-save-ready
 
     - name: 🧊 Save devenv and direnv
       if: ${{ inputs.devenv-cache-hit != 'true' && steps.devenv-save.outputs.ready == 'true' }}
@@ -33,28 +26,12 @@ runs:
       with:
         mode: save
 
-    # The plugins ttsc compiled during the whole job, Nx tasks included, which is why the save is here and not in setup,
-    # which returns before any of them runs. Setup's restore leaves the key to save under; where it left none (a host
-    # runner, an exact hit) this does nothing.
     - name: 🧊 Save ttsc plugins
       uses: ./.github/actions/cache-ttsc-plugins
       with:
         mode: save
 
-    # Release children before their workspace bind. Lazy detach lets the runner remove its checkout even while a
-    # job-local daemon still holds an open path; it does not delete the shared cache backing either mount.
     - name: Release job-owned host cache mounts
       if: always()
       shell: bash
-      run: |
-        status=0
-        for mount_path in "${CI_CARGO_TARGET_MOUNT:-}" "${CI_DEVENV_WORKSPACE_MOUNT:-}"; do
-          if [[ -z "$mount_path" ]]; then
-            continue
-          fi
-          echo "detaching this job's cache mount at $mount_path"
-          if ! sudo umount --lazy -- "$mount_path"; then
-            status=1
-          fi
-        done
-        exit "$status"
+      run: ./tooling/direnv/github-actions-bootstrap.sh release-host-mounts
