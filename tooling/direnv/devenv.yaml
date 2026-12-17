@@ -40,5 +40,5 @@ inputs:
   # SmoothBricks fork of scriptc (pinned revision: native & wasm32-wasi static-tier compiler with
   # --keep-exports and --tier static-only). Exact revision so `devenv update` never floats it.
   scriptc:
-    url: github:smoothbricks/scriptc/ef18388031a9bcaf76ce9f2e75d978047d7ca973
+    url: github:smoothbricks/scriptc/885ed92a2574e9c75632400dc098df7785a24491
     flake: true
