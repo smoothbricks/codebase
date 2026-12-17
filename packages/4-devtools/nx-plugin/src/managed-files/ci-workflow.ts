@@ -251,6 +251,16 @@ export function defineCiWorkflow(options: CiWorkflowDefinitionOptions): CiWorkfl
     { kind: CiWorkflowStepKind.Lint, name: '🔍 Lint' },
     { kind: CiWorkflowStepKind.UnitTests, name: '🧪 Unit Tests' },
   );
+  if (options.browserTests) {
+    steps.push({ kind: CiWorkflowStepKind.BrowserTests, name: '🌐 Browser Tests' });
+  }
+  steps.push(
+    { kind: CiWorkflowStepKind.ManagedFilesCheck, name: '🩺 Check monorepo policies and managed-file drift' },
+    { kind: CiWorkflowStepKind.ManagedFilesDispatch, name: '🔁 Dispatch managed-file drift healing' },
+  );
+  // Cross-build and upload verification artifacts only after every Linux test
+  // and policy check passes, since the downstream macOS jobs are skipped when
+  // Validate fails.
   const hasCrossArchives = Boolean(options.crossTestArchives?.length);
   const hasMacosVerify = hasCiLinuxCrossMacosVerify(options);
   const nonDarwinCrossArchives = crossTestArchives(options).filter(
@@ -278,12 +288,7 @@ export function defineCiWorkflow(options: CiWorkflowDefinitionOptions): CiWorkfl
       { kind: CiWorkflowStepKind.UploadMacosVerifyOutputs, name: '📤 Upload macOS verification outputs' },
     );
   }
-  if (options.browserTests) {
-    steps.push({ kind: CiWorkflowStepKind.BrowserTests, name: '🌐 Browser Tests' });
-  }
   steps.push(
-    { kind: CiWorkflowStepKind.ManagedFilesCheck, name: '🩺 Check monorepo policies and managed-file drift' },
-    { kind: CiWorkflowStepKind.ManagedFilesDispatch, name: '🔁 Dispatch managed-file drift healing' },
     { kind: CiWorkflowStepKind.SaveNxCache, name: '💾 Save Nx cache' },
     { kind: CiWorkflowStepKind.UploadTraceDbs, name: '📎 Upload trace DBs' },
     { kind: CiWorkflowStepKind.SaveNixDevenv, name: '🧹 Cleanup and cache Nix/devenv' },

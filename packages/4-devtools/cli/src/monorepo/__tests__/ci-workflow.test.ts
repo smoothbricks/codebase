@@ -1446,6 +1446,52 @@ describe('renderCiWorkflowYaml with cross-built test archives', () => {
     expect(forgejoRendered).not.toContain('nrwl/nx-set-shas');
     expect(forgejoRendered).toContain('  workflow_dispatch:\n');
   });
+
+  it('orders browser tests and monorepo policy checks before cross-building and uploading macOS verification outputs', () => {
+    const macosVerifyDef = options({
+      browserTests: true,
+      platformTargetGlobs: ['*-macos', '*-linux'],
+      platformProducer: {
+        kind: 'linux-cross',
+        preflight: 'test "$(uname -s)" = Linux',
+      },
+      crossTestArchives: [darwin],
+    });
+    const macosSteps = defineCiWorkflow(macosVerifyDef);
+    const macosIndexOf = (kind: CiWorkflowStepKind) => macosSteps.findIndex((step) => step.kind === kind);
+
+    expect(macosIndexOf(CiWorkflowStepKind.UnitTests)).toBeLessThan(macosIndexOf(CiWorkflowStepKind.BrowserTests));
+    expect(macosIndexOf(CiWorkflowStepKind.BrowserTests)).toBeLessThan(
+      macosIndexOf(CiWorkflowStepKind.ManagedFilesCheck),
+    );
+    expect(macosIndexOf(CiWorkflowStepKind.ManagedFilesDispatch)).toBeLessThan(
+      macosIndexOf(CiWorkflowStepKind.CrossToolchainPreflight),
+    );
+    expect(macosIndexOf(CiWorkflowStepKind.CrossToolchainPreflight)).toBeLessThan(
+      macosIndexOf(CiWorkflowStepKind.MacosVerifyBuild),
+    );
+    expect(macosIndexOf(CiWorkflowStepKind.MacosVerifyPlan)).toBeLessThan(
+      macosIndexOf(CiWorkflowStepKind.UploadMacosVerifyOutputs),
+    );
+    expect(macosIndexOf(CiWorkflowStepKind.UploadMacosVerifyOutputs)).toBeLessThan(
+      macosIndexOf(CiWorkflowStepKind.SaveNxCache),
+    );
+    expect(renderCiWorkflowYaml(macosVerifyDef)).toContain(
+      'smoo github-ci nx-smart --target test-browser --name "Browser Tests" --step 9',
+    );
+
+    const archiveOnlySteps = defineCiWorkflow(options({ ...declared, browserTests: true }));
+    const archiveIndexOf = (kind: CiWorkflowStepKind) => archiveOnlySteps.findIndex((step) => step.kind === kind);
+    expect(archiveIndexOf(CiWorkflowStepKind.BrowserTests)).toBeLessThan(
+      archiveIndexOf(CiWorkflowStepKind.CrossTestArchives),
+    );
+    expect(archiveIndexOf(CiWorkflowStepKind.ManagedFilesDispatch)).toBeLessThan(
+      archiveIndexOf(CiWorkflowStepKind.CrossTestArchives),
+    );
+    expect(archiveIndexOf(CiWorkflowStepKind.UploadCrossTestArchives)).toBeLessThan(
+      archiveIndexOf(CiWorkflowStepKind.SaveNxCache),
+    );
+  });
 });
 
 function crossTestJob(rendered: string): string {

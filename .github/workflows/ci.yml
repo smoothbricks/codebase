@@ -93,13 +93,30 @@ jobs:
         run: smoo github-ci nx-smart --target test --name "Unit Tests" --step 8
 
       # Step 9
+      - name: 🌐 Browser Tests
+        run: smoo github-ci nx-smart --target test-browser --name "Browser Tests" --step 9
+
+      # Step 10
+      - name: 🩺 Check monorepo policies and managed-file drift
+        id: managed-drift
+        run: smoo monorepo check --warn
+
+      # Step 11
+      - name: 🔁 Dispatch managed-file drift healing
+        if: >-
+          ${{ github.event_name == 'push' && github.ref == format('refs/heads/{0}',
+          github.event.repository.default_branch) && steps.managed-drift.outputs.drifted != '' &&
+          steps.managed-drift.outputs.drifted != '0' }}
+        run: smoo github-ci dispatch-workflow --workflow managed-files.yml --ref "$GITHUB_REF_NAME"
+
+      # Step 12
       - name: Check cross-platform toolchain prerequisites
         working-directory: .
         run: |
           set -euo pipefail
           test "$(uname -s)" = Linux && test -f tooling/direnv/devenv.smoo.nix
 
-      # Step 10
+      # Step 13
       - name: 🍎 Cross-build macOS arm64 verification outputs
         run:
           smoo github-ci nx-run-many --targets build --collect-outputs "${{ runner.temp }}/ci-macos-verify/build" &&
@@ -109,7 +126,7 @@ jobs:
           }}/ci-macos-verify/cross-tests" && smoo github-ci nx-run-many --targets
           "go-cross-test-build-aarch64-apple-darwin" --collect-outputs "${{ runner.temp }}/ci-macos-verify/go-tests"
 
-      # Step 11
+      # Step 14
       - name: 📋 Plan macOS verification manifest
         working-directory: .
         run:
@@ -121,7 +138,7 @@ jobs:
           --output "${{ runner.temp }}/ci-macos-verify/platform-test-manifest.json" --stage-runner "${{ runner.temp
           }}/ci-macos-verify/platform-test-runner.mjs"
 
-      # Step 12
+      # Step 15
       - name: 📤 Upload macOS verification outputs
         if: success()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -131,23 +148,6 @@ jobs:
           if-no-files-found: error
           retention-days: 1
           include-hidden-files: true
-
-      # Step 13
-      - name: 🌐 Browser Tests
-        run: smoo github-ci nx-smart --target test-browser --name "Browser Tests" --step 13
-
-      # Step 14
-      - name: 🩺 Check monorepo policies and managed-file drift
-        id: managed-drift
-        run: smoo monorepo check --warn
-
-      # Step 15
-      - name: 🔁 Dispatch managed-file drift healing
-        if: >-
-          ${{ github.event_name == 'push' && github.ref == format('refs/heads/{0}',
-          github.event.repository.default_branch) && steps.managed-drift.outputs.drifted != '' &&
-          steps.managed-drift.outputs.drifted != '0' }}
-        run: smoo github-ci dispatch-workflow --workflow managed-files.yml --ref "$GITHUB_REF_NAME"
 
       # Step 16
       # Nx's database cache needs artifact files and .nx/workspace-data DB
