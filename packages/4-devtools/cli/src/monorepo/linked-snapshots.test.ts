@@ -216,12 +216,17 @@ function buildProvider(provider: string): void {
 /** The provider every fixture starts from, built and committed once: each case writes to its own copy of it. */
 let template: string | undefined;
 
+// A developer machine: a CI runner without smoo.gitSources links nothing, and planDeclaredLinks reads GITHUB_ACTIONS.
+const runner = process.env.GITHUB_ACTIONS;
+
 beforeAll(() => {
+  delete process.env.GITHUB_ACTIONS;
   template = realpathSync(mkdtempSync(join(tmpdir(), 'linked-snapshots-template-')));
   buildProvider(join(template, 'provider'));
 });
 
 afterAll(() => {
+  if (runner !== undefined) process.env.GITHUB_ACTIONS = runner;
   if (template !== undefined) rmSync(template, { recursive: true, force: true });
 });
 

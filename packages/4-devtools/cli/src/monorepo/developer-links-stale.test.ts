@@ -177,12 +177,17 @@ function build(base: string): void {
 /** The checkout every fixture starts from, built once: each case changes a copy of it. */
 let template: string | undefined;
 
+// A developer machine: a CI runner without smoo.gitSources links nothing, and planDeclaredLinks reads GITHUB_ACTIONS.
+const runner = process.env.GITHUB_ACTIONS;
+
 beforeAll(() => {
+  delete process.env.GITHUB_ACTIONS;
   template = realpathSync(mkdtempSync(join(tmpdir(), 'developer-links-stale-template-')));
   build(template);
 });
 
 afterAll(() => {
+  if (runner !== undefined) process.env.GITHUB_ACTIONS = runner;
   if (template !== undefined) rmSync(template, { recursive: true, force: true });
 });
 
