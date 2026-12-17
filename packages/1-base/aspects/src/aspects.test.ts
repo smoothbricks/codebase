@@ -36,6 +36,12 @@ import {
   asPosixAbsPath,
   asPosixFd,
   assertAspect,
+  type Base32Encoded,
+  type Base32LowerString,
+  type Base64Encoded,
+  type Base64String,
+  type Base64UrlEncoded,
+  type Base64UrlString,
   type BitWidth,
   type Blake3,
   type Blake3Bytes,
@@ -44,6 +50,8 @@ import {
   type BoundedInt,
   type ByteCount,
   type ByteCountTag,
+  type CanonicalBytes,
+  type CanonicalEncoding,
   type CheckFree,
   type ChildPid,
   type CollisionResistant,
@@ -54,17 +62,24 @@ import {
   type Disjoint,
   type DurationMs,
   type DurationMsTag,
+  type EncodedText,
   type EventFd,
   type ExactByteLength,
   type HasAspect,
   hasMinByteLength,
   type HexDigest64,
+  type HexEncoded,
   type HexLower,
+  type HexLowerString,
   type HttpsUrl,
+  type InjectiveEncoding,
   type Int32,
   type Int64,
   isAsciiBytes,
   isAsciiString,
+  isBase32LowerString,
+  isBase64String,
+  isBase64UrlString,
   isBlake3Bytes,
   isBlake3Hex,
   isBoundedInt,
@@ -72,19 +87,24 @@ import {
   isDurationMs,
   isHex64Lower,
   isHexLowerBytes,
+  isHexLowerString,
   isHttpsUrl,
   isJwtToken,
   isLocalhostHostname,
   isNetworkPort,
+  isNix32String,
   isNoAsciiUpperBytes,
   isNoC0ControlBytes,
   isNoJsonEscapeBytes,
   isNoJsonEscapeString,
   isNonNegativeInt32,
+  isNoNulBytes,
+  isNoNulString,
   isNonZeroByteCount,
   isNonZeroDurationMs,
   isNonZeroI32,
   isNoPercentOrPlusBytes,
+  isNormalizedRelPath,
   isPortablePosixSignal,
   isPosixAbsPath,
   isPosixFd,
@@ -105,16 +125,20 @@ import {
   type Monotone,
   narrowAspect,
   type NetworkPort,
+  type Nix32Encoded,
+  type Nix32String,
   type NoAsciiUpper,
   type NoC0Control,
   type NoJsonEscape,
   type NonEmpty,
   type NonEscaping,
   type NonNegative,
+  type NoNulBytes,
   type NonZero,
   type NonZeroByteCount,
   type NonZeroDurationMs,
   type NoPercentOrPlus,
+  type NormalizedRelPath,
   type NoThrow,
   type PidFd,
   type PortablePosixSignal,
@@ -134,6 +158,7 @@ import {
   type PosixFd,
   type PosixSignal,
   type Pow2Length,
+  type RawBytes,
   type ReadOnlyView,
   type Region,
   type RegionKind,
@@ -1545,5 +1570,109 @@ describe('@smoothbricks/aspects POSIX handle brands & sound portable admission g
       true,
     ];
     expect(posixTypeProofs).toHaveLength(29);
+  });
+});
+
+describe('encoding, canonicality, injectivity, and normalized-path aspects', () => {
+  it('isHexLowerString admits even-length lowercase hex and rejects odd/uppercase/non-hex', () => {
+    expect(isHexLowerString('')).toBe(true);
+    expect(isHexLowerString('0123456789abcdef')).toBe(true);
+    expect(isHexLowerString('abc')).toBe(false);
+    expect(isHexLowerString('01AB')).toBe(false);
+    expect(isHexLowerString('01zz')).toBe(false);
+  });
+
+  it('isBase64String enforces RFC 4648 alphabet, padding, and canonical zero trailing bits', () => {
+    expect(isBase64String('')).toBe(true);
+    expect(isBase64String('Zm9v')).toBe(true);
+    expect(isBase64String('Zm9vYg==')).toBe(true);
+    expect(isBase64String('Zm9vYmE=')).toBe(true);
+    expect(isBase64String('ab+c/d==')).toBe(false);
+    expect(isBase64String('Zm9vYc==')).toBe(false);
+    expect(isBase64String('Zm9vYmB=')).toBe(false);
+    expect(isBase64String('Zm9=Ym==')).toBe(false);
+    expect(isBase64String('Zm9')).toBe(false);
+    expect(isBase64String('Zm9-')).toBe(false);
+  });
+
+  it('isBase64UrlString enforces unpadded URL-safe alphabet and canonical trailing pad bits', () => {
+    expect(isBase64UrlString('')).toBe(true);
+    expect(isBase64UrlString('Zm9v')).toBe(true);
+    expect(isBase64UrlString('Zm9vYg')).toBe(true);
+    expect(isBase64UrlString('Zm9vYmE')).toBe(true);
+    expect(isBase64UrlString('_-AA')).toBe(true);
+    expect(isBase64UrlString('Zm9vYh')).toBe(false);
+    expect(isBase64UrlString('Zm9vYmF')).toBe(false);
+    expect(isBase64UrlString('A')).toBe(false);
+    expect(isBase64UrlString('Zm9vYg==')).toBe(false);
+    expect(isBase64UrlString('Zm+v')).toBe(false);
+  });
+
+  it('isBase32LowerString enforces RFC 4648 lowercase alphabet, valid lengths, and canonical pad bits', () => {
+    expect(isBase32LowerString('')).toBe(true);
+    expect(isBase32LowerString('mzxw6ytb')).toBe(true);
+    expect(isBase32LowerString('my')).toBe(true);
+    expect(isBase32LowerString('mzxq')).toBe(true);
+    expect(isBase32LowerString('mzxw6')).toBe(true);
+    expect(isBase32LowerString('mzxw6yq')).toBe(true);
+    expect(isBase32LowerString('mz')).toBe(false);
+    expect(isBase32LowerString('m')).toBe(false);
+    expect(isBase32LowerString('mzx')).toBe(false);
+    expect(isBase32LowerString('mzxw6y')).toBe(false);
+    expect(isBase32LowerString('MZXW6YTB')).toBe(false);
+    expect(isBase32LowerString('0189aaaa')).toBe(false);
+  });
+
+  it('isNix32String enforces Nix base32 alphabet excluding e, o, t, u', () => {
+    expect(isNix32String('')).toBe(true);
+    expect(isNix32String('0123456789abcdfghijklmnpqrsvwxyz')).toBe(true);
+    expect(isNix32String('e')).toBe(false);
+    expect(isNix32String('o')).toBe(false);
+    expect(isNix32String('t')).toBe(false);
+    expect(isNix32String('u')).toBe(false);
+    expect(isNix32String('ABCD')).toBe(false);
+  });
+
+  it('isNoNulBytes, isNoNulString, and isNormalizedRelPath reject NULs, traversal, and slash aliasing', () => {
+    expect(isNoNulBytes(new Uint8Array([1, 2, 3]))).toBe(true);
+    expect(isNoNulBytes(new Uint8Array([1, 0, 3]))).toBe(false);
+    expect(isNoNulString('hello/world')).toBe(true);
+    expect(isNoNulString('hello\0world')).toBe(false);
+
+    expect(isNormalizedRelPath('packages/1-base/aspects/src/encoding.ts')).toBe(true);
+    expect(isNormalizedRelPath('README.md')).toBe(true);
+    expect(isNormalizedRelPath('a/.hidden/b..c')).toBe(true);
+    expect(isNormalizedRelPath('')).toBe(false);
+    expect(isNormalizedRelPath('/abs/path')).toBe(false);
+    expect(isNormalizedRelPath('trailing/')).toBe(false);
+    expect(isNormalizedRelPath('a//b')).toBe(false);
+    expect(isNormalizedRelPath('a/./b')).toBe(false);
+    expect(isNormalizedRelPath('a/../b')).toBe(false);
+    expect(isNormalizedRelPath('..')).toBe(false);
+    expect(isNormalizedRelPath('.')).toBe(false);
+    expect(isNormalizedRelPath('a\b')).toBe(false);
+    expect(isNormalizedRelPath('a\nb')).toBe(false);
+    expect(isNormalizedRelPath('a\0b')).toBe(false);
+  });
+
+  it('static aspect subtyping proofs hold for representation and digest aspects', () => {
+    const proofs: [
+      HasAspect<Blake3Bytes, RawBytes>,
+      HasAspect<Blake3Bytes, CanonicalEncoding>,
+      HasAspect<Blake3Bytes, InjectiveEncoding>,
+      HasAspect<Blake3Hex, HexEncoded>,
+      HasAspect<Blake3Hex, EncodedText<'hex'>>,
+      HasAspect<Blake3Hex, CanonicalEncoding>,
+      HasAspect<Blake3Hex, NoNulBytes>,
+      HasAspect<Base64String, Base64Encoded>,
+      HasAspect<Base64UrlString, Base64UrlEncoded>,
+      HasAspect<Base32LowerString, Base32Encoded>,
+      HasAspect<Nix32String, Nix32Encoded>,
+      HasAspect<HexLowerString, HexEncoded>,
+      HasAspect<CanonicalBytes, RawBytes>,
+      HasAspect<CanonicalBytes, CanonicalEncoding>,
+      HasAspect<Aspect<string, NormalizedRelPath>, NormalizedRelPath>,
+    ] = [true, true, true, true, true, true, true, true, true, true, true, true, true, true, true];
+    expect(proofs).toHaveLength(15);
   });
 });

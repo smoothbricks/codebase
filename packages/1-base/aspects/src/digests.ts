@@ -9,6 +9,7 @@
 
 import type { Aspect } from './brands.js';
 import type { Ascii, HexLower, NoAsciiUpper, NoC0Control, NoJsonEscape, NoPercentOrPlus, Utf8 } from './bytes.js';
+import type { CanonicalEncoding, HexEncoded, InjectiveEncoding, NoNulBytes, RawBytes } from './encoding.js';
 import type { ExactByteLength, NonEmpty } from './memory.js';
 
 // ── Statistical & Cryptographic Digest Aspect Tags ───────────────────────────
@@ -41,7 +42,14 @@ export type Sha256 = 'Sha256';
 /** Fixed 32-byte raw digest carrying `ExactByteLength<32>`, `UniformDistribution`, and `CollisionResistant`. */
 export type Digest32Bytes<Alg extends string = CryptographicDigest> = Aspect<
   Uint8Array,
-  ExactByteLength<32> | NonEmpty | UniformDistribution | CollisionResistant | Alg
+  | RawBytes
+  | CanonicalEncoding
+  | InjectiveEncoding
+  | ExactByteLength<32>
+  | NonEmpty
+  | UniformDistribution
+  | CollisionResistant
+  | Alg
 >;
 
 /** 32-byte raw BLAKE3-256 digest (`Uint8Array` of exact byte length 32). */
@@ -57,11 +65,15 @@ export type Sha256Bytes = Digest32Bytes<Sha256>;
  */
 export type HexDigest64<Alg extends string = CryptographicDigest> = Aspect<
   string,
+  | HexEncoded
   | HexLower
+  | CanonicalEncoding
+  | InjectiveEncoding
   | Ascii
   | Utf8
   | NoAsciiUpper
   | NoC0Control
+  | NoNulBytes
   | NoPercentOrPlus
   | NoJsonEscape
   | ExactByteLength<64>
