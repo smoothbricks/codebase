@@ -9,7 +9,12 @@
     "types": [],
     "lib": ["es2022", "esnext.error", "webworker"],
     "skipLibCheck": true,
-    "customConditions": []
+    "customConditions": [],
+    "plugins": [
+      {
+        "transform": "@smoothbricks/ttsc-lint-anti-slop/ttsc-plugin"
+      }
+    ]
   },
   "include": ["src/**/*.ts", "crates/lmao-core/schema/*.ts"],
   "exclude": ["src/**/__tests__/**", "src/**/*.test.ts", "src/**/*.spec.ts", "src/test-suite-tracer.ts"],

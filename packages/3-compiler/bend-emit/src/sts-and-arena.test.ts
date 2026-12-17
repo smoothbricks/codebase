@@ -1,6 +1,6 @@
 import { expect, test } from 'bun:test';
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import ts from 'typescript';
@@ -9,6 +9,14 @@ import { checkBendFile, compileCToBitcode, verifyNegativeCounterexample } from '
 
 function withTempDir<T>(fn: (dir: string) => Promise<T>): Promise<T> {
   const dir = mkdtempSync(join(tmpdir(), 'bend-emit-sts-arena-'));
+  const scTypesDir = join(dir, 'node_modules', '@scriptc', 'types');
+  mkdirSync(scTypesDir, { recursive: true });
+  writeFileSync(
+    join(scTypesDir, 'package.json'),
+    JSON.stringify({ name: '@scriptc/types', version: '0.0.0', types: 'index.d.ts' }),
+    'utf8',
+  );
+  writeFileSync(join(scTypesDir, 'index.d.ts'), 'export type Int32 = number;\nexport type NoThrow<T> = T;\n', 'utf8');
   return fn(dir).finally(() => rmSync(dir, { recursive: true, force: true }));
 }
 
@@ -123,6 +131,7 @@ function strictTypeErrors(file: string): string[] {
     noEmit: true,
     target: ts.ScriptTarget.ES2022,
     module: ts.ModuleKind.ESNext,
+    moduleResolution: ts.ModuleResolutionKind.Bundler,
     lib: ['lib.es2022.d.ts'],
     types: [],
   });
