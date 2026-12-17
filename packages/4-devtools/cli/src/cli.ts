@@ -723,6 +723,16 @@ function buildProgram(): Command {
       },
     );
   githubCi
+    .command('macos-verify-needed')
+    .description('Determine whether downstream macOS verification is needed for the current CI diff')
+    .option('--cross-tests <targets>', 'comma-separated Darwin cross-test archive targets')
+    .option('--go-tests <targets>', 'comma-separated Darwin Go cross-test build targets')
+    .option('--github-output <path>', 'path to GitHub Actions GITHUB_OUTPUT file')
+    .action(async (options: { crossTests?: string; goTests?: string; githubOutput?: string }) => {
+      const { githubCiMacosVerifyNeeded } = await import('./github-ci/index.js');
+      await githubCiMacosVerifyNeeded(await findRepoRoot(), options);
+    });
+  githubCi
     .command('collect-macos-verify')
     .requiredOption('--out-dir <directory>', 'directory to collect macOS verification outputs into')
     .option('--cross-tests <targets>', 'comma-separated Darwin cross-test archive targets')

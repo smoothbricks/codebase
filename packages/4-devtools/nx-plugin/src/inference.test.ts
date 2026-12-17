@@ -1633,6 +1633,10 @@ describe('@smoothbricks/nx-plugin/model and /inference contracts', () => {
           const target = join(execScheduleSrcDir, 'runner-sizing.ts');
           if (!existsSync(target)) throw new Error(`Missing workspace runtime source target: ${target}`);
           queue.push(target);
+        } else if (spec === '@smoothbricks/exec-schedule/host-cores') {
+          const target = join(execScheduleSrcDir, 'host-cores.ts');
+          if (!existsSync(target)) throw new Error(`Missing workspace runtime source target: ${target}`);
+          queue.push(target);
         } else if (spec.startsWith('./') || spec.startsWith('../')) {
           const target = resolve(dirname(current), spec.replace(/\.js$/, '.ts'));
           if (!existsSync(target)) throw new Error(`Unresolved relative source import "${spec}" from ${current}`);
@@ -1670,6 +1674,10 @@ describe('@smoothbricks/nx-plugin/model and /inference contracts', () => {
         if (spec === undefined || spec.startsWith('node:')) continue;
         if (spec === '@smoothbricks/exec-schedule/runner-sizing') {
           const target = join(execScheduleDistDir, 'runner-sizing.js');
+          if (!existsSync(target)) throw new Error(`Missing emitted workspace import target: ${target}`);
+          emittedQueue.push(target);
+        } else if (spec === '@smoothbricks/exec-schedule/host-cores') {
+          const target = join(execScheduleDistDir, 'host-cores.js');
           if (!existsSync(target)) throw new Error(`Missing emitted workspace import target: ${target}`);
           emittedQueue.push(target);
         } else if (spec.startsWith('./') || spec.startsWith('../')) {

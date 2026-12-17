@@ -38,6 +38,8 @@ jobs:
     # Fork PRs receive no secrets, so neither a private dependency install nor an
     # authenticated remote cache read can run there.
     if: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
+    outputs:
+      macos-verify-needed: ${{ steps.macos-verify-check.outputs.needed }}
     env:
       GH_TOKEN: ${{ github.token }}
       NX_SELF_HOSTED_REMOTE_CACHE_SERVER: ${{ vars.NX_REMOTE_CACHE_SERVER }}
@@ -110,18 +112,28 @@ jobs:
         run: smoo github-ci dispatch-workflow --workflow managed-files.yml --ref "$GITHUB_REF_NAME"
 
       # Step 12
+      - name: 🧭 Check if macOS verification is needed
+        id: macos-verify-check
+        run:
+          smoo github-ci macos-verify-needed --cross-tests "cargo-cross-test-archive-aarch64-apple-darwin" --go-tests
+          "go-cross-test-build-aarch64-apple-darwin"
+
+      # Step 13
       - name: Check cross-platform toolchain prerequisites
+        if: steps.macos-verify-check.outputs.needed == 'true'
         working-directory: .
         run: test "$(uname -s)" = Linux && test -f tooling/direnv/devenv.smoo.nix
 
-      # Step 13
+      # Step 14
       - name: 🍎 Cross-build macOS arm64 verification outputs
+        if: steps.macos-verify-check.outputs.needed == 'true'
         run:
           smoo github-ci collect-macos-verify --out-dir "${{ runner.temp }}/ci-macos-verify" --cross-tests
           "cargo-cross-test-archive-aarch64-apple-darwin" --go-tests "go-cross-test-build-aarch64-apple-darwin"
 
-      # Step 14
+      # Step 15
       - name: 📋 Plan macOS verification manifest
+        if: steps.macos-verify-check.outputs.needed == 'true'
         working-directory: .
         run:
           node node_modules/@smoothbricks/nx-plugin/dist/bin/smoo-nx-platform-test-runner.js plan --target
@@ -132,9 +144,9 @@ jobs:
           --output "${{ runner.temp }}/ci-macos-verify/platform-test-manifest.json" --stage-runner "${{ runner.temp
           }}/ci-macos-verify/platform-test-runner.mjs"
 
-      # Step 15
+      # Step 16
       - name: 📤 Upload macOS verification outputs
-        if: success()
+        if: success() && steps.macos-verify-check.outputs.needed == 'true'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ci-macos-verify-${{ github.run_id }}
@@ -143,7 +155,7 @@ jobs:
           retention-days: 1
           include-hidden-files: true
 
-      # Step 16
+      # Step 17
       # Nx's database cache needs artifact files and .nx/workspace-data DB
       # metadata restored together; GitHub Actions cache is only the archive
       # transport. Save runs only after prior required steps succeed on the default
@@ -165,7 +177,7 @@ jobs:
             .nx/workspace-data/*.db*
           key: ${{ runner.os }}-${{ runner.arch }}-nx-db-v1-${{ github.sha }}
 
-      # Step 17
+      # Step 18
       - name: 📎 Upload trace DBs
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -182,7 +194,7 @@ jobs:
 
       # --- Cleanup ------------------------------------------------------------
 
-      # Step 18
+      # Step 19
       - name: 🧹 Cleanup and cache Nix/devenv
         # always() still saves after a red job. Nix NAR is ephemeral-only;
         # devenv eval-cache also saves on host-nix when setup missed.
@@ -199,7 +211,7 @@ jobs:
     permissions:
       contents: read
       id-token: write
-    if: ${{ needs.main.result == 'success' }}
+    if: ${{ needs.main.result == 'success' && needs.main.outputs.macos-verify-needed == 'true' }}
     env:
       GH_TOKEN: ${{ github.token }}
       NX_SELF_HOSTED_REMOTE_CACHE_SERVER: ${{ vars.NX_REMOTE_CACHE_SERVER }}

@@ -1,6 +1,16 @@
 import { expect, test } from 'bun:test';
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  utimesSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import ts from 'typescript';
@@ -1050,4 +1060,60 @@ test('default --sts-module preserves tagged nullary ADTs, omits colliding Aspect
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('imports canonical @smoothbricks/aspects brands when resolvable so cross-module HasAspect checks succeed', async () => {
+  await withTempDir(async (work) => {
+    const repoRoot = join(import.meta.dir, '..', '..', '..', '..');
+    const scopeDir = join(work, 'node_modules', '@smoothbricks');
+    mkdirSync(scopeDir, { recursive: true });
+    symlinkSync(join(repoRoot, 'packages', '1-base', 'aspects'), join(scopeDir, 'aspects'), 'dir');
+    const bendPath = join(work, 'enum.bend');
+    const stsPath = join(work, 'enum.ts');
+    const consumerPath = join(work, 'consumer.ts');
+    writeFileSync(
+      bendPath,
+      `import Base
+
+type Phase is Data:
+  Init{}
+  Running{}
+  Finished{}
+
+def step_phase(p: Phase) -> Phase:
+  match p:
+    case Init{}:
+      Running{}
+    case Running{}:
+      Finished{}
+    case Finished{}:
+      Finished{}
+`,
+    );
+    await run([
+      bendPath,
+      '--model',
+      'phase_aspects_test',
+      '--fns',
+      'step_phase',
+      '--code-only',
+      '--nat-repr',
+      'u32',
+      '--sts-module',
+      stsPath,
+    ]);
+    const emitted = readFileSync(stsPath, 'utf8');
+    expect(emitted).toContain('from "@smoothbricks/aspects"');
+    expect(emitted).not.toContain('declare const ASPECT_BRAND: unique symbol;');
+
+    writeFileSync(
+      consumerPath,
+      `import type { BoundedInt, HasAspect } from '@smoothbricks/aspects';
+import type { Phase } from './enum.ts';
+
+export const phaseHasBoundedInt: HasAspect<Phase, BoundedInt<0, 2>> = true;
+`,
+    );
+    expect(strictTypeErrors(consumerPath)).toEqual([]);
+  });
 });

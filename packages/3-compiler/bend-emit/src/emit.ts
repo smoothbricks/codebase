@@ -3340,14 +3340,21 @@ function stsTy(t: Ty, ctx: StsEmitCtx): string {
   }
 }
 
-function stsAmbientTypes(scriptcTypesImport: string): string {
+function stsAmbientTypes(scriptcTypesImport: string, aspectsImport?: string): string {
+  const aspectDecls =
+    aspectsImport !== undefined
+      ? `import type { AspectMarker, BoundedInt as _AspectsBoundedInt, NonEscaping as _AspectsNonEscaping, NonZero as _AspectsNonZero } from ${JSON.stringify(aspectsImport)};\n` +
+        'export type BoundedInt<Min extends number, Max extends number> = AspectMarker<_AspectsBoundedInt<Min, Max>>;\n' +
+        'export type NonZero = AspectMarker<_AspectsNonZero>;\n' +
+        'export type NonEscaping = AspectMarker<_AspectsNonEscaping>;\n'
+      : 'declare const ASPECT_BRAND: unique symbol;\n' +
+        'export type BoundedInt<Min extends number, Max extends number> = { readonly [ASPECT_BRAND]: { readonly BoundedInt: readonly [Min, Max] } };\n' +
+        'export type NonZero = { readonly [ASPECT_BRAND]: { readonly NonZero: true } };\n' +
+        'export type NonEscaping = { readonly [ASPECT_BRAND]: { readonly NonEscaping: true } };\n';
   return (
     `import type { Int32, NoThrow } from ${JSON.stringify(scriptcTypesImport)};\n` +
     'export type { Int32, NoThrow };\n' +
-    'declare const ASPECT_BRAND: unique symbol;\n' +
-    'export type BoundedInt<Min extends number, Max extends number> = { readonly [ASPECT_BRAND]: { readonly BoundedInt: readonly [Min, Max] } };\n' +
-    'export type NonZero = { readonly [ASPECT_BRAND]: { readonly NonZero: true } };\n' +
-    'export type NonEscaping = { readonly [ASPECT_BRAND]: { readonly NonEscaping: true } };\n' +
+    aspectDecls +
     'export type UInt32 = number & { readonly __uint32?: true };\n'
   );
 }
@@ -3710,6 +3717,7 @@ function emitSts(
     readonly exportedNames: ReadonlySet<string>;
     readonly natRepr?: StsNatRepr;
     readonly scriptcTypesImport?: string;
+    readonly aspectsImport?: string;
   },
 ): string {
   const natRepr: StsNatRepr = meta.natRepr ?? 'f64';
@@ -3734,7 +3742,7 @@ function emitSts(
   o += `// Proven laws: ${meta.provenLaws.length > 0 ? meta.provenLaws.join(', ') : 'none'}\n`;
   o += `// Negative counterexample checks: ${meta.negativeChecks.length > 0 ? meta.negativeChecks.join(', ') : 'none'}\n`;
   o += `// ${meta.emittedBy}`;
-  o += stsAmbientTypes(meta.scriptcTypesImport ?? '@scriptc/types');
+  o += stsAmbientTypes(meta.scriptcTypesImport ?? '@scriptc/types', meta.aspectsImport);
   o += `export const BEND_MODEL_NAME: string = ${JSON.stringify(meta.modelName)};\n`;
   o += `export const BEND_CLOSURE_DIGEST: string = ${JSON.stringify(meta.closureDigest)};\n`;
   o += `export const BEND_PROVEN_LAWS: readonly string[] = [${meta.provenLaws.map((l) => JSON.stringify(l)).join(', ')}];\n`;
@@ -4352,6 +4360,7 @@ type Target =
       readonly kind: 'rust-module' | 'ts-module' | 'sts-module' | 'go-module';
       readonly natRepr?: 'u32' | 'u64' | 'f64';
       readonly scriptcTypesImport?: string;
+      readonly aspectsImport?: string;
       readonly modelName: string;
       readonly flags: readonly string[];
     }
@@ -5020,6 +5029,7 @@ function emitBook({
         exportedNames: k.exported,
         natRepr: target.natRepr ?? 'f64',
         ...(target.scriptcTypesImport !== undefined ? { scriptcTypesImport: target.scriptcTypesImport } : {}),
+        ...(target.aspectsImport !== undefined ? { aspectsImport: target.aspectsImport } : {}),
       },
     );
     const manifest = buildManifest([{ kind: target.kind, digest: blake3Hex(source) }]);

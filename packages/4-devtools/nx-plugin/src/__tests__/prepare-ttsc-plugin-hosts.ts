@@ -12,8 +12,15 @@
  */
 import { chmodSync, copyFileSync, existsSync, linkSync, mkdirSync, readdirSync, realpathSync, rmSync } from 'node:fs';
 import { rm } from 'node:fs/promises';
-import { dirname, join, resolve } from 'node:path';
-import { acquireTtscPrepareLease, publishPreparedPluginBinary, runSingleTtscPrepare } from '../ttsc-host-prepare.js';
+import { join, resolve } from 'node:path';
+import {
+  acquireTtscPrepareLease,
+  findWorkspaceRoot,
+  publishPreparedPluginBinary,
+  resolveTtscBin,
+  runSingleTtscPrepare,
+  touchPreparedPluginLastUsed,
+} from '../ttsc-host-prepare.js';
 import { PLUGIN_HOST_FIXTURES } from './typescript-emit-fixtures.js';
 
 const destCacheDir = resolve(process.env.TTSC_CACHE_DIR || '.cache/ttsc-plugin-hosts');
@@ -21,25 +28,9 @@ const PARTS_ROOT = '.cache/ttsc-plugin-hosts-parts';
 const GROUPS = ['own', 'typia', 'side-output', 'dialect'] as const;
 type GroupName = (typeof GROUPS)[number];
 
-function findWorkspaceRoot(start: string): string {
-  let current = start;
-  while (true) {
-    if (existsSync(join(current, 'nx.json'))) return current;
-    const parent = dirname(current);
-    if (parent === current) return start;
-    current = parent;
-  }
-}
-
 const workspaceRoot = findWorkspaceRoot(process.cwd());
 const workspaceReal = realpathSync(workspaceRoot);
-const ttscBin = (() => {
-  for (const base of [process.cwd(), workspaceRoot]) {
-    const candidate = join(base, 'node_modules/.bin/ttsc');
-    if (existsSync(candidate)) return candidate;
-  }
-  return 'ttsc';
-})();
+const ttscBin = resolveTtscBin([process.cwd(), workspaceRoot]);
 
 async function runGroupPrepared(
   group: GroupName,
@@ -102,10 +93,13 @@ async function prepareGroups(groups: readonly GroupName[]): Promise<void> {
   mkdirSync(join(stagingCacheDir, 'plugins'), { recursive: true });
   const sameCache = realpathSync(stagingCacheDir) === realpathSync(destCacheDir);
 
+  const lockScope =
+    groups.length === 1 && (groups[0] === 'side-output' || groups[0] === 'dialect') ? groups[0] : undefined;
   const lease = await acquireTtscPrepareLease(
     workspaceReal,
     process.env,
     `nx-plugin:ttsc-plugin-hosts-${groups.join('+')}`,
+    lockScope,
   );
   const collected = new Map<string, string>();
   try {
@@ -145,6 +139,7 @@ function assembleParts(): void {
         copyFileSync(srcBin, dstBin);
         chmodSync(dstBin, 0o755);
       }
+      touchPreparedPluginLastUsed(join(workspaceReal, '.cache', 'ttsc-plugins', 'plugins', entry.name));
       linked += 1;
     }
   }

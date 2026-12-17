@@ -1067,6 +1067,7 @@ export const TTSC_PREPARE_HOST_OUTPUT_GLOBS: readonly string[] = [
   '**/dist/test-backstop.js',
   '**/dist/executors/all-verdicts/schema.js',
   '**/dist/executors/bounded-exec/schema.js',
+  '**/dist/host-cores.js',
   '**/dist/runner-sizing.js',
   '**/dist/sizing-kernel.js',
 ];

@@ -4,7 +4,11 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createCpuPool, takeParentCpuTokens } from './executors/bounded-exec/cpu-pool.js';
 import { readInheritedCpuPool } from './executors/bounded-exec/pool-environment.js';
-import { acquireTtscPrepareLease, prepareTtscConfigsIntoCache } from './ttsc-host-prepare.js';
+import {
+  acquireTtscPrepareLease,
+  prepareTtscConfigsIntoCache,
+  publishPreparedPluginBinary,
+} from './ttsc-host-prepare.js';
 
 const GIB = 1024 ** 3;
 const NEVER = new Promise<void>(() => undefined);
@@ -138,6 +142,44 @@ describe('ttsc-host-prepare cold CPU/memory pool coordination and cross-package 
       expect(statB.isFile()).toBe(true);
       expect(statB.isSymbolicLink()).toBe(false);
       expect(statA.ino).toBe(statB.ino);
+    } finally {
+      await created.pool.close();
+      rmSync(scratch, { recursive: true, force: true });
+    }
+  });
+
+  it('stamps .last-used in staging cache on publish and lets disjoint lockScope groups compile in parallel when RAM allows', async () => {
+    const scratch = mkdtempSync(join(tmpdir(), 'sb-ttsc-prepare-scope-'));
+    const created = await createCpuPool(8, NEVER, {
+      bytes: 32 * GIB,
+      source: 'cgroup',
+    });
+    if (!created.ok) throw new Error(created.error);
+    try {
+      const poolEnv = created.pool.environment;
+      const ownLease = await acquireTtscPrepareLease(scratch, poolEnv, 'nx-plugin:ttsc-plugin-hosts-own');
+      const sideOutputLease = await acquireTtscPrepareLease(
+        scratch,
+        poolEnv,
+        'nx-plugin:ttsc-plugin-hosts-side-output',
+        'side-output',
+      );
+      expect(ownLease.grantedFromPool).toBe(true);
+      expect(sideOutputLease.grantedFromPool).toBe(true);
+      sideOutputLease.release();
+      ownLease.release();
+
+      const stagingPluginDir = join(scratch, '.cache', 'ttsc-plugins', 'plugins', PLUGIN_HASH);
+      mkdirSync(stagingPluginDir, { recursive: true });
+      const srcBin = join(stagingPluginDir, 'plugin');
+      writeFileSync(srcBin, '#!/bin/sh\nexit 0\n');
+      chmodSync(srcBin, 0o755);
+      writeFileSync(join(stagingPluginDir, '.last-used'), '1000\n');
+
+      const beforeMs = Date.now();
+      publishPreparedPluginBinary(srcBin, join(scratch, 'dest', 'plugins', PLUGIN_HASH, 'plugin'));
+      const stamped = Number(readFileSync(join(stagingPluginDir, '.last-used'), 'utf8').trim());
+      expect(stamped).toBeGreaterThanOrEqual(beforeMs);
     } finally {
       await created.pool.close();
       rmSync(scratch, { recursive: true, force: true });

@@ -71,6 +71,7 @@ export enum CiWorkflowStepKind {
   UploadCrossTestArchives = 'upload-cross-test-archives',
   DownloadCrossTestArchives = 'download-cross-test-archives',
   CrossTests = 'cross-tests',
+  MacosVerifyCheck = 'macos-verify-check',
   MacosVerifyBuild = 'macos-verify-build',
   MacosVerifyPlan = 'macos-verify-plan',
   UploadMacosVerifyOutputs = 'upload-macos-verify-outputs',
@@ -266,6 +267,12 @@ export function defineCiWorkflow(options: CiWorkflowDefinitionOptions): CiWorkfl
   const nonDarwinCrossArchives = crossTestArchives(options).filter(
     (archive) => !archive.triple.endsWith(DARWIN_TRIPLE_SUFFIX),
   );
+  if (hasMacosVerify) {
+    steps.push({
+      kind: CiWorkflowStepKind.MacosVerifyCheck,
+      name: '🧭 Check if macOS verification is needed',
+    });
+  }
   if ((hasCrossArchives || hasMacosVerify) && options.platformProducer !== undefined) {
     steps.push({
       kind: CiWorkflowStepKind.CrossToolchainPreflight,
@@ -380,16 +387,22 @@ ${mainPermissions}${
     if: \${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
 `
       : ''
-  }${environmentLine(options.deploy ? options.environments?.staging : undefined)}${
-    options.e2eDeployment
-      ? `    outputs:
-      deployment-stage: ${githubExpression('steps.deploy.outputs.stage')}
-`
-      : ''
-  }    env:
+  }${environmentLine(options.deploy ? options.environments?.staging : undefined)}${renderMainJobOutputs(options)}    env:
       GH_TOKEN: ${githubExpression('github.token')}
 ${remoteCacheJobEnvLines(options.remoteCache, 'internal')}${mbxRemoteJobEnvLines(options.mbxRemote, 'internal')}${cargoCredentialJobEnvLines(options.cargoCredentials)}${privateNpmReadTokenJobEnv(options)}    steps:
 `;
+}
+
+function renderMainJobOutputs(options: CiWorkflowDefinitionOptions): string {
+  const entries: string[] = [];
+  if (options.e2eDeployment) {
+    entries.push(`      deployment-stage: ${githubExpression('steps.deploy.outputs.stage')}`);
+  }
+  if (hasCiLinuxCrossMacosVerify(options)) {
+    entries.push(`      macos-verify-needed: ${githubExpression('steps.macos-verify-check.outputs.needed')}`);
+  }
+  if (entries.length === 0) return '';
+  return `    outputs:\n${entries.join('\n')}\n`;
 }
 
 function githubExpression(expression: string): string {
@@ -517,10 +530,35 @@ function yamlLinesForStep(step: CiWorkflowStep, options: CiWorkflowDefinitionOpt
       return nxSmartStep(step, 'lint', 'Lint');
     case CiWorkflowStepKind.UnitTests:
       return nxSmartStep(step, 'test', 'Unit Tests');
-    case CiWorkflowStepKind.CrossToolchainPreflight: {
-      const preflightLines = crossToolchainPreflight(options);
+    case CiWorkflowStepKind.MacosVerifyCheck: {
+      const darwinArchives = darwinCrossTestArchives(options);
+      const darwinGoManifests = darwinGoCrossTestManifests(options);
+      const crossTestsArg =
+        darwinArchives.length > 0
+          ? ` --cross-tests "${darwinArchives.map((a) => cargoCrossTestArchiveTargetName(a.triple)).join(',')}"`
+          : '';
+      const goTestsArg =
+        darwinGoManifests.length > 0
+          ? ` --go-tests "${[...new Set(darwinGoManifests.map((m) => m.target))].join(',')}"`
+          : '';
       return [
         `      - name: ${step.name}`,
+        '        id: macos-verify-check',
+        `        run: smoo github-ci macos-verify-needed${crossTestsArg}${goTestsArg}`,
+      ];
+    }
+    case CiWorkflowStepKind.CrossToolchainPreflight: {
+      const preflightLines = crossToolchainPreflight(options);
+      const nonDarwinArchives = crossTestArchives(options).filter(
+        (archive) => !archive.triple.endsWith(DARWIN_TRIPLE_SUFFIX),
+      );
+      const macosOnlyGate =
+        hasCiLinuxCrossMacosVerify(options) && nonDarwinArchives.length === 0
+          ? ["        if: steps.macos-verify-check.outputs.needed == 'true'"]
+          : [];
+      return [
+        `      - name: ${step.name}`,
+        ...macosOnlyGate,
         '        working-directory: .',
         ...platformProducerStepEnvLines(options),
         ...(preflightLines.length === 1
@@ -589,6 +627,7 @@ function yamlLinesForStep(step: CiWorkflowStep, options: CiWorkflowDefinitionOpt
           : '';
       return [
         `      - name: ${step.name}`,
+        "        if: steps.macos-verify-check.outputs.needed == 'true'",
         ...platformProducerStepEnvLines(options),
         `        run: smoo github-ci collect-macos-verify --out-dir "${githubExpression('runner.temp')}/ci-macos-verify"${crossTestsArg}${goTestsArg}`,
       ];
@@ -602,19 +641,26 @@ function yamlLinesForStep(step: CiWorkflowStep, options: CiWorkflowDefinitionOpt
         .join('');
       return [
         `      - name: ${step.name}`,
+        "        if: steps.macos-verify-check.outputs.needed == 'true'",
         '        working-directory: .',
         '        run:',
         `          node node_modules/@smoothbricks/nx-plugin/dist/bin/smoo-nx-platform-test-runner.js plan --target aarch64-apple-darwin --source-sha "${githubExpression('github.sha')}"${archiveArgs}${goTestArgs} --output "${githubExpression('runner.temp')}/ci-macos-verify/platform-test-manifest.json" --stage-runner "${githubExpression('runner.temp')}/ci-macos-verify/platform-test-runner.mjs"`,
       ];
     }
     case CiWorkflowStepKind.UploadMacosVerifyOutputs:
-      return artifactStepLines(options.actionsProvider, step.name, 'upload', [
-        `name: ci-macos-verify-${githubExpression('github.run_id')}`,
-        `path: ${githubExpression('runner.temp')}/ci-macos-verify`,
-        'if-no-files-found: error',
-        'retention-days: 1',
-        'include-hidden-files: true',
-      ]);
+      return artifactStepLines(
+        options.actionsProvider,
+        step.name,
+        'upload',
+        [
+          `name: ci-macos-verify-${githubExpression('github.run_id')}`,
+          `path: ${githubExpression('runner.temp')}/ci-macos-verify`,
+          'if-no-files-found: error',
+          'retention-days: 1',
+          'include-hidden-files: true',
+        ],
+        "success() && steps.macos-verify-check.outputs.needed == 'true'",
+      );
     case CiWorkflowStepKind.ManagedFilesCheck:
       // Runs on every event, pull requests included: the package policies fail the job, since
       // nothing heals them, while --warn keeps managed-file drift non-blocking and publishes the
@@ -1573,7 +1619,7 @@ function renderCiMacosVerifyJob(options: CiWorkflowDefinitionOptions): string {
     needs: main
 ${options.macosRunsOn === undefined ? '    runs-on: macos-latest' : renderRunsOnLine(options.macosRunsOn)}
     timeout-minutes: ${CROSS_TEST_JOB_TIMEOUT_MINUTES}
-${options.actionsProvider !== 'forgejo' && options.remoteCache?.auth === 'oidc' ? '    permissions:\n      contents: read\n      id-token: write\n' : ''}    if: ${githubExpression("needs.main.result == 'success'")}
+${options.actionsProvider !== 'forgejo' && options.remoteCache?.auth === 'oidc' ? '    permissions:\n      contents: read\n      id-token: write\n' : ''}    if: ${githubExpression("needs.main.result == 'success' && needs.main.outputs.macos-verify-needed == 'true'")}
     env:
       GH_TOKEN: ${githubExpression('github.token')}
 ${remoteCacheJobEnvLines(options.remoteCache, 'public')}${privateNpmReadTokenJobEnv(options)}    steps:

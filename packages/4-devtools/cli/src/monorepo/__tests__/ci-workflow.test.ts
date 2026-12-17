@@ -274,6 +274,8 @@ describe('CI workflow definition', () => {
       expect(prepared.stdout + prepared.stderr + readFileSync(githubEnv, 'utf8')).not.toContain('fixture-secret');
       const helper = join(directory, 'cargo-git-credential.sh');
       expect(readFileSync(helper, 'utf8')).not.toContain('fixture-secret');
+      const syntaxCheck = spawnSync('sh', ['-n', helper], { encoding: 'utf8' });
+      expect(syntaxCheck.status, syntaxCheck.stderr).toBe(0);
       for (const { operation, protocol, host, expected } of [
         {
           operation: 'get',
@@ -450,6 +452,46 @@ describe('CI workflow definition', () => {
       expect(ask('http', '10.89.0.1:3000')).toBe('username=x-access-token\npassword=fixture-secret\n');
       expect(ask('ssh', 'forge.example.net:2223')).toBe('');
       expect(ask('ssh', 'forgejo@forge.example.net:2223')).toBe('');
+    } finally {
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
+
+  it('produces valid POSIX sh syntax when prepare-cargo-credentials escapes single quotes in an origin host', () => {
+    const directory = mkdtempSync(join(tmpdir(), 'cargo-cred-sq-'));
+    try {
+      const githubEnv = join(directory, 'env');
+      writeFileSync(githubEnv, '');
+      const env = {
+        ...process.env,
+        RUNNER_TEMP: directory,
+        GITHUB_ENV: githubEnv,
+        SOURCE_READ_TOKEN: 'sq-secret',
+      };
+      const prepared = spawnSync(
+        'bash',
+        [
+          BOOTSTRAP_SCRIPT,
+          'prepare-cargo-credentials',
+          '--require-env',
+          'SOURCE_READ_TOKEN',
+          '--origin',
+          "https://odd'host.example.net",
+          'SOURCE_READ_TOKEN',
+        ],
+        { env, encoding: 'utf8' },
+      );
+      expect(prepared.status, prepared.stderr).toBe(0);
+      const helper = join(directory, 'cargo-git-credential.sh');
+      const syntax = spawnSync('sh', ['-n', helper], { encoding: 'utf8' });
+      expect(syntax.status, syntax.stderr).toBe(0);
+      const answer = spawnSync('sh', [helper, 'get'], {
+        env,
+        encoding: 'utf8',
+        input: "protocol=https\nhost=odd'host.example.net\n\n",
+      });
+      expect(answer.status).toBe(0);
+      expect(answer.stdout).toBe('username=x-access-token\npassword=sq-secret\n');
     } finally {
       rmSync(directory, { recursive: true, force: true });
     }
@@ -1379,6 +1421,11 @@ describe('renderCiWorkflowYaml with cross-built test archives', () => {
     const planStep = parsed.jobs.main?.steps.find((s) => s.run?.includes('smoo-nx-platform-test-runner.js plan'));
     expect(planStep?.['working-directory']).toBe('.');
     expect(planStep?.run).toContain('--stage-runner');
+    expect(parsed.jobs.main?.steps.some((s) => s.run?.includes('smoo github-ci macos-verify-needed'))).toBe(true);
+    expect(rendered).toContain('macos-verify-needed: ${{ steps.macos-verify-check.outputs.needed }}');
+    expect(rendered).toContain(
+      "if: ${{ needs.main.result == 'success' && needs.main.outputs.macos-verify-needed == 'true' }}",
+    );
     const verify = parsed.jobs['macos-verify'];
     expect(verify?.needs).toBe('main');
     expect(verify?.['runs-on']).toBe('macos-latest');

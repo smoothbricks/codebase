@@ -1,9 +1,19 @@
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { chmodSync, copyFileSync, existsSync, linkSync, mkdirSync, realpathSync, renameSync, rmSync } from 'node:fs';
+import {
+  chmodSync,
+  copyFileSync,
+  existsSync,
+  linkSync,
+  mkdirSync,
+  realpathSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import { connect } from 'node:net';
-import { availableParallelism } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
+import { physicalCores } from '@smoothbricks/exec-schedule/host-cores';
 
 const CPU_POOL_ENV = 'BOUNDED_EXEC_CPU_POOL';
 const CPU_TOKENS_ENV = 'BOUNDED_EXEC_CPU_TOKENS';
@@ -38,6 +48,38 @@ export interface PrepareTtscConfigsOptions {
   readonly taskLabel?: string;
 }
 
+export function findWorkspaceRoot(start: string): string {
+  let current = start;
+  while (true) {
+    if (existsSync(join(current, 'nx.json'))) return current;
+    const parent = dirname(current);
+    if (parent === current) return start;
+    current = parent;
+  }
+}
+
+export function resolveTtscBin(searchDirs: readonly string[]): string {
+  for (const base of searchDirs) {
+    const candidate = join(base, 'node_modules/.bin/ttsc');
+    if (existsSync(candidate)) return candidate;
+  }
+  return 'ttsc';
+}
+
+/**
+ * Stamp `<entry>/.last-used` with epoch milliseconds so `cache-ttsc-plugins`'s
+ * job-end `prune_ttsc_plugins` keeps live plugin binaries on ephemeral runners
+ * even when `ttsc prepare` or Nx cache assembly reuses them without rebuilding.
+ */
+export function touchPreparedPluginLastUsed(pluginDir: string, nowMs: number = Date.now()): void {
+  if (!existsSync(pluginDir)) return;
+  try {
+    writeFileSync(join(pluginDir, '.last-used'), `${String(nowMs)}\n`);
+  } catch {
+    // Best-effort cache metadata; never fail a build on a read-only cache mount.
+  }
+}
+
 function parsePositiveInt(raw: string | undefined): number | null {
   if (raw === undefined || !/^[1-9]\d*$/.test(raw)) return null;
   const parsed = Number(raw);
@@ -47,7 +89,7 @@ function parsePositiveInt(raw: string | undefined): number | null {
 function defaultUnpooledGomaxprocs(env: Readonly<NodeJS.ProcessEnv>): number {
   const explicit = parsePositiveInt(env.GOMAXPROCS);
   if (explicit !== null) return explicit;
-  return Math.max(1, Math.min(COLD_GO_MAX_JOBS, availableParallelism()));
+  return Math.max(1, Math.min(COLD_GO_MAX_JOBS, physicalCores()));
 }
 
 interface ParsedPoolFrame {
@@ -99,6 +141,7 @@ export function acquireTtscPrepareLease(
   workspaceReal: string,
   env: Readonly<NodeJS.ProcessEnv> = process.env,
   taskLabel = 'ttsc-plugin-hosts',
+  lockScope?: string,
 ): Promise<TtscPrepareLease> {
   const socketPath = env[CPU_POOL_ENV];
   const poolTokens = parsePositiveInt(env[CPU_TOKENS_ENV]);
@@ -113,7 +156,7 @@ export function acquireTtscPrepareLease(
   const explicitGo = parsePositiveInt(env.GOMAXPROCS);
   const want = Math.max(1, Math.min(poolTokens, COLD_GO_MAX_JOBS, explicitGo ?? COLD_GO_MAX_JOBS));
   const workspaceHash = createHash('sha256').update(workspaceReal).digest('hex');
-  const lockId = `ttsc-plugins:${workspaceHash}`;
+  const lockId = lockScope ? `ttsc-plugins:${workspaceHash}:${lockScope}` : `ttsc-plugins:${workspaceHash}`;
   const nxTask =
     env.NX_TASK_TARGET_PROJECT && env.NX_TASK_TARGET_TARGET
       ? `${env.NX_TASK_TARGET_PROJECT}:${env.NX_TASK_TARGET_TARGET}`
@@ -202,6 +245,7 @@ export function acquireTtscPrepareLease(
         }
         armTimer();
       }, remaining);
+      timer.unref();
     };
 
     armTimer();
@@ -305,6 +349,10 @@ export function acquireTtscPrepareLease(
  * into `dstBin` so Nx archives a regular file inode without duplicating disk blocks.
  */
 export function publishPreparedPluginBinary(srcBin: string, dstBin: string): void {
+  const srcDir = dirname(srcBin);
+  if (basename(dirname(srcDir)) === 'plugins' && /^[0-9a-f]{32}$/.test(basename(srcDir))) {
+    touchPreparedPluginLastUsed(srcDir);
+  }
   const dstDir = dirname(dstBin);
   mkdirSync(dstDir, { recursive: true });
   const tmpBin = join(dstDir, `.plugin.${String(process.pid)}.${Math.random().toString(36).slice(2)}`);
@@ -365,6 +413,7 @@ export function runSingleTtscPrepare(
     if (!/^[0-9a-f]{32}$/.test(hashDir) || !existsSync(absBin)) {
       throw new Error(`ttsc prepare reported unexpected binary path: ${reportedPath} (resolved ${absBin})`);
     }
+    touchPreparedPluginLastUsed(dirname(absBin));
     binaries.set(`${hashDir}/${binName}`, absBin);
   }
   return binaries;

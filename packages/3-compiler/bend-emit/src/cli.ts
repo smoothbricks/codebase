@@ -25,6 +25,18 @@ function resolveScriptcTypesImport(outPath: string): string {
   return '@scriptc/types';
 }
 
+function resolveAspectsImport(outPath: string): string | undefined {
+  let current = dirname(outPath);
+  while (true) {
+    if (existsSync(join(current, 'node_modules', '@smoothbricks', 'aspects', 'package.json'))) {
+      return '@smoothbricks/aspects';
+    }
+    const parent = dirname(current);
+    if (parent === current) return undefined;
+    current = parent;
+  }
+}
+
 function writeFileIfChanged(filePath: string, content: string): boolean {
   mkdirSync(dirname(filePath), { recursive: true });
   if (existsSync(filePath)) {
@@ -327,7 +339,12 @@ export async function run(argv: readonly string[]): Promise<void> {
             flags: filteredFlags,
             ...(natRepr !== undefined ? { natRepr } : {}),
             ...(moduleKind === 'sts-module' || moduleKind === 'ts-module'
-              ? { scriptcTypesImport: resolveScriptcTypesImport(modulePath) }
+              ? {
+                  scriptcTypesImport: resolveScriptcTypesImport(modulePath),
+                  ...(resolveAspectsImport(modulePath) !== undefined
+                    ? { aspectsImport: resolveAspectsImport(modulePath) }
+                    : {}),
+                }
               : {}),
           }
         : { kind: 'all', stem },

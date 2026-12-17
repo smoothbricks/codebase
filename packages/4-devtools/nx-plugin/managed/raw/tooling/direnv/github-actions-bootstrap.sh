@@ -372,11 +372,16 @@ runner_kind() {
   fi
 }
 
+# Nx keys its workspace-data DB on /etc/machine-id (<machine-id>-v3.db) and rejects artifacts from another id.
+# Ephemeral Linux host clones regenerate /etc/machine-id on boot, so pin a fleet-wide id before touching /var/cache/ci/nx.
 pin_machine_id() {
   printf '%s\n' "$FLEET_MACHINE_ID" | sudo tee /etc/machine-id >/dev/null
   echo "machine id : $(cat /etc/machine-id)"
 }
 
+# Scope /var/cache/ci/nx per (workflow, PR-number-or-ref, cache-scope, OS, arch) matching CI's concurrency group:
+# workspace-data holds live project-graph/file-map DBs and cannot be shared across concurrent workflows or PRs.
+# Seeds bounded-exec verdict.json records from the base branch or records-workflow so cold scopes inherit memory peaks.
 locate_nx_cache() {
   validate_cache_scope "${CACHE_SCOPE:-}"
   local nx_cache_bind="${NX_CACHE_BIND:-/var/cache/ci/nx}"
@@ -436,6 +441,9 @@ locate_nx_cache() {
   echo "ttsc gocache: $ttsc_go_cache_dir"
 }
 
+# Bind-mount the checkout at a stable /work/... path (never a symlink: Nix canonicalizes paths) so devenv's
+# eval-cache.db hits across act's random checkout directories and Biome never skips nested .gitignore under ~/.cache/act.
+# Lazily detach stacked binds from earlier jobs on Linux before mounting; fall back to GITHUB_WORKSPACE if refused.
 locate_devenv_state() {
   validate_cache_scope "${CACHE_SCOPE:-}"
   local lane scope root stable
@@ -462,6 +470,8 @@ locate_devenv_state() {
   fi
 }
 
+# Bind /var/cache/ci/cargo-target onto $DEVENV_WORKDIR/target (not the raw checkout, because a checkout bind carries
+# no submounts) and enable CARGO_UNSTABLE_CHECKSUM_FRESHNESS so fresh checkout mtimes do not force cold Cargo rebuilds.
 locate_cargo_target() {
   validate_cache_scope "${CACHE_SCOPE:-}"
   local cargo_target_bind="${CARGO_TARGET_BIND:-/var/cache/ci/cargo-target}"
@@ -497,6 +507,9 @@ free_disk() {
   df -h /
 }
 
+# Key /nix store caches as <os>-<arch>-nix-v7[-test-runtime]-<pins-hash>-<shell-files-hash> (excluding ~/.nix-profile
+# so prefix fallbacks never restore stale gcroots that GC the running nix binary, and ending the restore prefix at the
+# pins hash so moved nixpkgs/devenv pins never unpack multi-GB dead weight).
 nix_store_key() {
   echo "restore-prefix=${RESTORE_PREFIX:-}" >> "$GITHUB_OUTPUT"
   echo "primary=${RESTORE_PREFIX:-}${SHELL_FILES:-}" >> "$GITHUB_OUTPUT"
@@ -745,6 +758,8 @@ record_ttsc_save_key() {
   echo "no exact hit: the job end saves the ttsc plugins it used under $PRIMARY_KEY"
 }
 
+# Drop restored ttsc plugin entries whose .last-used timestamp predates SMOO_TTSC_PLUGINS_RESTORED_AT_MS (plus their
+# sibling .lock* dirs) so prefix-hit caches do not accumulate dead generations, and skip saving when kept == 0.
 prune_ttsc_plugins() {
   shopt -s nullglob
   : "${SMOO_TTSC_PLUGINS_RESTORED_AT_MS:?the restore of this action records when the job restored the cache}"
@@ -821,7 +836,8 @@ prepare_cargo_credentials() {
       scheme="${spec%%://*}"
       host_port="${spec#*://}"
       host_port="${host_port%/}"
-      escaped_host="${host_port//'/'\\''}"
+      local sq="'"
+      escaped_host="${host_port//$sq/$sq\\$sq$sq}"
       default_port=""
       if [ "$scheme" = "https" ]; then
         default_port="443"

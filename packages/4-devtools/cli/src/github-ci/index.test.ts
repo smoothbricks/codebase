@@ -10,6 +10,7 @@ import {
   expandNxTargetDependencyRuns,
   expandNxTargetRuns,
   githubCiCollectMacosVerify,
+  githubCiMacosVerifyNeeded,
   githubCiNxDeploy,
   githubCiNxRunMany,
   type GithubCiNxRunManyDependencies,
@@ -17,6 +18,7 @@ import {
   githubCiRestoreReleaseState,
   githubCommitStatusesWritable,
   githubStepUrlForJobs,
+  isMacosVerifyGlobalPath,
   nxRunManyArgs,
   nxRunManyBatchArgs,
   nxSmartArgs,
@@ -1616,5 +1618,105 @@ describe('githubCiPushManagedFiles', () => {
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+});
+
+describe('githubCiMacosVerifyNeeded', () => {
+  const sampleProjects: ProjectTargets[] = [
+    { project: '@smoothbricks/codebase', root: '.', targets: ['cargo-cross-test-archive-aarch64-apple-darwin'] },
+    { project: 'cowshed', root: 'packages/6-platform/cowshed', targets: ['build', 'cli-arm64-macos', 'cargo-test'] },
+    {
+      project: 'lmao-ttsc',
+      root: 'packages/3-compiler/lmao-ttsc',
+      targets: ['build', 'go-cross-test-build-aarch64-apple-darwin'],
+    },
+    { project: 'cli', root: 'packages/4-devtools/cli', targets: ['build', 'test', 'lint'] },
+    { project: 'aspects', root: 'packages/1-base/aspects', targets: ['build', 'test', 'lint'] },
+  ];
+
+  it('skips macOS verification when only non-Darwin TS/doc packages are affected (ignoring root workspace project)', async () => {
+    const outputs: string[] = [];
+    const result = await githubCiMacosVerifyNeeded(
+      '/repo',
+      {
+        crossTests: 'cargo-cross-test-archive-aarch64-apple-darwin',
+        goTests: 'go-cross-test-build-aarch64-apple-darwin',
+      },
+      {
+        environment: { GITHUB_EVENT_NAME: 'push', NX_BASE: 'aaaa1111', NX_HEAD: 'bbbb2222', GITHUB_OUTPUT: '/out' },
+        readChangedFiles: async () => ['packages/1-base/aspects/src/encoding.ts', 'README.md'],
+        readAffectedProjects: async () => ['@smoothbricks/codebase', 'aspects', 'cli'],
+        readProjectTargets: async () => sampleProjects,
+        appendOutput: async (_p, content) => {
+          outputs.push(content);
+        },
+      },
+    );
+    expect(result.needed).toBe(false);
+    expect(outputs).toEqual(['needed=false\n']);
+  });
+
+  it('runs macOS verification when a Darwin-verified project is affected', async () => {
+    const outputs: string[] = [];
+    const result = await githubCiMacosVerifyNeeded(
+      '/repo',
+      {},
+      {
+        environment: { GITHUB_EVENT_NAME: 'push', NX_BASE: 'aaaa1111', NX_HEAD: 'bbbb2222', GITHUB_OUTPUT: '/out' },
+        readChangedFiles: async () => ['packages/6-platform/cowshed/src/index.ts'],
+        readAffectedProjects: async () => ['@smoothbricks/codebase', 'cowshed'],
+        readProjectTargets: async () => sampleProjects,
+        appendOutput: async (_p, content) => {
+          outputs.push(content);
+        },
+      },
+    );
+    expect(result.needed).toBe(true);
+    expect(result.reason).toContain('cowshed');
+    expect(outputs).toEqual(['needed=true\n']);
+  });
+
+  it('fails closed on workflow_dispatch, missing NX_BASE, global/native paths, or failed git/nx queries', async () => {
+    expect(isMacosVerifyGlobalPath('tooling/direnv/devenv.lock')).toBe(true);
+    expect(isMacosVerifyGlobalPath('packages/2-storage/lmao/crates/foo/src/lib.rs')).toBe(true);
+    expect(isMacosVerifyGlobalPath('packages/1-base/aspects/src/encoding.ts')).toBe(false);
+
+    const dispatch = await githubCiMacosVerifyNeeded(
+      '/repo',
+      {},
+      { environment: { GITHUB_EVENT_NAME: 'workflow_dispatch' } },
+    );
+    expect(dispatch.needed).toBe(true);
+
+    const noBase = await githubCiMacosVerifyNeeded(
+      '/repo',
+      {},
+      { environment: { GITHUB_EVENT_NAME: 'push', NX_BASE: '' } },
+    );
+    expect(noBase.needed).toBe(true);
+
+    const globalChange = await githubCiMacosVerifyNeeded(
+      '/repo',
+      {},
+      {
+        environment: { GITHUB_EVENT_NAME: 'push', NX_BASE: 'aaaa1111', NX_HEAD: 'bbbb2222' },
+        readChangedFiles: async () => ['.github/workflows/ci.yml'],
+        readAffectedProjects: async () => [],
+        readProjectTargets: async () => sampleProjects,
+      },
+    );
+    expect(globalChange.needed).toBe(true);
+
+    const nxError = await githubCiMacosVerifyNeeded(
+      '/repo',
+      {},
+      {
+        environment: { GITHUB_EVENT_NAME: 'push', NX_BASE: 'aaaa1111', NX_HEAD: 'bbbb2222' },
+        readChangedFiles: async () => ['packages/1-base/aspects/src/encoding.ts'],
+        readAffectedProjects: async () => null,
+        readProjectTargets: async () => sampleProjects,
+      },
+    );
+    expect(nxError.needed).toBe(true);
   });
 });

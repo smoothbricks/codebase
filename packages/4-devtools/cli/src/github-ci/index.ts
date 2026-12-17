@@ -984,3 +984,174 @@ export async function githubCiPushManagedFiles(
     body: 'Automated refresh of smoo-managed files after drift (usually a `@smoothbricks/cli` pin bump). One persistent PR; re-runs force-push this branch in place. Review the template changes — do NOT enable auto-merge.',
   });
 }
+
+const MACOS_VERIFY_GLOBAL_EXACT = new Set([
+  '.github/workflows/ci.yml',
+  'Cargo.toml',
+  'Cargo.lock',
+  '.config/nextest.toml',
+  'rust-toolchain',
+  'rust-toolchain.toml',
+  'package.json',
+  'bun.lock',
+  'nx.json',
+  'go.mod',
+  'go.sum',
+]);
+
+const MACOS_VERIFY_GLOBAL_PREFIXES = [
+  '.github/actions/',
+  'tooling/direnv/',
+  '.cargo/',
+  'patches/',
+  'packages/4-devtools/cli/src/github-ci/',
+];
+
+export function isMacosVerifyGlobalPath(rawPath: string): boolean {
+  const normalized = rawPath.replaceAll('\\', '/').replace(/^\.\//, '');
+  if (MACOS_VERIFY_GLOBAL_EXACT.has(normalized)) return true;
+  for (const prefix of MACOS_VERIFY_GLOBAL_PREFIXES) {
+    if (normalized.startsWith(prefix)) return true;
+  }
+  if (
+    normalized.endsWith('.rs') ||
+    normalized.endsWith('.go') ||
+    normalized.endsWith('/Cargo.toml') ||
+    normalized.endsWith('/Cargo.lock') ||
+    normalized.endsWith('/go.mod') ||
+    normalized.endsWith('/go.sum') ||
+    normalized.includes('platform-test-runner')
+  ) {
+    return true;
+  }
+  return false;
+}
+
+export interface MacosVerifyNeededOptions {
+  crossTests?: string;
+  goTests?: string;
+  githubOutput?: string;
+}
+
+export interface MacosVerifyNeededDependencies {
+  environment?: NodeJS.ProcessEnv;
+  readChangedFiles?: (root: string, base: string, head: string) => Promise<string[] | null>;
+  readAffectedProjects?: (root: string, base: string, head: string) => Promise<string[] | null>;
+  readProjectTargets?: (root: string) => Promise<ProjectTargets[]>;
+  appendOutput?: (path: string, content: string) => Promise<void>;
+}
+
+export interface MacosVerifyNeededResult {
+  needed: boolean;
+  reason: string;
+}
+
+function splitCsvTargets(raw: string | undefined): string[] {
+  if (!raw) return [];
+  return raw
+    .split(',')
+    .map((entry) => entry.trim())
+    .filter((entry) => entry.length > 0);
+}
+
+/**
+ * Decides whether the downstream `Verify macOS (arm64)` cross-build and hosted
+ * macOS test leg is needed for the current CI diff. Fails closed (`needed=true`)
+ * on `workflow_dispatch`, missing/invalid `NX_BASE..NX_HEAD`, git/Nx query errors,
+ * or any change to root CI/devenv/Rust/Go/platform-runner files. Otherwise returns
+ * `needed=false` when `nx show projects --affected` touches zero non-root
+ * Darwin-verified projects, avoiding wasted Darwin LTO cross-builds and hosted
+ * `macos-latest` runner queue timeouts on pure doc/tooling/TS pushes.
+ */
+export async function githubCiMacosVerifyNeeded(
+  root: string,
+  options: MacosVerifyNeededOptions = {},
+  dependencies: MacosVerifyNeededDependencies = {},
+): Promise<MacosVerifyNeededResult> {
+  const env = dependencies.environment ?? process.env;
+  const finish = async (result: MacosVerifyNeededResult): Promise<MacosVerifyNeededResult> => {
+    console.log(`macos-verify-needed=${String(result.needed)} (${result.reason})`);
+    const outputPath = options.githubOutput ?? env.GITHUB_OUTPUT;
+    if (outputPath) {
+      const appendOutput = dependencies.appendOutput ?? appendFile;
+      await appendOutput(outputPath, `needed=${String(result.needed)}\n`);
+    }
+    return result;
+  };
+
+  if (env.GITHUB_EVENT_NAME === 'workflow_dispatch') {
+    return finish({ needed: true, reason: 'workflow_dispatch always runs full macOS verification' });
+  }
+
+  const base = env.NX_BASE?.trim() ?? '';
+  const head = env.NX_HEAD?.trim() || 'HEAD';
+  if (!base || base === head || /^0+$/.test(base)) {
+    return finish({ needed: true, reason: 'no valid NX_BASE..NX_HEAD diff range' });
+  }
+
+  const readChangedFiles =
+    dependencies.readChangedFiles ??
+    (async (cwd: string, diffBase: string, diffHead: string): Promise<string[] | null> => {
+      const result = await runResult('git', ['diff', '--name-only', `${diffBase}..${diffHead}`], cwd);
+      if (result.exitCode !== 0) return null;
+      return result.stdout
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .filter((line) => line.length > 0);
+    });
+
+  const changedFiles = await readChangedFiles(root, base, head);
+  if (changedFiles === null) {
+    return finish({ needed: true, reason: `git diff --name-only ${base}..${head} failed` });
+  }
+  if (changedFiles.length === 0) {
+    return finish({ needed: true, reason: `empty diff range ${base}..${head}` });
+  }
+  const globalHit = changedFiles.find((file) => isMacosVerifyGlobalPath(file));
+  if (globalHit !== undefined) {
+    return finish({ needed: true, reason: `global/native path changed: ${globalHit}` });
+  }
+
+  const readAffectedProjects =
+    dependencies.readAffectedProjects ??
+    (async (cwd: string, diffBase: string, diffHead: string): Promise<string[] | null> => {
+      const result = await runResult(
+        'nx',
+        ['show', 'projects', '--affected', `--base=${diffBase}`, `--head=${diffHead}`],
+        cwd,
+      );
+      if (result.exitCode !== 0) return null;
+      return result.stdout
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .filter((line) => line.length > 0);
+    });
+
+  const affected = await readAffectedProjects(root, base, head);
+  if (affected === null) {
+    return finish({ needed: true, reason: 'nx show projects --affected failed' });
+  }
+
+  const explicitTargets = new Set([...splitCsvTargets(options.crossTests), ...splitCsvTargets(options.goTests)]);
+  const projectTargets = await (dependencies.readProjectTargets ?? readProjectTargets)(root);
+  const darwinVerifiedProjects = new Set<string>();
+  for (const project of projectTargets) {
+    if (project.root === '.' || project.root === '') continue;
+    const hasDarwinTarget = project.targets.some(
+      (target) =>
+        target.endsWith('-arm64-macos') ||
+        target.includes('aarch64-apple-darwin') ||
+        target.startsWith('cargo-test') ||
+        explicitTargets.has(target),
+    );
+    if (hasDarwinTarget) {
+      darwinVerifiedProjects.add(project.project);
+    }
+  }
+
+  const matched = affected.filter((project) => darwinVerifiedProjects.has(project));
+  if (matched.length > 0) {
+    return finish({ needed: true, reason: `affected Darwin-verified projects: ${matched.join(', ')}` });
+  }
+  return finish({ needed: false, reason: 'no Darwin-verified projects or native/CI paths affected' });
+}

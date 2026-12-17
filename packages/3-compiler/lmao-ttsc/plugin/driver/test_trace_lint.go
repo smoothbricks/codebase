@@ -64,17 +64,28 @@ func (t *fileTransformer) hasAdjacentTestTraceInvariant(node *shimast.Node, rule
 	text := t.file.Text()
 	pos := shimscanner.SkipTrivia(text, node.Pos())
 	targetLine := shimscanner.GetECMALineOfPosition(t.file, pos)
-	lines := strings.Split(text, "\n")
+	lineStarts := shimscanner.GetECMALineStarts(t.file)
+	if len(lineStarts) == 0 {
+		return false
+	}
 	startLine := targetLine - 3
 	if startLine < 0 {
 		startLine = 0
 	}
-	if targetLine >= len(lines) {
-		targetLine = len(lines) - 1
+	if targetLine >= len(lineStarts) {
+		targetLine = len(lineStarts) - 1
 	}
 	targeted := "invariant[" + strings.ToLower(ruleCode) + "]"
 	for ln := startLine; ln <= targetLine; ln++ {
-		lower := strings.ToLower(lines[ln])
+		lineStart := int(lineStarts[ln])
+		lineEnd := len(text)
+		if ln+1 < len(lineStarts) {
+			lineEnd = int(lineStarts[ln+1])
+		}
+		if lineStart < 0 || lineStart > lineEnd || lineEnd > len(text) {
+			continue
+		}
+		lower := strings.ToLower(text[lineStart:lineEnd])
 		idx := strings.Index(lower, "//")
 		if idx < 0 {
 			continue
