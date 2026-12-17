@@ -680,29 +680,44 @@ fn a_debug_build_is_never_installed_as_the_supervised_binary() {
             .expect("cowshed package.json"),
     )
     .expect("package.json is JSON");
-    let target = &package["nx"]["targets"][RELEASE_CLI_TARGET];
-    // Each platform's CLI target says "release" in its executor's own terms: the macOS targets
-    // run `napi build` through `nx:run-commands`, whose command carries `--release`; the Linux
-    // targets use the plugin's `cargo-zigbuild` executor, whose `release` option is the flag.
-    let executor = target["executor"].as_str().unwrap_or_default();
-    let release = |configuration: &serde_json::Value| match executor {
-        "nx:run-commands" => configuration["command"]
-            .as_str()
-            .unwrap_or_else(|| panic!("{RELEASE_CLI_TARGET} names its command: {target}"))
-            .contains("--release"),
-        "@smoothbricks/nx-plugin:cargo-zigbuild" => configuration["release"] == true,
-        other => panic!(
-            "{RELEASE_CLI_TARGET} uses executor {other:?}, which this test cannot read: {target}"
-        ),
-    };
-    assert!(
-        release(&target["configurations"]["production"]),
-        "{RELEASE_CLI_TARGET}:production must be a release build: {target}"
-    );
-    assert!(
-        !release(&target["options"]),
-        "{RELEASE_CLI_TARGET}'s default configuration is a debug build, as the hint says: {target}"
-    );
+    // Every platform's CLI target says "release" in its executor's own terms: the macOS targets
+    // run `napi build` through `bounded-exec` (or `nx:run-commands`), whose command carries
+    // `--release`; the Linux targets use the plugin's `cargo-zigbuild` executor, whose `release`
+    // option is the flag. Verify both this host's `RELEASE_CLI_TARGET` and every declared
+    // platform `cli-<arch>-<os>` target so Linux gates catch macOS executor drift immediately.
+    let mut cli_targets = vec![RELEASE_CLI_TARGET];
+    for candidate in [
+        "cli-arm64-macos",
+        "cli-x64-macos",
+        "cli-x64-linux",
+        "cli-arm64-linux",
+    ] {
+        if !cli_targets.contains(&candidate) && package["nx"]["targets"].get(candidate).is_some() {
+            cli_targets.push(candidate);
+        }
+    }
+    for target_name in cli_targets {
+        let target = &package["nx"]["targets"][target_name];
+        let executor = target["executor"].as_str().unwrap_or_default();
+        let release = |configuration: &serde_json::Value| match executor {
+            "nx:run-commands" | "@smoothbricks/nx-plugin:bounded-exec" => configuration["command"]
+                .as_str()
+                .unwrap_or_else(|| panic!("{target_name} names its command: {target}"))
+                .contains("--release"),
+            "@smoothbricks/nx-plugin:cargo-zigbuild" => configuration["release"] == true,
+            other => panic!(
+                "{target_name} uses executor {other:?}, which this test cannot read: {target}"
+            ),
+        };
+        assert!(
+            release(&target["configurations"]["production"]),
+            "{target_name}:production must be a release build: {target}"
+        );
+        assert!(
+            !release(&target["options"]),
+            "{target_name}'s default configuration is a debug build, as the hint says: {target}"
+        );
+    }
     assert!(
         error.hint.contains("nx run cowshed:cli-native:production"),
         "{}",
