@@ -1055,6 +1055,7 @@ export function discoverTtscHostPlanFromFs(
 export const TTSC_PREPARE_HOST_OUTPUT_GLOBS: readonly string[] = [
   '**/dist/bin/smoo-nx-prepare-ttsc-hosts.js',
   '**/dist/ttsc-host-node.js',
+  '**/dist/ttsc-host-prepare.js',
   '**/dist/inference.js',
   '**/dist/model.js',
   '**/dist/cross-check-policy.js',

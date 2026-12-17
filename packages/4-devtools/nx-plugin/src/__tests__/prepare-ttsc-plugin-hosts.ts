@@ -10,36 +10,58 @@
  * archive stays well under Cloudflare's 90 MiB / 100 MB single-PUT ceiling. `--assemble` links or copies those cached
  * parts into `TTSC_CACHE_DIR` (`.cache/ttsc-plugin-hosts`).
  */
-import { spawnSync } from 'node:child_process';
-import { chmodSync, copyFileSync, existsSync, linkSync, mkdirSync, readdirSync, rmSync } from 'node:fs';
+import { chmodSync, copyFileSync, existsSync, linkSync, mkdirSync, readdirSync, realpathSync, rmSync } from 'node:fs';
 import { rm } from 'node:fs/promises';
-import { join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
+import { acquireTtscPrepareLease, publishPreparedPluginBinary, runSingleTtscPrepare } from '../ttsc-host-prepare.js';
 import { PLUGIN_HOST_FIXTURES } from './typescript-emit-fixtures.js';
 
-if (process.env.TTSC_CACHE_DIR) process.env.TTSC_CACHE_DIR = resolve(process.env.TTSC_CACHE_DIR);
-
+const destCacheDir = resolve(process.env.TTSC_CACHE_DIR || '.cache/ttsc-plugin-hosts');
 const PARTS_ROOT = '.cache/ttsc-plugin-hosts-parts';
 const GROUPS = ['own', 'typia', 'side-output', 'dialect'] as const;
 type GroupName = (typeof GROUPS)[number];
 
-function prepare(host: string, cwd: string, tsconfig: string): void {
-  const prepared = spawnSync('ttsc', ['prepare', '-p', tsconfig], { cwd, stdio: 'inherit' });
-  if (prepared.error) throw prepared.error;
-  if (prepared.status !== 0) {
-    throw new Error(`ttsc prepare of ${host} exited ${String(prepared.status ?? prepared.signal)}`);
+function findWorkspaceRoot(start: string): string {
+  let current = start;
+  while (true) {
+    if (existsSync(join(current, 'nx.json'))) return current;
+    const parent = dirname(current);
+    if (parent === current) return start;
+    current = parent;
   }
 }
 
-async function prepareFixture(host: keyof typeof PLUGIN_HOST_FIXTURES): Promise<void> {
-  const root = await PLUGIN_HOST_FIXTURES[host]();
-  try {
-    prepare(`the ${host} host`, root, 'tsconfig.lib.json');
-  } finally {
-    await rm(root, { recursive: true, force: true });
+const workspaceRoot = findWorkspaceRoot(process.cwd());
+const workspaceReal = realpathSync(workspaceRoot);
+const ttscBin = (() => {
+  for (const base of [process.cwd(), workspaceRoot]) {
+    const candidate = join(base, 'node_modules/.bin/ttsc');
+    if (existsSync(candidate)) return candidate;
   }
-}
+  return 'ttsc';
+})();
 
-async function runGroup(group: GroupName): Promise<void> {
+async function runGroupPrepared(
+  group: GroupName,
+  stagingCacheDir: string,
+  gomaxprocs: number,
+  collected: Map<string, string>,
+): Promise<void> {
+  const prepareOne = (label: string, cwd: string, tsconfig: string): void => {
+    const built = runSingleTtscPrepare(ttscBin, { cwd, tsconfig, label }, stagingCacheDir, gomaxprocs);
+    for (const [relKey, srcBin] of built) {
+      collected.set(relKey, srcBin);
+    }
+  };
+  const prepareFixture = async (host: keyof typeof PLUGIN_HOST_FIXTURES): Promise<void> => {
+    const root = await PLUGIN_HOST_FIXTURES[host]();
+    try {
+      prepareOne(`the ${host} host`, root, 'tsconfig.lib.json');
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  };
+
   switch (group) {
     case 'own':
       for (const tsconfig of [
@@ -48,7 +70,7 @@ async function runGroup(group: GroupName): Promise<void> {
         'tsconfig.json',
         'managed/raw/tsconfig.lib.json',
       ]) {
-        prepare(`this package's ${tsconfig}`, process.cwd(), tsconfig);
+        prepareOne(`this package's ${tsconfig}`, process.cwd(), tsconfig);
       }
       return;
     case 'typia':
@@ -66,9 +88,42 @@ async function runGroup(group: GroupName): Promise<void> {
   }
 }
 
+async function prepareGroups(groups: readonly GroupName[]): Promise<void> {
+  let stagingCacheDir = resolve(join(workspaceReal, '.cache', 'ttsc-plugins'));
+  try {
+    mkdirSync(join(stagingCacheDir, 'plugins'), { recursive: true });
+  } catch {
+    stagingCacheDir = destCacheDir;
+  }
+  if (resolve(stagingCacheDir) !== destCacheDir) {
+    rmSync(join(destCacheDir, 'plugins'), { recursive: true, force: true });
+  }
+  mkdirSync(join(destCacheDir, 'plugins'), { recursive: true });
+  mkdirSync(join(stagingCacheDir, 'plugins'), { recursive: true });
+  const sameCache = realpathSync(stagingCacheDir) === realpathSync(destCacheDir);
+
+  const lease = await acquireTtscPrepareLease(
+    workspaceReal,
+    process.env,
+    `nx-plugin:ttsc-plugin-hosts-${groups.join('+')}`,
+  );
+  const collected = new Map<string, string>();
+  try {
+    for (const group of groups) {
+      await runGroupPrepared(group, stagingCacheDir, lease.tokens, collected);
+    }
+    if (!sameCache) {
+      for (const [relKey, srcBin] of [...collected.entries()].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))) {
+        publishPreparedPluginBinary(srcBin, join(destCacheDir, 'plugins', relKey));
+      }
+    }
+  } finally {
+    lease.release();
+  }
+}
+
 function assembleParts(): void {
-  const destCache = resolve(process.env.TTSC_CACHE_DIR || '.cache/ttsc-plugin-hosts');
-  const destPlugins = join(destCache, 'plugins');
+  const destPlugins = join(destCacheDir, 'plugins');
   mkdirSync(destPlugins, { recursive: true });
   let linked = 0;
   for (const group of GROUPS) {
@@ -108,10 +163,8 @@ if (args.includes('--assemble')) {
     if (raw !== 'own' && raw !== 'typia' && raw !== 'side-output' && raw !== 'dialect') {
       throw new Error(`unknown --group ${String(raw)}; expected one of ${GROUPS.join(', ')}`);
     }
-    await runGroup(raw);
+    await prepareGroups([raw]);
   } else {
-    for (const group of GROUPS) {
-      await runGroup(group);
-    }
+    await prepareGroups(GROUPS);
   }
 }

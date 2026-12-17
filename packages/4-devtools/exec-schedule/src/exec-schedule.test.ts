@@ -233,6 +233,22 @@ describe('KiB-normalized admission, affine scaling, and WaitMemory backfill', ()
       runnerDemand('packages/native/node_modules/.bin/napi build --release --platform', undefined, 8, {}).kind,
     ).toBe('cargo');
     expect(runnerDemand('./node_modules/.bin/napi build --bin cowshed --release', undefined, 8, {}).kind).toBe('cargo');
+    expect(
+      runnerDemand(
+        'node ../../../node_modules/@smoothbricks/nx-plugin/dist/bin/smoo-nx-prepare-ttsc-hosts.js .',
+        undefined,
+        16,
+        {},
+      ),
+    ).toEqual({ kind: 'go-build', want: 16 });
+    expect(runnerDemand('bun src/__tests__/prepare-ttsc-plugin-hosts.ts --group typia', undefined, 16, {})).toEqual({
+      kind: 'go-build',
+      want: 16,
+    });
+    expect(runnerDemand('ttsc prepare -p tsconfig.lib.json', undefined, 16, {})).toEqual({
+      kind: 'go-build',
+      want: 16,
+    });
   });
 
   it('enforces exclusive oversize (1 job only on empty holder set) and release-once accounting', () => {

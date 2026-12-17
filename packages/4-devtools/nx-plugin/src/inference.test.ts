@@ -1718,11 +1718,15 @@ describe('@smoothbricks/nx-plugin/model and /inference contracts', () => {
       writeFileSync(join(workspaceRoot, 'packages/nx-plugin/src/index.ts'), 'export const plugin = 1;\n');
       writeFileSync(
         join(workspaceRoot, 'packages/nx-plugin/dist/bin/smoo-nx-prepare-ttsc-hosts.js'),
-        'import { discoverTtscHostPlanNode } from "../ttsc-host-node.js"; console.log(discoverTtscHostPlanNode);\n',
+        'import { discoverTtscHostPlanNode } from "../ttsc-host-node.js"; import { prepareTtscConfigsIntoCache } from "../ttsc-host-prepare.js"; console.log(discoverTtscHostPlanNode, prepareTtscConfigsIntoCache);\n',
       );
       writeFileSync(
         join(workspaceRoot, 'packages/nx-plugin/dist/ttsc-host-node.js'),
         'import { discoverTtscHostPlanFromFs } from "./inference.js"; export const discoverTtscHostPlanNode = () => discoverTtscHostPlanFromFs;\n',
+      );
+      writeFileSync(
+        join(workspaceRoot, 'packages/nx-plugin/dist/ttsc-host-prepare.js'),
+        'export const prepareTtscConfigsIntoCache = () => "v1";\n',
       );
       writeFileSync(
         join(workspaceRoot, 'packages/nx-plugin/dist/inference.js'),
