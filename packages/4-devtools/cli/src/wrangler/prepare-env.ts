@@ -23,6 +23,7 @@ import { type AST, getStaticTOMLValue, parseTOML } from 'toml-eslint-parser';
 import typia from 'typia';
 import { decode, printCommandOutput, runText } from '../lib/run.js';
 import { readWranglerSourceConfig } from './source-config.js';
+import type { WranglerD1BindingRow, WranglerKvBindingRow } from './stage.js';
 
 // ── runtime narrowing (wrangler TOML/JSON is external data — no casts) ───────
 
@@ -34,21 +35,9 @@ interface WranglerTomlRoot {
 
 interface WranglerEnvBlock {
   vars?: Record<string, WranglerTomlVarValue>;
-  kv_namespaces?: WranglerKvRow[];
-  d1_databases?: WranglerD1Row[];
+  kv_namespaces?: WranglerKvBindingRow[];
+  d1_databases?: WranglerD1BindingRow[];
 }
-
-interface WranglerKvRow {
-  binding?: string;
-  id?: string;
-}
-
-interface WranglerD1Row {
-  binding?: string;
-  database_id?: string;
-  database_name?: string;
-}
-
 interface WranglerSecretRow {
   name?: string;
 }

@@ -50,7 +50,7 @@ Inspect live sheds before creating new ones (`cowshed ls --landing`):
 | `packages/4-devtools/`     | `build-inputs`, `cargo-retain`, `cli`, `eslint-stdout`, `failure-summary`, `lmao-inspector`, `nextest-extract`, `nx-23.2.1`, `nx-cache-server` _(retired in `S2.2`)_, `nx-plugin`, `procinfo` |
 | `packages/5-engine/`       | `statebus-core`, `statebus-data-loader`, `statebus-navigation-core`                                                                                                                           |
 | `packages/6-platform/`     | `cowshed` (`packages/CLAUDE.md` stays at `packages/CLAUDE.md` or merges into root `AGENTS.md`)                                                                                                |
-| `packages/7-adapter/`      | `opencode-entangled`, `statebus-navigation-browser`, `statebus-react`, `statebus-tanstack-query`                                                                                              |
+| `packages/7-adapter/`      | `statebus-navigation-browser`, `statebus-react`, `statebus-tanstack-query`                                                                                                                    |
 | `packages/8-domain/`       | `targets/lmao-docs` (either moved to `packages/8-domain/lmao-docs` or kept under `targets/lmao-docs` mapped to Layer `8` in boundary config)                                                  |
 | `packages/9-verification/` | `lmao-expo-benchmark` (**10 cross-package relative imports** `../../lmao/benchmarks/...` in `src/benchmark-mode.*.ts` rewritten to `@smoothbricks/lmao` exports in `S0.3`)                    |
 

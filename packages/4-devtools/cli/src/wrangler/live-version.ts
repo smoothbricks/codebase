@@ -32,7 +32,7 @@ export interface LiveVersionProbe {
 }
 
 interface WranglerVersionAnnotations {
-  'workers/tag'?: string;
+  'workers/tag'?: string | null;
 }
 
 interface WranglerVersionMetadata {
@@ -40,28 +40,12 @@ interface WranglerVersionMetadata {
 }
 
 interface WranglerVersionEntry {
-  id?: string;
-  version_id?: string;
+  id?: string | null;
+  version_id?: string | null;
   tag?: string | null;
-  annotations?: WranglerVersionAnnotations;
-  metadata?: WranglerVersionMetadata;
+  annotations?: WranglerVersionAnnotations | null;
+  metadata?: WranglerVersionMetadata | null;
 }
-
-interface WranglerVersionDeploymentSlice {
-  versions?: WranglerVersionEntry[];
-}
-
-interface WranglerVersionsCollection extends WranglerVersionEntry {
-  items?: WranglerVersionEntry[];
-  versions?: WranglerVersionEntry[];
-  deployments?: WranglerVersionDeploymentSlice[];
-}
-
-interface WranglerVersionsEnvelope extends WranglerVersionsCollection {
-  result?: WranglerVersionEntry[] | WranglerVersionsCollection | null;
-}
-
-type WranglerVersionsResponse = WranglerVersionsEnvelope | WranglerVersionsEnvelope[];
 
 interface WranglerDeploymentShareRow {
   version_id?: string | null;
@@ -70,22 +54,42 @@ interface WranglerDeploymentShareRow {
 }
 
 interface WranglerDeploymentRecord {
-  versions?: WranglerDeploymentShareRow[];
+  versions: WranglerDeploymentShareRow[];
 }
 
-interface WranglerDeploymentsCollection extends WranglerDeploymentRecord {
-  deployment?: WranglerDeploymentRecord | null;
-  latest?: WranglerDeploymentRecord | null;
-  deployments?: WranglerDeploymentRecord[];
-  items?: WranglerDeploymentRecord[];
+type WranglerVersionCandidate = WranglerVersionEntry | WranglerDeploymentShareRow;
+
+interface WranglerDeploymentCandidate {
+  versions?: (WranglerVersionCandidate | null)[] | null;
+}
+
+interface WranglerVersionsCollection extends WranglerVersionEntry {
+  items?: (WranglerVersionCandidate | null)[] | null;
+  versions?: (WranglerVersionCandidate | null)[] | null;
+  deployments?: (WranglerDeploymentCandidate | null)[] | null;
+}
+
+interface WranglerVersionsEnvelope extends WranglerVersionsCollection {
+  result?: (WranglerVersionCandidate | null)[] | WranglerVersionsCollection | null;
+}
+
+type WranglerVersionsResponse = (WranglerVersionsEnvelope | null)[] | WranglerVersionsEnvelope;
+
+interface WranglerDeploymentsCollection extends WranglerDeploymentCandidate {
+  deployment?: WranglerDeploymentCandidate | null;
+  latest?: WranglerDeploymentCandidate | null;
+  deployments?: (WranglerDeploymentCandidate | null)[] | null;
+  items?: (WranglerDeploymentCandidate | null)[] | null;
 }
 
 interface WranglerDeploymentsEnvelope extends WranglerDeploymentsCollection {
-  result?: WranglerDeploymentRecord[] | WranglerDeploymentsCollection | null;
+  result?: (WranglerDeploymentCandidate | null)[] | WranglerDeploymentsCollection | null;
 }
 
-type WranglerDeploymentsResponse = WranglerDeploymentsEnvelope | WranglerDeploymentsEnvelope[];
+type WranglerDeploymentsResponse = (WranglerDeploymentsEnvelope | null)[] | WranglerDeploymentsEnvelope;
 
+const isWranglerVersionEntry = typia.createIs<WranglerVersionEntry>();
+const isWranglerDeploymentRecord = typia.createIs<WranglerDeploymentRecord>();
 const isWranglerVersionsResponse = typia.createIs<WranglerVersionsResponse>();
 const isWranglerDeploymentsResponse = typia.createIs<WranglerDeploymentsResponse>();
 
@@ -101,37 +105,50 @@ export function collectVersionTags(value: unknown): Map<string, string> {
   const pairs = new Map<string, string>();
   if (!isWranglerVersionsResponse(value)) return pairs;
   if (Array.isArray(value)) {
-    for (const entry of value) collectEnvelopeTags(entry, pairs);
+    for (const entry of value) {
+      if (entry !== null) collectEnvelopeTags(entry, pairs);
+    }
   } else {
     collectEnvelopeTags(value, pairs);
   }
   return pairs;
 }
 
-function recordEntryTag(entry: WranglerVersionEntry, pairs: Map<string, string>): void {
-  const annotationTag = entry.annotations?.['workers/tag'];
-  const candidateTag =
-    typeof annotationTag === 'string' ? annotationTag : typeof entry.tag === 'string' ? entry.tag : entry.metadata?.tag;
-  const candidateId =
-    typeof entry.id === 'string' ? entry.id : typeof entry.version_id === 'string' ? entry.version_id : undefined;
-  if (typeof candidateTag === 'string' && candidateId !== undefined && !pairs.has(candidateId)) {
+function recordCandidateTag(candidate: WranglerVersionCandidate | null | undefined, pairs: Map<string, string>): void {
+  if (!candidate || !isWranglerVersionEntry(candidate)) return;
+  const candidateTag = candidate.annotations?.['workers/tag'] ?? candidate.tag ?? candidate.metadata?.tag;
+  const candidateId = candidate.id ?? candidate.version_id;
+  if (
+    candidateTag !== undefined &&
+    candidateTag !== null &&
+    candidateId !== undefined &&
+    candidateId !== null &&
+    !pairs.has(candidateId)
+  ) {
     pairs.set(candidateId, candidateTag);
   }
 }
 
+function recordCandidateList(
+  list: readonly (WranglerVersionCandidate | null)[] | null | undefined,
+  pairs: Map<string, string>,
+): void {
+  for (const item of list ?? []) recordCandidateTag(item, pairs);
+}
+
 function collectCollectionTags(collection: WranglerVersionsCollection, pairs: Map<string, string>): void {
-  recordEntryTag(collection, pairs);
-  for (const item of collection.items ?? []) recordEntryTag(item, pairs);
-  for (const version of collection.versions ?? []) recordEntryTag(version, pairs);
+  recordCandidateTag(collection, pairs);
+  recordCandidateList(collection.items, pairs);
+  recordCandidateList(collection.versions, pairs);
   for (const deployment of collection.deployments ?? []) {
-    for (const version of deployment.versions ?? []) recordEntryTag(version, pairs);
+    if (deployment !== null) recordCandidateList(deployment.versions, pairs);
   }
 }
 
 function collectEnvelopeTags(envelope: WranglerVersionsEnvelope, pairs: Map<string, string>): void {
   collectCollectionTags(envelope, pairs);
   if (Array.isArray(envelope.result)) {
-    for (const item of envelope.result) recordEntryTag(item, pairs);
+    recordCandidateList(envelope.result, pairs);
   } else if (envelope.result) {
     collectCollectionTags(envelope.result, pairs);
   }
@@ -162,8 +179,9 @@ export function currentDeploymentVersions(value: unknown): DeployedVersionShare[
   if (!isWranglerDeploymentsResponse(value)) return null;
   if (Array.isArray(value)) {
     for (const entry of value) {
+      if (entry === null) continue;
       const found = sharesFromEnvelope(entry);
-      if (found) return found;
+      if (found !== null) return found;
     }
     return null;
   }
@@ -172,33 +190,40 @@ export function currentDeploymentVersions(value: unknown): DeployedVersionShare[
 
 function mapShares(rows: WranglerDeploymentShareRow[]): DeployedVersionShare[] {
   return rows.map((version) => {
-    const id = version.version_id ?? version.id;
-    return { versionId: typeof id === 'string' ? id : null, percentage: Number(version.percentage) };
+    const id = version.version_id ?? version.id ?? null;
+    return { versionId: id, percentage: Number(version.percentage) };
   });
 }
 
-function sharesFromCollection(collection: WranglerDeploymentsCollection): DeployedVersionShare[] | null {
-  if (collection.versions !== undefined) return mapShares(collection.versions);
-  if (collection.deployment?.versions !== undefined) return mapShares(collection.deployment.versions);
-  if (collection.latest?.versions !== undefined) return mapShares(collection.latest.versions);
-  for (const deployment of collection.deployments ?? []) {
-    if (deployment.versions !== undefined) return mapShares(deployment.versions);
-  }
-  for (const item of collection.items ?? []) {
-    if (item.versions !== undefined) return mapShares(item.versions);
+function sharesFromCandidate(candidate: WranglerDeploymentCandidate | null | undefined): DeployedVersionShare[] | null {
+  return candidate && isWranglerDeploymentRecord(candidate) ? mapShares(candidate.versions) : null;
+}
+
+function firstSharesInList(
+  list: readonly (WranglerDeploymentCandidate | null)[] | null | undefined,
+): DeployedVersionShare[] | null {
+  for (const item of list ?? []) {
+    const found = sharesFromCandidate(item);
+    if (found !== null) return found;
   }
   return null;
 }
 
+function sharesFromCollection(collection: WranglerDeploymentsCollection): DeployedVersionShare[] | null {
+  const direct = sharesFromCandidate(collection);
+  if (direct !== null && direct.length > 0) return direct;
+  const nested =
+    sharesFromCandidate(collection.deployment) ??
+    sharesFromCandidate(collection.latest) ??
+    firstSharesInList(collection.deployments) ??
+    firstSharesInList(collection.items);
+  return nested ?? direct;
+}
+
 function sharesFromEnvelope(envelope: WranglerDeploymentsEnvelope): DeployedVersionShare[] | null {
   const direct = sharesFromCollection(envelope);
-  if (direct) return direct;
-  if (Array.isArray(envelope.result)) {
-    for (const record of envelope.result) {
-      if (record.versions !== undefined) return mapShares(record.versions);
-    }
-    return null;
-  }
+  if (direct !== null) return direct;
+  if (Array.isArray(envelope.result)) return firstSharesInList(envelope.result);
   return envelope.result ? sharesFromCollection(envelope.result) : null;
 }
 

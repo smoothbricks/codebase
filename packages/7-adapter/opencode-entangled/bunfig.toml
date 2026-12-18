@@ -1,2 +1,0 @@
-[test]
-preload = ["@smoothbricks/validation/bun/preload"]

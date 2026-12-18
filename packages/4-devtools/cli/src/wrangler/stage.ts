@@ -113,7 +113,12 @@ export interface StageRoute {
   custom_domain?: boolean;
 }
 
-export type WranglerRouteRow = string | StageRoute;
+type RawOptionalStrings<T> = {
+  [K in keyof T]?: [NonNullable<T[K]>] extends [string] ? string : T[K];
+};
+
+export type WranglerRouteObjectRow = RawOptionalStrings<StageRoute>;
+export type WranglerRouteRow = string | WranglerRouteObjectRow;
 
 export interface StageKvBinding {
   binding: string;
@@ -150,7 +155,13 @@ export interface StageRateLimit {
   };
 }
 
-interface WranglerSharedFields {
+export type WranglerKvBindingRow = RawOptionalStrings<StageKvBinding>;
+export type WranglerR2BindingRow = RawOptionalStrings<StageR2Binding>;
+export type WranglerD1BindingRow = RawOptionalStrings<StageD1Binding>;
+export type WranglerServiceBindingRow = RawOptionalStrings<StageServiceBinding>;
+export type WranglerRateLimitRow = RawOptionalStrings<StageRateLimit>;
+
+interface WranglerCommonFields {
   main?: string;
   compatibility_date?: string;
   compatibility_flags?: string[];
@@ -161,23 +172,26 @@ interface WranglerSharedFields {
   migrations?: WranglerMigrationConfig[];
   durable_objects?: WranglerDurableObjectsConfig;
   vars?: WranglerVars;
-  kv_namespaces?: StageKvBinding[];
-  r2_buckets?: StageR2Binding[];
-  d1_databases?: StageD1Binding[];
-  services?: StageServiceBinding[];
-  ratelimits?: StageRateLimit[];
   send_email?: WranglerSendEmailBinding[];
   secrets?: {
     required?: string[];
   };
 }
 
-export interface WranglerEnvironment extends WranglerSharedFields {
+interface WranglerRawBindingFields extends WranglerCommonFields {
+  kv_namespaces?: WranglerKvBindingRow[];
+  r2_buckets?: WranglerR2BindingRow[];
+  d1_databases?: WranglerD1BindingRow[];
+  services?: WranglerServiceBindingRow[];
+  ratelimits?: WranglerRateLimitRow[];
+}
+
+export interface WranglerEnvironment extends WranglerRawBindingFields {
   name?: string;
   routes?: WranglerRouteRow[];
 }
 
-export interface WranglerDocument extends WranglerSharedFields {
+export interface WranglerDocument extends WranglerRawBindingFields {
   name?: string;
   routes?: WranglerRouteRow[];
   env?: Record<string, WranglerEnvironment | undefined>;
@@ -194,12 +208,18 @@ export interface R2Binding {
 }
 
 /** One-stage bindings that an env block and a flat JSON config both present. */
-export interface StageConfigFields extends WranglerSharedFields {
+export interface StageConfigFields extends WranglerCommonFields {
   name: string;
   routes?: StageRoute[];
+  kv_namespaces?: StageKvBinding[];
+  r2_buckets?: StageR2Binding[];
+  d1_databases?: StageD1Binding[];
+  services?: StageServiceBinding[];
+  ratelimits?: StageRateLimit[];
 }
 
 const isWranglerEnvironment = typia.createIs<WranglerEnvironment>();
+const isNonEmptyTagString = typia.createIs<string & tags.MinLength<1>>();
 
 export interface LiveKvNamespace {
   id: string;
@@ -274,18 +294,18 @@ function stageEnvironmentConfig(document: WranglerDocument, stage: DeploymentSta
  * worker written as TOML and as JSONC produces the same model down to the key set.
  */
 function environmentStageConfig(environment: WranglerEnvironment, label: string): StageConfigFields {
-  const { routes, ...rest } = environment;
+  const { routes, kv_namespaces, r2_buckets, d1_databases, services, ratelimits, ...rest } = environment;
   const config: StageConfigFields = {
     ...rest,
     name: nonEmptyString(environment.name, 'name', label),
   };
   if (routes !== undefined) config.routes = normalizeStageRoutes(routes);
   assertOneZonePerRoute(config.name, config.routes);
-  if (environment.kv_namespaces !== undefined) config.kv_namespaces = validateKvBindings(environment.kv_namespaces);
-  if (environment.r2_buckets !== undefined) config.r2_buckets = validateR2Buckets(environment.r2_buckets);
-  if (environment.d1_databases !== undefined) config.d1_databases = validateD1Bindings(environment.d1_databases);
-  if (environment.services !== undefined) config.services = validateServices(environment.services);
-  if (environment.ratelimits !== undefined) config.ratelimits = validateRateLimits(environment.ratelimits);
+  if (kv_namespaces !== undefined) config.kv_namespaces = validateKvBindings(kv_namespaces);
+  if (r2_buckets !== undefined) config.r2_buckets = validateR2Buckets(r2_buckets);
+  if (d1_databases !== undefined) config.d1_databases = validateD1Bindings(d1_databases);
+  if (services !== undefined) config.services = validateServices(services);
+  if (ratelimits !== undefined) config.ratelimits = validateRateLimits(ratelimits);
   return config;
 }
 
@@ -537,29 +557,39 @@ export function rateLimitNamespaceId(
  * carried into the pull-request stage verbatim, pointing it at staging's own hostname.
  */
 function normalizeStageRoutes(rows: WranglerRouteRow[]): StageRoute[] {
-  return rows.map((row) =>
-    typeof row === 'string'
-      ? { pattern: nonEmptyString(row, 'pattern', 'route') }
-      : { ...row, pattern: nonEmptyString(row.pattern, 'pattern', 'route') },
-  );
+  return rows.map((row) => {
+    if (typeof row === 'string') {
+      return { pattern: nonEmptyString(row, 'pattern', 'route') };
+    }
+    const { zone_id, ...rest } = row;
+    return {
+      ...rest,
+      pattern: nonEmptyString(row.pattern, 'pattern', 'route'),
+      ...(zone_id !== undefined ? { zone_id: nonEmptyTagString(zone_id, 'zone_id', 'route') } : {}),
+    };
+  });
 }
 
-function validateKvBindings(rows: StageKvBinding[]): StageKvBinding[] {
-  return rows.map((row) => ({
-    ...row,
-    binding: nonEmptyString(row.binding, 'binding', 'KV namespace'),
-    id: nonEmptyString(row.id, 'id', 'KV namespace'),
-  }));
+function validateKvBindings(rows: WranglerKvBindingRow[]): StageKvBinding[] {
+  return rows.map((row) => {
+    const { preview_id, ...rest } = row;
+    return {
+      ...rest,
+      binding: nonEmptyString(row.binding, 'binding', 'KV namespace'),
+      id: nonEmptyString(row.id, 'id', 'KV namespace'),
+      ...(preview_id !== undefined ? { preview_id: nonEmptyTagString(preview_id, 'preview_id', 'KV namespace') } : {}),
+    };
+  });
 }
 
-function validateR2Buckets(rows: StageR2Binding[]): StageR2Binding[] {
+function validateR2Buckets(rows: WranglerR2BindingRow[]): StageR2Binding[] {
   return rows.map((row) => {
     const binding = nonEmptyString(row.binding, 'binding', 'R2 binding');
     return { ...row, binding, bucket_name: nonEmptyString(row.bucket_name, 'bucket_name', `R2 binding ${binding}`) };
   });
 }
 
-function validateD1Bindings(rows: StageD1Binding[]): StageD1Binding[] {
+function validateD1Bindings(rows: WranglerD1BindingRow[]): StageD1Binding[] {
   return rows.map((row) => {
     const binding = nonEmptyString(row.binding, 'binding', 'D1 database');
     return {
@@ -571,14 +601,14 @@ function validateD1Bindings(rows: StageD1Binding[]): StageD1Binding[] {
   });
 }
 
-function validateServices(rows: StageServiceBinding[]): StageServiceBinding[] {
+function validateServices(rows: WranglerServiceBindingRow[]): StageServiceBinding[] {
   return rows.map((row) => {
     const binding = nonEmptyString(row.binding, 'binding', 'Service binding');
     return { ...row, binding, service: nonEmptyString(row.service, 'service', `Service binding ${binding}`) };
   });
 }
 
-function validateRateLimits(rows: StageRateLimit[]): StageRateLimit[] {
+function validateRateLimits(rows: WranglerRateLimitRow[]): StageRateLimit[] {
   return rows.map((row) => {
     const name = nonEmptyString(row.name, 'name', 'Rate-limit binding');
     return {
@@ -587,6 +617,13 @@ function validateRateLimits(rows: StageRateLimit[]): StageRateLimit[] {
       namespace_id: nonEmptyString(row.namespace_id, 'namespace_id', `Rate-limit binding ${name}`),
     };
   });
+}
+
+function nonEmptyTagString(value: string, key: string, context: string): string & tags.MinLength<1> {
+  if (!isNonEmptyTagString(value)) {
+    throw new Error(`${context} must declare a non-empty ${key}.`);
+  }
+  return value;
 }
 
 function nonEmptyString(value: string | undefined, key: string, context: string): string {

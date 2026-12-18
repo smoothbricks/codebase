@@ -412,30 +412,55 @@ export interface PackageJsonManifestSlice {
   readonly exportTargets?: readonly PackageExportTarget[];
 }
 
-/** @establish Parses package.json into a closed PackageJsonManifestSlice at the file boundary. */
-function readPackageJsonManifestSlice(manifestPath: string): PackageJsonManifestSlice {
-  let manifest: unknown;
-  try {
-    manifest = JSON.parse(readFileSync(manifestPath, 'utf8'));
-  } catch (error) {
-    throw new SnapshotRefusal(`cannot read ${manifestPath}: ${error instanceof Error ? error.message : String(error)}`);
+export type JsonPrimitive = string | number | boolean | null;
+export type JsonArray = JsonValue[];
+export interface JsonObject {
+  readonly [key: string]: JsonValue | undefined;
+}
+export type JsonValue = JsonPrimitive | JsonArray | JsonObject;
+
+export function asJsonObject(value: JsonValue | undefined): JsonObject | null {
+  if (value === null || value === undefined || typeof value !== 'object' || Array.isArray(value)) {
+    return null;
   }
-  if (typeof manifest !== 'object' || manifest === null || Array.isArray(manifest)) {
-    throw new SnapshotRefusal(`${manifestPath} is not a package manifest`);
+  return value;
+}
+
+export function stringElements(value: JsonValue | undefined): string[] {
+  if (!Array.isArray(value)) return [];
+  const items: string[] = [];
+  for (const entry of value) {
+    if (typeof entry === 'string') items.push(entry);
   }
-  const name: unknown = Reflect.get(manifest, 'name');
-  const version: unknown = Reflect.get(manifest, 'version');
-  const rawFiles: unknown = Reflect.get(manifest, 'files');
-  const files =
-    Array.isArray(rawFiles) && rawFiles.every((pattern): pattern is string => typeof pattern === 'string')
-      ? rawFiles
-      : undefined;
-  const hasWorkspaces = Reflect.get(manifest, 'workspaces') !== undefined;
+  return items;
+}
+
+interface ExportWalkFrame {
+  readonly value: JsonValue | undefined;
+  readonly at: string;
+}
+
+function pushObjectExportFrames(obj: JsonObject, parentAt: string, stack: ExportWalkFrame[]): void {
+  const keys = Object.keys(obj);
+  for (let idx = keys.length - 1; idx >= 0; idx -= 1) {
+    const key = keys[idx] ?? '';
+    stack.push({
+      value: obj[key],
+      at: key.startsWith('.') ? key : `${parentAt} (${key})`,
+    });
+  }
+}
+
+function pushArrayExportFrames(items: readonly JsonValue[], at: string, stack: ExportWalkFrame[]): void {
+  for (let idx = items.length - 1; idx >= 0; idx -= 1) {
+    stack.push({ value: items[idx], at });
+  }
+}
+
+function collectExportTargets(exportsField: JsonValue | undefined): PackageExportTarget[] {
   const exportTargets: PackageExportTarget[] = [];
-  const stack: { readonly value: unknown; readonly at: string }[] = [
-    { value: Reflect.get(manifest, 'exports'), at: '.' },
-  ];
-  const seen = new Set<object>();
+  const stack: ExportWalkFrame[] = [{ value: exportsField, at: '.' }];
+  const seen = new Set<JsonArray | JsonObject>();
   for (let frame = stack.pop(); frame !== undefined; frame = stack.pop()) {
     const current = frame.value;
     if (typeof current === 'string') {
@@ -443,22 +468,36 @@ function readPackageJsonManifestSlice(manifestPath: string): PackageJsonManifest
     } else if (Array.isArray(current)) {
       if (seen.has(current)) continue;
       seen.add(current);
-      for (let idx = current.length - 1; idx >= 0; idx -= 1) {
-        stack.push({ value: current[idx], at: frame.at });
-      }
-    } else if (typeof current === 'object' && current !== null) {
-      if (seen.has(current)) continue;
-      seen.add(current);
-      const keys = Object.keys(current);
-      for (let idx = keys.length - 1; idx >= 0; idx -= 1) {
-        const key = keys[idx] ?? '';
-        stack.push({
-          value: Reflect.get(current, key),
-          at: key.startsWith('.') ? key : `${frame.at} (${key})`,
-        });
+      pushArrayExportFrames(current, frame.at, stack);
+    } else {
+      const obj = asJsonObject(current);
+      if (obj !== null && !seen.has(obj)) {
+        seen.add(obj);
+        pushObjectExportFrames(obj, frame.at, stack);
       }
     }
   }
+  return exportTargets;
+}
+
+function readPackageJsonManifestSlice(manifestPath: string): PackageJsonManifestSlice {
+  let parsed: JsonValue;
+  try {
+    parsed = JSON.parse(readFileSync(manifestPath, 'utf8'));
+  } catch (error) {
+    throw new SnapshotRefusal(`cannot read ${manifestPath}: ${error instanceof Error ? error.message : String(error)}`);
+  }
+  const manifest = asJsonObject(parsed);
+  if (manifest === null) {
+    throw new SnapshotRefusal(`${manifestPath} is not a package manifest`);
+  }
+  const name = manifest.name;
+  const version = manifest.version;
+  const rawFiles = manifest.files;
+  const parsedFiles = stringElements(rawFiles);
+  const files = Array.isArray(rawFiles) && parsedFiles.length === rawFiles.length ? parsedFiles : undefined;
+  const hasWorkspaces = Object.hasOwn(manifest, 'workspaces') && manifest.workspaces !== undefined;
+  const exportTargets = collectExportTargets(manifest.exports);
   return {
     ...(typeof name === 'string' ? { name } : {}),
     ...(typeof version === 'string' ? { version } : {}),

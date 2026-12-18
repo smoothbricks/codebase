@@ -146,6 +146,9 @@ import type {
   LinkGitSourcesOptions,
 } from '@smoothbricks/nx-plugin/managed-assets';
 import {
+  asJsonObject,
+  type JsonObject,
+  type JsonValue as RawJsonValue,
   linkAnchor,
   newestSealedSnapshot,
   packedFiles,
@@ -158,6 +161,7 @@ import {
   snapshotBinding,
   type SnapshotDeclaration,
   SnapshotRefusal,
+  stringElements,
 } from './linked-snapshots.ts';
 
 export interface DeveloperLink {
@@ -317,7 +321,15 @@ interface PackageJsonBinSlice {
   readonly bin?: string | Readonly<Record<string, string>>;
 }
 
-/** @establish Parses package.json bin declarations into a closed PackageJsonBinSlice. */
+function readObjectStringEntries(obj: JsonObject): Record<string, string> {
+  const map: Record<string, string> = {};
+  for (const key of Object.keys(obj)) {
+    const entry = obj[key];
+    if (typeof entry === 'string') map[key] = entry;
+  }
+  return map;
+}
+
 function readPackageJsonBinSlice(manifestPath: string): PackageJsonBinSlice | null {
   let text: string;
   try {
@@ -326,19 +338,13 @@ function readPackageJsonBinSlice(manifestPath: string): PackageJsonBinSlice | nu
     if (error instanceof Error && 'code' in error && error.code === 'ENOENT') return null;
     throw error;
   }
-  const raw: unknown = JSON.parse(text);
-  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return {};
-  const bin: unknown = Reflect.get(raw, 'bin');
+  const raw: RawJsonValue = JSON.parse(text);
+  const manifest = asJsonObject(raw);
+  if (manifest === null) return {};
+  const bin = manifest.bin;
   if (typeof bin === 'string') return { bin };
-  if (typeof bin === 'object' && bin !== null && !Array.isArray(bin)) {
-    const map: Record<string, string> = {};
-    for (const key of Object.keys(bin)) {
-      const value: unknown = Reflect.get(bin, key);
-      if (typeof value === 'string') map[key] = value;
-    }
-    return { bin: map };
-  }
-  return {};
+  const binObj = asJsonObject(bin);
+  return binObj !== null ? { bin: readObjectStringEntries(binObj) } : {};
 }
 
 function declaredBins(manifest: PackageJsonBinSlice, name: string): Map<string, string> {
@@ -1186,14 +1192,11 @@ function resolveRoots(pattern: string, packagePath: string): string {
 export function selectedBuildInputProducer(
   producer: BuildInputProducer | undefined,
   project: string,
-  targets: unknown,
+  targets: Readonly<Record<string, { readonly defaultConfiguration?: string }>> | undefined,
 ): BuildInputProducer | undefined {
   if (producer === undefined || producer.project !== project || producer.configuration === 'production')
     return undefined;
-  const definition: unknown = isObject(targets) ? Reflect.get(targets, producer.target) : undefined;
-  const defaultConfiguration: unknown = isObject(definition)
-    ? Reflect.get(definition, 'defaultConfiguration')
-    : undefined;
+  const defaultConfiguration = targets?.[producer.target]?.defaultConfiguration;
   if (producer.configuration !== undefined && producer.configuration !== defaultConfiguration) return undefined;
   return producer;
 }
@@ -1245,7 +1248,6 @@ function cachedBuildInputRecords(directory: string): string[] {
  * depend on), never a reason to skip the cache.
  */
 interface NxTargetDeclarationSlice {
-  readonly defaultConfiguration?: string;
   readonly outputs: readonly string[];
   readonly inputs: readonly string[];
 }
@@ -1256,45 +1258,45 @@ interface StaleBuildPackageManifestSlice {
   readonly hasFilesField: boolean;
   readonly nxName?: string;
   readonly nxTargets?: Readonly<Record<string, NxTargetDeclarationSlice>>;
+  readonly nxTargetDefaults?: Readonly<Record<string, { readonly defaultConfiguration?: string }>>;
 }
 
-/** @establish Parses package.json build and target metadata into a closed StaleBuildPackageManifestSlice. */
 function readStaleBuildPackageManifest(manifestPath: string): StaleBuildPackageManifestSlice {
-  const raw: unknown = JSON.parse(readFileSync(manifestPath, 'utf8'));
-  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
+  const raw: RawJsonValue = JSON.parse(readFileSync(manifestPath, 'utf8'));
+  const manifest = asJsonObject(raw);
+  if (manifest === null) {
     return { hasFilesField: false };
   }
-  const name: unknown = Reflect.get(raw, 'name');
-  const rawFiles: unknown = Reflect.get(raw, 'files');
-  const files =
-    Array.isArray(rawFiles) && rawFiles.every((pattern): pattern is string => typeof pattern === 'string')
-      ? rawFiles
-      : undefined;
-  const nxDeclared: unknown = Reflect.get(raw, 'nx');
-  const nxName: unknown = isObject(nxDeclared) ? Reflect.get(nxDeclared, 'name') : undefined;
-  const rawTargets: unknown = isObject(nxDeclared) ? Reflect.get(nxDeclared, 'targets') : undefined;
+  const name = manifest.name;
+  const rawFiles = manifest.files;
+  const stringFiles = stringElements(rawFiles);
+  const files = Array.isArray(rawFiles) && stringFiles.length === rawFiles.length ? stringFiles : undefined;
+  const nxDeclared = asJsonObject(manifest.nx);
+  const nxName = nxDeclared?.name;
+  const rawTargets = asJsonObject(nxDeclared?.targets);
   let nxTargets: Record<string, NxTargetDeclarationSlice> | undefined;
-  if (isObject(rawTargets) && !Array.isArray(rawTargets)) {
+  let nxTargetDefaults: Record<string, { readonly defaultConfiguration?: string }> | undefined;
+  if (rawTargets !== null) {
     nxTargets = {};
+    nxTargetDefaults = {};
     for (const targetName of Object.keys(rawTargets)) {
-      const def: unknown = Reflect.get(rawTargets, targetName);
-      if (!isObject(def) || Array.isArray(def)) continue;
-      const defaultConfig: unknown = Reflect.get(def, 'defaultConfiguration');
-      const rawOutputs: unknown = Reflect.get(def, 'outputs');
-      const rawInputs: unknown = Reflect.get(def, 'inputs');
+      const def = asJsonObject(rawTargets[targetName]);
+      if (def === null) continue;
+      const defaultConfig = def.defaultConfiguration;
       nxTargets[targetName] = {
-        ...(typeof defaultConfig === 'string' ? { defaultConfiguration: defaultConfig } : {}),
-        outputs: Array.isArray(rawOutputs) ? rawOutputs.filter((item): item is string => typeof item === 'string') : [],
-        inputs: Array.isArray(rawInputs) ? rawInputs.filter((item): item is string => typeof item === 'string') : [],
+        outputs: stringElements(def.outputs),
+        inputs: stringElements(def.inputs),
       };
+      nxTargetDefaults[targetName] = typeof defaultConfig === 'string' ? { defaultConfiguration: defaultConfig } : {};
     }
   }
   return {
     ...(typeof name === 'string' ? { name } : {}),
     ...(files !== undefined ? { files } : {}),
-    hasFilesField: rawFiles !== undefined,
+    hasFilesField: Object.hasOwn(manifest, 'files') && rawFiles !== undefined,
     ...(typeof nxName === 'string' ? { nxName } : {}),
     ...(nxTargets !== undefined ? { nxTargets } : {}),
+    ...(nxTargetDefaults !== undefined ? { nxTargetDefaults } : {}),
   };
 }
 
@@ -1304,7 +1306,38 @@ interface TsconfigLibSlice {
   readonly exclude: readonly string[];
 }
 
-/** @establish Reads compilerOptions.outDir, include, and exclude from tsconfig.lib.json when present. */
+function stripJsoncToStrictJson(text: string): string {
+  const out: string[] = [];
+  let pos = text.charCodeAt(0) === 0xfeff ? 1 : 0;
+  while (pos < text.length) {
+    const nextPos = skipJsonTrivia(text, pos, true);
+    if (nextPos > pos) {
+      out.push(' ');
+      pos = nextPos;
+      if (pos >= text.length) break;
+    }
+    const ch = text.charCodeAt(pos);
+    if (ch === 0x22) {
+      const strEnd = parseJsonStringToken(text, pos).next;
+      out.push(text.slice(pos, strEnd));
+      pos = strEnd;
+      continue;
+    }
+    if (ch === 0x2c) {
+      const afterComma = skipJsonTrivia(text, pos + 1, true);
+      const following = afterComma < text.length ? text.charCodeAt(afterComma) : -1;
+      if (following !== 0x5d && following !== 0x7d) {
+        out.push(',');
+      }
+      pos += 1;
+      continue;
+    }
+    out.push(text[pos] ?? '');
+    pos += 1;
+  }
+  return out.join('');
+}
+
 function readTsconfigLibSlice(configPath: string): TsconfigLibSlice | null {
   let text: string;
   try {
@@ -1313,18 +1346,17 @@ function readTsconfigLibSlice(configPath: string): TsconfigLibSlice | null {
     if (error instanceof Error && 'code' in error && error.code === 'ENOENT') return null;
     throw error;
   }
-  const parsed: unknown = Bun.JSONC.parse(text);
-  if (!isObject(parsed) || Array.isArray(parsed)) {
+  const parsed: RawJsonValue = JSON.parse(stripJsoncToStrictJson(text));
+  const config = asJsonObject(parsed);
+  if (config === null) {
     return { include: [], exclude: [] };
   }
-  const compilerOptions: unknown = Reflect.get(parsed, 'compilerOptions');
-  const outDir: unknown = isObject(compilerOptions) ? Reflect.get(compilerOptions, 'outDir') : undefined;
-  const rawInclude: unknown = Reflect.get(parsed, 'include');
-  const rawExclude: unknown = Reflect.get(parsed, 'exclude');
+  const compilerOptions = asJsonObject(config.compilerOptions);
+  const outDir = compilerOptions?.outDir;
   return {
     ...(typeof outDir === 'string' ? { outDir } : {}),
-    include: Array.isArray(rawInclude) ? rawInclude.filter((entry): entry is string => typeof entry === 'string') : [],
-    exclude: Array.isArray(rawExclude) ? rawExclude.filter((entry): entry is string => typeof entry === 'string') : [],
+    include: stringElements(config.include),
+    exclude: stringElements(config.exclude),
   };
 }
 
@@ -1372,7 +1404,7 @@ export function staleBuilds(packageName: string, directory: string): StaleBuild[
     .filter(written)
     .map((record) => {
       const inputs = readBuildInputRecord(workspaceRoot, record);
-      const producer = selectedBuildInputProducer(inputs.producer, project, targets);
+      const producer = selectedBuildInputProducer(inputs.producer, project, manifest.nxTargetDefaults);
       const unit = path.dirname(record);
       return {
         unit,

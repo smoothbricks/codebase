@@ -313,6 +313,26 @@ describe('readManifest', () => {
       await rm(root, { recursive: true, force: true });
     }
   });
+
+  it('reads unprovisioned kv_namespaces without id and d1_databases without database_id', async () => {
+    const unprovisioned =
+      'name = "svc"\n\n' +
+      '[env.staging.vars]\nPUBLIC_URL = "https://staging"\n\n' +
+      '[[env.staging.kv_namespaces]]\nbinding = "CACHE"\n\n' +
+      '[[env.staging.d1_databases]]\nbinding = "DB"\ndatabase_name = "app-staging-db"\n';
+    const root = await mkdtemp(join(tmpdir(), 'smoo-prepare-env-'));
+    try {
+      await writeFile(join(root, 'wrangler.toml'), unprovisioned);
+      expect(readManifest(root, 'staging')).toEqual({
+        kvBindings: ['CACHE'],
+        d1Bindings: ['DB'],
+        vars: ['PUBLIC_URL'],
+        secrets: [],
+      });
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
 });
 
 describe('isPem / readPemFile / looksLikeFileSecret', () => {

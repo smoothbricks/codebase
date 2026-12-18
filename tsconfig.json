@@ -79,9 +79,6 @@
       "path": "./packages/6-platform/cowshed-sandbox"
     },
     {
-      "path": "./packages/7-adapter/opencode-entangled"
-    },
-    {
       "path": "./packages/7-adapter/statebus-navigation-browser"
     },
     {

@@ -147,4 +147,58 @@ describe('smoo wrangler deployed-version', () => {
     expect(report.workerName).toBe('fixture-worker-pr123');
     expect(runner.calls.every((args) => args[0] === 'deployments' || args[0] === 'versions')).toBe(true);
   });
+
+  it('preserves tagged versions beside siblings with null annotations and metadata.tag', async () => {
+    const { root, cacheDirectory } = await fixture();
+    const runner = new RecordingRunner(
+      [
+        { id: 'v2', annotations: null, metadata: { tag: null } },
+        { id: 'v1', annotations: { 'workers/tag': `nx-${HASH}` }, metadata: null },
+      ],
+      { versions: [{ version_id: 'v1', percentage: 100 }] },
+    );
+
+    const report = await deployedVersion(
+      root,
+      { stage: 'staging' },
+      { runner, processEnv: credentials, cacheDirectory },
+    );
+
+    expect(report).toMatchObject({
+      workerName: 'fixture-worker-staging',
+      versionId: 'v1',
+      versionTag: `nx-${HASH}`,
+      source: 'cloudflare',
+    });
+  });
+
+  it('reads active deployment traffic shares when an envelope also carries non-share sibling versions metadata', async () => {
+    const { root, cacheDirectory } = await fixture();
+    const runner = new RecordingRunner(
+      [
+        { id: 'v2', annotations: null, metadata: { tag: null } },
+        { id: 'v1', annotations: { 'workers/tag': `nx-${HASH}` } },
+      ],
+      {
+        deployments: [{ versions: [{ version_id: 'v1', percentage: 100 }] }],
+        versions: [
+          { id: 'v2', annotations: null, metadata: { tag: null } },
+          { id: 'v1', annotations: { 'workers/tag': `nx-${HASH}` } },
+        ],
+      },
+    );
+
+    const report = await deployedVersion(
+      root,
+      { stage: 'staging' },
+      { runner, processEnv: credentials, cacheDirectory },
+    );
+
+    expect(report).toMatchObject({
+      workerName: 'fixture-worker-staging',
+      versionId: 'v1',
+      versionTag: `nx-${HASH}`,
+      source: 'cloudflare',
+    });
+  });
 });

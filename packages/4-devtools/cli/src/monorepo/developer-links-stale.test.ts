@@ -570,7 +570,7 @@ describe('a live developer link whose developer build lies outside the published
 interface ProducerCase {
   readonly label: string;
   readonly producer: Parameters<typeof selectedBuildInputProducer>[0];
-  readonly targets?: unknown;
+  readonly targets?: Parameters<typeof selectedBuildInputProducer>[2];
   readonly expected?: NonNullable<ReturnType<typeof selectedBuildInputProducer>>;
 }
 
