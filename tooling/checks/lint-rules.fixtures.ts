@@ -155,6 +155,14 @@ const ruleFixtures: readonly RuleFixture[] = [
     expectedRule: 'NO-FLOATING-PROMISE',
     clean: 'async function work(): Promise<void> {}\nexport async function start(): Promise<void> { await work(); }\n',
   },
+  {
+    name: 'QUAD-LINEAR-IN-LOOP',
+    filename: 'src/quad-linear-in-loop.ts',
+    bad: 'export function countHits(haystack: readonly string[], needles: readonly string[]): number { let n = 0; for (const x of needles) { if (haystack.includes(x)) n++; } return n; }\n',
+    expectedRule: 'QUAD-LINEAR-IN-LOOP',
+    clean:
+      'export function countHits(haystack: readonly string[], needles: readonly string[]): number { const index = new Set(haystack); let n = 0; for (const x of needles) { if (index.has(x)) n++; } return n; }\n',
+  },
 ];
 
 try {

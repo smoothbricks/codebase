@@ -2,6 +2,7 @@ import { describe, expect, it } from 'bun:test';
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir, userInfo } from 'node:os';
 import { join } from 'node:path';
+import { assertLockFilePath } from '../../lock-file-path.js';
 import { type HostCommands, ramTempPaths, RamTempVolume, testNamespace } from './ram-temp.js';
 
 const noSubtrees = {
@@ -22,7 +23,7 @@ function fixture() {
     mountpoint: join(root, 'owned'),
     leaseBytesMax: Number.MAX_SAFE_INTEGER,
     staging: join(root, 'owned-new'),
-    lockFile: join(parent, 'v.lock'),
+    lockFile: assertLockFilePath(join(parent, 'v.lock')),
   };
   mkdirSync(paths.mountpoint);
   writeFileSync(join(paths.mountpoint, 'keep'), 'owned payload');

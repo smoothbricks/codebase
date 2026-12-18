@@ -559,7 +559,7 @@ func isIgnoredFilePath(slashPath string) bool {
 	if strings.Contains(slashPath, "/node_modules/") || strings.HasPrefix(slashPath, "node_modules/") {
 		return true
 	}
-	if strings.Contains(slashPath, "/dist/") || strings.Contains(slashPath, "/dist-") {
+	if strings.Contains(slashPath, "/dist/") || strings.Contains(slashPath, "/dist-") || strings.Contains(slashPath, "/vendor/") || strings.HasPrefix(slashPath, "vendor/") {
 		return true
 	}
 	if strings.HasSuffix(slashPath, ".disabled.ts") || strings.HasSuffix(slashPath, ".generated.ts") || strings.HasSuffix(slashPath, ".generated.tsx") {
@@ -1164,17 +1164,18 @@ func isExplicitHollowBrandProp(chk *shimchecker.Checker, prop *shimast.Symbol) b
 }
 
 func isBrandedType(chk *shimchecker.Checker, t *shimchecker.Type) bool {
-	return isBrandedTypeRec(chk, t, make(map[*shimchecker.Type]bool, 8), 0)
+	return isBrandedTypeRec(chk, t, map[*shimchecker.Type]bool{}, 0)
 }
 
-func isBrandedTypeRec(chk *shimchecker.Checker, t *shimchecker.Type, seen map[*shimchecker.Type]bool, depth int) bool {
+func isBrandedTypeRec(chk *shimchecker.Checker, t *shimchecker.Type, memo map[*shimchecker.Type]bool, depth int) bool {
 	if chk == nil || t == nil || depth > 6 {
 		return false
 	}
-	if seen[t] {
-		return false
+	if res, ok := memo[t]; ok {
+		return res
 	}
-	seen[t] = true
+	memo[t] = false
+	res := false
 	if t.IsUnion() {
 		var nonNullish []*shimchecker.Type
 		for _, m := range t.Types() {
@@ -1186,18 +1187,19 @@ func isBrandedTypeRec(chk *shimchecker.Checker, t *shimchecker.Type, seen map[*s
 			}
 			nonNullish = append(nonNullish, m)
 		}
-		if len(nonNullish) == 0 {
-			return false
-		}
-		for _, m := range nonNullish {
-			if !isBrandedTypeRec(chk, m, seen, depth+1) {
-				return false
+		if len(nonNullish) > 0 {
+			allBranded := true
+			for _, m := range nonNullish {
+				if !isBrandedTypeRec(chk, m, memo, depth+1) {
+					allBranded = false
+					break
+				}
 			}
+			res = allBranded
 		}
-		return true
-	}
-	if t.IsIntersection() {
+	} else if t.IsIntersection() {
 		foundValid := false
+		hollow := false
 		for _, member := range t.Types() {
 			if member == nil {
 				continue
@@ -1205,36 +1207,42 @@ func isBrandedTypeRec(chk *shimchecker.Checker, t *shimchecker.Type, seen map[*s
 			if (member.Flags() & shimchecker.TypeFlagsObject) != 0 {
 				for _, prop := range chk.GetPropertiesOfType(member) {
 					if isExplicitHollowBrandProp(chk, prop) {
-						return false
+						hollow = true
+						break
 					}
 					if isValidAspectBrandProp(chk, prop) {
 						foundValid = true
 					}
 				}
+				if hollow {
+					break
+				}
 			}
 		}
-		return foundValid
-	}
-	if (t.Flags() & shimchecker.TypeFlagsObject) != 0 {
+		res = !hollow && foundValid
+	} else if (t.Flags() & shimchecker.TypeFlagsObject) != 0 {
 		foundValid := false
+		hollow := false
 		for _, prop := range chk.GetPropertiesOfType(t) {
 			if prop == nil {
 				continue
 			}
 			name := shimast.SymbolNameOf(prop)
 			lower := strings.ToLower(name)
-			if strings.Contains(lower, "aspect_brand") || strings.Contains(lower, "__brand") || strings.Contains(lower, "_brand") || strings.HasPrefix(name, "__@ASPECT_BRAND") {
+			if strings.Contains(lower, "aspect_brand") || strings.Contains(lower, "__brand") || strings.Contains(lower, "_brand") || strings.HasPrefix(name, "__@ASPECT_BRAND") || strings.HasPrefix(name, "\xfe@") {
 				if isExplicitHollowBrandProp(chk, prop) {
-					return false
+					hollow = true
+					break
 				}
 				if isValidAspectBrandProp(chk, prop) {
 					foundValid = true
 				}
 			}
 		}
-		return foundValid
+		res = !hollow && foundValid
 	}
-	return false
+	memo[t] = res
+	return res
 }
 
 // hasNominalBrand checks if a type is nominally branded (alias for isBrandedType).
@@ -1367,14 +1375,23 @@ func isHollowIntersectionObjectMember(chk *shimchecker.Checker, member *shimchec
 	return true
 }
 
-func unbrandedBoundaryPrimitiveRec(chk *shimchecker.Checker, t *shimchecker.Type, seen map[*shimchecker.Type]bool) string {
-	if chk == nil || t == nil || seen[t] {
+func unbrandedBoundaryPrimitiveRec(
+	chk *shimchecker.Checker,
+	t *shimchecker.Type,
+	brandMemo map[*shimchecker.Type]bool,
+	primMemo map[*shimchecker.Type]string,
+) string {
+	if chk == nil || t == nil {
 		return ""
 	}
-	seen[t] = true
-	if hasNominalBrand(chk, t) {
+	if res, ok := primMemo[t]; ok {
+		return res
+	}
+	primMemo[t] = ""
+	if isBrandedTypeRec(chk, t, brandMemo, 0) {
 		return ""
 	}
+	res := ""
 	if t.IsUnion() {
 		var nonNullish []*shimchecker.Type
 		for _, m := range t.Types() {
@@ -1387,33 +1404,31 @@ func unbrandedBoundaryPrimitiveRec(chk *shimchecker.Checker, t *shimchecker.Type
 			nonNullish = append(nonNullish, m)
 		}
 		if len(nonNullish) == 1 {
-			return unbrandedBoundaryPrimitiveRec(chk, nonNullish[0], seen)
-		}
-		if len(nonNullish) > 1 {
+			res = unbrandedBoundaryPrimitiveRec(chk, nonNullish[0], brandMemo, primMemo)
+		} else if len(nonNullish) > 1 {
 			barePrim := ""
 			hasBrandedArm := false
 			for _, m := range nonNullish {
-				if hasNominalBrand(chk, m) {
+				if isBrandedTypeRec(chk, m, brandMemo, 0) {
 					hasBrandedArm = true
 					continue
 				}
-				if p := unbrandedBoundaryPrimitiveRec(chk, m, seen); p != "" && barePrim == "" {
+				if p := unbrandedBoundaryPrimitiveRec(chk, m, brandMemo, primMemo); p != "" && barePrim == "" {
 					barePrim = p
 				}
 			}
 			if barePrim != "" && hasBrandedArm {
-				return barePrim
+				res = barePrim
 			}
 		}
-		return ""
-	}
-	if t.IsIntersection() {
+	} else if t.IsIntersection() {
 		prim := ""
+		valid := true
 		for _, m := range t.Types() {
 			if m == nil {
 				continue
 			}
-			if p := unbrandedBoundaryPrimitiveRec(chk, m, seen); p != "" {
+			if p := unbrandedBoundaryPrimitiveRec(chk, m, brandMemo, primMemo); p != "" {
 				if prim == "" {
 					prim = p
 				}
@@ -1422,31 +1437,34 @@ func unbrandedBoundaryPrimitiveRec(chk *shimchecker.Checker, t *shimchecker.Type
 			if (m.Flags()&shimchecker.TypeFlagsObject) != 0 && isHollowIntersectionObjectMember(chk, m) {
 				continue
 			}
-			return ""
+			valid = false
+			break
 		}
-		return prim
-	}
-	flags := t.Flags()
-	if flags == shimchecker.TypeFlagsString {
-		return "string"
-	}
-	if flags == shimchecker.TypeFlagsNumber {
-		return "number"
-	}
-	if (flags & shimchecker.TypeFlagsObject) != 0 {
-		sym := t.Symbol()
-		if sym == nil {
-			sym = shimchecker.Type_getTypeNameSymbol(t)
+		if valid {
+			res = prim
 		}
-		if sym != nil && shimast.SymbolNameOf(sym) == "Uint8Array" {
-			return "Uint8Array"
+	} else {
+		flags := t.Flags()
+		if flags == shimchecker.TypeFlagsString {
+			res = "string"
+		} else if flags == shimchecker.TypeFlagsNumber {
+			res = "number"
+		} else if (flags & shimchecker.TypeFlagsObject) != 0 {
+			sym := t.Symbol()
+			if sym == nil {
+				sym = shimchecker.Type_getTypeNameSymbol(t)
+			}
+			if sym != nil && shimast.SymbolNameOf(sym) == "Uint8Array" {
+				res = "Uint8Array"
+			}
 		}
 	}
-	return ""
+	primMemo[t] = res
+	return res
 }
 
 func unbrandedBoundaryPrimitive(chk *shimchecker.Checker, t *shimchecker.Type) string {
-	return unbrandedBoundaryPrimitiveRec(chk, t, make(map[*shimchecker.Type]bool, 8))
+	return unbrandedBoundaryPrimitiveRec(chk, t, map[*shimchecker.Type]bool{}, map[*shimchecker.Type]string{})
 }
 
 type boundaryHint struct {
@@ -1657,12 +1675,136 @@ const (
 	parityCarrierPromise uint8 = 1 << 2
 )
 
+const quadAutoDischargeMaxBound = 64
+
+var arrayLinearScanMethodNames = map[string]bool{
+	"includes":    true,
+	"indexOf":     true,
+	"lastIndexOf": true,
+	"find":        true,
+	"findIndex":   true,
+	"some":        true,
+	"every":       true,
+}
+
 type fileParityState struct {
-	isTest          bool
-	symReads        map[*shimast.Symbol]int
-	exportedSyms    map[*shimast.Symbol]bool
-	joinTaintedSyms map[*shimast.Symbol]bool
-	carrierMemo     map[*shimchecker.Type]uint8
+	isTest           bool
+	symReads         map[*shimast.Symbol]int
+	exportedSyms     map[*shimast.Symbol]bool
+	joinTaintedSyms  map[*shimast.Symbol]bool
+	constArrayBounds map[*shimast.Symbol]int
+	carrierMemo      map[*shimchecker.Type]uint8
+	brandedMemo      map[*shimchecker.Type]bool
+	unbrandedMemo    map[*shimchecker.Type]string
+}
+
+func (a *programAnalyzer) isBranded(sf *shimast.SourceFile, relFile string, t *shimchecker.Type) bool {
+	if a.checker == nil || t == nil {
+		return false
+	}
+	st := a.parityStateFor(sf, relFile)
+	return isBrandedTypeRec(a.checker, t, st.brandedMemo, 0)
+}
+
+func (a *programAnalyzer) unbrandedPrimitive(sf *shimast.SourceFile, relFile string, t *shimchecker.Type) string {
+	if a.checker == nil || t == nil {
+		return ""
+	}
+	st := a.parityStateFor(sf, relFile)
+	return unbrandedBoundaryPrimitiveRec(a.checker, t, st.brandedMemo, st.unbrandedMemo)
+}
+
+func callMethodReceiverAndArity(expr *shimast.Node) (*shimast.Node, string, int) {
+	u := unwrapParens(expr)
+	if u == nil || u.Kind != shimast.KindCallExpression {
+		return nil, "", 0
+	}
+	ce := u.AsCallExpression()
+	paNode := unwrapParens(ce.Expression)
+	if paNode == nil || paNode.Kind != shimast.KindPropertyAccessExpression {
+		return nil, "", 0
+	}
+	pa := paNode.AsPropertyAccessExpression()
+	if pa.Name() == nil || pa.Expression == nil {
+		return nil, "", 0
+	}
+	argc := 0
+	if ce.Arguments != nil {
+		argc = len(ce.Arguments.Nodes)
+	}
+	return pa.Expression, pa.Name().Text(), argc
+}
+
+func fixedArrayLiteralLength(expr *shimast.Node) (int, bool) {
+	cur := unwrapParens(expr)
+	for cur != nil {
+		if cur.Kind == shimast.KindAsExpression {
+			cur = unwrapParens(cur.AsAsExpression().Expression)
+			continue
+		}
+		if recv, m, _ := callMethodReceiverAndArity(cur); recv != nil && (m == "map" || m == "filter" || m == "slice") {
+			cur = unwrapParens(recv)
+			continue
+		}
+		break
+	}
+	if cur == nil || cur.Kind != shimast.KindArrayLiteralExpression {
+		return 0, false
+	}
+	arr := cur.AsArrayLiteralExpression()
+	if arr == nil || arr.Elements == nil {
+		return 0, true
+	}
+	for _, el := range arr.Elements.Nodes {
+		if el != nil && el.Kind == shimast.KindSpreadElement {
+			return 0, false
+		}
+	}
+	return len(arr.Elements.Nodes), true
+}
+
+func isSmallConstLinearReceiver(
+	chk *shimchecker.Checker,
+	recvExpr *shimast.Node,
+	recvType *shimchecker.Type,
+	st *fileParityState,
+) bool {
+	u := unwrapParens(recvExpr)
+	if u == nil {
+		return false
+	}
+	if n, ok := fixedArrayLiteralLength(u); ok && n <= quadAutoDischargeMaxBound {
+		return true
+	}
+	if chk != nil && recvType != nil && shimchecker.IsTupleType(recvType) {
+		if lt := shimchecker.Checker_getTypeOfPropertyOfType(chk, recvType, "length"); lt != nil && (lt.Flags()&shimchecker.TypeFlagsNumberLiteral) != 0 {
+			if n, err := strconv.Atoi(strings.TrimSpace(chk.TypeToString(lt))); err == nil && n >= 0 && n <= quadAutoDischargeMaxBound {
+				return true
+			}
+		}
+	}
+	if chk != nil && u.Kind == shimast.KindIdentifier {
+		sym := chk.GetSymbolAtLocation(u)
+		if sym != nil && st != nil {
+			if bound, ok := st.constArrayBounds[sym]; ok && bound <= quadAutoDischargeMaxBound {
+				return true
+			}
+		}
+		if sym != nil && (symbolFlags(sym)&shimast.SymbolFlagsAlias) != 0 {
+			sym = shimchecker.Checker_getAliasedSymbol(chk, sym)
+		}
+		if decl := symbolValueDeclaration(sym); decl != nil && decl.Kind == shimast.KindVariableDeclaration {
+			if decl.Parent != nil && decl.Parent.Kind == shimast.KindVariableDeclarationList && (decl.Parent.Flags&shimast.NodeFlagsConst) != 0 {
+				vd := decl.AsVariableDeclaration()
+				if vd != nil && vd.Initializer != nil {
+					if n, ok := fixedArrayLiteralLength(vd.Initializer); ok && n <= quadAutoDischargeMaxBound {
+						return true
+					}
+				}
+			}
+		}
+	}
+	return false
 }
 
 func isTestSourcePath(slashPath string) bool {
@@ -1819,16 +1961,69 @@ func isJoinTaintedReceiverExpr(chk *shimchecker.Checker, expr *shimast.Node, st 
 	return false
 }
 
-func isInsideLoopInSameFn(node *shimast.Node) bool {
-	for cur := node.Parent; cur != nil && cur.Kind != shimast.KindSourceFile; cur = cur.Parent {
+func enclosingRepeatingLoopInSameFn(node *shimast.Node) *shimast.Node {
+	prev := node
+	for cur := node.Parent; cur != nil && cur.Kind != shimast.KindSourceFile; prev, cur = cur, cur.Parent {
 		if isFunctionLikeBodyOwner(cur.Kind) {
-			return false
+			return nil
 		}
 		switch cur.Kind {
-		case shimast.KindForStatement, shimast.KindForInStatement, shimast.KindForOfStatement,
-			shimast.KindWhileStatement, shimast.KindDoStatement:
-			return true
+		case shimast.KindForStatement:
+			if cur.AsForStatement().Initializer != prev {
+				return cur
+			}
+		case shimast.KindForInStatement, shimast.KindForOfStatement:
+			if cur.AsForInOrOfStatement().Expression != prev {
+				return cur
+			}
+		case shimast.KindWhileStatement, shimast.KindDoStatement:
+			return cur
 		}
+	}
+	return nil
+}
+
+func exprDependsOnLoopLocal(chk *shimchecker.Checker, sf *shimast.SourceFile, expr, loop *shimast.Node) bool {
+	if chk == nil || sf == nil || expr == nil || loop == nil {
+		return false
+	}
+	loopPos := loop.Pos()
+	loopEnd := loop.End()
+	stack := make([]*shimast.Node, 0, 8)
+	stack = append(stack, expr)
+	for len(stack) > 0 {
+		cur := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		if cur == nil {
+			continue
+		}
+		if cur != expr && isFunctionLikeBodyOwner(cur.Kind) {
+			continue
+		}
+		if cur.Kind == shimast.KindIdentifier {
+			isPropName := cur.Parent != nil && cur.Parent.Kind == shimast.KindPropertyAccessExpression && cur.Parent.AsPropertyAccessExpression().Name() == cur
+			if !isPropName {
+				sym := chk.GetSymbolAtLocation(cur)
+				if sym != nil && (symbolFlags(sym)&shimast.SymbolFlagsAlias) != 0 {
+					sym = shimchecker.Checker_getAliasedSymbol(chk, sym)
+				}
+				decl := symbolValueDeclaration(sym)
+				if decl == nil {
+					if decls := symbolDeclarations(sym); len(decls) > 0 {
+						decl = decls[0]
+					}
+				}
+				if decl != nil && shimast.GetSourceFileOfNode(decl) == sf && decl.Pos() >= loopPos && decl.End() <= loopEnd {
+					return true
+				}
+			}
+		}
+		cur.ForEachChild(func(child *shimast.Node) bool {
+			if child != nil {
+				stack = append(stack, child)
+			}
+			return false
+		})
 	}
 	return false
 }
@@ -1838,27 +2033,20 @@ func isHandledPromiseExpr(expr *shimast.Node) bool {
 	if u == nil || u.Kind == shimast.KindAwaitExpression || u.Kind == shimast.KindVoidExpression {
 		return true
 	}
-	if u.Kind == shimast.KindCallExpression {
-		ce := u.AsCallExpression()
-		paNode := unwrapParens(ce.Expression)
-		if paNode != nil && paNode.Kind == shimast.KindPropertyAccessExpression {
-			pa := paNode.AsPropertyAccessExpression()
-			if pa.Name() != nil {
-				m := pa.Name().Text()
-				return m == "catch" || m == "finally" || (m == "then" && ce.Arguments != nil && len(ce.Arguments.Nodes) >= 2)
-			}
-		}
-	}
-	return false
+	_, m, argc := callMethodReceiverAndArity(u)
+	return m == "catch" || m == "finally" || (m == "then" && argc >= 2)
 }
 
 func computeFileParityState(chk *shimchecker.Checker, sf *shimast.SourceFile, relFile string) fileParityState {
 	st := fileParityState{
-		isTest:          isTestSourcePath(relFile),
-		symReads:        map[*shimast.Symbol]int{},
-		exportedSyms:    map[*shimast.Symbol]bool{},
-		joinTaintedSyms: map[*shimast.Symbol]bool{},
-		carrierMemo:     make(map[*shimchecker.Type]uint8, 64),
+		isTest:           isTestSourcePath(relFile),
+		symReads:         map[*shimast.Symbol]int{},
+		exportedSyms:     map[*shimast.Symbol]bool{},
+		joinTaintedSyms:  map[*shimast.Symbol]bool{},
+		constArrayBounds: map[*shimast.Symbol]int{},
+		carrierMemo:      make(map[*shimchecker.Type]uint8, 64),
+		brandedMemo:      make(map[*shimchecker.Type]bool, 64),
+		unbrandedMemo:    make(map[*shimchecker.Type]string, 64),
 	}
 	if chk == nil || sf == nil || st.isTest {
 		return st
@@ -1877,6 +2065,7 @@ func computeFileParityState(chk *shimchecker.Checker, sf *shimast.SourceFile, re
 	}
 	type joinCandidate [2]*shimast.Node
 	var joinCands []joinCandidate
+	mutatedSyms := map[*shimast.Symbol]bool{}
 	stack := make([]*shimast.Node, 0, 64)
 	stack = append(stack, sf.AsNode())
 	for len(stack) > 0 {
@@ -1891,6 +2080,30 @@ func computeFileParityState(chk *shimchecker.Checker, sf *shimast.SourceFile, re
 				}
 				if joinRecv := extractJoinReceiverExpr(init); joinRecv != nil {
 					joinCands = append(joinCands, joinCandidate{vd.Name(), joinRecv})
+				}
+				if cur.Parent != nil && cur.Parent.Kind == shimast.KindVariableDeclarationList && (cur.Parent.Flags&shimast.NodeFlagsConst) != 0 {
+					if litLen, ok := fixedArrayLiteralLength(init); ok {
+						if sym := chk.GetSymbolAtLocation(vd.Name()); sym != nil {
+							st.constArrayBounds[sym] = litLen
+						}
+					}
+				}
+			}
+		} else if cur.Kind == shimast.KindCallExpression {
+			ce := cur.AsCallExpression()
+			paNode := unwrapParens(ce.Expression)
+			if paNode != nil && paNode.Kind == shimast.KindPropertyAccessExpression {
+				pa := paNode.AsPropertyAccessExpression()
+				if pa.Name() != nil && pa.Expression != nil {
+					m := pa.Name().Text()
+					if m == "push" || m == "pop" || m == "shift" || m == "unshift" || m == "splice" {
+						recv := unwrapParens(pa.Expression)
+						if recv != nil && recv.Kind == shimast.KindIdentifier {
+							if sym := chk.GetSymbolAtLocation(recv); sym != nil {
+								mutatedSyms[sym] = true
+							}
+						}
+					}
 				}
 			}
 		} else if cur.Kind == shimast.KindIdentifier {
@@ -1913,6 +2126,9 @@ func computeFileParityState(chk *shimchecker.Checker, sf *shimast.SourceFile, re
 			}
 			return false
 		})
+	}
+	for m := range mutatedSyms {
+		delete(st.constArrayBounds, m)
 	}
 	for _, cand := range joinCands {
 		if isNonSplitLinearJoinReceiver(chk, cand[1], st.carrierMemo) {
@@ -1951,7 +2167,7 @@ func (a *programAnalyzer) checkFloatingPromiseBinding(sf *shimast.SourceFile, re
 	}
 	if matchesParityCarrier(a.checker, a.checker.GetTypeAtLocation(init), parityCarrierPromise, st.carrierMemo) {
 		a.report(sf, init, CodeNoFloatingPromises, RuleNoFloatingPromises,
-			"Promise assigned to an unread local binding is still a floating Promise; await, return, handle its rejection, or mark explicitly with `void`.")
+			"Promise assigned to an unread local binding is still a floating Promise; await, return, or attach explicit rejection handling.")
 	}
 }
 
@@ -2016,11 +2232,27 @@ func (a *programAnalyzer) checkCallExpression(sf *shimast.SourceFile, relFile st
 			pa := callee.AsPropertyAccessExpression()
 			if pa.Name() != nil && pa.Expression != nil {
 				method := pa.Name().Text()
-				if (method == "includes" || method == "indexOf" || method == "lastIndexOf") && isInsideLoopInSameFn(ce.AsNode()) {
-					recvType := a.checker.GetTypeAtLocation(pa.Expression)
-					if matchesParityCarrier(a.checker, recvType, parityCarrierString, st.carrierMemo) && isJoinTaintedReceiverExpr(a.checker, pa.Expression, st) {
-						a.report(sf, ce.AsNode(), CodeQuadLinearInLoop, RuleQuadLinearInLoop,
-							fmt.Sprintf("linear collection scan `.%s(...)` on `.join(...)` result inside loop; hoist the collection into a Set/Map/bitset before the loop for O(1) lookup.", method))
+				isCursorIndexOf := method == "indexOf" && ce.Arguments != nil && len(ce.Arguments.Nodes) >= 2
+				if arrayLinearScanMethodNames[method] && !isCursorIndexOf {
+					if loop := enclosingRepeatingLoopInSameFn(ce.AsNode()); loop != nil {
+						recvExpr := unwrapParens(pa.Expression)
+						if !exprDependsOnLoopLocal(a.checker, sf, recvExpr, loop) {
+							recvType := a.checker.GetTypeAtLocation(recvExpr)
+							if (method == "includes" || method == "indexOf" || method == "lastIndexOf") &&
+								matchesParityCarrier(a.checker, recvType, parityCarrierString, st.carrierMemo) &&
+								isJoinTaintedReceiverExpr(a.checker, recvExpr, st) {
+								a.report(sf, ce.AsNode(), CodeQuadLinearInLoop, RuleQuadLinearInLoop,
+									fmt.Sprintf("linear collection scan `.%s(...)` on `.join(...)` result inside loop; pre-index the underlying elements before the loop into an O(1) lookup structure (radix/prefix index, composite-key table, or packed Uint32Array bitset for integer ordinals) instead of scanning a joined string.", method))
+							} else if matchesParityCarrier(a.checker, recvType, parityCarrierLinear, st.carrierMemo) {
+								reportedBySorted803 := (method == "find" || method == "findIndex" || method == "includes" || method == "indexOf") &&
+									(hasSortedAspect(collectAspectTags(a.checker, recvType)) != "" ||
+										isSortResultExpr(a.checker, recvExpr, ce.AsNode().Pos(), sortedAfterPos))
+								if !reportedBySorted803 && !isSmallConstLinearReceiver(a.checker, recvExpr, recvType, st) {
+									a.report(sf, ce.AsNode(), CodeQuadLinearInLoop, RuleQuadLinearInLoop,
+										fmt.Sprintf("linear collection scan `.%s(...)` inside loop; pre-index before the loop into an O(1) lookup structure (radix/prefix index for byte/UTF-8 keys, packed Uint32Array bitset for integer ordinals, or precomputed key index) or use O(log N) binary search on a `Sorted<T>` array.", method))
+								}
+							}
+						}
 					}
 				}
 			}
@@ -2431,7 +2663,7 @@ func (a *programAnalyzer) checkUnbrandedBoundaryParam(sf *shimast.SourceFile, pa
 	} else {
 		resolved = a.checker.GetTypeAtLocation(paramNode)
 	}
-	prim := unbrandedBoundaryPrimitive(a.checker, resolved)
+	prim := a.unbrandedPrimitive(sf, a.relPath(sf), resolved)
 	if prim != "" && hint.expectedPrimitives[prim] {
 		a.report(sf, paramNode, CodeUnbrandedBoundary, RuleUnbrandedBoundary,
 			fmt.Sprintf("exported parameter `%s: %s` uses a bare primitive; accept branded `%s` instead.", name, prim, hint.aspectSuggestion))
@@ -2453,7 +2685,7 @@ func (a *programAnalyzer) checkUnbrandedBoundaryProperty(sf *shimast.SourceFile,
 	} else {
 		resolved = a.checker.GetTypeAtLocation(propNode)
 	}
-	prim := unbrandedBoundaryPrimitive(a.checker, resolved)
+	prim := a.unbrandedPrimitive(sf, a.relPath(sf), resolved)
 	if prim != "" && hint.expectedPrimitives[prim] {
 		a.report(sf, propNode, CodeUnbrandedBoundary, RuleUnbrandedBoundary,
 			fmt.Sprintf("exported field `%s: %s` uses a bare primitive; use branded `%s` instead.", name, prim, hint.aspectSuggestion))
@@ -2531,7 +2763,7 @@ func (a *programAnalyzer) checkAsExpression(sf *shimast.SourceFile, relFile stri
 
 	// --- Core Rule 9002: NO-UNSAFE-TYPE-ASSERTION ---
 	// Allow legitimate branded mint assertions inside `@establish` mints.
-	if targetType != nil && hasNominalBrand(a.checker, targetType) && isInEstablishMint(sf, relFile, node) {
+	if targetType != nil && a.isBranded(sf, relFile, targetType) && isInEstablishMint(sf, relFile, node) {
 		return
 	}
 	if !isSafeTypeAssertion(a.checker, sourceType, targetType) {
@@ -3139,7 +3371,7 @@ func (a *programAnalyzer) checkProAspectParseDontValidate(sf *shimast.SourceFile
 		tp := retTypeNode.AsTypePredicateNode()
 		if tp != nil && tp.Type != nil {
 			predType := a.checker.GetTypeFromTypeNode(tp.Type)
-			if isBrandedType(a.checker, predType) {
+			if a.isBranded(sf, a.relPath(sf), predType) {
 				return
 			}
 		}
@@ -3195,7 +3427,7 @@ func (a *programAnalyzer) checkProAspectParseDontValidate(sf *shimast.SourceFile
 			return "", false
 		}
 		t := a.checker.GetTypeAtLocation(u)
-		if t != nil && isBrandedType(a.checker, t) {
+		if t != nil && a.isBranded(sf, a.relPath(sf), t) {
 			return "", false
 		}
 		if u.Kind == shimast.KindIdentifier {
@@ -3204,7 +3436,7 @@ func (a *programAnalyzer) checkProAspectParseDontValidate(sf *shimast.SourceFile
 				return u.AsIdentifier().Text, true
 			}
 		}
-		return nodeText(sf, u), t != nil && !isBrandedType(a.checker, t)
+		return nodeText(sf, u), t != nil && !a.isBranded(sf, a.relPath(sf), t)
 	}
 
 	var scanBody func(n *shimast.Node)
@@ -3808,7 +4040,7 @@ func (a *programAnalyzer) checkProAspectNoBrandStripping(sf *shimast.SourceFile,
 			continue
 		}
 		argType := a.checker.GetTypeAtLocation(unwrapped)
-		if !isBrandedType(a.checker, argType) {
+		if !a.isBranded(sf, relFile, argType) {
 			continue
 		}
 		var paramType *shimchecker.Type

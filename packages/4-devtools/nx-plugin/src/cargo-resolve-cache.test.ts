@@ -48,6 +48,7 @@ import {
   resolutionKey,
 } from './cargo-source-hash.js';
 import { createNodesV2 } from './index.js';
+import { assertLockFilePath } from './lock-file-path.js';
 
 useFixtureCargoHome();
 
@@ -1263,7 +1264,7 @@ it('a Cargo child that never answers is killed and named at the resolve bound', 
 it('a held resolve lock times out with its name and elapsed wait and leaves no lock child', async () => {
   const root = await realpath(await mkdtemp(join(tmpdir(), 'cargo-resolve-lock-')));
   try {
-    const lockFile = join(root, 'resolve.lock');
+    const lockFile = assertLockFilePath(join(root, 'resolve.lock'));
     const holder = new FileLock(lockFile);
     holder.lock();
     try {
@@ -1300,7 +1301,7 @@ it('a held resolve lock times out with its name and elapsed wait and leaves no l
 it('a successful resolve lock lease holds the kernel lock until its child is released and reaped', async () => {
   const root = await realpath(await mkdtemp(join(tmpdir(), 'cargo-resolve-lease-')));
   try {
-    const lockFile = join(root, 'resolve.lock');
+    const lockFile = assertLockFilePath(join(root, 'resolve.lock'));
     // The lock is granted by the child's `locked` line and released by the child's exit, so I/O decides this case; the
     // bound is the leg backstop, which an uncontended lock never reaches.
     const lease = await acquireCargoResolveLock(lockFile, BOUNDED_TEST_IDLE_TIMEOUT_MS);

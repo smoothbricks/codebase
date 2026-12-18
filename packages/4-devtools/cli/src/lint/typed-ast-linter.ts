@@ -1,5 +1,5 @@
 import { spawnSync } from 'node:child_process';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync } from 'node:fs';
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import ts from 'typescript';
 import { collectAstComments, lintUnboundedWaits } from './unbounded-wait.js';
@@ -461,18 +461,24 @@ function isAspectOrValidationModule(relFile: string): boolean {
   return relFile.startsWith('packages/1-base/aspects/') || relFile.startsWith('packages/1-base/validation/');
 }
 
-function isPromiseLikeType(checker: ts.TypeChecker, type: ts.Type): boolean {
+function isPromiseLikeType(checker: ts.TypeChecker, type: ts.Type, memo = new Map<ts.Type, boolean>()): boolean {
+  const cached = memo.get(type);
+  if (cached !== undefined) return cached;
+  memo.set(type, false);
+  let res = false;
   if (type.isUnion()) {
-    const nonNullish = type.types.filter(
-      (member) => (member.flags & (ts.TypeFlags.Undefined | ts.TypeFlags.Null | ts.TypeFlags.Void)) === 0,
-    );
-    return nonNullish.length > 0 && nonNullish.every((member) => isPromiseLikeType(checker, member));
+    res = everyNonNullishArm(type.types, (member) => isPromiseLikeType(checker, member, memo));
+  } else {
+    const sym = type.getSymbol();
+    if (sym?.name === 'Promise' || sym?.name === 'PromiseLike') {
+      res = true;
+    } else {
+      const thenProp = checker.getPropertyOfType(type, 'then');
+      res = thenProp !== undefined && thenProp.getName() === 'then' && (type.flags & ts.TypeFlags.Any) === 0;
+    }
   }
-  const sym = type.getSymbol();
-  if (sym?.name === 'Promise' || sym?.name === 'PromiseLike') return true;
-  const thenProp = checker.getPropertyOfType(type, 'then');
-  if (thenProp === undefined) return false;
-  return thenProp.getName() === 'then' && (type.flags & ts.TypeFlags.Any) === 0;
+  memo.set(type, res);
+  return res;
 }
 
 function isHandledPromiseExpression(expr: ts.Expression): boolean {
@@ -663,46 +669,6 @@ function classifyBrandProperty(checker: ts.TypeChecker, prop: ts.Symbol): 'valid
   return isValidBrandTagValue(checker, propType, keyIsUniqueSymbol, new Set<ts.Type>(), 0) ? 'valid' : 'hollow';
 }
 
-function parseAntiSlopBaselineJson(raw: string): ReadonlyMap<string, number> {
-  const caps = new Map<string, number>();
-  const versionMatch = /"version"\s*:\s*(\d+)/.exec(raw);
-  if (versionMatch?.[1] !== '1') return caps;
-  const entryRe = /"([^"]+)"\s*:\s*(\d+)/g;
-  for (let m = entryRe.exec(raw); m !== null; m = entryRe.exec(raw)) {
-    const key = m[1];
-    const val = m[2];
-    if (key !== undefined && key !== 'version' && val !== undefined) {
-      caps.set(key, Number.parseInt(val, 10));
-    }
-  }
-  return caps;
-}
-
-function loadWorkspaceAntiSlopBaseline(root: string): ReadonlyMap<string, number> {
-  const candidate = join(root, '.config/anti-slop-baseline.json');
-  if (!existsSync(candidate)) return new Map();
-  return parseAntiSlopBaselineJson(readFileSync(candidate, 'utf8'));
-}
-function applyBaselineCaps(
-  findings: readonly TypedLintFinding[],
-  caps: ReadonlyMap<string, number>,
-): TypedLintFinding[] {
-  if (caps.size === 0) return [...findings];
-  const counts = new Map<string, number>();
-  for (const f of findings) {
-    if (f.rule === 'HTS-UNBRANDED-BOUNDARY') {
-      const key = `${f.file}:AS0106`;
-      counts.set(key, (counts.get(key) ?? 0) + 1);
-    }
-  }
-  return findings.filter((f) => {
-    if (f.rule !== 'HTS-UNBRANDED-BOUNDARY') return true;
-    const key = `${f.file}:AS0106`;
-    const cap = caps.get(key) ?? 0;
-    return (counts.get(key) ?? 0) > cap;
-  });
-}
-
 function inspectIntersectionBrandProps(checker: ts.TypeChecker, members: readonly ts.Type[]): boolean {
   let foundValid = false;
   for (const member of members) {
@@ -883,22 +849,50 @@ function isArrayJoinCall(checker: ts.TypeChecker, expr: ts.Expression, linearMem
   return isArrayOrLinearCollectionType(checker, checker.getTypeAtLocation(callee.expression), linearMemo);
 }
 
-function isInsideLoopWithinSameFn(node: ts.Node): boolean {
+function enclosingRepeatingLoopWithinSameFn(node: ts.Node): ts.Node | null {
+  let prev: ts.Node = node;
   let cur: ts.Node | undefined = node.parent;
   while (cur !== undefined && !ts.isSourceFile(cur)) {
     if (ts.isFunctionLike(cur) || ts.isClassStaticBlockDeclaration(cur)) {
-      return false;
+      return null;
     }
-    if (
-      ts.isForStatement(cur) ||
-      ts.isForOfStatement(cur) ||
-      ts.isForInStatement(cur) ||
-      ts.isWhileStatement(cur) ||
-      ts.isDoStatement(cur)
-    ) {
-      return true;
+    if (ts.isForStatement(cur)) {
+      if (cur.initializer !== prev) return cur;
+    } else if (ts.isForOfStatement(cur) || ts.isForInStatement(cur)) {
+      if (cur.expression !== prev) return cur;
+    } else if (ts.isWhileStatement(cur) || ts.isDoStatement(cur)) {
+      return cur;
     }
+    prev = cur;
     cur = cur.parent;
+  }
+  return null;
+}
+
+function exprDependsOnLoopLocal(checker: ts.TypeChecker, file: ts.SourceFile, expr: ts.Node, loop: ts.Node): boolean {
+  const loopPos = loop.pos;
+  const loopEnd = loop.end;
+  const stack: ts.Node[] = [expr];
+  while (stack.length > 0) {
+    const cur = stack.pop();
+    if (cur === undefined) continue;
+    if (cur !== expr && (ts.isFunctionLike(cur) || ts.isClassStaticBlockDeclaration(cur))) continue;
+    if (ts.isIdentifier(cur)) {
+      const isPropName = ts.isPropertyAccessExpression(cur.parent) && cur.parent.name === cur;
+      if (!isPropName) {
+        let sym = checker.getSymbolAtLocation(cur);
+        if (sym !== undefined && (sym.flags & ts.SymbolFlags.Alias) !== 0) {
+          sym = checker.getAliasedSymbol(sym);
+        }
+        const decl = sym?.valueDeclaration ?? sym?.declarations?.[0];
+        if (decl !== undefined && decl.getSourceFile() === file && decl.pos >= loopPos && decl.end <= loopEnd) {
+          return true;
+        }
+      }
+    }
+    cur.forEachChild((child) => {
+      stack.push(child);
+    });
   }
   return false;
 }
@@ -910,6 +904,127 @@ function isExportedVariableDecl(node: ts.VariableDeclaration): boolean {
   return ts.isVariableStatement(stmt) && isExportedFunction(stmt);
 }
 
+const QUAD_AUTO_DISCHARGE_MAX_BOUND = 64;
+
+const ARRAY_LINEAR_SCAN_METHODS: ReadonlySet<string> = new Set([
+  'includes',
+  'indexOf',
+  'lastIndexOf',
+  'find',
+  'findIndex',
+  'some',
+  'every',
+]);
+
+function isInEstablishJSDoc(file: ts.SourceFile, node: ts.Node): boolean {
+  const fullText = file.getFullText();
+  let cur: ts.Node | undefined = node;
+  while (cur !== undefined && !ts.isSourceFile(cur)) {
+    if (
+      ts.isFunctionDeclaration(cur) ||
+      ts.isMethodDeclaration(cur) ||
+      ts.isVariableStatement(cur) ||
+      ts.isArrowFunction(cur) ||
+      ts.isFunctionExpression(cur)
+    ) {
+      const trivia = fullText.slice(cur.getFullStart(), cur.getStart(file));
+      if (/@establish\b/.test(trivia)) return true;
+    }
+    cur = cur.parent;
+  }
+  return false;
+}
+
+function typeHasSortedBrandTag(type: ts.Type, seen: Set<ts.Type>): boolean {
+  if (seen.has(type)) return false;
+  seen.add(type);
+  if (type.isUnion()) {
+    return everyNonNullishArm(type.types, (arm) => typeHasSortedBrandTag(arm, seen));
+  }
+  if (type.isIntersection()) {
+    return type.types.some((arm) => typeHasSortedBrandTag(arm, seen));
+  }
+  if ((type.flags & ts.TypeFlags.Object) !== 0) {
+    for (const prop of type.getProperties()) {
+      const name = prop.getName();
+      if (name === 'Sorted' || name === 'StrictlySorted') return true;
+      if (isBrandPropSymbolName(name)) {
+        const decl = prop.valueDeclaration ?? prop.declarations?.[0];
+        if (decl !== undefined && (name.includes('Sorted') || decl.getText().includes('Sorted'))) {
+          return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
+function fixedArrayLiteralLength(expr: ts.Expression): number | null {
+  let cur = unwrapParens(expr);
+  for (;;) {
+    if (ts.isAsExpression(cur)) {
+      cur = unwrapParens(cur.expression);
+      continue;
+    }
+    if (ts.isCallExpression(cur)) {
+      const callee = unwrapParens(cur.expression);
+      if (
+        ts.isPropertyAccessExpression(callee) &&
+        (callee.name.text === 'map' || callee.name.text === 'filter' || callee.name.text === 'slice')
+      ) {
+        cur = unwrapParens(callee.expression);
+        continue;
+      }
+    }
+    break;
+  }
+  if (!ts.isArrayLiteralExpression(cur)) return null;
+  for (const el of cur.elements) {
+    if (ts.isSpreadElement(el)) return null;
+  }
+  return cur.elements.length;
+}
+
+function isSmallConstLinearReceiver(
+  checker: ts.TypeChecker,
+  recvExpr: ts.Expression,
+  recvType: ts.Type,
+  constArrayBounds: ReadonlyMap<ts.Symbol, number>,
+): boolean {
+  const litLen = fixedArrayLiteralLength(recvExpr);
+  if (litLen !== null && litLen <= QUAD_AUTO_DISCHARGE_MAX_BOUND) return true;
+  if (checker.isTupleType(recvType)) {
+    const lenSym = checker.getPropertyOfType(recvType, 'length');
+    const decl = lenSym?.valueDeclaration ?? lenSym?.declarations?.[0];
+    if (lenSym !== undefined && decl !== undefined) {
+      const lt = checker.getTypeOfSymbolAtLocation(lenSym, decl);
+      if (lt.isNumberLiteral() && lt.value >= 0 && lt.value <= QUAD_AUTO_DISCHARGE_MAX_BOUND) {
+        return true;
+      }
+    }
+  }
+  if (ts.isIdentifier(recvExpr)) {
+    let sym = checker.getSymbolAtLocation(recvExpr);
+    const bound = sym === undefined ? undefined : constArrayBounds.get(sym);
+    if (bound !== undefined && bound <= QUAD_AUTO_DISCHARGE_MAX_BOUND) return true;
+    if (sym !== undefined && (sym.flags & ts.SymbolFlags.Alias) !== 0) {
+      sym = checker.getAliasedSymbol(sym);
+    }
+    const decl = sym?.valueDeclaration ?? sym?.declarations?.[0];
+    if (
+      decl !== undefined &&
+      ts.isVariableDeclaration(decl) &&
+      decl.initializer !== undefined &&
+      ts.isVariableDeclarationList(decl.parent) &&
+      (decl.parent.flags & ts.NodeFlags.Const) !== 0
+    ) {
+      const declLen = fixedArrayLiteralLength(decl.initializer);
+      if (declLen !== null && declLen <= QUAD_AUTO_DISCHARGE_MAX_BOUND) return true;
+    }
+  }
+  return false;
+}
+
 function precomputeSourceFileSymbolFacts(
   checker: ts.TypeChecker,
   file: ts.SourceFile,
@@ -918,10 +1033,15 @@ function precomputeSourceFileSymbolFacts(
   readonly nonDeclReads: ReadonlyMap<ts.Symbol, number>;
   readonly exportedSyms: ReadonlySet<ts.Symbol>;
   readonly joinTaintedSyms: ReadonlySet<ts.Symbol>;
+  readonly constArrayBounds: ReadonlyMap<ts.Symbol, number>;
+  readonly sortedSyms: ReadonlySet<ts.Symbol>;
 } {
   const nonDeclReads = new Map<ts.Symbol, number>();
   const exportedSyms = new Set<ts.Symbol>();
   const joinTaintedSyms = new Set<ts.Symbol>();
+  const constArrayBounds = new Map<ts.Symbol, number>();
+  const mutatedSyms = new Set<ts.Symbol>();
+  const sortedSyms = new Set<ts.Symbol>();
   const modSym = checker.getSymbolAtLocation(file);
   if (modSym !== undefined) {
     for (const exp of checker.getExportsOfModule(modSym)) {
@@ -935,10 +1055,32 @@ function precomputeSourceFileSymbolFacts(
     if (ts.isVariableDeclaration(n) && ts.isIdentifier(n.name) && n.initializer !== undefined) {
       let init = unwrapParens(n.initializer);
       if (ts.isAsExpression(init)) init = unwrapParens(init.expression);
-      if (isArrayJoinCall(checker, init, linearMemo)) {
-        const sym = checker.getSymbolAtLocation(n.name);
-        if (sym !== undefined) joinTaintedSyms.add(sym);
+      const sym = checker.getSymbolAtLocation(n.name);
+      if (sym !== undefined) {
+        if (isArrayJoinCall(checker, init, linearMemo)) {
+          joinTaintedSyms.add(sym);
+        }
+        const isConstList = ts.isVariableDeclarationList(n.parent) && (n.parent.flags & ts.NodeFlags.Const) !== 0;
+        if (isConstList) {
+          const litLen = fixedArrayLiteralLength(init);
+          if (litLen !== null) constArrayBounds.set(sym, litLen);
+          if (
+            ts.isCallExpression(init) &&
+            ts.isPropertyAccessExpression(init.expression) &&
+            (init.expression.name.text === 'sort' || init.expression.name.text === 'toSorted')
+          ) {
+            sortedSyms.add(sym);
+          }
+        }
       }
+    } else if (
+      ts.isCallExpression(n) &&
+      ts.isPropertyAccessExpression(n.expression) &&
+      /^(?:push|pop|shift|unshift|splice)$/.test(n.expression.name.text) &&
+      ts.isIdentifier(n.expression.expression)
+    ) {
+      const sym = checker.getSymbolAtLocation(n.expression.expression);
+      if (sym !== undefined) mutatedSyms.add(sym);
     } else if (ts.isIdentifier(n)) {
       const isDeclName = ts.isVariableDeclaration(n.parent) && n.parent.name === n;
       if (!isDeclName) {
@@ -954,7 +1096,10 @@ function precomputeSourceFileSymbolFacts(
     ts.forEachChild(n, walk);
   };
   walk(file);
-  return { nonDeclReads, exportedSyms, joinTaintedSyms };
+  for (const m of mutatedSyms) {
+    constArrayBounds.delete(m);
+  }
+  return { nonDeclReads, exportedSyms, joinTaintedSyms, constArrayBounds, sortedSyms };
 }
 
 function isSafeTypeAssertion(checker: ts.TypeChecker, node: ts.AsExpression): boolean {
@@ -1044,18 +1189,22 @@ function isOpenBagTypeNode(node: ts.TypeNode): string | null {
   return null;
 }
 
+function hasDeclareModifier(node: ts.Node): boolean {
+  if (!ts.canHaveModifiers(node)) return false;
+  const mods = ts.getModifiers(node);
+  if (mods === undefined) return false;
+  for (const mod of mods) {
+    if (mod.kind === ts.SyntaxKind.DeclareKeyword) return true;
+  }
+  return false;
+}
+
 function isAmbientDeclaration(node: ts.Node): boolean {
   let current: ts.Node | undefined = node;
   while (current !== undefined) {
-    if (ts.canHaveModifiers(current)) {
-      const mods = ts.getModifiers(current);
-      if (mods?.some((m) => m.kind === ts.SyntaxKind.DeclareKeyword) === true) {
-        return true;
-      }
-    }
-    if ((current.flags & ts.NodeFlags.GlobalAugmentation) !== 0) {
-      return true;
-    }
+    if (ts.isSourceFile(current) && current.isDeclarationFile) return true;
+    if ((current.flags & ts.NodeFlags.GlobalAugmentation) !== 0) return true;
+    if (hasDeclareModifier(current)) return true;
     current = current.parent;
   }
   return false;
@@ -1114,6 +1263,7 @@ function lintSourceFile(
   const brandedMemo = new Map<ts.Type, boolean>();
   const linearMemo = new Map<ts.Type, boolean>();
   const stringMemo = new Map<ts.Type, boolean>();
+  const promiseMemo = new Map<ts.Type, boolean>();
   const symbolFacts =
     isTs && !isTestFile
       ? precomputeSourceFileSymbolFacts(checker, file, linearMemo)
@@ -1121,6 +1271,8 @@ function lintSourceFile(
           nonDeclReads: new Map<ts.Symbol, number>(),
           exportedSyms: new Set<ts.Symbol>(),
           joinTaintedSyms: new Set<ts.Symbol>(),
+          constArrayBounds: new Map<ts.Symbol, number>(),
+          sortedSyms: new Set<ts.Symbol>(),
         };
 
   const checkBoundaryParamList = (params: readonly ts.ParameterDeclaration[]): void => {
@@ -1223,29 +1375,57 @@ function lintSourceFile(
           }
         }
 
-        // QUAD-LINEAR-IN-LOOP on join-tainted collection scans inside loops
-        if (!isTestFile && ts.isPropertyAccessExpression(node.expression)) {
+        // QUAD-LINEAR-IN-LOOP on loop-invariant linear collection scans and join-tainted string scans inside loops
+        if (!isTestFile && lineHasAntiSlop(node) && ts.isPropertyAccessExpression(node.expression)) {
           const method = node.expression.name.text;
-          if (
-            (method === 'includes' || method === 'indexOf' || method === 'lastIndexOf') &&
-            isInsideLoopWithinSameFn(node)
-          ) {
-            const recvExpr = unwrapParens(node.expression.expression);
-            const recvType = checker.getTypeAtLocation(recvExpr);
-            if (isStringLikeReceiverType(recvType, stringMemo)) {
-              const isJoined =
-                isArrayJoinCall(checker, recvExpr, linearMemo) ||
-                (ts.isIdentifier(recvExpr) &&
-                  (() => {
-                    const sym = checker.getSymbolAtLocation(recvExpr);
-                    return sym !== undefined && symbolFacts.joinTaintedSyms.has(sym);
-                  })());
-              if (isJoined) {
-                report(
-                  node,
-                  'QUAD-LINEAR-IN-LOOP',
-                  `QUAD-LINEAR-IN-LOOP: linear collection scan \`.${method}(...)\` on \`.join(...)\` result inside loop; hoist the collection into a Set/Map/bitset before the loop for O(1) lookup.`,
-                );
+          const isCursorIndexOf = method === 'indexOf' && node.arguments.length >= 2;
+          if (ARRAY_LINEAR_SCAN_METHODS.has(method) && !isCursorIndexOf) {
+            const loop = enclosingRepeatingLoopWithinSameFn(node);
+            if (loop !== null) {
+              const recvExpr = unwrapParens(node.expression.expression);
+              if (!exprDependsOnLoopLocal(checker, file, recvExpr, loop)) {
+                const recvType = checker.getTypeAtLocation(recvExpr);
+                if (
+                  (method === 'includes' || method === 'indexOf' || method === 'lastIndexOf') &&
+                  isStringLikeReceiverType(recvType, stringMemo)
+                ) {
+                  const isJoined =
+                    isArrayJoinCall(checker, recvExpr, linearMemo) ||
+                    (ts.isIdentifier(recvExpr) &&
+                      (() => {
+                        const sym = checker.getSymbolAtLocation(recvExpr);
+                        return sym !== undefined && symbolFacts.joinTaintedSyms.has(sym);
+                      })());
+                  if (isJoined) {
+                    report(
+                      node,
+                      'QUAD-LINEAR-IN-LOOP',
+                      `QUAD-LINEAR-IN-LOOP: linear collection scan \`.${method}(...)\` on \`.join(...)\` result inside loop; pre-index the underlying elements before the loop into an O(1) lookup structure (radix/prefix index, composite-key table, or packed Uint32Array bitset for integer ordinals) instead of scanning a joined string.`,
+                    );
+                  }
+                } else if (isArrayOrLinearCollectionType(checker, recvType, linearMemo)) {
+                  const isSortedBypass =
+                    (method === 'includes' || method === 'indexOf' || method === 'find' || method === 'findIndex') &&
+                    (typeHasSortedBrandTag(recvType, new Set<ts.Type>()) ||
+                      (ts.isCallExpression(recvExpr) &&
+                        ts.isPropertyAccessExpression(recvExpr.expression) &&
+                        (recvExpr.expression.name.text === 'sort' || recvExpr.expression.name.text === 'toSorted')) ||
+                      (ts.isIdentifier(recvExpr) &&
+                        (() => {
+                          const sym = checker.getSymbolAtLocation(recvExpr);
+                          return sym !== undefined && symbolFacts.sortedSyms.has(sym);
+                        })()));
+                  if (
+                    !isSortedBypass &&
+                    !isSmallConstLinearReceiver(checker, recvExpr, recvType, symbolFacts.constArrayBounds)
+                  ) {
+                    report(
+                      node,
+                      'QUAD-LINEAR-IN-LOOP',
+                      `QUAD-LINEAR-IN-LOOP: linear collection scan \`.${method}(...)\` inside loop; pre-index before the loop into an O(1) lookup structure (radix/prefix index for byte/UTF-8 keys, packed Uint32Array bitset for integer ordinals, or precomputed key index) or use O(log N) binary search on a \`Sorted<T>\` array.`,
+                    );
+                  }
+                }
               }
             }
           }
@@ -1256,11 +1436,11 @@ function lintSourceFile(
       if (ts.isExpressionStatement(node) && !isHandledPromiseStatement(node)) {
         if (ts.isCallExpression(node.expression)) {
           const exprType = checker.getTypeAtLocation(node.expression);
-          if (isPromiseLikeType(checker, exprType)) {
+          if (isPromiseLikeType(checker, exprType, promiseMemo)) {
             report(
               node.expression,
               'NO-FLOATING-PROMISE',
-              'NO-FLOATING-PROMISE: floating Promise must be awaited, returned, caught, or explicitly marked `void`.',
+              'NO-FLOATING-PROMISE: floating Promise must be awaited, returned, or have explicit rejection handling attached.',
             );
           }
         }
@@ -1279,12 +1459,12 @@ function lintSourceFile(
             sym !== undefined &&
             !symbolFacts.exportedSyms.has(sym) &&
             (symbolFacts.nonDeclReads.get(sym) ?? 0) === 0 &&
-            isPromiseLikeType(checker, checker.getTypeAtLocation(init))
+            isPromiseLikeType(checker, checker.getTypeAtLocation(init), promiseMemo)
           ) {
             report(
               init,
               'NO-FLOATING-PROMISE',
-              'NO-FLOATING-PROMISE: Promise assigned to an unread local binding is still a floating Promise; await, return, handle its rejection, or mark explicitly with `void`.',
+              'NO-FLOATING-PROMISE: Promise assigned to an unread local binding is still a floating Promise; await, return, or attach explicit rejection handling.',
             );
           }
         }
@@ -1366,7 +1546,7 @@ function lintSourceFile(
 
         // Rule 2: NO-HANDROLLED-TYPEGUARD
         if (!inAspectMint) {
-          if (ts.isTypePredicateNode(node)) {
+          if (ts.isTypePredicateNode(node) && !isInEstablishJSDoc(file, node)) {
             report(
               node,
               'NO-HANDROLLED-TYPEGUARD',
@@ -1433,27 +1613,26 @@ function resolveNearestTsconfig(root: string, filePath: string): string | null {
 }
 
 /** Resolve the git base ref for `--anti-slop changed`, falling back to `HEAD~1` when on `main`. */
+function readLocalGitRef(root: string, args: readonly string[]): string {
+  // smoo-lint-ignore WAIT-SYNC-CHILD -- WHY unbounded: local git ref lookup reads local refs only
+  const res = spawnSync('git', args, { cwd: root, encoding: 'utf8', timeout: 10_000 });
+  return res.status === 0 ? res.stdout.trim() : '';
+}
+
+/** Resolve the git base ref for `--anti-slop changed`, falling back to `HEAD~1` when on `main`. */
 export function resolveChangedBaseRef(root: string, baseRef?: string): string {
-  if (baseRef !== undefined && baseRef.trim().length > 0) {
-    return baseRef.trim();
+  const explicit = (baseRef ?? '').trim();
+  if (explicit.length > 0) {
+    return explicit;
   }
-  const head = spawnSync('git', ['rev-parse', '--verify', 'HEAD'], { cwd: root, encoding: 'utf8', timeout: 10_000 });
-  const headSha = head.status === 0 ? head.stdout.trim() : '';
-  // smoo-lint-ignore WAIT-SYNC-CHILD -- WHY unbounded: local git merge-base reads local refs only
-  const mb = spawnSync('git', ['merge-base', 'HEAD', 'main'], { cwd: root, encoding: 'utf8', timeout: 10_000 });
-  const mbSha = mb.status === 0 ? mb.stdout.trim() : '';
+  const headSha = readLocalGitRef(root, ['rev-parse', '--verify', 'HEAD']);
+  const mbSha = readLocalGitRef(root, ['merge-base', 'HEAD', 'main']);
+  const parentSha = readLocalGitRef(root, ['rev-parse', '--verify', 'HEAD~1']);
   if (mbSha.length > 0 && mbSha !== headSha) {
     return mbSha;
   }
-  // When HEAD is already on `main` (merge-base === HEAD), fall back to `HEAD~1` so the tip commit
-  // is still judged rather than silently skipping diff-ratcheted anti-slop rules.
-  const parent = spawnSync('git', ['rev-parse', '--verify', 'HEAD~1'], {
-    cwd: root,
-    encoding: 'utf8',
-    timeout: 10_000,
-  });
-  if (parent.status === 0 && parent.stdout.trim().length > 0) {
-    return parent.stdout.trim();
+  if (parentSha.length > 0) {
+    return parentSha;
   }
   return headSha.length > 0 ? headSha : 'HEAD';
 }
@@ -1587,7 +1766,6 @@ export function lintFilesWithTypedAst(
     list.push(abs);
   }
 
-  const baselineCaps = loadWorkspaceAntiSlopBaseline(root);
   const findings: TypedLintFinding[] = [];
   for (const [configKey, groupFiles] of grouped) {
     const program = createProgramForGroup(root, configKey === '' ? null : configKey, groupFiles);
@@ -1605,9 +1783,7 @@ export function lintFilesWithTypedAst(
       );
     }
   }
-  return applyBaselineCaps(findings, baselineCaps).sort(
-    (a, b) => a.file.localeCompare(b.file) || a.line - b.line || a.column - b.column,
-  );
+  return findings.sort((a, b) => a.file.localeCompare(b.file) || a.line - b.line || a.column - b.column);
 }
 
 /** Format typed-AST lint findings in concise stylish lines (`file:line:col [RULE] message`). */

@@ -20,6 +20,7 @@ import { createInterface } from 'node:readline';
 import { PassThrough } from 'node:stream';
 import { churnScript, openForProbe, writerRemains } from '../../__tests__/churn-group.js';
 import { BOUNDED_TEST_IDLE_TIMEOUT_MS } from '../../bounded-test-policy.js';
+import { assertLockFilePath } from '../../lock-file-path.js';
 import { whenChanged } from '../../path-change.js';
 import { awaitExit, ownedSocketDirectory } from '../../testing.js';
 import { GATEWAY_SOCKET } from './gateway-lease.js';
@@ -159,7 +160,7 @@ describe('RAM temp volume output parsing', () => {
       root: '/private/var/folders/cowshed/501',
       uid: 501,
       mountpoint: '/private/var/folders/cowshed/501/ram3',
-      lockFile: '/private/tmp/smoo-ram3-501.lock',
+      lockFile: assertLockFilePath('/private/tmp/smoo-ram3-501.lock'),
       volumeName: 'smoo-ram3-501',
       staging: '/private/var/folders/cowshed/501/ram3-new',
       leaseBytesMax: 65,
@@ -171,7 +172,7 @@ describe('RAM temp volume output parsing', () => {
       root: '/private/var/folders/cowshed/501/0214h03',
       uid: 501,
       mountpoint: '/private/var/folders/cowshed/501/0214h03/ram3',
-      lockFile: '/private/var/folders/cowshed/501/0214h03/ram3.lock',
+      lockFile: assertLockFilePath('/private/var/folders/cowshed/501/0214h03/ram3.lock'),
       volumeName: 'smoo-ram3-501-0214h03',
       staging: '/private/var/folders/cowshed/501/0214h03/ram3-new',
       leaseBytesMax: 65,
@@ -278,7 +279,7 @@ describe('the root the RAM temp volume mounts below', () => {
           mountpoint: join(root, 'ram'),
           leaseBytesMax: Number.MAX_SAFE_INTEGER,
           staging: join(root, 'ram-new'),
-          lockFile: join(parent, `${name}.lock`),
+          lockFile: assertLockFilePath(join(parent, `${name}.lock`)),
         };
         const volume = new RamTempVolume(paths, 512, {
           async run(file) {
@@ -1096,7 +1097,7 @@ describe('creating the RAM temp volume', () => {
       mountpoint: join(root, 'ram'),
       leaseBytesMax: Number.MAX_SAFE_INTEGER,
       staging: join(root, 'ram-new'),
-      lockFile: join(parent, 'v.lock'),
+      lockFile: assertLockFilePath(join(parent, 'v.lock')),
     };
     const ran: string[] = [];
     const asked: number[] = [];
@@ -1148,7 +1149,7 @@ describe('creating the RAM temp volume', () => {
       mountpoint: join(root, 'ram'),
       leaseBytesMax: Number.MAX_SAFE_INTEGER,
       staging: join(root, 'ram-new'),
-      lockFile: join(parent, 'v.lock'),
+      lockFile: assertLockFilePath(join(parent, 'v.lock')),
     };
     const capacity = 64 * 1024 * 1024;
     const disk = { entry: '0x100000def', uid: paths.uid, sectors: capacity / 512, device: 'disk9' };
@@ -1199,7 +1200,7 @@ describe('creating the RAM temp volume', () => {
       mountpoint: join(root, 'ram'),
       leaseBytesMax: Number.MAX_SAFE_INTEGER,
       staging: join(root, 'ram-new'),
-      lockFile: join(parent, 'v.lock'),
+      lockFile: assertLockFilePath(join(parent, 'v.lock')),
     };
     mkdirSync(paths.mountpoint);
     const capacity = 64 * 1024 * 1024;
@@ -1258,7 +1259,7 @@ describe('creating the RAM temp volume', () => {
       mountpoint: join(root, 'ram'),
       leaseBytesMax: Number.MAX_SAFE_INTEGER,
       staging: join(root, 'ram-new'),
-      lockFile: join(parent, 'v.lock'),
+      lockFile: assertLockFilePath(join(parent, 'v.lock')),
     };
     mkdirSync(paths.mountpoint);
     writeFileSync(
@@ -1315,7 +1316,7 @@ describe('creating the RAM temp volume', () => {
       mountpoint: join(root, 'ram'),
       leaseBytesMax: Number.MAX_SAFE_INTEGER,
       staging: join(root, 'ram-new'),
-      lockFile: join(parent, 'v.lock'),
+      lockFile: assertLockFilePath(join(parent, 'v.lock')),
     };
     mkdirSync(paths.mountpoint);
     writeFileSync(join(paths.mountpoint, '43844-aKNk6s.subtree'), '{}\n', { mode: 0o600 });
@@ -1381,7 +1382,7 @@ describe('observing the RAM temp volume', () => {
       mountpoint: join(root, 'ram'),
       leaseBytesMax: Number.MAX_SAFE_INTEGER,
       staging: join(root, 'ram-new'),
-      lockFile: join(parent, 'v.lock'),
+      lockFile: assertLockFilePath(join(parent, 'v.lock')),
     };
     mkdirSync(paths.mountpoint);
     const marker = join(paths.mountpoint, '.smoo-ram');
@@ -1628,7 +1629,7 @@ describe('the lease on the RAM disk a creation attaches', () => {
           mountpoint: join(root, 'ram'),
           leaseBytesMax: Number.MAX_SAFE_INTEGER,
           staging: join(root, 'ram-new'),
-          lockFile: join(parent, 'v.lock'),
+          lockFile: assertLockFilePath(join(parent, 'v.lock')),
         };
         const standIn = provisioningStandIn(paths, row.injected, row.gateway);
         const acquired = await new RamTempVolume(paths, RAM_TEMP_CAPACITY_BYTES, standIn.commands).acquire(noSubtrees);
@@ -1663,7 +1664,7 @@ async function detachCustodyFixture(mode: 'stray' | 'rollback' = 'stray', boundM
     mountpoint: join(root, 'ram'),
     leaseBytesMax: Number.MAX_SAFE_INTEGER,
     staging: join(root, 'ram-new'),
-    lockFile: join(directory, 'v.lock'),
+    lockFile: assertLockFilePath(join(directory, 'v.lock')),
   };
   const capacity = 131_072 * 512;
   const entry = '0x100000abc';
@@ -1893,7 +1894,7 @@ describe('RAM detach custody after a bounded wait', () => {
       const unrelated = new RamTempVolume(
         {
           ...fixture.paths,
-          lockFile: join(fixture.directory, 'other.lock'),
+          lockFile: assertLockFilePath(join(fixture.directory, 'other.lock')),
           mountpoint: join(fixture.paths.root, 'other'),
           staging: join(fixture.paths.root, 'other-new'),
         },

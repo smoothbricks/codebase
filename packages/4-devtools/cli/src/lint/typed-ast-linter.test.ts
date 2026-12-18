@@ -253,12 +253,17 @@ describe('native TypeScript Compiler API typed-AST linter', () => {
           '  const shorthand = bgFlush();',
           '  void { shorthand };',
           '}',
-          'export function scanJoined(entries: readonly string[], probes: readonly string[], header: string): number {',
+          'const SMALL_ALLOW = ["a", "b"] as const;',
+          'export function scanInLoop(entries: readonly string[], rows: readonly ClosedPayload[], bytes: Uint8Array, probes: readonly string[], header: string): number {',
           "  const flat = entries.join(',');",
           '  let total = 0;',
           '  for (const probe of probes) {',
+          '    if (entries.includes(probe)) total++;',
+          '    if (rows.find((r) => r.id === probe) !== undefined) total++;',
+          '    if (bytes.includes(10)) total++;',
           '    if (flat.includes(probe)) total++;',
           "    if (entries.join('|').indexOf(probe) >= 0) total++;",
+          '    if (SMALL_ALLOW.includes("a")) total++;',
           '    if (header.includes(probe)) total++;',
           "    const posix = header.split('\\\\').join('/');",
           "    if (posix.indexOf('.') >= 0) total++;",
@@ -269,7 +274,7 @@ describe('native TypeScript Compiler API typed-AST linter', () => {
       );
 
       const findings = lintFilesWithTypedAst(root, ['src/evasions.ts'], {
-        antiSlop: 'off',
+        antiSlop: 'all',
         checkUnboundedWaits: false,
         checkUnbrandedBoundaries: true,
       });
@@ -283,9 +288,15 @@ describe('native TypeScript Compiler API typed-AST linter', () => {
 
       const floatingHits = findings.filter((f) => f.rule === 'NO-FLOATING-PROMISE');
       expect(floatingHits).toHaveLength(1);
+      expect(floatingHits[0]?.message.includes('void')).toBe(false);
 
       const quadHits = findings.filter((f) => f.rule === 'QUAD-LINEAR-IN-LOOP');
-      expect(quadHits).toHaveLength(2);
+      expect(quadHits).toHaveLength(5);
+
+      for (const f of quadHits) {
+        expect(f.message.includes('Set/Map')).toBe(false);
+        expect(f.message).toContain('O(1) lookup structure');
+      }
 
       for (const f of findings) {
         expect(f.message.includes('invariant[')).toBe(false);

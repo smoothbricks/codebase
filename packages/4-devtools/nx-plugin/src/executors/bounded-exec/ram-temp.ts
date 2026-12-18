@@ -20,6 +20,7 @@ import { Socket } from 'node:net';
 import { basename, dirname, isAbsolute, join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { O_EXLOCK } from '@smoothbricks/cargo-retain/open-flags';
+import { assertLockFilePath, type LockFilePath } from '../../lock-file-path.js';
 import { DEADLINE_PATIENCE, describeMembersLeft, killProcessGroup } from '../../process-group.js';
 import { isRecord } from '../../type-guards.js';
 import { diskClassOf, type PhaseShare, recordedShare, takeDiskLease } from './disk-lease.js';
@@ -858,7 +859,7 @@ export interface RamTempPaths {
    * The kernel lock, and the ledger beside it: `/private/tmp/<volumeName>.lock` for production,
    * `<root>/ram<revision>.lock` for a test namespace, which keeps its ordinary scratch beside the lock in its own root.
    */
-  lockFile: string;
+  lockFile: LockFilePath;
   /** APFS volume name; its marker holds it. `smoo-ram<revision>-<uid>`, with `-<ns>` after it for a test namespace. */
   volumeName: string;
   /** Where the volume is mounted to be marked before it is mounted at `mountpoint`. */
@@ -889,7 +890,7 @@ export function ramTempPaths(user: { uid: number }, namespace: HostNamespace): R
     root,
     uid: user.uid,
     mountpoint,
-    lockFile: production ? `/private/tmp/${own}.lock` : `${mountpoint}.lock`,
+    lockFile: assertLockFilePath(production ? `/private/tmp/${own}.lock` : `${mountpoint}.lock`),
     volumeName: production ? own : `${own}-${namespace.name}`,
     staging: `${mountpoint}-new`,
     leaseBytesMax: RAM_TMPDIR_MAX_BYTES,

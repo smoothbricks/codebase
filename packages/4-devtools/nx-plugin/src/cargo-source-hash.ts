@@ -35,6 +35,7 @@ import { CARGO_ANCESTOR_INPUTS } from '@smoothbricks/cargo-retain/cargo-ancestor
 import type { FileData } from 'nx/src/native/index.js';
 import { workspaceDataDirectoryForWorkspace } from 'nx/src/utils/cache-directory.js';
 import { CARGO_TOOLCHAIN_PIN_INPUTS } from './cargo-toolchain-policy.js';
+import { assertLockFilePath, type LockFilePath } from './lock-file-path.js';
 import { describeTeardown, killProcessGroupNow, TEARDOWN_PATIENCE } from './process-group.js';
 import { rustTokens } from './rust-tokens.js';
 import { isRecord } from './type-guards.js';
@@ -634,7 +635,7 @@ async function resolveAndCache(
   if (state.cached !== null && state.cached.key === resolutionKey(root, manifest, state.cached.cargo, indexed)) {
     return state.cached.cargo;
   }
-  const lockFile = join(directory, 'resolve.lock');
+  const lockFile = assertLockFilePath(join(directory, 'resolve.lock'));
   const parentBeforeLock = await observeCacheParent(directory);
   const lock = await acquireCargoResolveLock(lockFile, boundMs);
   try {
@@ -710,7 +711,7 @@ async function resolveAndCache(
 /** A failed acquisition names the lock, elapsed wait, and the reaped waiter. */
 export class CargoResolveLockError extends Error {
   constructor(
-    readonly lockFile: string,
+    readonly lockFile: LockFilePath,
     readonly boundMs: number,
     readonly waitedMs: number,
     readonly waiterPid: number | undefined,
@@ -732,7 +733,7 @@ const LOCK_WAITER = 'the Cargo resolve lock waiter';
  * Closing stdin releases a successful lease; warm cache reads spawn no child.
  */
 export function acquireCargoResolveLock(
-  lockFile: string,
+  lockFile: LockFilePath,
   boundMs: number,
 ): Promise<{ readonly pid: number; release(): Promise<void> }> {
   const nativeModule = createRequire(import.meta.url).resolve('nx/src/native/index.js');
