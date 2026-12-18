@@ -5,10 +5,6 @@ import { StdioTracer, type StdioWritable } from '../tracers/StdioTracer.js';
 import { iterateSpanChildren } from '../traceTopology.js';
 import type { AnySpanBuffer } from '../types.js';
 
-function isStdioWritable(value: unknown): value is StdioWritable {
-  return typeof value === 'object' && value !== null && typeof Reflect.get(value, 'write') === 'function';
-}
-
 function makeConsoleWriteStream(write: (line: string) => void): StdioWritable {
   return {
     write(chunk: string): boolean {
@@ -44,21 +40,34 @@ function replayChildSpans(tracer: StdioTracer<OpContextBinding>, rootBuffer: Any
   }
 }
 
-export function replayTraceToStdio(binding: OpContextBinding, rootBuffer: AnySpanBuffer): void {
-  const processRef = (globalThis as { process?: { stdout?: unknown; stderr?: unknown } }).process;
-  const out = isStdioWritable(processRef?.stdout)
-    ? processRef.stdout
-    : makeConsoleWriteStream((line) => console.log(line));
-  const err = isStdioWritable(processRef?.stderr)
-    ? processRef.stderr
-    : makeConsoleWriteStream((line) => console.error(line));
+export interface StdioReplayOptions {
+  readonly out?: StdioWritable;
+  readonly err?: StdioWritable;
+  readonly colorEnabled?: boolean;
+}
+
+export function replayTraceToStdio(
+  binding: OpContextBinding,
+  rootBuffer: AnySpanBuffer,
+  options?: StdioReplayOptions,
+): void {
+  const processStdout: StdioWritable | undefined = typeof process !== 'undefined' ? process.stdout : undefined;
+  const processStderr: StdioWritable | undefined = typeof process !== 'undefined' ? process.stderr : undefined;
+  const out =
+    options?.out ??
+    (typeof processStdout?.write === 'function' ? processStdout : makeConsoleWriteStream((line) => console.log(line)));
+  const err =
+    options?.err ??
+    (typeof processStderr?.write === 'function'
+      ? processStderr
+      : makeConsoleWriteStream((line) => console.error(line)));
 
   const tracer = new StdioTracer(binding, {
     bufferStrategy: new JsBufferStrategy(),
     createTraceRoot,
     out,
     err,
-    colorEnabled: processRef?.stdout !== undefined,
+    colorEnabled: options?.colorEnabled ?? processStdout !== undefined,
   });
 
   tracer.onTraceStart(rootBuffer);

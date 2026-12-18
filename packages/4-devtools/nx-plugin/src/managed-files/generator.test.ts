@@ -1,5 +1,5 @@
 /* eslint-disable no-template-curly-in-string -- Tests assert literal credential and GitHub expressions. */
-import { afterEach, describe, expect, it, spyOn } from 'bun:test';
+import { afterEach, describe, expect, it } from 'bun:test';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -264,43 +264,93 @@ describe('managed-files generator', () => {
     return tree;
   }
 
+  class DirectoryListingAuditTree implements Tree {
+    readonly listedDirectories: string[] = [];
+
+    constructor(private readonly inner: Tree) {}
+
+    get root(): string {
+      return this.inner.root;
+    }
+
+    read(filePath: string): Buffer | null;
+    read(filePath: string, encoding: BufferEncoding): string | null;
+    read(filePath: string, encoding?: BufferEncoding): Buffer | string | null {
+      return encoding === undefined ? this.inner.read(filePath) : this.inner.read(filePath, encoding);
+    }
+
+    write(filePath: string, content: Buffer | string, options?: Parameters<Tree['write']>[2]): void {
+      this.inner.write(filePath, content, options);
+    }
+
+    exists(filePath: string): boolean {
+      return this.inner.exists(filePath);
+    }
+
+    delete(filePath: string): void {
+      this.inner.delete(filePath);
+    }
+
+    rename(from: string, to: string): void {
+      this.inner.rename(from, to);
+    }
+
+    isFile(filePath: string): boolean {
+      return this.inner.isFile(filePath);
+    }
+
+    children(dirPath: string): string[] {
+      this.listedDirectories.push(dirPath);
+      return this.inner.children(dirPath);
+    }
+
+    listChanges(): ReturnType<Tree['listChanges']> {
+      return this.inner.listChanges();
+    }
+
+    changePermissions(filePath: string, mode: number): void {
+      this.inner.changePermissions(filePath, mode);
+    }
+  }
+
   it("finds a project's tests in Nx's file index, listing no directory", async () => {
-    const tree = testedWorkspace();
-    const children = spyOn(tree, 'children');
-    await generate(tree);
-    expect(children).not.toHaveBeenCalled();
-    expect(tree.read('packages/library/tsconfig.test.json', 'utf8')).toContain('src/**/*.test.ts');
+    const auditedTree = new DirectoryListingAuditTree(testedWorkspace());
+    await generate(auditedTree);
+    expect(auditedTree.listedDirectories).toEqual([]);
+    expect(auditedTree.read('packages/library/tsconfig.test.json', 'utf8')).toContain('src/**/*.test.ts');
   });
 
   it('renders again only when one of its inputs changed', async () => {
     const root = mkdtempSync(join(tmpdir(), 'smoo-generator-memo-'));
     temporaryRoots.push(root);
     flushChanges(root, testedWorkspace().listChanges());
-    const format = spyOn(managedFormat, 'formatManagedContent');
-    try {
-      const pass = async (): Promise<number> => {
-        const tree = new FsTree(root, false);
-        const before = format.mock.calls.length;
-        await generate(tree);
-        flushChanges(root, tree.listChanges());
-        return format.mock.calls.length - before;
-      };
-      // The first pass writes the files the second reads as they now are: both render.
-      expect(await pass()).toBeGreaterThan(0);
-      expect(await pass()).toBeGreaterThan(0);
-      // Nothing it reads changed: no render, and still nothing to stage.
-      expect(await pass()).toBe(0);
-      const unchanged = new FsTree(root, false);
-      await generate(unchanged);
-      expect(unchanged.listChanges()).toEqual([]);
-      // An input it read changed on disk: it renders again, and restores what the policy owns.
-      const program = join(root, 'packages/library/tsconfig.test.json');
-      writeFileSync(program, readFileSync(program, 'utf8').replace('"noEmit": true', '"noEmit": false'));
-      expect(await pass()).toBeGreaterThan(0);
-      expect(readFileSync(program, 'utf8')).toContain('"noEmit": true');
-    } finally {
-      format.mockRestore();
-    }
+    let formatInvocations = 0;
+    const countingFormatter: typeof managedFormat.formatManagedContent = async (workspaceRoot, target, content) => {
+      formatInvocations++;
+      return managedFormat.formatManagedContent(workspaceRoot, target, content);
+    };
+
+    const pass = async (): Promise<number> => {
+      const tree = new FsTree(root, false);
+      const before = formatInvocations;
+      assertNoManagedConflicts(await generateManagedFiles(tree, projects, new Map(), countingFormatter));
+      flushChanges(root, tree.listChanges());
+      return formatInvocations - before;
+    };
+
+    // The first pass writes the files the second reads as they now are: both render.
+    expect(await pass()).toBeGreaterThan(0);
+    expect(await pass()).toBeGreaterThan(0);
+    // Nothing it reads changed: no render, and still nothing to stage.
+    expect(await pass()).toBe(0);
+    const unchanged = new FsTree(root, false);
+    assertNoManagedConflicts(await generateManagedFiles(unchanged, projects, new Map(), countingFormatter));
+    expect(unchanged.listChanges()).toEqual([]);
+    // An input it read changed on disk: it renders again, and restores what the policy owns.
+    const program = join(root, 'packages/library/tsconfig.test.json');
+    writeFileSync(program, readFileSync(program, 'utf8').replace('"noEmit": true', '"noEmit": false'));
+    expect(await pass()).toBeGreaterThan(0);
+    expect(readFileSync(program, 'utf8')).toContain('"noEmit": true');
   });
   it('omits managed patches/nx@24.1.1.patch when smoo.taskRunner is external', async () => {
     const tree = workspace();

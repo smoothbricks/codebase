@@ -1,13 +1,12 @@
-import { describe, expect, it, spyOn } from 'bun:test';
+import { describe, expect, it } from 'bun:test';
 import { defineOpContext } from '../../defineOpContext.js';
 import { JsBufferStrategy } from '../../JsBufferStrategy.js';
 import { resolveMessage } from '../../resolveMessage.js';
 import { defineLogSchema } from '../../schema/defineLogSchema.js';
 import { ENTRY_TYPE_SPAN_OK, ENTRY_TYPE_SPAN_START } from '../../schema/systemSchema.js';
 import { createTraceRoot } from '../../traceRoot.node.js';
-import { ArrayQueueTracer } from '../../tracers/ArrayQueueTracer.js';
-import { StdioTracer } from '../../tracers/StdioTracer.js';
 import { extractFacts } from '../extractFacts.js';
+import { type StdioWritable, TestTracer } from '../index.js';
 import { querySpan } from '../queryable-span.js';
 import { extractFactsFor, findAllSpans, findSpan, spanNames } from '../span-query.js';
 import { replayTraceToStdio } from '../stdio-replay.js';
@@ -16,12 +15,12 @@ const schema = defineLogSchema({});
 const binding = defineOpContext({ logSchema: schema });
 
 function createRuntimeRoot(name = 'root') {
-  const tracer = new ArrayQueueTracer(binding, {
+  const tracer = new TestTracer(binding, {
     bufferStrategy: new JsBufferStrategy(),
     createTraceRoot,
   });
   tracer.trace(name, (ctx) => ctx.ok(null));
-  const root = tracer.queue[0];
+  const root = tracer.rootBuffers[0];
   if (!root) throw new Error(`Expected traced root '${name}'`);
   return { root, tracer };
 }
@@ -45,6 +44,12 @@ function addCompletedChild(
   }
   child._writeIndex = 2;
   return child;
+}
+
+function stripStdioHeader(line: string): string {
+  const stripped = line.replace(/\n$/, '');
+  const secondBracket = stripped.indexOf('] ', stripped.indexOf('] ') + 2);
+  return secondBracket >= 0 ? stripped.slice(secondBracket + 2) : stripped;
 }
 
 const factOptions = {
@@ -88,41 +93,37 @@ describe('iterative test-support span traversal', () => {
       'span:root: ok',
     ]);
 
-    const replayEvents: string[] = [];
-    const traceStart = spyOn(StdioTracer.prototype, 'onTraceStart').mockImplementation((buffer) => {
-      replayEvents.push(`trace-start:${resolveMessage(buffer, 0)}`);
-    });
-    const spanStart = spyOn(StdioTracer.prototype, 'onSpanStart').mockImplementation((buffer) => {
-      replayEvents.push(`span-start:${resolveMessage(buffer, 0)}`);
-    });
-    const spanEnd = spyOn(StdioTracer.prototype, 'onSpanEnd').mockImplementation((buffer) => {
-      replayEvents.push(`span-end:${resolveMessage(buffer, 0)}`);
-    });
-    const traceEnd = spyOn(StdioTracer.prototype, 'onTraceEnd').mockImplementation((buffer) => {
-      replayEvents.push(`trace-end:${resolveMessage(buffer, 0)}`);
-    });
+    const outLines: string[] = [];
+    const errLines: string[] = [];
+    const out: StdioWritable = {
+      write(chunk: string): boolean {
+        outLines.push(stripStdioHeader(chunk));
+        return true;
+      },
+    };
+    const err: StdioWritable = {
+      write(chunk: string): boolean {
+        errLines.push(stripStdioHeader(chunk));
+        return true;
+      },
+    };
 
-    try {
-      replayTraceToStdio(binding, runtime.root);
-    } finally {
-      traceStart.mockRestore();
-      spanStart.mockRestore();
-      spanEnd.mockRestore();
-      traceEnd.mockRestore();
-    }
+    replayTraceToStdio(binding, runtime.root, { out, err, colorEnabled: false });
 
-    expect(replayEvents).toEqual([
-      'trace-start:root',
-      'span-start:first',
-      'span-start:target',
-      'span-end:target',
-      'span-start:nested-last',
-      'span-end:nested-last',
-      'span-end:first',
-      'span-start:target',
-      'span-end:target',
-      'trace-end:root',
+    expect(errLines).toEqual([]);
+    expect(outLines.slice(0, 9)).toEqual([
+      'root',
+      '  ├─ first',
+      '    ├─ target',
+      '    └─ target [OK] (0ns)',
+      '    ├─ nested-last',
+      '    └─ nested-last [OK] (0ns)',
+      '  └─ first [OK] (0ns)',
+      '  ├─ target',
+      '  └─ target [OK] (0ns)',
     ]);
+    expect(outLines).toHaveLength(10);
+    expect(outLines[9]).toMatch(/^root \[OK\] \([^)]+\) ={40}$/);
   });
 
   it('handles a tree deeper than the JavaScript call stack in every public test-support traversal', () => {
@@ -150,25 +151,34 @@ describe('iterative test-support span traversal', () => {
 
     let replayedStarts = 0;
     let replayedEnds = 0;
-    const spanStart = spyOn(StdioTracer.prototype, 'onSpanStart').mockImplementation(() => {
-      replayedStarts++;
-    });
-    const spanEnd = spyOn(StdioTracer.prototype, 'onSpanEnd').mockImplementation(() => {
-      replayedEnds++;
-    });
-    const traceStart = spyOn(StdioTracer.prototype, 'onTraceStart').mockImplementation(() => {});
-    const traceEnd = spyOn(StdioTracer.prototype, 'onTraceEnd').mockImplementation(() => {});
+    let sawDeepestStart = false;
+    let sawDeepestEnd = false;
+    let errWrites = 0;
+    const out: StdioWritable = {
+      write(chunk: string): boolean {
+        if (chunk.includes('├─ ')) {
+          replayedStarts++;
+          if (chunk.endsWith('├─ deepest\n')) sawDeepestStart = true;
+        } else if (chunk.includes('└─ ')) {
+          replayedEnds++;
+          if (chunk.endsWith('└─ deepest [OK] (0ns)\n')) sawDeepestEnd = true;
+        }
+        return true;
+      },
+    };
+    const err: StdioWritable = {
+      write(): boolean {
+        errWrites++;
+        return true;
+      },
+    };
 
-    try {
-      replayTraceToStdio(binding, runtime.root);
-    } finally {
-      spanStart.mockRestore();
-      spanEnd.mockRestore();
-      traceStart.mockRestore();
-      traceEnd.mockRestore();
-    }
+    replayTraceToStdio(binding, runtime.root, { out, err, colorEnabled: false });
 
+    expect(errWrites).toBe(0);
     expect(replayedStarts).toBe(edgeCount);
     expect(replayedEnds).toBe(edgeCount);
+    expect(sawDeepestStart).toBe(true);
+    expect(sawDeepestEnd).toBe(true);
   });
 });

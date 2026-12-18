@@ -104,7 +104,7 @@ export { createTraceRoot } from '../traceRoot.universal.js';
 export { CompositeTracer } from '../tracers/CompositeTracer.js';
 export { NoOpTracer } from '../tracers/NoOpTracer.js';
 export { SQLiteAsyncTracer, SQLiteTracer } from '../tracers/SQLiteTracer.js';
-export { StdioTracer } from '../tracers/StdioTracer.js';
+export { StdioTracer, type StdioWritable } from '../tracers/StdioTracer.js';
 // Re-export TestTracer for convenience
 export { type StatsSnapshot, TestTracer } from '../tracers/TestTracer.js';
 
@@ -113,7 +113,7 @@ export { type StatsSnapshot, TestTracer } from '../tracers/TestTracer.js';
 // =============================================================================
 
 export { type ExtractFactsOptions, extractFacts } from './extractFacts.js';
-export { replayTraceToStdio } from './stdio-replay.js';
+export { replayTraceToStdio, type StdioReplayOptions } from './stdio-replay.js';
 
 // =============================================================================
 // SPAN QUERY API

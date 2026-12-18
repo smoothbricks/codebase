@@ -50,7 +50,9 @@ if [ -f nix-binary-cache.sh ]; then
       elif has nix; then
         smoo_nix_cfg="$(nix config show 2>/dev/null || true)"
         smoo_nix_trusted_users="$(printf '%s\n' "$smoo_nix_cfg" | sed -n 's/^trusted-users = //p')"
-        for smoo_u in $smoo_nix_trusted_users; do
+        smoo_nix_trusted_arr=()
+        IFS=$' \t' read -r -a smoo_nix_trusted_arr <<< "${smoo_nix_trusted_users//$'\n'/ }"
+        for smoo_u in "${smoo_nix_trusted_arr[@]}"; do
           if [ "$smoo_u" = "*" ] || [ "$smoo_u" = "$smoo_nix_user" ]; then
             smoo_nix_trusted=1
             break
@@ -80,7 +82,7 @@ if [ -f nix-binary-cache.sh ]; then
           log_status "Nix daemon does not trust '${smoo_nix_user}' (ignoring repo binary cache: $SMOO_NIX_EXTRA_SUBSTITUTERS). To pull prebuilt binaries, add to /etc/nix/nix.conf (or nix.settings) and restart nix-daemon: extra-substituters = $SMOO_NIX_EXTRA_SUBSTITUTERS | extra-trusted-public-keys = $SMOO_NIX_EXTRA_TRUSTED_PUBLIC_KEYS"
         fi
       fi
-      unset smoo_nix_cfg smoo_nix_user smoo_nix_trusted smoo_nix_trusted_users smoo_nix_substituters smoo_u smoo_nix_missing smoo_sub
+      unset smoo_nix_cfg smoo_nix_user smoo_nix_trusted smoo_nix_trusted_users smoo_nix_trusted_arr smoo_nix_substituters smoo_u smoo_nix_missing smoo_sub
     fi
   fi
   unset SMOO_NIX_EXTRA_SUBSTITUTERS SMOO_NIX_EXTRA_TRUSTED_PUBLIC_KEYS

@@ -1,8 +1,9 @@
 import { expect, test } from 'bun:test';
-import { spawnSync } from 'node:child_process';
+import { spawnSync, type SpawnSyncReturns } from 'node:child_process';
 import {
   chmodSync,
   existsSync,
+  linkSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -15,6 +16,7 @@ import {
 import { tmpdir } from 'node:os';
 import { dirname, join, relative } from 'node:path';
 import { managedAssetsRoot } from '../managed-assets.js';
+import type { PackageNixBinaryCacheConfig } from '../workspace-manifest.js';
 import { normalizeNixBinaryCache, renderNixBinaryCacheScript } from './nix-binary-cache.js';
 
 test("copied and symlinked devenv wrappers refuse the invocation checkout's missing configuration", () => {
@@ -72,247 +74,357 @@ test("copied and symlinked devenv wrappers refuse the invocation checkout's miss
   }
 });
 
-test('normalizeNixBinaryCache validates URLs and Ed25519 keys and renderNixBinaryCacheScript emits shell config', () => {
-  const validKey = 'cache.example.test-1:AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=';
-  const secondKey = 'other.example.net-1:' + Buffer.alloc(32, 7).toString('base64');
-
-  const single = renderNixBinaryCacheScript({ url: 'https://nix.example.test', publicKey: validKey });
-  expect(single).toContain("SMOO_NIX_EXTRA_SUBSTITUTERS='https://nix.example.test'");
-  expect(single).toContain(`SMOO_NIX_EXTRA_TRUSTED_PUBLIC_KEYS='${validKey}'`);
-
-  const multi = normalizeNixBinaryCache([
-    { url: 'https://nix.example.test', publicKey: validKey },
-    { url: 'https://nix2.example.test/public', publicKey: secondKey },
-  ]);
-  expect(multi).toHaveLength(2);
-
-  const multiKeysScript = renderNixBinaryCacheScript({
-    url: 'https://nix.example.test',
-    publicKeys: [validKey, secondKey],
-  });
-  expect(multiKeysScript).toContain(`SMOO_NIX_EXTRA_TRUSTED_PUBLIC_KEYS='${validKey} ${secondKey}'`);
-
-  expect(() => normalizeNixBinaryCache([])).toThrow(/at least one/);
-  expect(() => normalizeNixBinaryCache({ url: 'https://nix.example.test/', publicKey: validKey })).toThrow(
-    /trailing slash/,
-  );
-  expect(() => normalizeNixBinaryCache({ url: 'https://user:pass@nix.example.test', publicKey: validKey })).toThrow(
-    /credential-free/,
-  );
-  expect(() => normalizeNixBinaryCache({ url: 'https://nix.example.test', publicKey: 'bad-key' })).toThrow(
-    /publicKey must match/,
-  );
-  expect(() => normalizeNixBinaryCache({ url: 'https://nix.example.test', publicKey: 'short-1:AAAA' })).toThrow(
-    /32-byte Ed25519/,
-  );
-  expect(() =>
-    normalizeNixBinaryCache([
-      { url: 'https://nix.example.test', publicKey: validKey },
-      { url: 'https://nix.example.test', publicKey: secondKey },
-    ]),
-  ).toThrow(/duplicates url/);
-});
-
-test('tooling/devenv forwards --nix-option flags from tooling/direnv/nix-binary-cache.sh to devenv', () => {
-  const scratch = realpathSync(mkdtempSync(join(tmpdir(), 'smoo-devenv-cache-')));
-  try {
-    const tools = join(scratch, 'bin');
-    const fakeStore = join(scratch, 'nix/store/fake-devenv/bin');
-    mkdirSync(tools, { recursive: true });
-    mkdirSync(fakeStore, { recursive: true });
-    // Mirror the real /nix/store path check by placing a stub script only if we test via realpath;
-    // instead test the sourced script directly in a bash subshell matching tooling/devenv.
-    const script = renderNixBinaryCacheScript({
-      url: 'https://nix.example.test',
-      publicKey: 'cache.example.test-1:AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=',
-    });
-    const config = join(scratch, 'tooling/direnv');
-    mkdirSync(config, { recursive: true });
-    writeFileSync(join(config, 'nix-binary-cache.sh'), script);
-    const probe = spawnSync(
-      'bash',
-      [
-        '-euo',
-        'pipefail',
-        '-c',
-        `
-        . "$1/nix-binary-cache.sh"
-        printf '%s\n%s\n' "$SMOO_NIX_EXTRA_SUBSTITUTERS" "$SMOO_NIX_EXTRA_TRUSTED_PUBLIC_KEYS"
-        `,
-        '_',
-        config,
-      ],
-      { encoding: 'utf8', timeout: 10_000 },
-    );
-    expect(probe.status).toBe(0);
-    expect(probe.stdout.trim().split('\n')).toEqual([
-      'https://nix.example.test',
-      'cache.example.test-1:AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=',
-    ]);
-
-    // Verify multi-key configs emit one --nix-option flag per token (never whitespace inside a value)
-    const multiScript = renderNixBinaryCacheScript({
-      url: 'https://nix.example.test',
-      publicKeys: [
-        'pub-1:AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=',
-        'fleet-1:AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=',
-      ],
-    });
-    writeFileSync(join(config, 'nix-binary-cache.sh'), multiScript);
-    const bashScript = [
-      '. "$1/nix-binary-cache.sh"',
-      'args=()',
-      'for sub in $SMOO_NIX_EXTRA_SUBSTITUTERS; do args+=(--nix-option extra-substituters "$sub"); done',
-      'for key in $SMOO_NIX_EXTRA_TRUSTED_PUBLIC_KEYS; do args+=(--nix-option extra-trusted-public-keys "$key"); done',
-      'printf "%s\n" "${args[@]}"',
-    ].join('\n');
-    const multiProbe = spawnSync('bash', ['-euo', 'pipefail', '-c', bashScript, '_', config], {
-      encoding: 'utf8',
-      timeout: 10_000,
-    });
-    expect(multiProbe.status).toBe(0);
-    expect(multiProbe.stdout.trim().split('\n')).toEqual([
-      '--nix-option',
-      'extra-substituters',
-      'https://nix.example.test',
-      '--nix-option',
-      'extra-trusted-public-keys',
-      'pub-1:AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=',
-      '--nix-option',
-      'extra-trusted-public-keys',
-      'fleet-1:AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=',
-    ]);
-  } finally {
-    rmSync(scratch, { recursive: true, force: true });
+function extractShellAssignment(script: string, variableName: string): string {
+  const prefix = `${variableName}='`;
+  for (const line of script.split('\n')) {
+    if (line.startsWith(prefix) && line.endsWith("'")) {
+      return line.slice(prefix.length, -1);
+    }
   }
-});
+  return '';
+}
 
-test('tooling/devenv passes --nix-option post-build-hook only when user is Nix-trusted, hook is executable, and caller did not pass one', () => {
+type BrokerAuthScopeState =
+  | { readonly kind: 'authenticated'; readonly token: string }
+  | { readonly kind: 'unauthenticated'; readonly error: string };
+
+function handleBrokerAuthScopeRequest(request: Request, state: BrokerAuthScopeState): Response {
+  const url = new URL(request.url);
+  if (url.pathname !== '/v1/auth-scope') {
+    return Response.json({ ok: false, error: 'not_found' }, { status: 404 });
+  }
+  if (request.method !== 'GET') {
+    return Response.json({ ok: false, error: 'method_not_allowed' }, { status: 405, headers: { allow: 'GET' } });
+  }
+  if (state.kind === 'unauthenticated') {
+    return Response.json({ ok: false, error: state.error }, { status: 503 });
+  }
+  return Response.json({ ok: true, token: state.token }, { status: 200 });
+}
+
+interface DevenvWrapperRunOptions {
+  readonly trustedUsers: string | null;
+  readonly uid?: string;
+  readonly user?: string;
+  readonly groups?: string;
+}
+
+function withDevenvWrapperSandbox(
+  run: (ctx: {
+    readonly realStoreBinary: string;
+    readonly hookPath: string;
+    readonly baseCacheFlags: readonly string[];
+    readonly runWrapper: (args: readonly string[], options: DevenvWrapperRunOptions) => SpawnSyncReturns<string>;
+  }) => void,
+): void {
   const scratch = realpathSync(mkdtempSync(join(tmpdir(), 'smoo-devenv-hook-')));
   try {
-    const tools = join(scratch, 'bin');
-    mkdirSync(tools);
-    for (const name of ['bash', 'dirname', 'realpath', 'which', 'id', 'sed', 'tr', 'grep']) {
-      const executable = Bun.which(name);
-      if (executable === null) throw new Error(`${name} must be on PATH`);
-      symlinkSync(executable, join(tools, name));
-    }
+    const toolsWithNix = join(scratch, 'bin-with-nix');
+    const toolsWithoutNix = join(scratch, 'bin-no-nix');
+    mkdirSync(toolsWithNix);
+    mkdirSync(toolsWithoutNix);
+
     const bashBin = Bun.which('bash');
     if (bashBin === null) throw new Error('bash must be on PATH');
     const realStoreBinary = realpathSync(bashBin);
     if (!realStoreBinary.startsWith('/nix/store/')) {
       throw new Error(`expected bash under /nix/store, got ${realStoreBinary}`);
     }
-    symlinkSync(realStoreBinary, join(tools, 'devenv'));
+
+    const idShim = [
+      '#!/usr/bin/env bash',
+      'case "${1:-}" in',
+      '  -u) printf "%s\\n" "${TEST_UID:-1000}" ;;',
+      '  -un) printf "%s\\n" "${TEST_USER:-alice}" ;;',
+      '  -Gn) printf "%s\\n" "${TEST_GROUPS:-users}" ;;',
+      '  *) exit 1 ;;',
+      'esac',
+      '',
+    ].join('\n');
+
+    for (const dir of [toolsWithNix, toolsWithoutNix]) {
+      for (const name of ['bash', 'dirname', 'realpath', 'which', 'sed', 'tr', 'grep']) {
+        const executable = Bun.which(name);
+        if (executable === null) throw new Error(`${name} must be on PATH`);
+        symlinkSync(executable, join(dir, name));
+      }
+      symlinkSync(realStoreBinary, join(dir, 'devenv'));
+      writeFileSync(join(dir, 'id'), idShim, { mode: 0o755 });
+    }
+
+    writeFileSync(
+      join(toolsWithNix, 'nix'),
+      [
+        '#!/usr/bin/env bash',
+        'if [ "$1" = "config" ] && [ "$2" = "show" ]; then',
+        '  printf "trusted-users = %s\\n" "${TEST_TRUSTED_USERS:-}"',
+        'fi',
+        '',
+      ].join('\n'),
+      { mode: 0o755 },
+    );
 
     const root = join(scratch, 'repo');
     const config = join(root, 'tooling/direnv');
     const wrapper = join(root, 'tooling/devenv');
     const hookPath = join(config, 'nix-post-build-hook.sh');
+    const sub = 'https://nix.example.test';
+    const key1 = 'pub-1:AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=';
+    const key2 = 'fleet-1:AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=';
+    const baseCacheFlags = [
+      '--nix-option',
+      'extra-substituters',
+      sub,
+      '--nix-option',
+      'extra-trusted-public-keys',
+      key1,
+      '--nix-option',
+      'extra-trusted-public-keys',
+      key2,
+    ];
+
     mkdirSync(config, { recursive: true });
     writeFileSync(wrapper, readFileSync(join(managedAssetsRoot, 'raw/tooling/devenv')), { mode: 0o755 });
     writeFileSync(join(config, 'devenv.nix'), '{}\n');
     writeFileSync(
       join(config, 'nix-binary-cache.sh'),
       renderNixBinaryCacheScript({
-        url: 'https://nix.example.test',
-        publicKey: 'cache.example.test-1:AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=',
+        url: sub,
+        publicKeys: [key1, key2],
       }),
     );
     writeFileSync(hookPath, '#!/usr/bin/env bash\nexit 0\n', { mode: 0o755 });
 
-    const nixStub = join(tools, 'nix');
-    const runWrapper = (args: readonly string[], trustedUsers: string | null) => {
-      if (trustedUsers === null) {
-        rmSync(nixStub, { force: true });
-      } else {
-        writeFileSync(
-          nixStub,
-          `#!/usr/bin/env bash\nif [ "$1" = "config" ] && [ "$2" = "show" ]; then\n  printf 'trusted-users = %s\\n' ${JSON.stringify(trustedUsers)}\nfi\n`,
-          { mode: 0o755 },
-        );
-      }
+    const runWrapper = (args: readonly string[], options: DevenvWrapperRunOptions) => {
+      const toolDir = options.trustedUsers === null ? toolsWithoutNix : toolsWithNix;
+      const user = options.user ?? 'alice';
       return spawnSync(
-        join(tools, 'bash'),
+        join(toolDir, 'bash'),
         ['-c', 'exec() { printf "%s\\n" "$@"; exit 0; }; source "$0" "$@"', wrapper, ...args],
         {
           cwd: root,
           encoding: 'utf8',
-          env: { PATH: tools, HOME: scratch, USER: 'alice' },
+          env: {
+            PATH: toolDir,
+            HOME: scratch,
+            USER: user,
+            TEST_UID: options.uid ?? '1000',
+            TEST_USER: user,
+            TEST_GROUPS: options.groups ?? 'users',
+            ...(options.trustedUsers === null ? {} : { TEST_TRUSTED_USERS: options.trustedUsers }),
+          },
           timeout: 10_000,
         },
       );
     };
 
-    // a) trusted user + executable hook -> passes --nix-option post-build-hook <path>
-    const trusted = runWrapper(['version'], 'root alice');
-    expect(trusted.status, trusted.stderr).toBe(0);
-    expect(trusted.stdout.trim().split('\n')).toEqual([
-      realStoreBinary,
-      '--nix-option',
-      'extra-substituters',
-      'https://nix.example.test',
-      '--nix-option',
-      'extra-trusted-public-keys',
-      'cache.example.test-1:AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=',
-      '--nix-option',
-      'post-build-hook',
-      hookPath,
-      'version',
-    ]);
+    run({ realStoreBinary, hookPath, baseCacheFlags, runWrapper });
+  } finally {
+    rmSync(scratch, { recursive: true, force: true });
+  }
+}
 
-    // b) untrusted user -> omits post-build-hook
-    const untrusted = runWrapper(['version'], 'root bob');
-    expect(untrusted.status, untrusted.stderr).toBe(0);
-    expect(untrusted.stdout.trim().split('\n')).toEqual([
-      realStoreBinary,
-      '--nix-option',
-      'extra-substituters',
-      'https://nix.example.test',
-      '--nix-option',
-      'extra-trusted-public-keys',
-      'cache.example.test-1:AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=',
-      'version',
-    ]);
+test('normalizeNixBinaryCache and renderNixBinaryCacheScript validate configs and emit token-safe shell assignments (zero-I/O table)', () => {
+  const validKey = 'cache.example.test-1:AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=';
+  const secondKey = 'other.example.net-1:' + Buffer.alloc(32, 7).toString('base64');
 
-    // b2) nix absent from PATH -> does not assume trusted, omits post-build-hook
-    const noNix = runWrapper(['version'], null);
-    expect(noNix.status, noNix.stderr).toBe(0);
-    expect(noNix.stdout).not.toContain('post-build-hook');
+  const validCases: readonly {
+    readonly name: string;
+    readonly input: PackageNixBinaryCacheConfig;
+    readonly expectedEntries: readonly { readonly url: string; readonly publicKeys: readonly string[] }[];
+    readonly expectedSubstituters: string;
+    readonly expectedKeys: string;
+  }[] = [
+    {
+      name: 'single substituter and single publicKey',
+      input: { url: 'https://nix.example.test', publicKey: validKey },
+      expectedEntries: [{ url: 'https://nix.example.test', publicKeys: [validKey] }],
+      expectedSubstituters: 'https://nix.example.test',
+      expectedKeys: validKey,
+    },
+    {
+      name: 'single substituter with multiple publicKeys',
+      input: { url: 'https://nix.example.test', publicKeys: [validKey, secondKey] },
+      expectedEntries: [{ url: 'https://nix.example.test', publicKeys: [validKey, secondKey] }],
+      expectedSubstituters: 'https://nix.example.test',
+      expectedKeys: `${validKey} ${secondKey}`,
+    },
+    {
+      name: 'multiple substituters preserve order without internal token whitespace',
+      input: [
+        { url: 'https://nix.example.test', publicKey: validKey },
+        { url: 'https://nix2.example.test/public', publicKey: secondKey },
+      ],
+      expectedEntries: [
+        { url: 'https://nix.example.test', publicKeys: [validKey] },
+        { url: 'https://nix2.example.test/public', publicKeys: [secondKey] },
+      ],
+      expectedSubstituters: 'https://nix.example.test https://nix2.example.test/public',
+      expectedKeys: `${validKey} ${secondKey}`,
+    },
+  ];
 
-    // c) explicit caller --nix-option post-build-hook -> does not duplicate it
-    const explicit = runWrapper(['--nix-option', 'post-build-hook', '/custom/hook.sh', 'version'], 'root alice');
-    expect(explicit.status, explicit.stderr).toBe(0);
-    const explicitLines = explicit.stdout.trim().split('\n');
-    expect(explicitLines.filter((line) => line === 'post-build-hook')).toHaveLength(1);
-    expect(explicitLines).toEqual([
+  for (const tc of validCases) {
+    expect(normalizeNixBinaryCache(tc.input), tc.name).toEqual([...tc.expectedEntries]);
+    const script = renderNixBinaryCacheScript(tc.input);
+    const substituters = extractShellAssignment(script, 'SMOO_NIX_EXTRA_SUBSTITUTERS');
+    const trustedKeys = extractShellAssignment(script, 'SMOO_NIX_EXTRA_TRUSTED_PUBLIC_KEYS');
+    expect(substituters, tc.name).toBe(tc.expectedSubstituters);
+    expect(trustedKeys, tc.name).toBe(tc.expectedKeys);
+  }
+
+  const invalidCases: readonly {
+    readonly name: string;
+    readonly input: PackageNixBinaryCacheConfig;
+    readonly pattern: RegExp;
+  }[] = [
+    { name: 'empty array', input: [], pattern: /at least one/ },
+    {
+      name: 'trailing slash in URL',
+      input: { url: 'https://nix.example.test/', publicKey: validKey },
+      pattern: /trailing slash/,
+    },
+    {
+      name: 'embedded URL credentials',
+      input: { url: 'https://user:pass@nix.example.test', publicKey: validKey },
+      pattern: /credential-free/,
+    },
+    {
+      name: 'query string in URL',
+      input: { url: 'https://nix.example.test?cache=1', publicKey: validKey },
+      pattern: /credential-free/,
+    },
+    {
+      name: 'missing key-name separator',
+      input: { url: 'https://nix.example.test', publicKey: 'bad-key' },
+      pattern: /publicKey must match/,
+    },
+    {
+      name: 'short non-32-byte Ed25519 key',
+      input: { url: 'https://nix.example.test', publicKey: 'short-1:AAAA' },
+      pattern: /32-byte Ed25519/,
+    },
+    {
+      name: 'duplicate URL entries',
+      input: [
+        { url: 'https://nix.example.test', publicKey: validKey },
+        { url: 'https://nix.example.test', publicKey: secondKey },
+      ],
+      pattern: /duplicates url/,
+    },
+    {
+      name: 'duplicate publicKey across entries',
+      input: [
+        { url: 'https://nix.example.test', publicKey: validKey },
+        { url: 'https://nix2.example.test', publicKey: validKey },
+      ],
+      pattern: /duplicates publicKey/,
+    },
+  ];
+
+  for (const tc of invalidCases) {
+    expect(() => normalizeNixBinaryCache(tc.input), tc.name).toThrow(tc.pattern);
+  }
+});
+
+test('tooling/devenv passes multi-key extra-substituters and gates post-build-hook across user, wildcard, @group, root, untrusted, and missing-nix cases', () => {
+  withDevenvWrapperSandbox(({ realStoreBinary, hookPath, baseCacheFlags, runWrapper }) => {
+    const withHookArgv = [realStoreBinary, ...baseCacheFlags, '--nix-option', 'post-build-hook', hookPath, 'version'];
+    const withoutHookArgv = [realStoreBinary, ...baseCacheFlags, 'version'];
+
+    const cases: readonly {
+      readonly name: string;
+      readonly options: DevenvWrapperRunOptions;
+      readonly expectedArgv: readonly string[];
+    }[] = [
+      {
+        name: 'trusted-users = root alice appends post-build-hook',
+        options: { trustedUsers: 'root alice', uid: '1000', user: 'alice', groups: 'users' },
+        expectedArgv: withHookArgv,
+      },
+      {
+        name: 'trusted-users = * appends post-build-hook',
+        options: { trustedUsers: '*', uid: '1000', user: 'alice', groups: 'users' },
+        expectedArgv: withHookArgv,
+      },
+      {
+        name: 'trusted-users = root @wheel matches @wheel via id -Gn and appends post-build-hook',
+        options: { trustedUsers: 'root @wheel', uid: '1000', user: 'alice', groups: 'users wheel' },
+        expectedArgv: withHookArgv,
+      },
+      {
+        name: 'trusted-users = root @wheel omits post-build-hook when user lacks wheel group',
+        options: { trustedUsers: 'root @wheel', uid: '1000', user: 'alice', groups: 'users' },
+        expectedArgv: withoutHookArgv,
+      },
+      {
+        name: 'trusted-users = root bob omits post-build-hook for untrusted user',
+        options: { trustedUsers: 'root bob', uid: '1000', user: 'alice', groups: 'users' },
+        expectedArgv: withoutHookArgv,
+      },
+      {
+        name: 'nix absent from PATH does not assume trust for non-root user',
+        options: { trustedUsers: null, uid: '1000', user: 'alice', groups: 'users wheel' },
+        expectedArgv: withoutHookArgv,
+      },
+      {
+        name: 'uid 0 (root) appends post-build-hook even when nix is absent from PATH',
+        options: { trustedUsers: null, uid: '0', user: 'root', groups: 'root' },
+        expectedArgv: withHookArgv,
+      },
+    ];
+
+    for (const tc of cases) {
+      const result = runWrapper(['version'], tc.options);
+      expect(result.status, `${tc.name}: ${result.stderr}`).toBe(0);
+      expect(result.stdout.trim().split('\n'), tc.name).toEqual([...tc.expectedArgv]);
+    }
+  });
+});
+
+test('tooling/devenv deduplicates caller-supplied --nix-option cache and post-build-hook flags and skips non-executable hooks', () => {
+  withDevenvWrapperSandbox(({ realStoreBinary, hookPath, baseCacheFlags, runWrapper }) => {
+    const dedupHook = runWrapper(['--nix-option', 'post-build-hook', '/custom/hook.sh', 'version'], {
+      trustedUsers: 'root alice',
+    });
+    expect(dedupHook.status, dedupHook.stderr).toBe(0);
+    expect(dedupHook.stdout.trim().split('\n')).toEqual([
       realStoreBinary,
-      '--nix-option',
-      'extra-substituters',
-      'https://nix.example.test',
-      '--nix-option',
-      'extra-trusted-public-keys',
-      'cache.example.test-1:AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=',
+      ...baseCacheFlags,
       '--nix-option',
       'post-build-hook',
       '/custom/hook.sh',
       'version',
     ]);
 
-    // Non-executable hook -> omitted even when trusted
+    const dedupCache = runWrapper(['--nix-option', 'extra-substituters', 'https://custom.cache.test', 'version'], {
+      trustedUsers: 'root alice',
+    });
+    expect(dedupCache.status, dedupCache.stderr).toBe(0);
+    expect(dedupCache.stdout.trim().split('\n')).toEqual([
+      realStoreBinary,
+      '--nix-option',
+      'post-build-hook',
+      hookPath,
+      '--nix-option',
+      'extra-substituters',
+      'https://custom.cache.test',
+      'version',
+    ]);
+
     chmodSync(hookPath, 0o644);
-    const nonExec = runWrapper(['version'], '*');
+    const nonExec = runWrapper(['version'], { trustedUsers: '*' });
     expect(nonExec.status, nonExec.stderr).toBe(0);
-    expect(nonExec.stdout).not.toContain('post-build-hook');
-  } finally {
-    rmSync(scratch, { recursive: true, force: true });
-  }
+    expect(nonExec.stdout.trim().split('\n')).toEqual([realStoreBinary, ...baseCacheFlags, 'version']);
+  });
 });
 
-test('nix-post-build-hook.sh fails open silently (exit 0, empty stdout/stderr) on missing auth, dead socket, bad URL, and nonexistent OUT_PATHS', async () => {
+test('nix-post-build-hook.sh fails open silently (exit 0, empty stdout/stderr) on missing auth, HTTP 503 and transport-refused UDS brokers, bad URL, and nonexistent OUT_PATHS', async () => {
   const scratch = realpathSync(mkdtempSync(join(tmpdir(), 'smoo-post-build-hook-')));
+  const udsRoot = mkdtempSync(join(process.env.COWSHED_RUNTIME_LINK ?? tmpdir(), 'b-'));
+  const closedUdsRoot = mkdtempSync(join(process.env.COWSHED_RUNTIME_LINK ?? tmpdir(), 'bc-'));
   let server: ReturnType<typeof Bun.serve> | undefined;
-  let unixServer: ReturnType<typeof Bun.listen> | undefined;
+  let brokerServer: ReturnType<typeof Bun.serve> | undefined;
   try {
     const config = join(scratch, 'tooling/direnv');
     mkdirSync(config, { recursive: true });
@@ -328,19 +440,40 @@ test('nix-post-build-hook.sh fails open silently (exit 0, empty stdout/stderr) o
       }),
     );
 
-    const stateDir = join(scratch, 'state/smoothpeer');
+    const stateDir = join(udsRoot, 'smoothpeer');
     mkdirSync(stateDir, { recursive: true });
-    const deadSock = join(stateDir, 'broker.sock');
-    // A Unix socket peer that closes immediately simulates a broken/dead broker without timing out.
-    unixServer = Bun.listen({
-      unix: deadSock,
-      socket: {
-        open(socket) {
-          socket.end();
-        },
-        data() {},
+    const brokerSock = join(stateDir, 'broker.sock');
+    const seenBrokerRequests: string[] = [];
+    brokerServer = Bun.serve({
+      unix: brokerSock,
+      fetch(request) {
+        const url = new URL(request.url);
+        seenBrokerRequests.push(`${request.method} ${url.pathname}`);
+        if (url.pathname !== '/v1/auth-scope') {
+          return new Response('not found', { status: 404 });
+        }
+        return handleBrokerAuthScopeRequest(request, {
+          kind: 'unauthenticated',
+          error: 'broker_unauthenticated',
+        });
       },
     });
+
+    // Stopped Unix socket inode (S_IFSOCK on disk with no active listener) so curl --unix-socket
+    // exercises ECONNREFUSED transport failure alongside the HTTP 503 JSON refusal above.
+    const closedStateDir = join(closedUdsRoot, 'smoothpeer');
+    mkdirSync(closedStateDir, { recursive: true });
+    const transientSock = join(closedStateDir, 'transient.sock');
+    const closedBrokerSock = join(closedStateDir, 'broker.sock');
+    const transientServer = Bun.serve({
+      unix: transientSock,
+      fetch() {
+        return new Response('unavailable', { status: 503 });
+      },
+    });
+    linkSync(transientSock, closedBrokerSock);
+    await transientServer.stop(true);
+    expect(statSync(closedBrokerSock).isSocket()).toBe(true);
 
     // A local cache server that rejects uploads with 401/500.
     server = Bun.serve({
@@ -367,10 +500,18 @@ test('nix-post-build-hook.sh fails open silently (exit 0, empty stdout/stderr) o
         },
       },
       {
-        name: 'dead broker socket',
+        name: 'unauthenticated UDS broker HTTP 503 /v1/auth-scope framing refusal',
         env: {
           HOME: scratch,
-          XDG_STATE_HOME: join(scratch, 'state'),
+          XDG_STATE_HOME: udsRoot,
+          OUT_PATHS: '/nonexistent',
+        },
+      },
+      {
+        name: 'refused UDS broker socket transport failure',
+        env: {
+          HOME: scratch,
+          XDG_STATE_HOME: closedUdsRoot,
           OUT_PATHS: '/nonexistent',
         },
       },
@@ -421,9 +562,12 @@ test('nix-post-build-hook.sh fails open silently (exit 0, empty stdout/stderr) o
       expect(stdout, tc.name).toBe('');
       expect(stderr, tc.name).toBe('');
     }
+    expect(seenBrokerRequests).toEqual(['GET /v1/auth-scope']);
   } finally {
-    unixServer?.stop(true);
+    await brokerServer?.stop(true);
     await server?.stop(true);
+    rmSync(closedUdsRoot, { recursive: true, force: true });
+    rmSync(udsRoot, { recursive: true, force: true });
     rmSync(scratch, { recursive: true, force: true });
   }
 });
@@ -438,9 +582,11 @@ test('setup-devenv stages nix-post-build-hook.sh under RUNNER_TEMP so historical
   expect(bootstrap).not.toContain('hook_path="$GITHUB_WORKSPACE/tooling/direnv/nix-post-build-hook.sh"');
 });
 
-test('nix-post-build-hook.sh uploads valid NAR and narinfo with no deriver and multiple references for both zstd and bzip2', async () => {
+test('nix-post-build-hook.sh uploads valid NAR and narinfo via both token file and live UDS /v1/auth-scope broker for zstd and bzip2', async () => {
   const scratch = realpathSync(mkdtempSync(join(tmpdir(), 'smoo-post-build-upload-')));
+  const udsRoot = mkdtempSync(join(process.env.COWSHED_RUNTIME_LINK ?? tmpdir(), 'b-'));
   let server: ReturnType<typeof Bun.serve> | undefined;
+  let brokerServer: ReturnType<typeof Bun.serve> | undefined;
   try {
     const config = join(scratch, 'tooling/direnv');
     const stubBin = join(config, '.devenv/profile/bin');
@@ -516,9 +662,40 @@ test('nix-post-build-hook.sh uploads valid NAR and narinfo with no deriver and m
     const tokenFile = join(scratch, 'token');
     writeFileSync(tokenFile, 'test-upload-token\n');
 
+    const brokerDir = join(udsRoot, 'smoothpeer');
+    mkdirSync(brokerDir, { recursive: true });
+    const brokerSock = join(brokerDir, 'broker.sock');
+    const seenBrokerRequests: string[] = [];
+    brokerServer = Bun.serve({
+      unix: brokerSock,
+      fetch(request) {
+        const url = new URL(request.url);
+        seenBrokerRequests.push(`${request.method} ${url.pathname}`);
+        if (url.pathname !== '/v1/auth-scope') {
+          return new Response('not found', { status: 404 });
+        }
+        return handleBrokerAuthScopeRequest(request, {
+          kind: 'authenticated',
+          token: 'test-upload-token',
+        });
+      },
+    });
+
     for (const mode of [
-      { name: 'zstd', envCompression: 'zstd', ext: 'nar.zst', decompress: ['zstd', '-d', '-c'] as const },
-      { name: 'bzip2', envCompression: 'bzip2', ext: 'nar.bz2', decompress: ['bzip2', '-d', '-c'] as const },
+      {
+        name: 'zstd',
+        envCompression: 'zstd',
+        ext: 'nar.zst',
+        useBrokerSocket: false,
+        decompress: ['zstd', '-d', '-c'] as const,
+      },
+      {
+        name: 'bzip2',
+        envCompression: 'bzip2',
+        ext: 'nar.bz2',
+        useBrokerSocket: true,
+        decompress: ['bzip2', '-d', '-c'] as const,
+      },
     ]) {
       const seenMethods: string[] = [];
       const uploads = new Map<string, { contentType: string | null; body: Uint8Array }>();
@@ -553,9 +730,9 @@ test('nix-post-build-hook.sh uploads valid NAR and narinfo with no deriver and m
           HOME: scratch,
           TMPDIR: scratch,
           SMOO_NIX_CACHE_URL: `http://127.0.0.1:${server.port}`,
-          SMOO_NIX_CACHE_TOKEN_FILE: tokenFile,
           SMOO_NIX_CACHE_COMPRESSION: mode.envCompression,
           OUT_PATHS: fixtureOutPath,
+          ...(mode.useBrokerSocket ? { XDG_STATE_HOME: udsRoot } : { SMOO_NIX_CACHE_TOKEN_FILE: tokenFile }),
         },
         stdout: 'pipe',
         stderr: 'pipe',
@@ -614,8 +791,11 @@ test('nix-post-build-hook.sh uploads valid NAR and narinfo with no deriver and m
       ]);
       expect(narinfoText, `${mode.name} omits empty Deriver`).not.toContain('Deriver:');
     }
+    expect(seenBrokerRequests).toEqual(['GET /v1/auth-scope']);
   } finally {
+    await brokerServer?.stop(true);
     await server?.stop(true);
+    rmSync(udsRoot, { recursive: true, force: true });
     rmSync(scratch, { recursive: true, force: true });
   }
 });

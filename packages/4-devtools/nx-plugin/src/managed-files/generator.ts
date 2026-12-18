@@ -20,6 +20,7 @@ export async function generateManagedFiles(
   tree: Tree,
   projects: WorkspaceProjects,
   pathInfo?: ReadonlyMap<string, ManagedPathInfo>,
+  formatContent: typeof formatManagedContent = formatManagedContent,
 ): Promise<FileResult[]> {
   const manifest = tree.exists('package.json') ? readJson<PackageJson>(tree, 'package.json') : {};
   const packageRoots = new Set([...getProjects(tree).values()].map((project) => project.root));
@@ -42,6 +43,7 @@ export async function generateManagedFiles(
       hasEslintConfig,
     ),
     pathInfo,
+    formatContent,
   );
 }
 
@@ -54,6 +56,7 @@ export async function generateManagedFilesForContext(
   tree: Tree,
   context: ManagedFileContext,
   pathInfo?: ReadonlyMap<string, ManagedPathInfo>,
+  formatContent: typeof formatManagedContent = formatManagedContent,
 ): Promise<FileResult[]> {
   const listing = treeSourceListing(tree);
   const key = createHash('sha256')
@@ -64,7 +67,7 @@ export async function generateManagedFilesForContext(
   const files = await renderedOnChange(tree, key, async (reading) => {
     const rendered = [...renderManagedFiles(context), ...renderTypecheckTestFiles(reading, listing)];
     for (const file of rendered) {
-      if (file.content !== null) file.content = await formatManagedContent(reading.root, file.target, file.content);
+      if (file.content !== null) file.content = await formatContent(reading.root, file.target, file.content);
     }
     return rendered;
   });

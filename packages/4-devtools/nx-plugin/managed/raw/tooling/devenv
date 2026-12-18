@@ -84,7 +84,9 @@ if [ -f "$DEVENV_DIR/nix-binary-cache.sh" ] && { [ "$smoo_has_cache_opt" -eq 0 ]
             smoo_nix_cfg="$(nix config show 2>/dev/null || true)"
             smoo_nix_user="${USER:-$(id -un 2>/dev/null || true)}"
             smoo_nix_trusted_users="$(printf '%s\n' "$smoo_nix_cfg" | sed -n 's/^trusted-users = //p')"
-            for smoo_u in $smoo_nix_trusted_users; do
+            smoo_nix_trusted_arr=()
+            IFS=$' \t' read -r -a smoo_nix_trusted_arr <<< "${smoo_nix_trusted_users//$'\n'/ }"
+            for smoo_u in "${smoo_nix_trusted_arr[@]}"; do
                 if [ "$smoo_u" = "*" ] || [ "$smoo_u" = "$smoo_nix_user" ]; then
                     smoo_nix_trusted=1
                     break
@@ -98,7 +100,7 @@ if [ -f "$DEVENV_DIR/nix-binary-cache.sh" ] && { [ "$smoo_has_cache_opt" -eq 0 ]
                         ;;
                 esac
             done
-            unset smoo_nix_cfg smoo_nix_user smoo_nix_trusted_users smoo_u
+            unset smoo_nix_cfg smoo_nix_user smoo_nix_trusted_users smoo_nix_trusted_arr smoo_u
         fi
         if [ "$smoo_nix_trusted" -eq 1 ]; then
             NIX_CACHE_ARGS+=(--nix-option post-build-hook "$DEVENV_DIR/nix-post-build-hook.sh")

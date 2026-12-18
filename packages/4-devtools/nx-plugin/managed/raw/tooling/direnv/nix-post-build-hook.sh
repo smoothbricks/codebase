@@ -106,12 +106,19 @@
         token="$(printf '%s' "$broker_resp" | jq -r 'if .ok == true and (.token | type == "string") then .token else "" end' 2>/dev/null || true)"
       fi
     }
-    if [ -n "$owner_home" ]; then
-      try_broker_sock "${owner_home}/.local/state/smoothpeer/broker.sock"
-    fi
-    xdg_broker="${XDG_STATE_HOME:-${HOME:-}/.local/state}/smoothpeer/broker.sock"
-    if [ "$xdg_broker" != "${owner_home}/.local/state/smoothpeer/broker.sock" ]; then
+    if [ -n "${XDG_STATE_HOME:-}" ]; then
+      xdg_broker="${XDG_STATE_HOME}/smoothpeer/broker.sock"
       try_broker_sock "$xdg_broker"
+      if [ -n "$owner_home" ] && [ "${owner_home}/.local/state/smoothpeer/broker.sock" != "$xdg_broker" ]; then
+        try_broker_sock "${owner_home}/.local/state/smoothpeer/broker.sock"
+      fi
+    else
+      if [ -n "$owner_home" ]; then
+        try_broker_sock "${owner_home}/.local/state/smoothpeer/broker.sock"
+      fi
+      if [ -n "${HOME:-}" ] && [ "${HOME}/.local/state/smoothpeer/broker.sock" != "${owner_home}/.local/state/smoothpeer/broker.sock" ]; then
+        try_broker_sock "${HOME}/.local/state/smoothpeer/broker.sock"
+      fi
     fi
   fi
   if [ -z "$token" ]; then
