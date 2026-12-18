@@ -1,15 +1,14 @@
 import { describe, expect, it } from 'bun:test';
-import type { ProcessLineage } from '@smoothbricks/procinfo';
-import * as procinfo from '@smoothbricks/procinfo';
 import {
-  type CpuLivenessReader,
   cpuProgressThresholdMs,
   cpuSampleIntervalMs,
   measureTreeCpuProgress,
-  readTreeCpuSnapshot,
   type TreeCpuEntry,
   type TreeCpuSnapshot,
-} from './cpu-liveness.js';
+} from '@smoothbricks/exec-schedule/tree-cpu-progress';
+import type { ProcessLineage } from '@smoothbricks/procinfo';
+import * as procinfo from '@smoothbricks/procinfo';
+import { type CpuLivenessReader, readTreeCpuSnapshot } from './cpu-liveness.js';
 
 const BASE_WALL_US = 1_792_000_000_000_000;
 const MS_TO_NS = 1_000_000n;

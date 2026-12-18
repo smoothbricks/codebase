@@ -25,3 +25,4 @@ export {
 export * from './runner-sizing.js';
 export * from './staging-gate.js';
 export * from './suite-minimum.js';
+export * from './tree-cpu-progress.js';

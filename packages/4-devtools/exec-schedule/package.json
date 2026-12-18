@@ -78,6 +78,12 @@
       "import": "./dist/suite-minimum.js",
       "default": "./dist/suite-minimum.js"
     },
+    "./tree-cpu-progress": {
+      "scriptc": "./src/tree-cpu-progress.ts",
+      "types": "./dist/tree-cpu-progress.d.ts",
+      "import": "./dist/tree-cpu-progress.js",
+      "default": "./dist/tree-cpu-progress.js"
+    },
     "./runner-sizing": {
       "scriptc": "./src/runner-sizing.ts",
       "types": "./dist/runner-sizing.d.ts",
