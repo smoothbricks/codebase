@@ -18,7 +18,6 @@
 package lmao
 
 import (
-	"sort"
 	"strings"
 
 	shimast "github.com/microsoft/typescript-go/shim/ast"
@@ -145,20 +144,25 @@ func (t *fileTransformer) findTagChain(call *shimast.CallExpression) (ctxExpr *s
 }
 
 func isTagWriterType(chk *shimchecker.Checker, t *shimchecker.Type) bool {
-	name := chk.TypeToString(t)
-	for _, w := range tagWriterTypeNames {
-		if name == w || strings.HasPrefix(name, w+"<") {
-			return true
-		}
+	return isTypeNamedAmong(chk, t, tagWriterTypeNames)
+}
+
+func isTrueBooleanLiteralType(chk *shimchecker.Checker, t *shimchecker.Type) bool {
+	if t == nil {
+		return false
 	}
-	if sym := shimchecker.Type_getTypeNameSymbol(t); sym != nil {
-		for _, w := range tagWriterTypeNames {
-			if shimast.SymbolNameOf(sym) == w {
+	if t.IsIntersection() {
+		for _, member := range t.Types() {
+			if isTrueBooleanLiteralType(chk, member) {
 				return true
 			}
 		}
+		return false
 	}
-	return false
+	if t.IsUnion() || (t.Flags()&shimchecker.TypeFlagsBooleanLiteral) == 0 {
+		return false
+	}
+	return chk.TypeToString(t) == "true"
 }
 
 // extractSchema mirrors extractSchemaFromTagType: per property, the first
@@ -182,35 +186,20 @@ func schemaFieldFromProperty(chk *shimchecker.Checker, sym *shimast.Symbol) (sch
 	paramType := shimchecker.Checker_getTypeOfSymbol(chk, params[0])
 	eager := false
 	if et := shimchecker.Checker_getTypeOfPropertyOfType(chk, propType, "_eager"); et != nil {
-		eager = chk.TypeToString(et) == "true"
+		eager = isTrueBooleanLiteralType(chk, et)
 	}
-	if paramType.IsUnion() {
-		var values []string
-		allLiterals := true
-		for _, member := range paramType.Types() {
-			if member.IsStringLiteral() {
-				if value, isString := member.AsLiteralType().Value().(string); isString {
-					values = append(values, value)
-					continue
-				}
-			}
-			allLiterals = false
-			break
-		}
-		if allLiterals && len(values) > 0 {
-			sort.Strings(values)
-			return schemaField{kind: fieldEnum, storage: storageEnum, enumValues: values, eager: eager}, true
-		}
+	if values := finiteStringLiteralUnionValues(paramType, false); len(values) > 0 {
+		return schemaField{kind: fieldEnum, storage: storageEnum, enumValues: values, eager: eager}, true
 	}
-	switch chk.TypeToString(paramType) {
-	case "string":
-		return schemaField{kind: fieldDirect, storage: storageArray, eager: eager}, true
-	case "number":
-		return schemaField{kind: fieldDirect, storage: storageNumber, eager: eager}, true
-	case "boolean":
+	storage, ok := schemaCarrierStorage(paramType, false)
+	if !ok {
+		return schemaField{}, false
+	}
+	switch storage {
+	case storageArray, storageNumber, storageBigUint64:
+		return schemaField{kind: fieldDirect, storage: storage, eager: eager}, true
+	case storageBoolean:
 		return schemaField{kind: fieldBool, storage: storageBoolean, eager: eager}, true
-	case "bigint":
-		return schemaField{kind: fieldDirect, storage: storageBigUint64, eager: eager}, true
 	default:
 		return schemaField{}, false
 	}

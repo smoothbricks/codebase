@@ -199,4 +199,100 @@ describe('native TypeScript Compiler API typed-AST linter', () => {
       rmSync(root, { recursive: true, force: true });
     }
   });
+
+  it('catches inferred NO-TYPIA-ON-OPEN-BAG, hollow brands & *File roles, unread Promise bindings, and join-tainted loop scans', () => {
+    const root = mkdtempSync(join(tmpdir(), 'smoo-typed-ast-evasion-parity-'));
+    try {
+      mkdirSync(join(root, 'src'), { recursive: true });
+      writeFileSync(
+        join(root, 'tsconfig.json'),
+        JSON.stringify({
+          compilerOptions: { strict: true, noEmit: true, target: 'ES2022', skipLibCheck: true },
+          include: ['src/**/*.ts'],
+        }),
+      );
+      writeFileSync(
+        join(root, 'src/evasions.ts'),
+        [
+          'export interface ClosedPayload { readonly id: string; readonly count: number; }',
+          'declare const typia: {',
+          '  is<T>(input: unknown): input is T;',
+          '  json: { createIsParse<T>(): (raw: string) => T | null };',
+          '};',
+          'declare function jsonStsTypiaIsParse<T>(raw: string, fn: (u: unknown) => u is T): T | null;',
+          'declare const isOpenGuard: (u: unknown) => u is Record<string, unknown>;',
+          'declare const isClosedGuard: (u: unknown) => u is ClosedPayload;',
+          'export function parseOpen(raw: string, bag: { readonly extra: Record<string, unknown> }) {',
+          '  const bad1 = jsonStsTypiaIsParse(raw, isOpenGuard);',
+          '  const bad2 = typia.is(bag);',
+          '  const ok1 = jsonStsTypiaIsParse(raw, isClosedGuard);',
+          '  return { bad1, bad2, ok1 };',
+          '}',
+          'type HollowEmpty = string & {};',
+          'type HollowStr = string & { readonly __brand: string };',
+          'type HollowNum = number & { readonly __brand: number };',
+          'declare const tagSym: unique symbol;',
+          "type RealPath = string & { readonly __brand: 'PosixAbsPath' };",
+          "type RealRel = string & { readonly [tagSym]: 'RelPath' };",
+          'export function stageFiles(',
+          '  sourceFile: HollowEmpty,',
+          '  targetFile: HollowStr,',
+          '  port: HollowNum,',
+          '  walFile: string,',
+          '  tmpFile: string,',
+          '  absFile: RealPath,',
+          '  relFile: RealRel,',
+          '): void {',
+          '  void [sourceFile, targetFile, port, walFile, tmpFile, absFile, relFile];',
+          '}',
+          'async function bgFlush(): Promise<void> {}',
+          'export async function runBg(): Promise<void> {',
+          '  const dropped = bgFlush();',
+          '  const used = bgFlush();',
+          '  await used;',
+          '  const shorthand = bgFlush();',
+          '  void { shorthand };',
+          '}',
+          'export function scanJoined(entries: readonly string[], probes: readonly string[], header: string): number {',
+          "  const flat = entries.join(',');",
+          '  let total = 0;',
+          '  for (const probe of probes) {',
+          '    if (flat.includes(probe)) total++;',
+          "    if (entries.join('|').indexOf(probe) >= 0) total++;",
+          '    if (header.includes(probe)) total++;',
+          "    const posix = header.split('\\\\').join('/');",
+          "    if (posix.indexOf('.') >= 0) total++;",
+          '  }',
+          '  return total;',
+          '}',
+        ].join('\n'),
+      );
+
+      const findings = lintFilesWithTypedAst(root, ['src/evasions.ts'], {
+        antiSlop: 'off',
+        checkUnboundedWaits: false,
+        checkUnbrandedBoundaries: true,
+      });
+
+      const typiaHits = findings.filter((f) => f.rule === 'NO-TYPIA-ON-OPEN-BAG');
+      expect(typiaHits).toHaveLength(2);
+      expect(typiaHits[0]?.message).toContain('typia.json.createIsParse<ClosedType>()');
+
+      const boundaryHits = findings.filter((f) => f.rule === 'HTS-UNBRANDED-BOUNDARY');
+      expect(boundaryHits).toHaveLength(5);
+
+      const floatingHits = findings.filter((f) => f.rule === 'NO-FLOATING-PROMISE');
+      expect(floatingHits).toHaveLength(1);
+
+      const quadHits = findings.filter((f) => f.rule === 'QUAD-LINEAR-IN-LOOP');
+      expect(quadHits).toHaveLength(2);
+
+      for (const f of findings) {
+        expect(f.message.includes('invariant[')).toBe(false);
+        expect(f.message.includes('jsonStsCreateIsParse')).toBe(false);
+      }
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
 });

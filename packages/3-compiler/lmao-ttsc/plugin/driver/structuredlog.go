@@ -74,23 +74,23 @@ func (t *fileTransformer) addLogDiagnostic(code string, call *shimast.CallExpres
 	}
 }
 
-func logFieldType(chk *shimchecker.Checker, logType *shimchecker.Type, name string) string {
+func logFieldParamType(chk *shimchecker.Checker, logType *shimchecker.Type, name string) *shimchecker.Type {
 	if logType == nil {
-		return ""
+		return nil
 	}
 	propType := shimchecker.Checker_getTypeOfPropertyOfType(chk, logType, name)
 	if propType == nil {
-		return ""
+		return nil
 	}
 	sigs := shimchecker.Checker_getSignaturesOfType(chk, propType, shimchecker.SignatureKindCall)
 	if len(sigs) == 0 {
-		return ""
+		return nil
 	}
 	params := shimchecker.Signature_parameters(sigs[0])
 	if len(params) == 0 {
-		return ""
+		return nil
 	}
-	return chk.TypeToString(shimchecker.Checker_getTypeOfSymbol(chk, params[0]))
+	return shimchecker.Checker_getTypeOfSymbol(chk, params[0])
 }
 
 func resolvedLogEntryType(chk *shimchecker.Checker, call *shimast.CallExpression) *shimchecker.Type {
@@ -109,30 +109,76 @@ func resolvedLogSchema(chk *shimchecker.Checker, receiverType *shimchecker.Type,
 	return schema
 }
 
-func fieldValueMatches(chk *shimchecker.Checker, value *shimast.Node, expected string) bool {
-	actualType := chk.GetTypeAtLocation(value)
-	if actualType == nil {
+type logFieldMatchKey [2]*shimchecker.Type
+
+func hasValidLogValueCarrierMemo(t *shimchecker.Type, memo map[*shimchecker.Type]bool) bool {
+	if t == nil {
 		return false
 	}
-	actual := chk.TypeToString(actualType)
-	switch expected {
-	case "string":
-		return actual == "string" || len(actual) >= 2 && (actual[0] == '\'' || actual[0] == '"')
-	case "number":
-		return actual == "number" || value.Kind == shimast.KindNumericLiteral
-	case "boolean":
-		return actual == "boolean" || actual == "true" || actual == "false"
-	default:
-		if len(actual) >= 2 && (actual[0] == '\'' || actual[0] == '"') {
-			needle := strings.Trim(actual, "\"'")
-			for _, member := range strings.Split(expected, " | ") {
-				if strings.Trim(member, "\"'") == needle {
-					return true
-				}
+	if res, ok := memo[t]; ok {
+		return res
+	}
+	memo[t] = false
+	flags := t.Flags()
+	if (flags & (shimchecker.TypeFlagsAny | shimchecker.TypeFlagsUnknown | shimchecker.TypeFlagsNever | shimchecker.TypeFlagsVoid | shimchecker.TypeFlagsNull | shimchecker.TypeFlagsUndefined)) != 0 {
+		return false
+	}
+	if (flags & (shimchecker.TypeFlagsStringLike | shimchecker.TypeFlagsNumberLike | shimchecker.TypeFlagsBooleanLike | shimchecker.TypeFlagsBigIntLike | shimchecker.TypeFlagsEnumLike)) != 0 {
+		memo[t] = true
+		return true
+	}
+	if t.IsIntersection() {
+		hasScalar := false
+		for _, member := range t.Types() {
+			if member == nil {
+				continue
+			}
+			if hasValidLogValueCarrierMemo(member, memo) {
+				hasScalar = true
+				continue
+			}
+			if (member.Flags() & shimchecker.TypeFlagsObject) != 0 {
+				continue
+			}
+			return false
+		}
+		memo[t] = hasScalar
+		return hasScalar
+	}
+	if t.IsUnion() {
+		members := t.Types()
+		if len(members) == 0 {
+			return false
+		}
+		for _, member := range members {
+			if !hasValidLogValueCarrierMemo(member, memo) {
+				return false
 			}
 		}
-		return actual == expected
+		memo[t] = true
+		return true
 	}
+	return false
+}
+
+func fieldValueMatchesTypes(chk *shimchecker.Checker, actualType, expectedType *shimchecker.Type) bool {
+	if chk == nil || actualType == nil || expectedType == nil {
+		return false
+	}
+	if (expectedType.Flags() & (shimchecker.TypeFlagsAny | shimchecker.TypeFlagsUnknown | shimchecker.TypeFlagsNever | shimchecker.TypeFlagsVoid)) != 0 {
+		return false
+	}
+	if !hasValidLogValueCarrierMemo(actualType, make(map[*shimchecker.Type]bool, 8)) {
+		return false
+	}
+	return chk.IsTypeAssignableTo(actualType, expectedType)
+}
+
+func fieldValueMatches(chk *shimchecker.Checker, value *shimast.Node, expectedType *shimchecker.Type) bool {
+	if chk == nil || value == nil || expectedType == nil {
+		return false
+	}
+	return fieldValueMatchesTypes(chk, chk.GetTypeAtLocation(value), expectedType)
 }
 
 // logTemplate is the vocabulary record of one literal log call.
@@ -141,8 +187,13 @@ type logTemplate struct {
 	fields []vocabularyField
 }
 
-// collectLogVocabulary validates and registers one direct logger call.
 func (t *fileTransformer) collectLogVocabulary(call *shimast.CallExpression) {
+	if t.checker == nil || t.vocabulary == nil || call == nil || call.Expression.Kind != shimast.KindPropertyAccessExpression {
+		return
+	}
+	if !logMethods[shimast.NodeText(call.Expression.AsPropertyAccessExpression().Name())] {
+		return
+	}
 	if template, ok := t.logTemplateOf(call); ok {
 		t.vocabulary.addRecord(vocabularyLogTemplate, template.text, template.fields, call, string(t.file.FileName()))
 	}
@@ -163,7 +214,18 @@ func (t *fileTransformer) logTemplateOf(call *shimast.CallExpression) (template 
 	}
 	receiver := member.Expression
 	receiverType := t.checker.GetTypeAtLocation(receiver)
-	if receiverType == nil || !isSpanLoggerType(t.checker, receiverType) {
+	if receiverType == nil {
+		return
+	}
+	isLogger, cachedLogger := t.spanLoggerTypes[receiverType]
+	if !cachedLogger {
+		isLogger = isSpanLoggerType(t.checker, receiverType)
+		if t.spanLoggerTypes == nil {
+			t.spanLoggerTypes = make(map[*shimchecker.Type]bool, 4)
+		}
+		t.spanLoggerTypes[receiverType] = isLogger
+	}
+	if !isLogger {
 		return
 	}
 	if !hasLmaoCallProvenance(t.checker, call) {
@@ -219,6 +281,7 @@ func (t *fileTransformer) logTemplateOf(call *shimast.CallExpression) (template 
 	object := args[1].AsObjectLiteralExpression()
 	fields := make([]vocabularyField, 0, len(object.Properties.Nodes))
 	fieldSet := make(map[string]bool, len(object.Properties.Nodes))
+	fieldSchemaType := resolvedLogEntryType(t.checker, call)
 	for _, property := range object.Properties.Nodes {
 		var name string
 		var value *shimast.Node
@@ -242,15 +305,32 @@ func (t *fileTransformer) logTemplateOf(call *shimast.CallExpression) (template 
 			t.addLogDiagnostic("LMAO_PLACEHOLDER_MISMATCH", call, "placeholder and field keys must form the same duplicate-free set")
 			return
 		}
-		fieldSchemaType := resolvedLogEntryType(t.checker, call)
-		expected := logFieldType(t.checker, fieldSchemaType, name)
-		if expected == "" {
-			expected = logFieldType(t.checker, receiverType, name)
+		expectedType := logFieldParamType(t.checker, fieldSchemaType, name)
+		if expectedType == nil {
+			expectedType = logFieldParamType(t.checker, receiverType, name)
 		}
-		if expected == "" || !fieldValueMatches(t.checker, value, expected) {
+		actualType := t.checker.GetTypeAtLocation(value)
+		matched := false
+		if expectedType != nil && actualType != nil {
+			key := logFieldMatchKey{actualType, expectedType}
+			var hit bool
+			matched, hit = t.logFieldMatches[key]
+			if !hit {
+				matched = fieldValueMatches(t.checker, value, expectedType)
+				if t.logFieldMatches == nil {
+					t.logFieldMatches = make(map[logFieldMatchKey]bool, 16)
+				}
+				t.logFieldMatches[key] = matched
+			}
+		}
+		if !matched {
 			actual := "<unresolved>"
-			if actualType := t.checker.GetTypeAtLocation(value); actualType != nil {
+			if actualType != nil {
 				actual = t.checker.TypeToString(actualType)
+			}
+			expected := "<unknown>"
+			if expectedType != nil {
+				expected = t.checker.TypeToString(expectedType)
 			}
 			t.addLogDiagnostic("LMAO_PLACEHOLDER_MISMATCH", call, "structured field "+name+" has checker type "+actual+", incompatible with schema type "+expected)
 			return

@@ -1,5 +1,5 @@
 import { spawnSync } from 'node:child_process';
-import { existsSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import ts from 'typescript';
 import { collectAstComments, lintUnboundedWaits } from './unbounded-wait.js';
@@ -20,6 +20,7 @@ export type TypedLintRuleId =
   | 'NO-EMPTY-CATCH'
   | 'NO-RESTRICTED-GLOBALS'
   | 'NO-FLOATING-PROMISE'
+  | 'QUAD-LINEAR-IN-LOOP'
   | 'WAIT-FETCH'
   | 'WAIT-CONNECT'
   | 'WAIT-EXIT'
@@ -99,7 +100,50 @@ const BRANDED_PARAM_HINTS: Readonly<
   jwtToken: { primitive: 'string', aspect: 'JwtToken' },
   blake3Hex: { primitive: 'string', aspect: 'Blake3Hex' },
   sha256Hex: { primitive: 'string', aspect: 'Sha256Hex' },
+  sourceFile: { primitive: 'string', aspect: 'PosixAbsPath' },
+  targetFile: { primitive: 'string', aspect: 'PosixAbsPath' },
+  destFile: { primitive: 'string', aspect: 'PosixAbsPath' },
+  absFile: { primitive: 'string', aspect: 'PosixAbsPath' },
+  relFile: { primitive: 'string', aspect: 'NormalizedRelPathString' },
+  walFile: { primitive: 'string', aspect: 'PosixAbsPath' },
+  packFile: { primitive: 'string', aspect: 'PosixAbsPath' },
+  lockFile: { primitive: 'string', aspect: 'PosixAbsPath' },
+  pidFile: { primitive: 'string', aspect: 'PosixAbsPath' },
+  sockFile: { primitive: 'string', aspect: 'PosixAbsPath' },
+  socketFile: { primitive: 'string', aspect: 'PosixAbsPath' },
+  outFile: { primitive: 'string', aspect: 'PosixAbsPath' },
+  inFile: { primitive: 'string', aspect: 'PosixAbsPath' },
+  tmpFile: { primitive: 'string', aspect: 'PosixAbsPath' },
+  tempFile: { primitive: 'string', aspect: 'PosixAbsPath' },
 };
+
+const INFERRED_TYPIA_WRAPPER_NAMES: ReadonlySet<string> = new Set([
+  'jsonStsCreateIsParse',
+  'jsonStsCreateAssertParse',
+  'jsonStsCreateValidateParse',
+  'jsonStsIsParse',
+  'jsonStsAssertParse',
+  'jsonStsValidateParse',
+  'jsonStsTypiaIsParse',
+  'jsonStsTypiaAssertParse',
+  'jsonStsTypiaValidateParse',
+]);
+
+const LINEAR_COLLECTION_TYPE_NAMES: ReadonlySet<string> = new Set([
+  'Array',
+  'ReadonlyArray',
+  'Uint8Array',
+  'Uint8ClampedArray',
+  'Uint16Array',
+  'Uint32Array',
+  'Int8Array',
+  'Int16Array',
+  'Int32Array',
+  'Float32Array',
+  'Float64Array',
+  'BigInt64Array',
+  'BigUint64Array',
+]);
 
 const LEGACY_RULE_ALIASES: Readonly<Record<string, readonly TypedLintRuleId[]>> = {
   '@typescript-eslint/no-unsafe-type-assertion': ['NO-UNSAFE-TYPE-ASSERTION'],
@@ -111,6 +155,7 @@ const LEGACY_RULE_ALIASES: Readonly<Record<string, readonly TypedLintRuleId[]>> 
   'no-eval': ['NO-EVAL'],
   'no-empty': ['NO-EMPTY-CATCH'],
   'no-restricted-globals': ['NO-RESTRICTED-GLOBALS'],
+  'NO-FLOATING-PROMISES': ['NO-FLOATING-PROMISE'],
 };
 
 interface SuppressionIndex {
@@ -134,6 +179,7 @@ const KNOWN_RULE_IDS: ReadonlyMap<string, TypedLintRuleId> = new Map<string, Typ
   ['NO-EMPTY-CATCH', 'NO-EMPTY-CATCH'],
   ['NO-RESTRICTED-GLOBALS', 'NO-RESTRICTED-GLOBALS'],
   ['NO-FLOATING-PROMISE', 'NO-FLOATING-PROMISE'],
+  ['QUAD-LINEAR-IN-LOOP', 'QUAD-LINEAR-IN-LOOP'],
   ['WAIT-FETCH', 'WAIT-FETCH'],
   ['WAIT-CONNECT', 'WAIT-CONNECT'],
   ['WAIT-EXIT', 'WAIT-EXIT'],
@@ -204,26 +250,44 @@ function isConstAssertion(node: ts.AsExpression): boolean {
   );
 }
 
-function isTypiaCall(node: ts.CallExpression): { readonly method: string } | null {
-  const expr = node.expression;
+function isInferredTypiaWrapperCalleeName(name: string): boolean {
+  if (INFERRED_TYPIA_WRAPPER_NAMES.has(name)) return true;
+  return (
+    name.endsWith('TypiaIsParse') ||
+    name.endsWith('TypiaAssertParse') ||
+    name.endsWith('TypiaValidateParse') ||
+    name.endsWith('CreateIsParse') ||
+    name.endsWith('CreateAssertParse') ||
+    name.endsWith('CreateValidateParse')
+  );
+}
+
+function isTypiaCall(node: ts.CallExpression): { readonly label: string } | null {
+  const expr = unwrapParens(node.expression);
+  if (ts.isIdentifier(expr)) {
+    return isInferredTypiaWrapperCalleeName(expr.text) ? { label: expr.text } : null;
+  }
   if (!ts.isPropertyAccessExpression(expr)) return null;
   const method = expr.name.text;
+  if (isInferredTypiaWrapperCalleeName(method)) {
+    return { label: method };
+  }
   const isDirectTypia = ts.isIdentifier(expr.expression) && expr.expression.text === 'typia';
-  const isTypiaSub =
+  const subNamespace =
     ts.isPropertyAccessExpression(expr.expression) &&
     ts.isIdentifier(expr.expression.expression) &&
-    expr.expression.expression.text === 'typia' &&
-    (expr.expression.name.text === 'json' ||
-      expr.expression.name.text === 'http' ||
-      expr.expression.name.text === 'misc' ||
-      expr.expression.name.text === 'protobuf');
+    expr.expression.expression.text === 'typia'
+      ? expr.expression.name.text
+      : '';
+  const isTypiaSub =
+    subNamespace === 'json' || subNamespace === 'http' || subNamespace === 'misc' || subNamespace === 'protobuf';
   if (!isDirectTypia && !isTypiaSub) return null;
   if (
-    /^(?:is|createIs|assert|createAssert|validate|createValidate|parse|createParse|isParse|createIsParse|assertParse|createAssertParse|validateParse|createValidateParse|stringify|createStringify|assertStringify|createAssertStringify|isStringify|createIsStringify|validateStringify|createValidateStringify)$/.test(
+    /^(?:is|createIs|assert|createAssert|assertGuard|createAssertGuard|validate|createValidate|equals|createEquals|assertEquals|createAssertEquals|validateEquals|createValidateEquals|parse|createParse|isParse|createIsParse|assertParse|createAssertParse|validateParse|createValidateParse|stringify|createStringify|assertStringify|createAssertStringify|isStringify|createIsStringify|validateStringify|createValidateStringify)$/.test(
       method,
     )
   ) {
-    return { method };
+    return { label: isDirectTypia ? `typia.${method}` : `typia.${subNamespace}.${method}` };
   }
   return null;
 }
@@ -411,15 +475,486 @@ function isPromiseLikeType(checker: ts.TypeChecker, type: ts.Type): boolean {
   return thenProp.getName() === 'then' && (type.flags & ts.TypeFlags.Any) === 0;
 }
 
-function isHandledPromiseStatement(stmt: ts.ExpressionStatement): boolean {
-  const expr = stmt.expression;
-  if (ts.isVoidExpression(expr) || ts.isAwaitExpression(expr)) return true;
-  if (ts.isBinaryExpression(expr)) return true;
-  if (ts.isCallExpression(expr) && ts.isPropertyAccessExpression(expr.expression)) {
-    const method = expr.expression.name.text;
-    if (method === 'catch' || method === 'then' || method === 'finally') return true;
+function isHandledPromiseExpression(expr: ts.Expression): boolean {
+  const inner = unwrapParens(expr);
+  if (ts.isVoidExpression(inner) || ts.isAwaitExpression(inner)) return true;
+  if (ts.isCallExpression(inner) && ts.isPropertyAccessExpression(inner.expression)) {
+    const method = inner.expression.name.text;
+    if (method === 'catch' || method === 'finally' || method === 'then') return true;
   }
   return false;
+}
+
+function isHandledPromiseStatement(stmt: ts.ExpressionStatement): boolean {
+  if (ts.isBinaryExpression(stmt.expression)) return true;
+  return isHandledPromiseExpression(stmt.expression);
+}
+
+function resolveTypiaOpenBagReason(
+  checker: ts.TypeChecker,
+  file: ts.SourceFile,
+  node: ts.CallExpression,
+): { readonly typeArgSuffix: string; readonly reason: string } | null {
+  if (node.typeArguments && node.typeArguments.length > 0) {
+    const targetArg = node.typeArguments[0];
+    if (targetArg === undefined) return null;
+    const astReason = isTypiaTypeNodeOpen(targetArg);
+    const resolvedReason = astReason ?? describeOpenType(checker, checker.getTypeAtLocation(targetArg));
+    return resolvedReason === null ? null : { typeArgSuffix: `<${targetArg.getText(file)}>`, reason: resolvedReason };
+  }
+  const sig = checker.getResolvedSignature(node);
+  if (sig !== undefined) {
+    const retT = checker.getReturnTypeOfSignature(sig);
+    const retHit = describeNonNullishOpenReturnType(checker, retT);
+    if (retHit !== null) return { typeArgSuffix: '', reason: retHit };
+    for (const subSig of retT.getCallSignatures()) {
+      const subRet = checker.getReturnTypeOfSignature(subSig);
+      const subHit = describeNonNullishOpenReturnType(checker, subRet);
+      if (subHit !== null) return { typeArgSuffix: '', reason: subHit };
+    }
+  }
+  const firstArg = node.arguments.length === 1 ? node.arguments[0] : undefined;
+  if (firstArg !== undefined) {
+    const argT = checker.getTypeAtLocation(firstArg);
+    if ((argT.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) === 0) {
+      const argHit = describeNonNullishOpenReturnType(checker, argT);
+      if (argHit !== null) return { typeArgSuffix: '', reason: argHit };
+    }
+  }
+  return null;
+}
+
+function everyNonNullishArm(types: readonly ts.Type[], pred: (arm: ts.Type) => boolean): boolean {
+  let sawArm = false;
+  for (const arm of types) {
+    if ((arm.flags & (ts.TypeFlags.Null | ts.TypeFlags.Undefined | ts.TypeFlags.Void)) !== 0) continue;
+    sawArm = true;
+    if (!pred(arm)) return false;
+  }
+  return sawArm;
+}
+
+function describeNonNullishOpenReturnType(checker: ts.TypeChecker, type: ts.Type): string | null {
+  if ((type.flags & ts.TypeFlags.BooleanLike) !== 0) return null;
+  if (type.isUnion()) {
+    for (const arm of type.types) {
+      if ((arm.flags & (ts.TypeFlags.Null | ts.TypeFlags.Undefined | ts.TypeFlags.Void)) !== 0) continue;
+      const hit = describeOpenType(checker, arm);
+      if (hit !== null) return hit;
+    }
+    return null;
+  }
+  return describeOpenType(checker, type);
+}
+
+function isBrandPropSymbolName(name: string): boolean {
+  if (name === '__proto__') return false;
+  const lower = name.toLowerCase();
+  return (
+    lower.includes('brand') ||
+    lower.includes('aspect') ||
+    name.startsWith('__@') ||
+    name.startsWith('__') ||
+    name === '_tag'
+  );
+}
+
+function isValidBrandTagValue(
+  checker: ts.TypeChecker,
+  type: ts.Type,
+  keyIsUniqueSymbol: boolean,
+  seen: Set<ts.Type>,
+  depth: number,
+): boolean {
+  if (depth > 5 || seen.has(type)) return false;
+  seen.add(type);
+  const flags = type.flags;
+  if (
+    (flags &
+      (ts.TypeFlags.Any |
+        ts.TypeFlags.Unknown |
+        ts.TypeFlags.String |
+        ts.TypeFlags.Number |
+        ts.TypeFlags.Boolean |
+        ts.TypeFlags.Void |
+        ts.TypeFlags.Undefined |
+        ts.TypeFlags.Null |
+        ts.TypeFlags.Never |
+        ts.TypeFlags.ESSymbol |
+        ts.TypeFlags.NonPrimitive)) !==
+    0
+  ) {
+    return false;
+  }
+  if ((flags & (ts.TypeFlags.StringLiteral | ts.TypeFlags.NumberLiteral | ts.TypeFlags.UniqueESSymbol)) !== 0) {
+    return true;
+  }
+  if (keyIsUniqueSymbol && !type.isUnion() && (flags & ts.TypeFlags.BooleanLiteral) !== 0) {
+    return true;
+  }
+  if (type.isUnion()) {
+    let sawArm = false;
+    for (const arm of type.types) {
+      sawArm = true;
+      if (!isValidBrandTagValue(checker, arm, keyIsUniqueSymbol, seen, depth + 1)) return false;
+    }
+    return sawArm;
+  }
+  if ((flags & ts.TypeFlags.Object) !== 0) {
+    if (checker.getIndexInfoOfType(type, ts.IndexKind.String) !== undefined) return false;
+    let sawProp = false;
+    for (const tp of type.getProperties()) {
+      sawProp = true;
+      if ((tp.flags & ts.SymbolFlags.Optional) !== 0) return false;
+      const decl = tp.valueDeclaration ?? tp.declarations?.[0];
+      if (decl === undefined) return false;
+      const tpt = checker.getTypeOfSymbolAtLocation(tp, decl);
+      const tf = tpt.flags;
+      if (
+        !tpt.isUnion() &&
+        (tf &
+          (ts.TypeFlags.BooleanLiteral |
+            ts.TypeFlags.StringLiteral |
+            ts.TypeFlags.NumberLiteral |
+            ts.TypeFlags.UniqueESSymbol)) !==
+          0
+      ) {
+        continue;
+      }
+      if (!isValidBrandTagValue(checker, tpt, true, seen, depth + 1)) return false;
+    }
+    return sawProp;
+  }
+  return false;
+}
+
+function isValidTypiaTagValueType(checker: ts.TypeChecker, propType: ts.Type, decl: ts.Node): boolean {
+  const checkArm = (arm: ts.Type): boolean => {
+    if ((arm.flags & ts.TypeFlags.Object) === 0) return false;
+    const kindSym = checker.getPropertyOfType(arm, 'kind');
+    if (kindSym === undefined) return false;
+    const kindType = checker.getTypeOfSymbolAtLocation(kindSym, decl);
+    return (kindType.flags & ts.TypeFlags.StringLiteral) !== 0;
+  };
+  if (propType.isUnion()) {
+    return everyNonNullishArm(propType.types, checkArm);
+  }
+  return checkArm(propType);
+}
+
+function classifyBrandProperty(checker: ts.TypeChecker, prop: ts.Symbol): 'valid' | 'hollow' | 'ignore' {
+  const name = prop.getName();
+  const decl = prop.valueDeclaration ?? prop.declarations?.[0];
+  if (decl === undefined) return 'ignore';
+  if (name === 'typia.tag') {
+    const propType = checker.getTypeOfSymbolAtLocation(prop, decl);
+    return isValidTypiaTagValueType(checker, propType, decl) ? 'valid' : 'hollow';
+  }
+  if (!isBrandPropSymbolName(name)) return 'ignore';
+  const declFile = decl.getSourceFile().fileName;
+  if (/[\\/]typescript[\\/]lib[\\/]/.test(declFile)) return 'ignore';
+  if ((prop.flags & ts.SymbolFlags.Optional) !== 0) return 'hollow';
+  const keyIsUniqueSymbol =
+    name.startsWith('__@') ||
+    (ts.isPropertySignature(decl) &&
+      ts.isComputedPropertyName(decl.name) &&
+      (checker.getTypeAtLocation(decl.name.expression).flags & ts.TypeFlags.UniqueESSymbol) !== 0);
+  const propType = checker.getTypeOfSymbolAtLocation(prop, decl);
+  return isValidBrandTagValue(checker, propType, keyIsUniqueSymbol, new Set<ts.Type>(), 0) ? 'valid' : 'hollow';
+}
+
+function parseAntiSlopBaselineJson(raw: string): ReadonlyMap<string, number> {
+  const caps = new Map<string, number>();
+  const versionMatch = /"version"\s*:\s*(\d+)/.exec(raw);
+  if (versionMatch?.[1] !== '1') return caps;
+  const entryRe = /"([^"]+)"\s*:\s*(\d+)/g;
+  for (let m = entryRe.exec(raw); m !== null; m = entryRe.exec(raw)) {
+    const key = m[1];
+    const val = m[2];
+    if (key !== undefined && key !== 'version' && val !== undefined) {
+      caps.set(key, Number.parseInt(val, 10));
+    }
+  }
+  return caps;
+}
+
+function loadWorkspaceAntiSlopBaseline(root: string): ReadonlyMap<string, number> {
+  const candidate = join(root, '.config/anti-slop-baseline.json');
+  if (!existsSync(candidate)) return new Map();
+  return parseAntiSlopBaselineJson(readFileSync(candidate, 'utf8'));
+}
+function applyBaselineCaps(
+  findings: readonly TypedLintFinding[],
+  caps: ReadonlyMap<string, number>,
+): TypedLintFinding[] {
+  if (caps.size === 0) return [...findings];
+  const counts = new Map<string, number>();
+  for (const f of findings) {
+    if (f.rule === 'HTS-UNBRANDED-BOUNDARY') {
+      const key = `${f.file}:AS0106`;
+      counts.set(key, (counts.get(key) ?? 0) + 1);
+    }
+  }
+  return findings.filter((f) => {
+    if (f.rule !== 'HTS-UNBRANDED-BOUNDARY') return true;
+    const key = `${f.file}:AS0106`;
+    const cap = caps.get(key) ?? 0;
+    return (counts.get(key) ?? 0) > cap;
+  });
+}
+
+function inspectIntersectionBrandProps(checker: ts.TypeChecker, members: readonly ts.Type[]): boolean {
+  let foundValid = false;
+  for (const member of members) {
+    if ((member.flags & ts.TypeFlags.Object) === 0) continue;
+    if (
+      !inspectSingleObjectBrandProps(checker, member, (state) => {
+        if (state === 'valid') foundValid = true;
+      })
+    ) {
+      return false;
+    }
+  }
+  return foundValid;
+}
+
+function inspectSingleObjectBrandProps(
+  checker: ts.TypeChecker,
+  objType: ts.Type,
+  onValid: (state: 'valid') => void,
+): boolean {
+  for (const prop of objType.getProperties()) {
+    const cls = classifyBrandProperty(checker, prop);
+    if (cls === 'hollow') return false;
+    if (cls === 'valid') onValid('valid');
+  }
+  return true;
+}
+
+function isBrandedBoundaryType(checker: ts.TypeChecker, type: ts.Type, memo: Map<ts.Type, boolean>): boolean {
+  const cached = memo.get(type);
+  if (cached !== undefined) return cached;
+  memo.set(type, false);
+  let result = false;
+  if (type.isUnion()) {
+    result = everyNonNullishArm(type.types, (m) => isBrandedBoundaryType(checker, m, memo));
+  } else if (type.isIntersection()) {
+    result = inspectIntersectionBrandProps(checker, type.types);
+  } else if ((type.flags & ts.TypeFlags.Object) !== 0) {
+    let found = false;
+    const ok = inspectSingleObjectBrandProps(checker, type, () => {
+      found = true;
+    });
+    result = ok && found;
+  }
+  memo.set(type, result);
+  return result;
+}
+
+function isHollowIntersectionObject(checker: ts.TypeChecker, member: ts.Type): boolean {
+  let sawProp = false;
+  for (const prop of member.getProperties()) {
+    sawProp = true;
+    if (classifyBrandProperty(checker, prop) !== 'hollow') {
+      return false;
+    }
+  }
+  if (!sawProp) {
+    return checker.getIndexInfoOfType(member, ts.IndexKind.String) === undefined;
+  }
+  return true;
+}
+
+function extractUnbrandedBoundaryPrimitive(
+  checker: ts.TypeChecker,
+  type: ts.Type,
+  brandedMemo: Map<ts.Type, boolean>,
+  seen: Set<ts.Type>,
+): 'string' | 'number' | null {
+  if (seen.has(type)) return null;
+  seen.add(type);
+  if (isBrandedBoundaryType(checker, type, brandedMemo)) return null;
+  if (type.isUnion()) {
+    const nonNullish = type.types.filter(
+      (m) => (m.flags & (ts.TypeFlags.Null | ts.TypeFlags.Undefined | ts.TypeFlags.Void)) === 0,
+    );
+    if (nonNullish.length === 1 && nonNullish[0] !== undefined) {
+      return extractUnbrandedBoundaryPrimitive(checker, nonNullish[0], brandedMemo, seen);
+    }
+    if (nonNullish.length > 1) {
+      let bare: 'string' | 'number' | null = null;
+      let hasBrand = false;
+      for (const m of nonNullish) {
+        if (isBrandedBoundaryType(checker, m, brandedMemo)) {
+          hasBrand = true;
+        } else if (bare === null) {
+          bare = extractUnbrandedBoundaryPrimitive(checker, m, brandedMemo, seen);
+        }
+      }
+      return hasBrand ? bare : null;
+    }
+    return null;
+  }
+  if (type.isIntersection()) {
+    let prim: 'string' | 'number' | null = null;
+    for (const m of type.types) {
+      const hit = extractUnbrandedBoundaryPrimitive(checker, m, brandedMemo, seen);
+      if (hit !== null) {
+        if (prim === null) prim = hit;
+        continue;
+      }
+      if ((m.flags & ts.TypeFlags.Object) !== 0 && isHollowIntersectionObject(checker, m)) {
+        continue;
+      }
+      return null;
+    }
+    return prim;
+  }
+  if (type.flags === ts.TypeFlags.String) return 'string';
+  if (type.flags === ts.TypeFlags.Number) return 'number';
+  return null;
+}
+
+function isArrayOrLinearCollectionType(checker: ts.TypeChecker, type: ts.Type, memo: Map<ts.Type, boolean>): boolean {
+  const cached = memo.get(type);
+  if (cached !== undefined) return cached;
+  memo.set(type, false);
+  const flags = type.flags;
+  if (
+    (flags &
+      (ts.TypeFlags.Any |
+        ts.TypeFlags.Unknown |
+        ts.TypeFlags.Never |
+        ts.TypeFlags.Void |
+        ts.TypeFlags.Null |
+        ts.TypeFlags.Undefined |
+        ts.TypeFlags.StringLike)) !==
+    0
+  ) {
+    return false;
+  }
+  let res = false;
+  if (checker.isArrayType(type) || checker.isTupleType(type)) {
+    res = true;
+  } else {
+    const symName = type.getSymbol()?.name ?? type.aliasSymbol?.name ?? '';
+    if (LINEAR_COLLECTION_TYPE_NAMES.has(symName)) {
+      res = true;
+    } else if (type.isIntersection()) {
+      res = type.types.some((m) => isArrayOrLinearCollectionType(checker, m, memo));
+    } else if (type.isUnion()) {
+      res = everyNonNullishArm(type.types, (m) => isArrayOrLinearCollectionType(checker, m, memo));
+    }
+  }
+  memo.set(type, res);
+  return res;
+}
+
+function isStringLikeReceiverType(type: ts.Type, memo: Map<ts.Type, boolean>): boolean {
+  const cached = memo.get(type);
+  if (cached !== undefined) return cached;
+  memo.set(type, false);
+  let res = false;
+  if ((type.flags & ts.TypeFlags.StringLike) !== 0) {
+    res = true;
+  } else if (type.isIntersection()) {
+    res = type.types.some((m) => isStringLikeReceiverType(m, memo));
+  } else if (type.isUnion()) {
+    res = everyNonNullishArm(type.types, (m) => isStringLikeReceiverType(m, memo));
+  }
+  memo.set(type, res);
+  return res;
+}
+
+function isStringSplitCall(checker: ts.TypeChecker, expr: ts.Expression): boolean {
+  const inner = unwrapParens(expr);
+  if (!ts.isCallExpression(inner)) return false;
+  const callee = unwrapParens(inner.expression);
+  if (!ts.isPropertyAccessExpression(callee) || callee.name.text !== 'split') return false;
+  return (checker.getTypeAtLocation(callee.expression).flags & ts.TypeFlags.StringLike) !== 0;
+}
+
+function isArrayJoinCall(checker: ts.TypeChecker, expr: ts.Expression, linearMemo: Map<ts.Type, boolean>): boolean {
+  const inner = unwrapParens(expr);
+  if (!ts.isCallExpression(inner)) return false;
+  const callee = unwrapParens(inner.expression);
+  if (!ts.isPropertyAccessExpression(callee) || callee.name.text !== 'join') return false;
+  if (isStringSplitCall(checker, callee.expression)) return false;
+  return isArrayOrLinearCollectionType(checker, checker.getTypeAtLocation(callee.expression), linearMemo);
+}
+
+function isInsideLoopWithinSameFn(node: ts.Node): boolean {
+  let cur: ts.Node | undefined = node.parent;
+  while (cur !== undefined && !ts.isSourceFile(cur)) {
+    if (ts.isFunctionLike(cur) || ts.isClassStaticBlockDeclaration(cur)) {
+      return false;
+    }
+    if (
+      ts.isForStatement(cur) ||
+      ts.isForOfStatement(cur) ||
+      ts.isForInStatement(cur) ||
+      ts.isWhileStatement(cur) ||
+      ts.isDoStatement(cur)
+    ) {
+      return true;
+    }
+    cur = cur.parent;
+  }
+  return false;
+}
+
+function isExportedVariableDecl(node: ts.VariableDeclaration): boolean {
+  const list = node.parent;
+  if (!ts.isVariableDeclarationList(list)) return false;
+  const stmt = list.parent;
+  return ts.isVariableStatement(stmt) && isExportedFunction(stmt);
+}
+
+function precomputeSourceFileSymbolFacts(
+  checker: ts.TypeChecker,
+  file: ts.SourceFile,
+  linearMemo: Map<ts.Type, boolean>,
+): {
+  readonly nonDeclReads: ReadonlyMap<ts.Symbol, number>;
+  readonly exportedSyms: ReadonlySet<ts.Symbol>;
+  readonly joinTaintedSyms: ReadonlySet<ts.Symbol>;
+} {
+  const nonDeclReads = new Map<ts.Symbol, number>();
+  const exportedSyms = new Set<ts.Symbol>();
+  const joinTaintedSyms = new Set<ts.Symbol>();
+  const modSym = checker.getSymbolAtLocation(file);
+  if (modSym !== undefined) {
+    for (const exp of checker.getExportsOfModule(modSym)) {
+      exportedSyms.add(exp);
+      if ((exp.flags & ts.SymbolFlags.Alias) !== 0) {
+        exportedSyms.add(checker.getAliasedSymbol(exp));
+      }
+    }
+  }
+  const walk = (n: ts.Node): void => {
+    if (ts.isVariableDeclaration(n) && ts.isIdentifier(n.name) && n.initializer !== undefined) {
+      let init = unwrapParens(n.initializer);
+      if (ts.isAsExpression(init)) init = unwrapParens(init.expression);
+      if (isArrayJoinCall(checker, init, linearMemo)) {
+        const sym = checker.getSymbolAtLocation(n.name);
+        if (sym !== undefined) joinTaintedSyms.add(sym);
+      }
+    } else if (ts.isIdentifier(n)) {
+      const isDeclName = ts.isVariableDeclaration(n.parent) && n.parent.name === n;
+      if (!isDeclName) {
+        const sym =
+          ts.isShorthandPropertyAssignment(n.parent) && n.parent.name === n
+            ? checker.getShorthandAssignmentValueSymbol(n.parent)
+            : checker.getSymbolAtLocation(n);
+        if (sym !== undefined) {
+          nonDeclReads.set(sym, (nonDeclReads.get(sym) ?? 0) + 1);
+        }
+      }
+    }
+    ts.forEachChild(n, walk);
+  };
+  walk(file);
+  return { nonDeclReads, exportedSyms, joinTaintedSyms };
 }
 
 function isSafeTypeAssertion(checker: ts.TypeChecker, node: ts.AsExpression): boolean {
@@ -576,6 +1111,35 @@ function lintSourceFile(
     }
   }
 
+  const brandedMemo = new Map<ts.Type, boolean>();
+  const linearMemo = new Map<ts.Type, boolean>();
+  const stringMemo = new Map<ts.Type, boolean>();
+  const symbolFacts =
+    isTs && !isTestFile
+      ? precomputeSourceFileSymbolFacts(checker, file, linearMemo)
+      : {
+          nonDeclReads: new Map<ts.Symbol, number>(),
+          exportedSyms: new Set<ts.Symbol>(),
+          joinTaintedSyms: new Set<ts.Symbol>(),
+        };
+
+  const checkBoundaryParamList = (params: readonly ts.ParameterDeclaration[]): void => {
+    for (const param of params) {
+      if (!ts.isIdentifier(param.name) || param.type === undefined) continue;
+      const hint = BRANDED_PARAM_HINTS[param.name.text];
+      if (hint === undefined) continue;
+      const resolved = checker.getTypeFromTypeNode(param.type);
+      const actualPrim = extractUnbrandedBoundaryPrimitive(checker, resolved, brandedMemo, new Set<ts.Type>());
+      if (actualPrim === hint.primitive) {
+        report(
+          param,
+          'HTS-UNBRANDED-BOUNDARY',
+          `HTS-UNBRANDED-BOUNDARY: exported parameter \`${param.name.text}: ${hint.primitive}\` uses an unbranded or hollow-branded primitive; accept \`${hint.aspect}\` from @smoothbricks/aspects.`,
+        );
+      }
+    }
+  };
+
   const visit = (node: ts.Node): void => {
     // 1. Core JS/TS hygiene
     if (node.kind === ts.SyntaxKind.DebuggerStatement) {
@@ -640,31 +1204,55 @@ function lintSourceFile(
           report(
             node,
             'NO-UNSAFE-TYPE-ASSERTION',
-            `NO-UNSAFE-TYPE-ASSERTION: unsafe type assertion \`as ${node.type.getText(file)}\`; thread precise types or validate with Typia.`,
+            `NO-UNSAFE-TYPE-ASSERTION: unsafe type assertion \`as ${node.type.getText(file)}\`; thread precise types or validate with \`typia.json.createIsParse<ClosedType>()\`.`,
           );
         }
       }
 
-      // NO-TYPIA-ON-OPEN-BAG (always enforced hermetically across every file)
+      // NO-TYPIA-ON-OPEN-BAG (always enforced hermetically across every file, including omitted TypeArguments)
       if (ts.isCallExpression(node)) {
         const typiaHit = isTypiaCall(node);
-        if (typiaHit !== null && node.typeArguments && node.typeArguments.length > 0) {
-          const targetArg = node.typeArguments[0];
-          if (targetArg !== undefined) {
-            const astReason = isTypiaTypeNodeOpen(targetArg);
-            const resolvedReason = astReason ?? describeOpenType(checker, checker.getTypeAtLocation(targetArg));
-            if (resolvedReason !== null) {
-              report(
-                node,
-                'NO-TYPIA-ON-OPEN-BAG',
-                `NO-TYPIA-ON-OPEN-BAG: typia.${typiaHit.method}<${targetArg.getText(file)}> validates an open/untyped schema (${resolvedReason}); declare a closed concrete interface.`,
-              );
+        if (typiaHit !== null) {
+          const openHit = resolveTypiaOpenBagReason(checker, file, node);
+          if (openHit !== null) {
+            report(
+              node,
+              'NO-TYPIA-ON-OPEN-BAG',
+              `NO-TYPIA-ON-OPEN-BAG: ${typiaHit.label}${openHit.typeArgSuffix} validates an open/untyped schema (${openHit.reason}); declare a closed concrete interface and validate with \`typia.json.createIsParse<ClosedType>()\`.`,
+            );
+          }
+        }
+
+        // QUAD-LINEAR-IN-LOOP on join-tainted collection scans inside loops
+        if (!isTestFile && ts.isPropertyAccessExpression(node.expression)) {
+          const method = node.expression.name.text;
+          if (
+            (method === 'includes' || method === 'indexOf' || method === 'lastIndexOf') &&
+            isInsideLoopWithinSameFn(node)
+          ) {
+            const recvExpr = unwrapParens(node.expression.expression);
+            const recvType = checker.getTypeAtLocation(recvExpr);
+            if (isStringLikeReceiverType(recvType, stringMemo)) {
+              const isJoined =
+                isArrayJoinCall(checker, recvExpr, linearMemo) ||
+                (ts.isIdentifier(recvExpr) &&
+                  (() => {
+                    const sym = checker.getSymbolAtLocation(recvExpr);
+                    return sym !== undefined && symbolFacts.joinTaintedSyms.has(sym);
+                  })());
+              if (isJoined) {
+                report(
+                  node,
+                  'QUAD-LINEAR-IN-LOOP',
+                  `QUAD-LINEAR-IN-LOOP: linear collection scan \`.${method}(...)\` on \`.join(...)\` result inside loop; hoist the collection into a Set/Map/bitset before the loop for O(1) lookup.`,
+                );
+              }
             }
           }
         }
       }
 
-      // NO-FLOATING-PROMISE (always enforced hermetically across every file)
+      // NO-FLOATING-PROMISE (expression statements + unread local PromiseLike VariableDeclarations)
       if (ts.isExpressionStatement(node) && !isHandledPromiseStatement(node)) {
         if (ts.isCallExpression(node.expression)) {
           const exprType = checker.getTypeAtLocation(node.expression);
@@ -676,22 +1264,44 @@ function lintSourceFile(
             );
           }
         }
+      } else if (
+        !isTestFile &&
+        ts.isVariableDeclaration(node) &&
+        ts.isIdentifier(node.name) &&
+        node.initializer !== undefined &&
+        !isAmbientDeclaration(node) &&
+        !isExportedVariableDecl(node)
+      ) {
+        const init = unwrapParens(node.initializer);
+        if (!isHandledPromiseExpression(init)) {
+          const sym = checker.getSymbolAtLocation(node.name);
+          if (
+            sym !== undefined &&
+            !symbolFacts.exportedSyms.has(sym) &&
+            (symbolFacts.nonDeclReads.get(sym) ?? 0) === 0 &&
+            isPromiseLikeType(checker, checker.getTypeAtLocation(init))
+          ) {
+            report(
+              init,
+              'NO-FLOATING-PROMISE',
+              'NO-FLOATING-PROMISE: Promise assigned to an unread local binding is still a floating Promise; await, return, handle its rejection, or mark explicitly with `void`.',
+            );
+          }
+        }
       }
 
       // HTS-UNBRANDED-BOUNDARY (enforced hermetically across exported boundaries outside Aspect mints)
-      if (checkUnbrandedBoundaries && !inAspectMint && ts.isFunctionDeclaration(node) && isExportedFunction(node)) {
-        for (const param of node.parameters) {
-          if (!ts.isIdentifier(param.name) || param.type === undefined) continue;
-          const hint = BRANDED_PARAM_HINTS[param.name.text];
-          if (hint === undefined) continue;
-          const isBareString = hint.primitive === 'string' && param.type.kind === ts.SyntaxKind.StringKeyword;
-          const isBareNumber = hint.primitive === 'number' && param.type.kind === ts.SyntaxKind.NumberKeyword;
-          if (isBareString || isBareNumber) {
-            report(
-              param,
-              'HTS-UNBRANDED-BOUNDARY',
-              `HTS-UNBRANDED-BOUNDARY: exported parameter \`${param.name.text}: ${hint.primitive}\` uses a bare primitive; accept \`${hint.aspect}\` from @smoothbricks/aspects.`,
-            );
+      if (checkUnbrandedBoundaries && !inAspectMint) {
+        if (ts.isFunctionDeclaration(node) && isExportedFunction(node)) {
+          checkBoundaryParamList(node.parameters);
+        } else if (ts.isVariableStatement(node) && isExportedFunction(node)) {
+          for (const decl of node.declarationList.declarations) {
+            if (
+              decl.initializer !== undefined &&
+              (ts.isArrowFunction(decl.initializer) || ts.isFunctionExpression(decl.initializer))
+            ) {
+              checkBoundaryParamList(decl.initializer.parameters);
+            }
           }
         }
       }
@@ -760,7 +1370,7 @@ function lintSourceFile(
             report(
               node,
               'NO-HANDROLLED-TYPEGUARD',
-              'NO-HANDROLLED-TYPEGUARD: hand-written type predicate (`x is T` / `asserts x is T`) is banned outside proven Aspect/schema mints; use `typia.createIs<T>()` / `typia.validate<T>()`.',
+              'NO-HANDROLLED-TYPEGUARD: hand-written type predicate (`x is T` / `asserts x is T`) is banned outside proven Aspect/schema mints; use `typia.json.createIsParse<ClosedType>()` or `typia.createIs<ClosedType>()`.',
             );
           } else if (
             ts.isFunctionDeclaration(node) &&
@@ -770,7 +1380,7 @@ function lintSourceFile(
             report(
               node.name,
               'NO-HANDROLLED-TYPEGUARD',
-              `NO-HANDROLLED-TYPEGUARD: manual narrowing helper \`${node.name.text}\` is banned; validate once at the boundary with Typia.`,
+              `NO-HANDROLLED-TYPEGUARD: manual narrowing helper \`${node.name.text}\` is banned; validate once at the boundary with \`typia.json.createIsParse<ClosedType>()\` or \`typia.createIs<ClosedType>()\`.`,
             );
           } else if (
             ts.isCallExpression(node) &&
@@ -780,7 +1390,7 @@ function lintSourceFile(
             report(
               node.expression,
               'NO-HANDROLLED-TYPEGUARD',
-              `NO-HANDROLLED-TYPEGUARD: calling manual narrowing helper \`${node.expression.text}\` is banned; use a closed Typia schema.`,
+              `NO-HANDROLLED-TYPEGUARD: calling manual narrowing helper \`${node.expression.text}\` is banned; validate with \`typia.json.createIsParse<ClosedType>()\` or \`typia.createIs<ClosedType>()\`.`,
             );
           } else if (ts.isBinaryExpression(node)) {
             for (const anchor of findObjectNotNullProbeAnchors(node)) {
@@ -788,7 +1398,7 @@ function lintSourceFile(
                 report(
                   anchor,
                   'NO-HANDROLLED-TYPEGUARD',
-                  'NO-HANDROLLED-TYPEGUARD: manual `typeof x === "object" && x !== null` probing is banned; validate once with Typia.',
+                  'NO-HANDROLLED-TYPEGUARD: manual `typeof x === "object" && x !== null` probing is banned; validate once with `typia.json.createIsParse<ClosedType>()` or `typia.createIs<ClosedType>()`.',
                 );
               }
             }
@@ -977,6 +1587,7 @@ export function lintFilesWithTypedAst(
     list.push(abs);
   }
 
+  const baselineCaps = loadWorkspaceAntiSlopBaseline(root);
   const findings: TypedLintFinding[] = [];
   for (const [configKey, groupFiles] of grouped) {
     const program = createProgramForGroup(root, configKey === '' ? null : configKey, groupFiles);
@@ -994,7 +1605,9 @@ export function lintFilesWithTypedAst(
       );
     }
   }
-  return findings.sort((a, b) => a.file.localeCompare(b.file) || a.line - b.line || a.column - b.column);
+  return applyBaselineCaps(findings, baselineCaps).sort(
+    (a, b) => a.file.localeCompare(b.file) || a.line - b.line || a.column - b.column,
+  );
 }
 
 /** Format typed-AST lint findings in concise stylish lines (`file:line:col [RULE] message`). */

@@ -86,20 +86,203 @@ func isFluentLogEntryType(chk *shimchecker.Checker, t *shimchecker.Type) bool {
 }
 
 func isTypeNamedAmong(chk *shimchecker.Checker, t *shimchecker.Type, names []string) bool {
-	name := chk.TypeToString(t)
-	for _, w := range names {
-		if name == w || strings.HasPrefix(name, w+"<") {
-			return true
-		}
+	if t == nil {
+		return false
 	}
 	if sym := shimchecker.Type_getTypeNameSymbol(t); sym != nil {
+		symName := shimast.SymbolNameOf(sym)
 		for _, w := range names {
-			if shimast.SymbolNameOf(sym) == w {
+			if symName == w {
+				return true
+			}
+		}
+	}
+	if sym := t.Symbol(); sym != nil {
+		symName := shimast.SymbolNameOf(sym)
+		for _, w := range names {
+			if symName == w {
+				return true
+			}
+		}
+	}
+	if t.IsIntersection() {
+		for _, member := range t.Types() {
+			if isTypeNamedAmong(chk, member, names) {
 				return true
 			}
 		}
 	}
 	return false
+}
+
+func isNullOrUndefinedType(t *shimchecker.Type) bool {
+	return t != nil && (t.Flags()&(shimchecker.TypeFlagsNull|shimchecker.TypeFlagsUndefined)) != 0
+}
+
+func stringLiteralValueOfType(t *shimchecker.Type) (string, bool) {
+	if t == nil {
+		return "", false
+	}
+	if t.IsStringLiteral() {
+		v, ok := t.AsLiteralType().Value().(string)
+		return v, ok
+	}
+	if t.IsIntersection() {
+		var lit string
+		hasLit := false
+		for _, member := range t.Types() {
+			if member == nil {
+				continue
+			}
+			if v, ok := stringLiteralValueOfType(member); ok {
+				if hasLit && lit != v {
+					return "", false
+				}
+				lit = v
+				hasLit = true
+				continue
+			}
+			if (member.Flags() & shimchecker.TypeFlagsObject) != 0 {
+				continue
+			}
+			return "", false
+		}
+		return lit, hasLit
+	}
+	return "", false
+}
+
+func finiteStringLiteralUnionValues(typ *shimchecker.Type, allowNullish bool) []string {
+	if typ == nil || !typ.IsUnion() {
+		return nil
+	}
+	seen := make(map[string]bool, len(typ.Types()))
+	values := make([]string, 0, len(typ.Types()))
+	for _, member := range typ.Types() {
+		if value, ok := stringLiteralValueOfType(member); ok {
+			if !seen[value] {
+				seen[value] = true
+				values = append(values, value)
+			}
+			continue
+		}
+		if allowNullish && isNullOrUndefinedType(member) {
+			continue
+		}
+		return nil
+	}
+	if len(values) == 0 {
+		return nil
+	}
+	sort.Strings(values)
+	return values
+}
+
+func isBooleanLiteralCarrier(t *shimchecker.Type) bool {
+	if t == nil {
+		return false
+	}
+	if !t.IsUnion() && (t.Flags()&shimchecker.TypeFlagsBooleanLiteral) != 0 {
+		return true
+	}
+	if t.IsIntersection() {
+		hasBoolLit := false
+		for _, member := range t.Types() {
+			if member == nil {
+				continue
+			}
+			if isBooleanLiteralCarrier(member) {
+				hasBoolLit = true
+				continue
+			}
+			if (member.Flags() & shimchecker.TypeFlagsObject) != 0 {
+				continue
+			}
+			return false
+		}
+		return hasBoolLit
+	}
+	return false
+}
+
+func schemaCarrierStorage(t *shimchecker.Type, allowNullish bool) (schemaStorageKind, bool) {
+	if t == nil {
+		return 0, false
+	}
+	flags := t.Flags()
+	if (flags & (shimchecker.TypeFlagsAny | shimchecker.TypeFlagsUnknown | shimchecker.TypeFlagsNever | shimchecker.TypeFlagsVoid)) != 0 {
+		return 0, false
+	}
+	if (flags & (shimchecker.TypeFlagsString | shimchecker.TypeFlagsTemplateLiteral | shimchecker.TypeFlagsStringMapping)) != 0 {
+		return storageArray, true
+	}
+	if (flags & shimchecker.TypeFlagsNumber) != 0 {
+		return storageNumber, true
+	}
+	if (flags & shimchecker.TypeFlagsBoolean) != 0 {
+		return storageBoolean, true
+	}
+	if (flags & shimchecker.TypeFlagsBigInt) != 0 {
+		return storageBigUint64, true
+	}
+	if t.IsIntersection() {
+		var found schemaStorageKind
+		hasCarrier := false
+		for _, member := range t.Types() {
+			if member == nil {
+				continue
+			}
+			if s, ok := schemaCarrierStorage(member, false); ok {
+				if hasCarrier && found != s {
+					return 0, false
+				}
+				found = s
+				hasCarrier = true
+				continue
+			}
+			if (member.Flags() & shimchecker.TypeFlagsObject) != 0 {
+				continue
+			}
+			return 0, false
+		}
+		return found, hasCarrier
+	}
+	if t.IsUnion() {
+		var found schemaStorageKind
+		hasCarrier := false
+		boolLitArms := 0
+		nonNullArms := 0
+		for _, member := range t.Types() {
+			if member == nil {
+				continue
+			}
+			if isNullOrUndefinedType(member) {
+				if allowNullish {
+					continue
+				}
+				return 0, false
+			}
+			nonNullArms++
+			if isBooleanLiteralCarrier(member) {
+				boolLitArms++
+				continue
+			}
+			s, ok := schemaCarrierStorage(member, false)
+			if !ok {
+				return 0, false
+			}
+			if hasCarrier && found != s {
+				return 0, false
+			}
+			found = s
+			hasCarrier = true
+		}
+		if nonNullArms >= 2 && boolLitArms == nonNullArms {
+			return storageBoolean, true
+		}
+		return found, hasCarrier && boolLitArms == 0
+	}
+	return 0, false
 }
 
 func schemaFieldFromSetterCall(chk *shimchecker.Checker, call *shimast.CallExpression) (schemaField, bool) {
@@ -115,66 +298,28 @@ func schemaFieldFromSetterCall(chk *shimchecker.Checker, call *shimast.CallExpre
 	if paramType == nil {
 		return schemaField{}, false
 	}
-	if paramType.IsStringLiteral() {
-		if value, ok := paramType.AsLiteralType().Value().(string); ok {
-			return schemaField{kind: fieldEnum, enumValues: []string{value}}, true
-		}
+	if value, ok := stringLiteralValueOfType(paramType); ok {
+		return schemaField{kind: fieldEnum, enumValues: []string{value}}, true
 	}
-	if paramType.IsUnion() {
-		values := make([]string, 0, len(paramType.Types()))
-		for _, member := range paramType.Types() {
-			if !member.IsStringLiteral() {
-				memberText := chk.TypeToString(member)
-				if memberText == "null" || memberText == "undefined" {
-					continue
-				}
-				values = nil
-				break
-			}
-			value, ok := member.AsLiteralType().Value().(string)
-			if !ok {
-				values = nil
-				break
-			}
-			values = append(values, value)
-		}
-		if len(values) > 0 {
-			sort.Strings(values)
-			return schemaField{kind: fieldEnum, enumValues: values}, true
-		}
+	if values := finiteStringLiteralUnionValues(paramType, true); len(values) > 0 {
+		return schemaField{kind: fieldEnum, enumValues: values}, true
 	}
-	switch chk.TypeToString(paramType) {
-	case "string", "number":
+	storage, ok := schemaCarrierStorage(paramType, true)
+	if !ok {
+		return schemaField{}, false
+	}
+	switch storage {
+	case storageArray, storageNumber:
 		return schemaField{kind: fieldDirect}, true
-	case "boolean":
+	case storageBoolean:
 		return schemaField{kind: fieldBool}, true
 	default:
 		return schemaField{}, false
 	}
 }
 
-func finiteStringLiteralUnion(chk *shimchecker.Checker, typ *shimchecker.Type) []string {
-	if typ == nil || !typ.IsUnion() {
-		return nil
-	}
-	values := make([]string, 0, len(typ.Types()))
-	for _, member := range typ.Types() {
-		if member.IsStringLiteral() {
-			if value, ok := member.AsLiteralType().Value().(string); ok {
-				values = append(values, value)
-				continue
-			}
-		}
-		memberText := chk.TypeToString(member)
-		if memberText != "null" && memberText != "undefined" {
-			return nil
-		}
-	}
-	if len(values) == 0 {
-		return nil
-	}
-	sort.Strings(values)
-	return values
+func finiteStringLiteralUnion(_ *shimchecker.Checker, typ *shimchecker.Type) []string {
+	return finiteStringLiteralUnionValues(typ, true)
 }
 
 // findLogInline analyzes a statement-level call chain. Checker queries only;
@@ -317,8 +462,6 @@ func (t *fileTransformer) findLogInline(call *shimast.CallExpression) (*logInlin
 	}
 }
 
-// extractLogSchema reuses the tag schema extraction but excludes the log/system
-// methods that would otherwise classify as string fields.
 func extractLogSchema(chk *shimchecker.Checker, logType *shimchecker.Type) map[string]schemaField {
 	schema := extractSchema(chk, logType)
 	// Generated setters include null/undefined in their parameter union.
@@ -339,25 +482,7 @@ func extractLogSchema(chk *shimchecker.Checker, logType *shimchecker.Type) map[s
 			continue
 		}
 		parameterType := shimchecker.Checker_getTypeOfSymbol(chk, parameters[0])
-		if parameterType == nil || !parameterType.IsUnion() {
-			continue
-		}
-		values := make([]string, 0, len(parameterType.Types()))
-		for _, member := range parameterType.Types() {
-			if member.IsStringLiteral() {
-				if value, ok := member.AsLiteralType().Value().(string); ok {
-					values = append(values, value)
-					continue
-				}
-			}
-			memberText := chk.TypeToString(member)
-			if memberText != "null" && memberText != "undefined" {
-				values = nil
-				break
-			}
-		}
-		if len(values) > 0 {
-			sort.Strings(values)
+		if values := finiteStringLiteralUnion(chk, parameterType); len(values) > 0 {
 			schema[name] = schemaField{kind: fieldEnum, enumValues: values}
 		}
 	}

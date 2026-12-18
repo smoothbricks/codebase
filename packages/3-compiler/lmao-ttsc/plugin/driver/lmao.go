@@ -385,6 +385,8 @@ type fileTransformer struct {
 	vocabularyOrdinals map[globalVocabularyID]int
 	vocabularySize     int
 	checker            *shimchecker.Checker
+	spanLoggerTypes    map[*shimchecker.Type]bool
+	logFieldMatches    map[logFieldMatchKey]bool
 }
 
 func originalNodeOf(ec *shimprinter.EmitContext, node *shimast.Node) *shimast.Node {

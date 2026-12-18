@@ -7,6 +7,7 @@ export const ANTI_SLOP_RULE_CODES = {
   'NO-UNSAFE-TYPE-ASSERTION': 9002,
   'CONSISTENT-TYPE-ASSERTIONS': 9003,
   'NO-NON-NULL-ASSERTION': 9004,
+  'NO-FLOATING-PROMISES': 9005,
 
   // Stratum I: TypeScript-Go Checker semantic anti-slop rules (101..107)
   'NO-ANY-OR-UNKNOWN-BAG': 101,
@@ -17,10 +18,11 @@ export const ANTI_SLOP_RULE_CODES = {
   'UNBRANDED-BOUNDARY': 106,
   'NO-MANUAL-TAG-DISPATCH': 107,
 
-  // Portable @smoothbricks/aspects correctness & algorithmic rules (801..803)
+  // Portable @smoothbricks/aspects correctness & algorithmic rules (801..804)
   'PRO-ASPECT-PARSE-DONT-VALIDATE': 801,
   'PRO-ASPECT-NO-BRAND-STRIPPING': 802,
   'PRO-ASPECT-SORTED-ALGORITHMIC-BYPASS': 803,
+  'QUAD-LINEAR-IN-LOOP': 804,
 } as const;
 
 export type AntiSlopRuleId = keyof typeof ANTI_SLOP_RULE_CODES;
@@ -31,6 +33,7 @@ export const ANTI_SLOP_RULE_IDS = [
   'NO-UNSAFE-TYPE-ASSERTION',
   'CONSISTENT-TYPE-ASSERTIONS',
   'NO-NON-NULL-ASSERTION',
+  'NO-FLOATING-PROMISES',
   'NO-ANY-OR-UNKNOWN-BAG',
   'NO-TYPIA-ON-OPEN-BAG',
   'TYPE-LAUNDERING-FLOW',
@@ -41,4 +44,5 @@ export const ANTI_SLOP_RULE_IDS = [
   'PRO-ASPECT-PARSE-DONT-VALIDATE',
   'PRO-ASPECT-NO-BRAND-STRIPPING',
   'PRO-ASPECT-SORTED-ALGORITHMIC-BYPASS',
+  'QUAD-LINEAR-IN-LOOP',
 ] as const satisfies readonly AntiSlopRuleId[];
