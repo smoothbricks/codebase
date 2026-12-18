@@ -13,17 +13,17 @@ use cache::{SharedLayout, SharedToolHome};
 
 mod build_state;
 pub use build_state::{BuildStatePath, DeclaredState, RelPath, SeedRetention};
+pub(crate) use build_state::{is_glob, level_matches};
 mod build_state_discovery;
 #[cfg(test)]
 pub(crate) use build_state_discovery::HostCargo;
-pub(crate) use build_state_discovery::RemovedPackageCache;
 pub use build_state_discovery::{
     BuildStateDiscovery, BuildStateFinding, CargoAnswer, CargoDiscoveryPhase, CargoQuery,
     CargoRunner, CargoUnanswered, JobCargo, discover_build_state, may_name_build_state,
     tracked_manifest_fingerprint,
 };
 pub(crate) use build_state_discovery::{
-    installed_javascript_trees, kept_listing_inputs, local_config_inputs, removed_package_caches,
+    expand, installed_javascript_trees, kept_listing_inputs, local_config_inputs,
     tracked_manifest_fingerprint_kept, tracked_package_directories,
 };
 pub mod bun;

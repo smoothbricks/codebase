@@ -310,7 +310,7 @@ pub fn lifecycle_settled(journal: &Path, workspace: &WorkspaceName) -> Result<()
 
 /// Whether a job may be admitted onto the build state of the checkout mounted at `mount`, whose
 /// build volume is `volume`, as it is: exactly when the controller's refresh (16_build_volumes.md,
-/// "Refresh") would change nothing. Every link the volume's state names is in place, and the
+/// "Refresh") would change nothing. Every link the volume's state names in the checkout is in place, and the
 /// tracked build inputs still have the fingerprint it records. Reads only; the fingerprint is kept
 /// in this process while its recorded inputs keep their identity (11_shell.md, "Kept readings").
 /// A pending discard is left to the next controller refresh and `cowshed gc`.
@@ -322,13 +322,10 @@ pub fn build_state_current(mount: &Path, volume: Option<&Path>) -> Result<(), As
         .fingerprint
         .as_deref()
         .ok_or(AsIsDecline::Unrecorded)?;
-    let (linked, removed) = crate::capabilities::removed_package_caches(mount, &state.paths)
+    let named = state
+        .named(mount)
         .map_err(|_| AsIsDecline::InputsUnreadable)?;
-    if !link::settled(mount, volume, &linked)
-        || removed
-            .iter()
-            .any(|cache| link::is_fixed_link(mount, &cache.state))
-    {
+    if !link::settled(mount, volume, &named) {
         return Err(AsIsDecline::LinkDisplaced);
     }
     let fingerprint = crate::capabilities::tracked_manifest_fingerprint_kept(mount)
@@ -1226,6 +1223,7 @@ mod tests {
             )
             .expect("record");
         link::point(checkout, &volume).expect("build link");
+        link::stand_parents(checkout, paths);
         link::link_paths(checkout, &volume, paths).expect("links");
         BuildVolumeState {
             paths: paths.to_vec(),

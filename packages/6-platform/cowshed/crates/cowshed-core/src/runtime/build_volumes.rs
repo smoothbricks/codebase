@@ -1148,6 +1148,7 @@ impl<H: RuntimeStorageHost> BuildVolumes<H> {
             };
             let (mount, _) = host.mount_build_volume(layout, &id).map_err(storage)?;
             let held = BuildVolumeState::read(&mount)?;
+            let rediscovered = matches!(discovered, Discovered::Changed { .. });
             let (state, added, released) = match discovered {
                 Discovered::Unchanged => (held.clone(), Vec::new(), Vec::new()),
                 Discovered::Changed {
@@ -1156,30 +1157,41 @@ impl<H: RuntimeStorageHost> BuildVolumes<H> {
                     mbx,
                     fingerprint,
                     ..
-                } => held.with_discovered(&paths, &released, mbx, fingerprint, &mount)?,
+                } => held.discovered(&paths, &released, mbx, fingerprint, &mount)?,
             };
             release_paths(&checkout, &mount, &released);
-            // The caches of packages the checkout no longer tracks are the held paths a refresh
-            // does not link; their rows and volume bytes stay (16_build_volumes.md, "Declared
-            // build state").
-            let (linked, removed) =
-                crate::capabilities::removed_package_caches(&checkout, &state.paths)?;
+            // The repository says which paths exist: the entries are read against it now, and
+            // nothing is linked that it does not name (16_build_volumes.md, "Declared build
+            // state").
+            let named = state.named(&checkout)?;
+            let before;
+            let previously: &[BuildStatePath] = if rediscovered {
+                before = held.named(&checkout)?;
+                &before
+            } else {
+                &named
+            };
             let adopted = match crate::build_volume::migrate::adopt_paths(
                 host.census(),
                 &checkout,
                 &mount,
-                &linked,
-                &held.paths,
+                &named,
+                previously,
             )? {
                 Ok(adopted) => adopted,
                 Err(refusal) => return Ok(Err(refusal)),
             };
-            for path in crate::build_volume::link::unlink_removed(&checkout, &removed)? {
-                cowshed_os::eprintln!(
-                    "cowshed: took the build-state link off {}: the checkout no longer tracks its \
-                     package, and the build volume keeps what it holds",
-                    checkout.join(path).display()
-                );
+            if rediscovered {
+                // What the checkout was linked to before and the volume holds data for, and the
+                // repository names no longer: a removed or moved package, a dropped entry. Its
+                // link goes; the volume keeps what it holds.
+                let mut unnamed = held.held(&mount)?;
+                unnamed.extend(state.held(&mount)?);
+                unnamed.extend_from_slice(previously);
+                unnamed.retain(|path| !named.iter().any(|named| named.checkout == path.checkout));
+                unnamed.sort();
+                unnamed.dedup();
+                crate::build_volume::link::unhang(&checkout, &unnamed)?;
             }
             if state != held {
                 state.write(&mount)?;
@@ -3597,7 +3609,8 @@ fn mint_seed_image<H: RuntimeStorageHost>(
             .create_claimed_build_volume(layout, &claim, capacity, registration)
             .map_err(storage)?;
         state.write(&mount)?;
-        for path in &state.paths {
+        // A pattern's paths are the ones the captured volume holds, read from its own directories.
+        for path in &state.held(snapshot.as_deref().unwrap_or(&mount))? {
             let directory = mount.join(path.volume.as_path());
             if path.retained() {
                 let snapshot = snapshot
@@ -6016,6 +6029,7 @@ mod tests {
                 held.fingerprint = Some("source-side-cutover".into());
             }
             held.write(&mount).unwrap();
+            link::stand_parents(&checkout, &state.paths);
             link::link_paths(&checkout, &mount, &state.paths).unwrap();
             for path in &state.paths {
                 fs::write(
@@ -6130,6 +6144,7 @@ mod tests {
                 mbx_targets: None,
             };
             state.write(&mount).unwrap();
+            link::stand_parents(&checkout, &state.paths);
             link::link_paths(&checkout, &mount, &state.paths).unwrap();
             let before = state
                 .paths
@@ -6200,99 +6215,69 @@ mod tests {
         }
     }
 
-    /// A held cache whose package the checkout no longer tracks is the one held path a refresh
-    /// does not link (16_build_volumes.md, "Declared build state"). Its exact link goes, with the
-    /// directories cowshed made for it that it leaves empty, never one that stood before it, while
-    /// the volume keeps its bytes and the state keeps its row, so the package tracked again is
-    /// linked to them warm. A package still tracked is linked as before, though uninstalled and
-    /// though its links are missing, as after a land; a kept path follows its own rule; and
-    /// whatever else holds a removed package's
-    /// path, a real directory or a link aimed elsewhere, is left as it is and refuses nothing.
+    /// Build state is a cache of what the repository builds, so the repository says which paths
+    /// exist (16_build_volumes.md, "Declared build state"). The volume's state holds the
+    /// declaration's pattern as one entry, never a row per path, and each refresh reads the
+    /// pattern against the tracked directories. After packages move (`packages/old` to
+    /// `packages/layer/app`) and a capability stops naming a path, the next discovery takes the
+    /// links the repository no longer names off the checkout, with the directories cowshed once
+    /// made for them, and never makes them again: the volume keeps their bytes, unlinked. A path
+    /// the repository names is linked where its parent directory stands, whoever made it, and is
+    /// found on the volume by its name. Where nothing made the parent, nothing is linked and no
+    /// directory is made; once a tool makes it, the next refresh links the path, with no
+    /// discovery and no change to the state.
     #[tokio::test]
-    async fn directory_a_refresh_leaves_a_removed_package_s_caches_unlinked_until_it_is_tracked_again()
-     {
-        let scratch = Scratch::directory("removed-package");
+    async fn directory_the_state_holds_patterns_and_a_refresh_links_what_the_repository_names() {
+        let scratch = Scratch::directory("relayer");
         tracked_checkout(
             scratch.root.path(),
             "main",
-            "[build]\ncapacity = \"1g\"\nstate = [\"packages/*/.cache/lmao\", \"packages/*/.pin\"]\nkeep = [\"packages/*/.pin\"]\n",
-            &["packages/app/package.json", "packages/gone/package.json"],
+            "[build]\ncapacity = \"1g\"\nstate = [\"packages/*/*/.cache/lmao\"]\n",
+            &[
+                "packages/layer/app/package.json",
+                "packages/layer/fresh/package.json",
+                "packages/layer/marked/package.json",
+            ],
         );
         let (checkout, live, mount) = scratch.linked_checkout("main", 1);
         let cache = |package: &str| {
-            let path = format!("packages/{package}/node_modules/.cache");
+            let path = format!("{package}/node_modules/.cache");
             BuildStatePath::new(&path, &path).unwrap()
         };
-        let lmao = |package: &str| {
-            BuildStatePath::declared(&format!("packages/{package}/.cache/lmao")).unwrap()
-        };
-        let (app, gone) = ([cache("app"), lmao("app")], [cache("gone"), lmao("gone")]);
-        let partial = lmao("partial");
-        let pin = BuildStatePath::declared("packages/pinned/.pin")
-            .unwrap()
-            .kept();
-        let (stray_cache, stray_lmao) = (cache("stray"), lmao("stray"));
-        let mut paths = app.to_vec();
-        paths.extend(gone.iter().cloned());
-        paths.extend([
-            partial.clone(),
-            pin.clone(),
-            stray_cache.clone(),
-            stray_lmao.clone(),
-        ]);
-        let state = BuildVolumeState {
-            paths,
-            fingerprint: Some("fixture".into()),
+        let lmao =
+            |package: &str| BuildStatePath::declared(&format!("{package}/.cache/lmao")).unwrap();
+        let pattern = BuildStatePath::declared("packages/*/*/.cache/lmao").unwrap();
+        let old = [lmao("packages/old"), cache("packages/old")];
+        let app = lmao("packages/layer/app");
+        let fresh = lmao("packages/layer/fresh");
+        let marked = lmao("packages/layer/marked");
+        let unnamed = cache("packages/layer/app");
+        // A record of the days of a row per path, at an older declaration.
+        let mut rows = old.to_vec();
+        rows.extend([marked.clone(), unnamed.clone()]);
+        BuildVolumeState {
+            paths: rows.clone(),
+            fingerprint: Some("before".into()),
             mbx: None,
             mbx_targets: None,
-        };
-        state.write(&mount).unwrap();
-        let mut linked = gone.to_vec();
-        linked.push(partial.clone());
-        link::link_paths(&checkout, &mount, &linked).unwrap();
-        for path in &state.paths {
+        }
+        .write(&mount)
+        .unwrap();
+        // What the volume holds: the rows', and a moved package's, as a land hands it over.
+        for path in rows.iter().chain([&app]) {
             let directory = mount.join(path.volume.as_path());
             fs::create_dir_all(&directory).unwrap();
             fs::write(directory.join("warm"), b"volume bytes").unwrap();
         }
-        fs::write(checkout.join("packages/partial/notes"), b"not cowshed's").unwrap();
-        fs::create_dir_all(checkout.join("packages/stray/node_modules/.cache")).unwrap();
-        fs::write(
-            checkout.join("packages/stray/node_modules/.cache/real"),
-            b"not cowshed's",
-        )
-        .unwrap();
-        fs::create_dir_all(checkout.join("packages/stray/.cache")).unwrap();
-        std::os::unix::fs::symlink("elsewhere", checkout.join("packages/stray/.cache/lmao"))
-            .unwrap();
-        let git = |args: &[&str]| {
-            let output = crate::git::git_command_at(&checkout)
-                .args(args)
-                .output_bounded()
-                .unwrap();
-            assert!(output.status.success(), "git {args:?}: {output:?}");
-        };
-        // Git removes the package's tracked files and leaves its ignored links behind.
-        git(&[
-            "rm",
-            "--quiet",
-            "--force",
-            "--",
-            "packages/gone/package.json",
-        ]);
-        let refresh = || async {
-            scratch
-                .volumes
-                .refresh(
-                    owner("main", '0'),
-                    checkout.clone(),
-                    Discovered::Unchanged,
-                    Lent::Nothing,
-                )
-                .await
-                .unwrap()
-                .unwrap()
-        };
+        // What cowshed once made for a link: the old package's whole tree, and a tracked
+        // package's `.cache`.
+        for path in old.iter().chain([&marked]) {
+            link::link_with_made_parents(&checkout, path);
+        }
+        // What a tool made: a `.cache` with no link yet, and an installed `node_modules`.
+        fs::create_dir(checkout.join("packages/layer/app/.cache")).unwrap();
+        fs::create_dir(checkout.join("packages/layer/app/node_modules")).unwrap();
+        link::link_with_made_parents(&checkout, &unnamed);
         let exact = |path: &BuildStatePath| {
             let at = checkout.join(path.checkout.as_path());
             assert_eq!(
@@ -6301,68 +6286,94 @@ mod tests {
                 "{}",
                 path.checkout.as_path().display()
             );
-            assert_eq!(fs::read(at.join("warm")).unwrap(), b"volume bytes");
         };
-        // The checkout made the package's directory, before any link: the refresh takes the links
-        // and the directories cowshed made for them, and leaves that directory, emptied.
-        assert_eq!(refresh().await.volume, Some(live.clone()));
-        assert_eq!(
-            fs::read_dir(checkout.join("packages/gone"))
+        let refresh = |discovered: Discovered| async {
+            scratch
+                .volumes
+                .refresh(
+                    owner("main", '0'),
+                    checkout.clone(),
+                    discovered,
+                    Lent::Nothing,
+                )
+                .await
                 .unwrap()
-                .count(),
-            0,
-            "only the package's own directory stays"
+                .unwrap()
+        };
+        let fingerprint = crate::capabilities::tracked_manifest_fingerprint(&checkout).unwrap();
+        let declared = BuildVolumeState {
+            paths: vec![pattern.clone()],
+            fingerprint: Some(fingerprint.clone()),
+            mbx: None,
+            mbx_targets: Some(Vec::new()),
+        };
+        let rediscovered = refresh(Discovered::Changed {
+            paths: vec![pattern.clone()],
+            released: Vec::new(),
+            mbx: None,
+            fingerprint,
+            capacity: ImageCapacity::from_gibibytes(1),
+        })
+        .await;
+        assert_eq!(rediscovered.volume, Some(live.clone()));
+        assert_eq!(
+            rediscovered.added,
+            [PathBuf::from("packages/*/*/.cache/lmao")]
         );
-        // Removed by hand, it is never made again.
-        fs::remove_dir(checkout.join("packages/gone")).unwrap();
         for _ in 0..2 {
-            assert_eq!(refresh().await.volume, Some(live.clone()));
+            assert_eq!(
+                BuildVolumeState::read(&mount).unwrap(),
+                declared,
+                "the state holds the pattern, not its paths"
+            );
             assert!(
-                !checkout.join("packages/gone").exists(),
-                "the removed package is not made again"
+                !checkout.join("packages/old").exists(),
+                "the repository names nothing there, and only cowshed made it"
             );
-            assert!(checkout.join("packages").is_dir());
-            assert!(!checkout.join("packages/partial/.cache").exists());
+            assert!(
+                fs::symlink_metadata(checkout.join(unnamed.checkout.as_path())).is_err(),
+                "no capability names it"
+            );
+            assert!(checkout.join("packages/layer/app/node_modules").is_dir());
+            exact(&app);
             assert_eq!(
-                fs::read(checkout.join("packages/partial/notes")).unwrap(),
-                b"not cowshed's"
+                fs::read(checkout.join(app.checkout.as_path()).join("warm")).unwrap(),
+                b"volume bytes",
+                "found on the volume by its name"
             );
-            assert_eq!(
-                fs::read_link(checkout.join("packages/stray/.cache/lmao")).unwrap(),
-                Path::new("elsewhere")
+            exact(&marked);
+            assert!(
+                !checkout.join("packages/layer/fresh/.cache").exists(),
+                "a refresh makes no directory for a link"
             );
-            assert_eq!(
-                fs::read(checkout.join("packages/stray/node_modules/.cache/real")).unwrap(),
-                b"not cowshed's"
-            );
-            app.iter().for_each(exact);
-            exact(&pin);
-            assert_eq!(BuildVolumeState::read(&mount).unwrap(), state);
-            for path in &state.paths {
+            for path in rows.iter().chain([&app]) {
                 assert_eq!(
                     fs::read(mount.join(path.volume.as_path()).join("warm")).unwrap(),
                     b"volume bytes"
                 );
             }
+            assert_eq!(
+                crate::resident::build_state_current(&checkout, Some(&mount)),
+                Ok(()),
+                "what the refresh leaves is what an exec is admitted onto"
+            );
+            assert_eq!(
+                refresh(Discovered::Unchanged).await.volume,
+                Some(live.clone())
+            );
         }
-        let mut current = state.clone();
-        current.fingerprint =
-            Some(crate::capabilities::tracked_manifest_fingerprint(&checkout).unwrap());
-        current.write(&mount).unwrap();
+        // A tool makes the directory, here a trace sink's opener: the next refresh links it.
+        fs::create_dir(checkout.join("packages/layer/fresh/.cache")).unwrap();
         assert_eq!(
             crate::resident::build_state_current(&checkout, Some(&mount)),
-            Ok(()),
-            "a removed package's absent caches leave the checkout as a refresh leaves it"
+            Err(crate::resident::AsIsDecline::LinkDisplaced)
         );
-        state.write(&mount).unwrap();
-
-        fs::create_dir_all(checkout.join("packages/gone")).unwrap();
-        fs::write(checkout.join("packages/gone/package.json"), "{}\n").unwrap();
-        git(&["add", "--", "packages/gone/package.json"]);
-        refresh().await;
-        gone.iter().for_each(exact);
+        refresh(Discovered::Unchanged).await;
+        exact(&fresh);
+        assert_eq!(BuildVolumeState::read(&mount).unwrap(), declared);
         scratch.release_all();
     }
+
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[tokio::test]
     async fn directory_owned_index_refresh_preserves_a_busy_holder_and_fixed_link() {
@@ -6378,6 +6389,7 @@ mod tests {
             mbx_targets: None,
         };
         state.write(&mount).unwrap();
+        link::stand_parents(&checkout, &state.paths);
         link::link_paths(&checkout, &mount, &state.paths).unwrap();
         let at = checkout.join(".codegraph");
         let before = fs::symlink_metadata(&at).unwrap();
@@ -6454,6 +6466,7 @@ mod tests {
             mbx_targets: None,
         };
         state.write(&mount).unwrap();
+        link::stand_parents(&checkout, &state.paths);
         link::link_paths(&checkout, &mount, &state.paths).unwrap();
         fs::create_dir_all(mount.join("target/debug")).unwrap();
         fs::write(mount.join("target/debug/.cargo-lock"), b"").unwrap();

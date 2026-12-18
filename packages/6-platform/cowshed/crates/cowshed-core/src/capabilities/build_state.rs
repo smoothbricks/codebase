@@ -51,6 +51,10 @@ pub enum SeedRetention {
     Retain,
 }
 
+/// One build-state entry: a checkout path and where the volume holds it. A declared entry
+/// ([`Self::declared`]) may be a pattern ([`Self::pattern`]), which names one path under each
+/// directory it selects; a build volume's state records the entry as declared, and the paths it
+/// names are read from the repository each time (16_build_volumes.md, "Declared build state").
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BuildStatePath {
@@ -143,6 +147,53 @@ impl BuildStatePath {
     pub fn is_declared(&self) -> bool {
         self.volume.as_path().strip_prefix(DECLARED) == Ok(self.checkout.as_path())
     }
+
+    /// The selector and the literal state of a pattern entry, `<selector>/<state>`: the leading
+    /// components up to the last one holding `*`, `?` or `[`, and the literal name after them
+    /// ([`DeclaredState::Pattern`]). None for a literal path.
+    pub fn pattern(&self) -> Option<(PathBuf, PathBuf)> {
+        let parts: Vec<&std::ffi::OsStr> = self
+            .checkout
+            .as_path()
+            .components()
+            .map(|part| part.as_os_str())
+            .collect();
+        let last = parts.iter().rposition(|part| is_glob(part))?;
+        Some((
+            parts[..=last].iter().collect(),
+            parts[last + 1..].iter().collect(),
+        ))
+    }
+
+    /// The path this pattern entry names at `checkout`, one of its matches: declared there, with
+    /// this entry's `[build] keep` and seed policy.
+    pub(crate) fn at(&self, checkout: &Path) -> std::result::Result<Self, &'static str> {
+        let mut path = Self::declared(checkout.to_str().ok_or("is not UTF-8")?)?;
+        path.retention = self.retention;
+        path.clone_invalid.clone_from(&self.clone_invalid);
+        path.keep = self.keep;
+        Ok(path)
+    }
+}
+
+/// Whether a path component is a pattern level: it holds `*`, `?` or `[`.
+pub(crate) fn is_glob(part: &std::ffi::OsStr) -> bool {
+    part.to_str()
+        .is_some_and(|part| part.contains(['*', '?', '[']))
+}
+
+/// Whether the directory `name` is what the selector component `pattern` reads: itself, or a
+/// match of its `*`, `?` and `[...]` (`fnmatch(3)`), as Git's glob pathspec reads one level.
+pub(crate) fn level_matches(pattern: &std::ffi::OsStr, name: &std::ffi::OsStr) -> bool {
+    use std::os::unix::ffi::OsStrExt as _;
+    let (Ok(pattern), Ok(name)) = (
+        std::ffi::CString::new(pattern.as_bytes()),
+        std::ffi::CString::new(name.as_bytes()),
+    ) else {
+        return false;
+    };
+    // SAFETY: both are NUL-terminated strings that outlive the call, which only reads them.
+    unsafe { libc::fnmatch(pattern.as_ptr(), name.as_ptr(), 0) == 0 }
 }
 
 /// One `.cowshed.toml` `[build] state` entry.
@@ -153,8 +204,8 @@ pub enum DeclaredState {
     /// `<selector>/<state>`, e.g. `packages/*/.cache/lmao`. The selector's components hold
     /// `*`, `?` or `[...]` (one directory level each, as Git's glob pathspec reads them) and
     /// select each directory the checkout tracks files under; `state` is the literal path
-    /// beneath every selected directory. Expanded at discovery
-    /// (`build_state_discovery::expand_declared`), so a newly tracked package joins. `keep` is
+    /// beneath every selected directory. Expanded against the repository at every refresh
+    /// (`build_state_discovery::expand`), so a newly tracked package joins. `keep` is
     /// whether `[build] keep` names it ([`BuildStatePath::kept`]).
     Pattern {
         selector: PathBuf,
@@ -223,6 +274,26 @@ impl DeclaredState {
             Self::Pattern {
                 selector, state, ..
             } => selector.join(state),
+        }
+    }
+
+    /// The build-state entry this declares, a pattern as one entry ([`BuildStatePath::pattern`]).
+    pub fn entry(&self) -> BuildStatePath {
+        match self {
+            Self::Path(path) => path.clone(),
+            Self::Pattern {
+                selector,
+                state,
+                keep,
+            } => {
+                let entry = selector
+                    .join(state)
+                    .to_str()
+                    .ok_or("is not UTF-8")
+                    .and_then(BuildStatePath::declared)
+                    .expect("a parsed pattern is a valid declared name");
+                if *keep { entry.kept() } else { entry }
+            }
         }
     }
 }

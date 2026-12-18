@@ -202,7 +202,9 @@ impl BuildStateDiscovery {
 /// 10: a detected JavaScript package manager links the module compile cache onto the build volume.
 /// 11: under mbx's Cargo shim the job asks `cargo -V` once; a failure is one finding per shell.
 /// 12: the driver reads a cargo's header with bash 3.2's `read`, so the system bash names mbx.
-const DISCOVERY_REVISION: &[u8] = b"cowshed build-state discovery 12";
+/// 13: the volume's state records `[build] state` as declared, a pattern as one entry; no
+/// JavaScript package contributes its `node_modules/.cache`.
+const DISCOVERY_REVISION: &[u8] = b"cowshed build-state discovery 13";
 
 /// The manifest whose directory, once installed, holds a JavaScript package's tool caches.
 const PACKAGE_MANIFEST: &str = "package.json";
@@ -808,7 +810,8 @@ impl CargoRunner for HostCargo {
 }
 
 /// The build state of the checkout: what capability detection contributes, each Cargo target
-/// directory inside it, and what `.cowshed.toml` `[build] state` declares.
+/// directory inside it, and what `.cowshed.toml` `[build] state` declares, as it declares it: a
+/// pattern is one entry, never the paths it names today.
 pub fn discover_build_state(
     context: &DetectionContext<'_>,
     cargo: &mut dyn CargoRunner,
@@ -828,35 +831,31 @@ pub fn discover_build_state(
     )?;
     merge_build_state(&mut result.paths, caches)?;
     discover_cargo_targets(context, &config, &mut tracked, cargo, &mut result)?;
-    let declared = expand_declared(context.workspace_root, config.build_state())?;
+    let declared: Vec<BuildStatePath> = config
+        .build_state()
+        .iter()
+        .map(DeclaredState::entry)
+        .collect();
     declare(context, &declared, &mut result.paths)?;
     result.paths.sort();
     result.paths.dedup();
     Ok(result)
 }
 
-/// Every checkout path the `[build] state` entries name, sorted: a literal as spelled, and a
-/// pattern once per directory its selector matches among those the checkout tracks files under
-/// (one `git ls-files` per pattern, with Git's own glob reading), each with the pattern's
-/// literal state beneath it. A literal and a pattern's match naming one path are one declared
-/// path, kept when either entry is. No two may overlap: a pattern's match inside a literal path,
-/// or the other way round, would link state through state.
-pub(super) fn expand_declared(
-    workspace: &Path,
-    entries: &[DeclaredState],
-) -> Result<Vec<BuildStatePath>> {
+/// Every checkout path `entries` name in the checkout at `workspace` as it is now, sorted: a
+/// literal as spelled, and a pattern once per directory its selector matches among those the
+/// checkout tracks files under (one `git ls-files` per pattern, with Git's own glob reading, kept
+/// while the index keeps its identity), each with the pattern's literal state beneath it. A
+/// literal and a pattern's match naming one path are one path, kept when either entry is. No two
+/// declared paths may overlap: a pattern's match inside a literal path, or the other way round,
+/// would link state through state. Nothing here is recorded: the repository says which paths
+/// exist, at every refresh (16_build_volumes.md, "Declared build state").
+pub(crate) fn expand(workspace: &Path, entries: &[BuildStatePath]) -> Result<Vec<BuildStatePath>> {
     let mut expanded = BTreeMap::new();
     for entry in entries {
-        let (selector, state, keep) = match entry {
-            DeclaredState::Path(path) => {
-                insert_declared(&mut expanded, path.clone());
-                continue;
-            }
-            DeclaredState::Pattern {
-                selector,
-                state,
-                keep,
-            } => (selector, state, *keep),
+        let Some((selector, state)) = entry.pattern() else {
+            insert_declared(&mut expanded, entry.clone());
+            continue;
         };
         if fs::symlink_metadata(workspace.join(".git")).is_err() {
             continue;
@@ -868,7 +867,7 @@ pub(super) fn expand_declared(
             CowshedError::environment_missing(
                 format!(
                     "cannot expand [build] state {}: {}",
-                    entry.spelling().display(),
+                    entry.checkout.as_path().display(),
                     crate::git::git_ended(output)
                 ),
                 "repair the checkout's Git index and retry",
@@ -882,32 +881,29 @@ pub(super) fn expand_declared(
             }
         }
         for directory in selected {
-            let path = directory.join(state);
-            let declared = path
-                .to_str()
-                .ok_or("is not UTF-8")
-                .and_then(BuildStatePath::declared)
-                .map(|path| if keep { path.kept() } else { path })
-                .map_err(|reason| {
-                    CowshedError::usage(
-                        format!(
-                            ".cowshed.toml [build] state {} selects {}, which {reason}",
-                            entry.spelling().display(),
-                            path.display()
-                        ),
-                        "narrow the pattern so it selects only checkout directories",
-                    )
-                })?;
+            let path = directory.join(&state);
+            let declared = entry.at(&path).map_err(|reason| {
+                CowshedError::usage(
+                    format!(
+                        ".cowshed.toml [build] state {} selects {}, which {reason}",
+                        entry.checkout.as_path().display(),
+                        path.display()
+                    ),
+                    "narrow the pattern so it selects only checkout directories",
+                )
+            })?;
             insert_declared(&mut expanded, declared);
         }
     }
     let expanded: Vec<BuildStatePath> = expanded.into_values().collect();
     for (index, outer) in expanded.iter().enumerate() {
         if let Some(inner) = expanded[index + 1..].iter().find(|inner| {
-            inner
-                .checkout
-                .as_path()
-                .starts_with(outer.checkout.as_path())
+            inner.is_declared()
+                && outer.is_declared()
+                && inner
+                    .checkout
+                    .as_path()
+                    .starts_with(outer.checkout.as_path())
         }) {
             return Err(CowshedError::usage(
                 format!(
@@ -922,6 +918,15 @@ pub(super) fn expand_declared(
     Ok(expanded)
 }
 
+/// [`expand`] of what `.cowshed.toml` `[build] state` declares.
+pub(super) fn expand_declared(
+    workspace: &Path,
+    entries: &[DeclaredState],
+) -> Result<Vec<BuildStatePath>> {
+    let entries: Vec<BuildStatePath> = entries.iter().map(DeclaredState::entry).collect();
+    expand(workspace, &entries)
+}
+
 /// Add `path` to the expansion: a literal and a pattern's match naming one checkout path are one
 /// declared path, kept when either entry is.
 fn insert_declared(expanded: &mut BTreeMap<PathBuf, BuildStatePath>, path: BuildStatePath) {
@@ -932,7 +937,8 @@ fn insert_declared(expanded: &mut BTreeMap<PathBuf, BuildStatePath>, path: Build
         .or_insert(path);
 }
 
-/// Join `declared` to the `discovered` paths. Declared state leaves its path at its first touch,
+/// Join the `declared` entries to the `discovered` paths, after judging every path they name in
+/// the checkout now. Declared state leaves its path at its first touch,
 /// discarded as a cache or, where `[build] keep` names it, kept intact, and is rebuilt on the
 /// volume, never copied (16_build_volumes.md, "Declared build state"), so a declared path may not
 /// hold tracked source (the guard migration applies), may
@@ -944,7 +950,8 @@ fn declare(
     discovered: &mut Vec<BuildStatePath>,
 ) -> Result<()> {
     let root = context.workspace_root;
-    for state in declared {
+    let named = expand(root, declared)?;
+    for state in &named {
         let path = state.checkout.as_path();
         super::validate_project_directory(root, &root.join(path.parent().unwrap_or(path)))
             .map_err(|error| {
@@ -978,7 +985,7 @@ fn declare(
             ));
         }
     }
-    let declared_refs: Vec<&BuildStatePath> = declared.iter().collect();
+    let declared_refs: Vec<&BuildStatePath> = named.iter().collect();
     if let Some(refusal) = crate::build_volume::tracked_source(root, &declared_refs)? {
         let mut files = String::new();
         for file in &refusal.tracked_files {
@@ -998,7 +1005,8 @@ fn declare(
             ),
         ));
     }
-    merge_build_state(discovered, declared.to_vec())
+    discovered.extend(declared.iter().cloned());
+    Ok(())
 }
 
 /// Each in-checkout Cargo target directory of the tracked Cargo workspaces, asked of `cargo`,
@@ -1534,133 +1542,6 @@ pub(crate) fn tracked_package_directories(workspace: &Path) -> Result<Vec<PathBu
         .collect())
 }
 
-/// A held cache row whose package the checkout no longer tracks: the one exception to a held
-/// path keeping its link (16_build_volumes.md, "Declared build state"). It is a JavaScript
-/// package's `node_modules/.cache` whose `package.json` the index no longer lists, or a declared
-/// cache beneath a directory a `[build] state` pattern selects and whose expansion no longer names
-/// it, since the index tracks nothing under that directory. `package` is that directory,
-/// checkout-relative: the bound of what a refresh removes for the row.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct RemovedPackageCache {
-    pub state: BuildStatePath,
-    pub package: PathBuf,
-}
-
-/// `held`, a build volume's recorded rows, split into those a refresh links and the caches of
-/// removed packages ([`RemovedPackageCache`]), which it never links. The evidence is the index
-/// listings the fingerprint already takes, kept while the index keeps its identity. A package
-/// that is only uninstalled (its manifest tracked, no `node_modules`), a kept declared path, a
-/// literal entry, a capability's own path and a row whose pattern the declaration dropped keep
-/// their link. A checkout without a Git directory has no listing to judge by and keeps every link.
-pub(crate) fn removed_package_caches(
-    workspace: &Path,
-    held: &[BuildStatePath],
-) -> Result<(Vec<BuildStatePath>, Vec<RemovedPackageCache>)> {
-    let mut linked = Vec::with_capacity(held.len());
-    let mut removed = Vec::new();
-    if fs::symlink_metadata(workspace.join(".git")).is_err() {
-        linked.extend_from_slice(held);
-        return Ok((linked, removed));
-    }
-    let mut packages: Option<BTreeSet<PathBuf>> = None;
-    let mut declared: Option<(Vec<DeclaredState>, BTreeSet<PathBuf>)> = None;
-    for state in held {
-        let path = state.checkout.as_path();
-        let package = if state.is_declared() {
-            if state.keep {
-                None
-            } else {
-                if declared.is_none() {
-                    let settings = super::workspace_config(workspace)?;
-                    let expanded = expand_declared(workspace, settings.build_state())?
-                        .into_iter()
-                        .map(|path| path.checkout.as_path().to_owned())
-                        .collect();
-                    declared = Some((settings.build_state().to_vec(), expanded));
-                }
-                let (entries, expanded) = declared.as_ref().expect("loaded above");
-                if expanded.contains(path) {
-                    None
-                } else {
-                    selected_package(entries, path)
-                }
-            }
-        } else if let Some(package) = javascript_package(path) {
-            if packages.is_none() {
-                packages = Some(
-                    tracked_package_directories(workspace)?
-                        .into_iter()
-                        .collect(),
-                );
-            }
-            let tracked = packages.as_ref().expect("loaded above");
-            (!tracked.contains(&workspace.join(package))).then(|| package.to_owned())
-        } else {
-            None
-        };
-        match package {
-            Some(package) => removed.push(RemovedPackageCache {
-                state: state.clone(),
-                package,
-            }),
-            None => linked.push(state.clone()),
-        }
-    }
-    Ok((linked, removed))
-}
-
-/// The package directory of a JavaScript package's tool cache, `<package>/node_modules/.cache`;
-/// none for the checkout root's, whose package is the checkout itself.
-fn javascript_package(path: &Path) -> Option<&Path> {
-    if path.file_name()? != ".cache" {
-        return None;
-    }
-    let modules = path.parent()?;
-    if modules.file_name()? != "node_modules" {
-        return None;
-    }
-    modules
-        .parent()
-        .filter(|package| !package.as_os_str().is_empty())
-}
-
-/// The directory that a `[build] state` pattern the declaration does not keep selects for the
-/// declared `path`, each selector component matching one directory level as Git's glob pathspec
-/// reads it; none when no such pattern has `path`'s shape.
-fn selected_package(entries: &[DeclaredState], path: &Path) -> Option<PathBuf> {
-    entries.iter().find_map(|entry| {
-        let DeclaredState::Pattern {
-            selector,
-            state,
-            keep: false,
-        } = entry
-        else {
-            return None;
-        };
-        let depth = selector.components().count();
-        let package: PathBuf = path.components().take(depth).collect();
-        (package.components().count() == depth
-            && path.strip_prefix(&package).ok()? == state.as_path()
-            && selector
-                .components()
-                .zip(package.components())
-                .all(|(pattern, name)| level_matches(pattern.as_os_str(), name.as_os_str())))
-        .then_some(package)
-    })
-}
-
-/// Whether the directory `name` is what the selector component `pattern` reads: itself, or a
-/// match of its `*`, `?` and `[...]` (`fnmatch(3)`).
-fn level_matches(pattern: &OsStr, name: &OsStr) -> bool {
-    let (Ok(pattern), Ok(name)) = (
-        std::ffi::CString::new(pattern.as_bytes()),
-        std::ffi::CString::new(name.as_bytes()),
-    ) else {
-        return false;
-    };
-    // SAFETY: both are NUL-terminated strings that outlive the call, which only reads them.
-    unsafe { libc::fnmatch(pattern.as_ptr(), name.as_ptr(), 0) == 0 }
-}
 fn tracked_manifests(
     workspace: &Path,
     directory: &Path,
@@ -2999,7 +2880,18 @@ printf '%s:%s\n' "$index" "$PWD"
         };
         let state = cargo_paths(&fixture);
         assert!(state.findings.is_empty(), "{:?}", state.findings);
-        assert_eq!(state.paths, expected(&["a", "b"]));
+        let entries = [
+            BuildStatePath::declared(".cache/lmao").unwrap(),
+            BuildStatePath::declared("packages/*/.cache/lmao").unwrap(),
+        ];
+        assert_eq!(
+            state.paths, entries,
+            "discovery records the pattern as declared, not the paths it names"
+        );
+        assert_eq!(
+            expand(&fixture.root, &state.paths).unwrap(),
+            expected(&["a", "b"])
+        );
         assert!(
             !fixture.root.join("packages/a/.cache").exists(),
             "discovery makes nothing"
@@ -3011,8 +2903,10 @@ printf '%s:%s\n' "$index" "$PWD"
             tracked_manifest_fingerprint(&fixture.root).unwrap(),
             "a newly tracked package moves the fingerprint"
         );
+        let rediscovered = cargo_paths(&fixture).paths;
+        assert_eq!(rediscovered, entries, "the declaration did not change");
         assert_eq!(
-            cargo_paths(&fixture).paths,
+            expand(&fixture.root, &rediscovered).unwrap(),
             expected(&["a", "b", "untracked"])
         );
 
@@ -3051,7 +2945,7 @@ printf '%s:%s\n' "$index" "$PWD"
             assert!(state.findings.is_empty(), "{keep}: {:?}", state.findings);
             let b = BuildStatePath::declared("packages/b/.pin").unwrap();
             assert_eq!(
-                state.paths,
+                expand(&fixture.root, &state.paths).unwrap(),
                 [
                     BuildStatePath::declared(".cache/lmao").unwrap(),
                     BuildStatePath::declared("packages/a/.pin").unwrap().kept(),
@@ -3060,65 +2954,6 @@ printf '%s:%s\n' "$index" "$PWD"
                 "{keep}"
             );
         }
-    }
-
-    /// A held cache is a removed package's on the index's evidence alone. A JavaScript package's
-    /// cache is one once its `package.json` is untracked, but not while the package is only
-    /// uninstalled. A declared cache is one once a pattern the declaration does not keep selects
-    /// its directory and the index tracks nothing under it. A kept path, a literal, the checkout
-    /// root's cache, a capability's own path and a row whose pattern was dropped keep their link,
-    /// and so does every row of a checkout without Git. Tracked again, the package's caches are
-    /// linked again.
-    #[test]
-    fn a_removed_package_s_caches_are_told_apart_by_the_index_alone() {
-        let fixture = Fixture::new();
-        write(
-            &fixture,
-            ".cowshed.toml",
-            "[build]\nstate = [\"packages/*/.cache/lmao\", \"packages/*/.pin\", \".cache/ttsc\"]\nkeep = [\"packages/*/.pin\"]\n",
-        );
-        let cache = |path: &str| BuildStatePath::new(path, path).unwrap();
-        let declared = |path: &str| BuildStatePath::declared(path).unwrap();
-        let gone = [
-            cache("packages/gone/node_modules/.cache"),
-            declared("packages/gone/.cache/lmao"),
-        ];
-        let mut held = vec![
-            cache("node_modules/.cache"),
-            cache("packages/a/node_modules/.cache"),
-            BuildStatePath::new(".nx/cache", "nx/cache").unwrap(),
-            declared("packages/a/.cache/lmao"),
-            declared("packages/gone/.pin").kept(),
-            declared(".cache/ttsc"),
-            declared("dropped/gone/.cache/lmao"),
-        ];
-        held.extend(gone.iter().cloned());
-        let unjudged = removed_package_caches(&fixture.root, &held).unwrap();
-        assert_eq!(unjudged, (held.clone(), Vec::new()), "no Git, no evidence");
-
-        git(&fixture, &["init", "--quiet"]);
-        write(&fixture, "package.json", "{}\n");
-        write(&fixture, "packages/a/package.json", "{}\n");
-        git(&fixture, &["add", "--", "."]);
-        let (linked, removed) = removed_package_caches(&fixture.root, &held).unwrap();
-        assert_eq!(
-            removed,
-            gone.iter()
-                .map(|state| RemovedPackageCache {
-                    state: state.clone(),
-                    package: PathBuf::from("packages/gone"),
-                })
-                .collect::<Vec<_>>()
-        );
-        assert_eq!(linked, held[..held.len() - gone.len()]);
-
-        write(&fixture, "packages/gone/package.json", "{}\n");
-        git(&fixture, &["add", "--", "packages/gone/package.json"]);
-        assert_eq!(
-            removed_package_caches(&fixture.root, &held).unwrap(),
-            (held.clone(), Vec::new()),
-            "a package tracked again"
-        );
     }
 
     /// A resident exec's build-state fingerprint is kept while every input its reading depended on

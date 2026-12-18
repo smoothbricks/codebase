@@ -3,6 +3,7 @@
 use std::ffi::CStr;
 
 /// Set `name` to `value` on `path` itself; the raw result of `lsetxattr`.
+#[cfg(test)]
 pub(super) fn set_attribute(path: &CStr, name: &CStr, value: &[u8]) -> libc::c_int {
     // SAFETY: the path and name are NUL-terminated and the value is live across the call, which
     // only reads them.

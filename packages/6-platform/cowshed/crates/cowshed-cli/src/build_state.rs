@@ -45,12 +45,10 @@ pub fn read(checkout: &Path) -> Result<BuildVolumeState> {
     BuildVolumeState::read_optional(&link)?.ok_or_else(missing_volume)
 }
 
-/// The checkout's recorded build-state links, as `--json` prints them and `host.buildState`
-/// answers.
-pub fn listing(state: BuildVolumeState) -> BuildStateListing {
+/// The checkout's build-state links, as `--json` prints them and `host.buildState` answers.
+pub fn listing(paths: Vec<BuildStatePath>) -> BuildStateListing {
     BuildStateListing {
-        paths: state
-            .paths
+        paths: paths
             .into_iter()
             .map(|path: BuildStatePath| BuildStateLink {
                 checkout: path.checkout.into_path_buf(),
@@ -60,8 +58,9 @@ pub fn listing(state: BuildVolumeState) -> BuildStateListing {
     }
 }
 
-/// The recorded build state of the checkout containing `start`.
-pub fn read_at(start: &Path) -> Result<BuildVolumeState> {
+/// Every build-state path the recorded entries name in the checkout containing `start`, as the
+/// repository is now: a `[build] state` pattern is read against the tracked directories.
+pub fn read_at(start: &Path) -> Result<Vec<BuildStatePath>> {
     let start = fs::canonicalize(start).map_err(|error| {
         CowshedError::environment_missing(
             format!(
@@ -77,7 +76,7 @@ pub fn read_at(start: &Path) -> Result<BuildVolumeState> {
             "run from a git checkout or pass --project <git-root>",
         )
     })?;
-    read(checkout)
+    read(checkout)?.named(checkout)
 }
 
 pub fn dispatch<W: Write, E: Write>(
@@ -85,11 +84,11 @@ pub fn dispatch<W: Write, E: Write>(
     json: bool,
     output: &mut Output<W, E>,
 ) -> Result<i32> {
-    let state = read_at(start)?;
+    let paths = read_at(start)?;
     if json {
-        output.bare_record(&listing(state)).map_err(write_error)?;
+        output.bare_record(&listing(paths)).map_err(write_error)?;
     } else {
-        for path in &state.paths {
+        for path in &paths {
             output
                 .bare_line(
                     format!(
@@ -184,11 +183,12 @@ mod tests {
         assert_eq!(nested_stdout, stdout);
         assert!(nested_stderr.is_empty());
         assert!(stderr.is_empty());
+        // The paths the entries name, sorted by checkout path.
         assert_eq!(
             serde_json::from_slice::<serde_json::Value>(&stdout).unwrap(),
             serde_json::json!({"paths": [
-                {"checkout": "nested/out/cargo", "volume": "cargo/nested"},
-                {"checkout": ".nx/cache", "volume": "nx/cache"}
+                {"checkout": ".nx/cache", "volume": "nx/cache"},
+                {"checkout": "nested/out/cargo", "volume": "cargo/nested"}
             ]})
         );
         assert_eq!(read(&checkout).unwrap(), state);

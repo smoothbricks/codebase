@@ -288,14 +288,23 @@ pub struct CapturedBuildVolume {
     pub creating: BuildVolumeHold,
 }
 
-/// The build-state paths a volume holds, as written at its root ([`STATE_FILE`]), the
+/// What a build volume holds, as written at its root ([`STATE_FILE`]): the build-state entries
+/// as discovery found them, a `[build] state` pattern as the one entry it is declared as and
+/// never the paths it names; the
 /// fingerprint of the tracked build inputs they were discovered from
 /// (`capabilities::tracked_manifest_fingerprint`): while it matches, nothing is rediscovered, and
 /// the realpath of mbx reached through the canonical Cargo route, recording target ownership
 /// rather than enabling the capability (15_capabilities.md, "mbx detection"), and the Cargo
 /// target directories mbx manages in the checkout, as that discovery found them.
+///
+/// Build state is a cache of what the repository builds, so the repository says which paths
+/// exist: [`Self::named`] reads them from a checkout at every refresh, and [`Self::held`] reads
+/// from the volume itself which of them it holds data for (16_build_volumes.md, "Declared build
+/// state"). No per-path row is recorded, so a path the repository stops naming is not linked
+/// again.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct BuildVolumeState {
+    /// The entries: a literal path, or a pattern (`BuildStatePath::pattern`).
     pub paths: Vec<BuildStatePath>,
     pub fingerprint: Option<String>,
     pub mbx: Option<PathBuf>,
@@ -405,17 +414,98 @@ impl BuildVolumeState {
         write_json(&path, &wire).map_err(|error| record_error(&path, &error))
     }
 
-    /// This state with each `discovered` path it does not hold yet added and each `released` path
-    /// dropped, recorded at `fingerprint` with the `mbx` discovery resolved and `released` as the
-    /// Cargo targets mbx manages, and the paths added
-    /// and dropped. A path already held keeps its volume name: links are fixed once made
-    /// (16_build_volumes.md, "One link per checkout"); only a discovery that found the path's owner
-    /// gone off the volume releases it (a Cargo target under mbx). A new path that overlaps a held
-    /// one is refused, naming both. A held path takes each discovered path's seed policy and
-    /// `[build] keep` from its contributor.
-    /// Complete canonical discovery resolves an unowned legacy path to rebuildable state,
-    /// without moving its fixed volume name or changing already-known retained ownership.
-    pub fn with_discovered(
+    /// Every path the entries name in the checkout at `checkout` as it is now
+    /// (`capabilities::expand`): the paths a refresh links.
+    pub fn named(&self, checkout: &Path) -> crate::Result<Vec<BuildStatePath>> {
+        crate::capabilities::expand(checkout, &self.paths)
+    }
+
+    /// Every path the entries name whose directory the volume mounted at `volume_root` may hold:
+    /// each literal entry, and each match of a pattern among the directories the volume has. What
+    /// a seed, a clone or a fork does to the volume's own directories reads this, never a
+    /// checkout.
+    pub fn held(&self, volume_root: &Path) -> crate::Result<Vec<BuildStatePath>> {
+        let mut held = Vec::new();
+        for entry in &self.paths {
+            if entry.pattern().is_none() {
+                held.push(entry.clone());
+                continue;
+            }
+            let levels = entry.checkout.as_path().components().count();
+            let root = volume_root.join(
+                entry
+                    .volume
+                    .as_path()
+                    .ancestors()
+                    .nth(levels)
+                    .expect("a declared entry's volume name ends in its checkout path"),
+            );
+            let mut matched = vec![PathBuf::new()];
+            for level in entry.checkout.as_path().components() {
+                let level = level.as_os_str();
+                if !crate::capabilities::is_glob(level) {
+                    for path in &mut matched {
+                        path.push(level);
+                    }
+                    continue;
+                }
+                let mut next = Vec::new();
+                for path in matched {
+                    let directory = root.join(&path);
+                    let entries = match fs::read_dir(&directory) {
+                        Ok(entries) => entries,
+                        Err(error)
+                            if matches!(
+                                error.kind(),
+                                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                            ) =>
+                        {
+                            continue;
+                        }
+                        Err(error) => {
+                            return Err(io_error("list held build state", &directory, &error));
+                        }
+                    };
+                    for found in entries {
+                        let found = found.map_err(|error| {
+                            io_error("list held build state", &directory, &error)
+                        })?;
+                        if crate::capabilities::level_matches(level, &found.file_name()) {
+                            next.push(path.join(found.file_name()));
+                        }
+                    }
+                }
+                matched = next;
+            }
+            matched.sort();
+            for path in matched {
+                if fs::symlink_metadata(root.join(&path)).is_ok_and(|metadata| metadata.is_dir()) {
+                    held.push(entry.at(&path).map_err(|reason| {
+                        crate::CowshedError::integrity(
+                            format!(
+                                "build volume {} holds {}, which {reason}",
+                                volume_root.display(),
+                                path.display()
+                            ),
+                            "cowshed doctor --json",
+                        )
+                    })?);
+                }
+            }
+        }
+        Ok(held)
+    }
+
+    /// This state as a discovery at `fingerprint` found it: exactly the `discovered` entries,
+    /// with the `mbx` it resolved and `released` as the Cargo targets mbx manages; then the
+    /// entries this state did not hold, and the `released` ones it did (a Cargo target under
+    /// mbx), whose link and volume directory go. An entry this state holds keeps its volume name:
+    /// links are fixed once made (16_build_volumes.md, "One link per checkout"). Nothing else is
+    /// carried over: an entry the repository no longer declares, or no capability detects, is
+    /// gone from the record, and what the volume holds for it stays where it is, unlinked
+    /// (16_build_volumes.md, "Declared build state"). Entries that overlap are refused, naming
+    /// both.
+    pub fn discovered(
         &self,
         discovered: &[BuildStatePath],
         released: &[BuildStatePath],
@@ -423,46 +513,37 @@ impl BuildVolumeState {
         fingerprint: String,
         volume_root: &Path,
     ) -> crate::Result<(Self, Vec<BuildStatePath>, Vec<BuildStatePath>)> {
-        let is_released = |held: &BuildStatePath| {
-            released
+        let holds = |paths: &[BuildStatePath], path: &BuildStatePath| {
+            paths
                 .iter()
-                .any(|path| path.checkout.as_path() == held.checkout.as_path())
+                .any(|held| held.checkout.as_path() == path.checkout.as_path())
         };
         let dropped: Vec<BuildStatePath> = self
             .paths
             .iter()
-            .filter(|held| is_released(held))
+            .filter(|held| holds(released, held))
             .cloned()
             .collect();
-        let mut paths: Vec<BuildStatePath> = self
-            .paths
+        let paths: Vec<BuildStatePath> = discovered
             .iter()
-            .filter(|held| !is_released(held))
-            .cloned()
-            .collect();
-        let added: Vec<BuildStatePath> = discovered
-            .iter()
-            .filter(|path| {
-                !paths
+            .filter(|path| !holds(released, path))
+            .map(|path| {
+                let mut path = path.clone();
+                if let Some(held) = self
+                    .paths
                     .iter()
-                    .any(|held| held.checkout.as_path() == path.checkout.as_path())
+                    .find(|held| held.checkout == path.checkout)
+                {
+                    path.volume.clone_from(&held.volume);
+                }
+                path
             })
+            .collect();
+        let added: Vec<BuildStatePath> = paths
+            .iter()
+            .filter(|path| !holds(&self.paths, path))
             .cloned()
             .collect();
-        for held in &mut paths {
-            if let Some(current) = discovered
-                .iter()
-                .find(|path| path.checkout == held.checkout)
-            {
-                held.retention = current.retention;
-                held.clone_invalid.clone_from(&current.clone_invalid);
-                held.keep = current.keep;
-            } else if held.retention == crate::capabilities::SeedRetention::Unrecorded {
-                held.retention = crate::capabilities::SeedRetention::Rebuild;
-                held.clone_invalid.clear();
-            }
-        }
-        paths.extend(added.iter().cloned());
         disjoint(&paths)
             .map_err(|(left, right)| overlapping(&volume_root.join(STATE_FILE), left, right))?;
         Ok((
@@ -522,7 +603,7 @@ impl BuildVolumeState {
         }
         let volume = fs::canonicalize(volume_root)
             .map_err(|error| io_error("resolve new clone volume", volume_root, &error))?;
-        for path in &self.paths {
+        for path in &self.held(volume_root)? {
             if path.clone_invalid.is_empty() {
                 continue;
             }
@@ -593,8 +674,9 @@ impl BuildVolumeState {
         let kept = |path: &BuildStatePath| {
             path.retained() || BuildStateTool::of(path) == BuildStateTool::Nx
         };
+        let held = self.held(volume_root)?;
         cowshed_os::timing::timed("fork", format_args!("rebuildable"), || {
-            for path in self.paths.iter().filter(|path| !kept(path)) {
+            for path in held.iter().filter(|path| !kept(path)) {
                 let relative = path.volume.as_path();
                 let directory = volume_root.join(relative);
                 match fs::symlink_metadata(&directory) {
@@ -1890,8 +1972,11 @@ mod tests {
         BuildVolumeLayout::new(&project).unwrap()
     }
 
+    /// A discovery replaces what the state records: an entry it still finds keeps its volume
+    /// name with the discovery's policy, one it no longer finds leaves the record, and no byte of
+    /// the volume moves.
     #[test]
-    fn retained_metadata_rediscovery_keeps_live_paths_and_bytes() {
+    fn a_discovery_replaces_the_recorded_entries_and_moves_no_bytes() {
         let root =
             crate::temp_root::TempRoot::new_in(&std::env::temp_dir(), "cs-retained-metadata");
         fs::create_dir_all(root.join("volume/old-index")).unwrap();
@@ -1910,7 +1995,7 @@ mod tests {
             .discard_on_clone("owner.pid")
             .unwrap();
         let (next, added, dropped) = old
-            .with_discovered(
+            .discovered(
                 std::slice::from_ref(&policy),
                 &[],
                 None,
@@ -1919,20 +2004,19 @@ mod tests {
             )
             .unwrap();
         assert!(added.is_empty() && dropped.is_empty());
+        assert_eq!(next.paths.len(), 1, "an entry no longer found is not held");
         assert_eq!(
             next.paths[0].volume, old.paths[0].volume,
             "metadata never moves a fixed link"
         );
         assert!(next.paths[0].retained());
         assert_eq!(next.paths[0].clone_invalid, policy.clone_invalid);
+        let resolved = old.with_seed_retention(std::slice::from_ref(&policy));
+        assert_eq!(resolved.paths[0], next.paths[0]);
         assert_eq!(
-            next.paths[1].retention,
+            resolved.paths[1].retention,
             crate::capabilities::SeedRetention::Rebuild,
-            "canonical discovery resolves an unowned legacy cache without another refresh loop"
-        );
-        assert_eq!(
-            old.with_seed_retention(std::slice::from_ref(&policy)).paths,
-            next.paths
+            "a seed of a legacy record resolves an unowned cache without a discovery"
         );
         assert_eq!(
             fs::read(volume.join("old-index/marker")).unwrap(),
@@ -1944,6 +2028,57 @@ mod tests {
         assert_eq!(
             BuildVolumeState::read(&root.join("roundtrip")).unwrap(),
             next
+        );
+    }
+
+    /// The state records a pattern as the one entry it is declared as. Which paths it names is
+    /// read where it is needed: from the volume's own directories for what a seed, a clone or a
+    /// fork does to the volume.
+    #[test]
+    fn a_pattern_is_one_entry_and_the_volume_says_which_paths_it_holds() {
+        let root = crate::temp_root::TempRoot::new_in(&std::env::temp_dir(), "cs-pattern-entry");
+        let volume = root.join("volume");
+        for held in [
+            "declared/packages/a/x/.cache/lmao",
+            "declared/packages/b/y/.cache/lmao",
+            "declared/packages/b/z/.cache",
+            "declared/packages/shallow/.cache/lmao",
+            "declared/.cache/tool",
+            "nx/cache",
+        ] {
+            fs::create_dir_all(volume.join(held)).unwrap();
+        }
+        fs::write(volume.join("declared/packages/file"), b"not a directory").unwrap();
+        let pattern = BuildStatePath::declared("packages/*/*/.cache/lmao").unwrap();
+        let literal = BuildStatePath::declared(".cache/tool").unwrap();
+        let absent = BuildStatePath::declared(".cache/absent").unwrap();
+        let nx = BuildStatePath::new(".nx/cache", "nx/cache").unwrap();
+        let (state, added, _) = BuildVolumeState::default()
+            .discovered(
+                &[literal.clone(), absent.clone(), nx.clone(), pattern.clone()],
+                &[],
+                None,
+                "declared".into(),
+                &volume,
+            )
+            .unwrap();
+        assert_eq!(added.len(), 4);
+        state.write(&volume).unwrap();
+        let read = BuildVolumeState::read(&volume).unwrap();
+        assert_eq!(
+            read.paths,
+            [literal.clone(), absent.clone(), nx.clone(), pattern],
+            "the pattern is recorded as declared, never as its matches"
+        );
+        assert_eq!(
+            read.held(&volume).unwrap(),
+            [
+                literal,
+                absent,
+                nx,
+                BuildStatePath::declared("packages/a/x/.cache/lmao").unwrap(),
+                BuildStatePath::declared("packages/b/y/.cache/lmao").unwrap(),
+            ]
         );
     }
 
@@ -1965,7 +2100,7 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         let (kept, _, _) = BuildVolumeState::default()
-            .with_discovered(
+            .discovered(
                 &[pin.clone().kept(), traces.clone()],
                 &[],
                 None,
@@ -1981,7 +2116,7 @@ mod tests {
             [BuildStateTool::Declared, BuildStateTool::DeclaredCache]
         );
         let (unkept, _, _) = read
-            .with_discovered(&[pin, traces], &[], None, "unkept".into(), &volume)
+            .discovered(&[pin, traces], &[], None, "unkept".into(), &volume)
             .unwrap();
         assert_eq!(
             tools(&unkept),
@@ -2687,10 +2822,10 @@ mod tests {
         fs::remove_dir_all(&root).unwrap();
     }
 
-    /// Rediscovery adds only what the state does not hold yet; a held path keeps its volume name
-    /// (links never move), and a new path inside a held one is refused by name.
+    /// A discovery records what it found; an entry the state already holds keeps its volume name
+    /// (links never move), and entries inside one another are refused by name.
     #[test]
-    fn rediscovered_paths_are_added_never_moved() {
+    fn a_rediscovered_entry_keeps_its_volume_name() {
         let state = BuildVolumeState {
             paths: vec![BuildStatePath::new("target", "target").unwrap()],
             fingerprint: Some("old".to_owned()),
@@ -2702,14 +2837,17 @@ mod tests {
             BuildStatePath::new("tools/x/target", "tools-x-target").unwrap(),
         ];
         let (next, added, dropped) = state
-            .with_discovered(&discovered, &[], None, "new".to_owned(), Path::new("/v"))
+            .discovered(&discovered, &[], None, "new".to_owned(), Path::new("/v"))
             .unwrap();
         assert_eq!(added, [discovered[1].clone()]);
         assert_eq!(next.paths, [state.paths[0].clone(), discovered[1].clone()]);
         assert_eq!(next.fingerprint.as_deref(), Some("new"));
-        let inside = [BuildStatePath::new("target/sub", "sub").unwrap()];
+        let inside = [
+            BuildStatePath::new("target", "target").unwrap(),
+            BuildStatePath::new("target/sub", "sub").unwrap(),
+        ];
         let error = state
-            .with_discovered(&inside, &[], None, "new".to_owned(), Path::new("/v"))
+            .discovered(&inside, &[], None, "new".to_owned(), Path::new("/v"))
             .unwrap_err();
         assert!(error.message.contains("target/sub"), "{error:?}");
         assert!(dropped.is_empty());
@@ -2730,7 +2868,7 @@ mod tests {
         };
         let pin = PathBuf::from("/pinned/mbx-1.28.0/bin/mbx");
         let (next, added, dropped) = state
-            .with_discovered(
+            .discovered(
                 std::slice::from_ref(&nx),
                 std::slice::from_ref(&target),
                 Some(pin.clone()),

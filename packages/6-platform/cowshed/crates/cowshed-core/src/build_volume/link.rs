@@ -95,7 +95,8 @@ pub fn unlink(checkout: &Path) -> Result<()> {
 }
 
 /// Make every build-state path of `checkout` the fixed relative link through its build link,
-/// with the directory it names present in the volume mounted at `volume`.
+/// with the directory it names present in the volume mounted at `volume`. Each path's parent
+/// directory already stands ([`hung`]): no directory is made in the checkout for a link.
 ///
 /// The links are made once and never changed (16_build_volumes.md, "One link per checkout"): a
 /// path already holding its exact link is left alone, an absent one is created, and anything
@@ -149,10 +150,11 @@ pub fn settled(checkout: &Path, volume: &Path, paths: &[BuildStatePath]) -> bool
 /// How a build-state path differs from what a refresh leaves there.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Unsettled {
-    /// Nothing is there, where a link belongs: a tool removed it, and its next run makes a
-    /// directory in its place; or a declared path whose link this checkout lacks, never made here
-    /// (a fork of main, main after a land, a cache's first refresh) or removed by a tool, a kept
-    /// one (`[build] keep`) only while its volume directory holds entries.
+    /// Nothing is there, where a link belongs and its parent directory stands: a tool removed
+    /// it, and its next run makes a directory in its place; or a declared path whose link this
+    /// checkout lacks, never made here (a fork of main, main after a land, a cache's first
+    /// refresh) or removed by a tool, a kept one (`[build] keep`) only while its volume directory
+    /// holds entries.
     Missing,
     /// A real directory displaced the link: a tool removed it and wrote there since, off the
     /// volume.
@@ -174,9 +176,10 @@ impl std::fmt::Display for Unsettled {
 
 /// Every build-state path of `checkout` that is not what a refresh at an unchanged fingerprint
 /// leaves it (`migrate::adopt_paths`): its fixed link, under real parent directories, reaching
-/// its directory in the volume mounted at `volume`; or, for a kept declared path (`[build] keep`)
-/// nothing occupies whose volume directory holds no entry, nothing at all. Reads only; repairing or
-/// reporting each is the refresh's.
+/// its directory in the volume mounted at `volume`; or nothing at all, for a path whose parent
+/// directory the checkout does not have ([`parent_stands`]) and for a kept declared path
+/// (`[build] keep`) nothing occupies whose volume directory holds no entry. Reads only; repairing
+/// or reporting each is the refresh's.
 pub fn unsettled(
     checkout: &Path,
     volume: &Path,
@@ -190,11 +193,12 @@ pub fn unsettled(
             let found = match fs::symlink_metadata(&at) {
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {
                     // An unreadable volume directory is unsettled: the refresh reports it.
-                    (BuildStateTool::of(state) != BuildStateTool::Declared
-                        || !matches!(
-                            volume_holds(volume, state),
-                            Ok(VolumeHolds::Nothing | VolumeHolds::EmptyDirectory)
-                        ))
+                    (parent_stands(checkout, path)
+                        && (BuildStateTool::of(state) != BuildStateTool::Declared
+                            || !matches!(
+                                volume_holds(volume, state),
+                                Ok(VolumeHolds::Nothing | VolumeHolds::EmptyDirectory)
+                            )))
                     .then_some(Unsettled::Missing)
                 }
                 Ok(metadata) if metadata.file_type().is_symlink() => {
@@ -221,40 +225,56 @@ pub fn is_fixed_link(checkout: &Path, state: &BuildStatePath) -> bool {
             .is_ok_and(|target| target == relative_target(path, state.volume.as_path()))
 }
 
-/// Take each removed package's cache off the checkout (`removed_package_caches`): its link, only
-/// where the path holds exactly the fixed link its row names ([`is_fixed_link`]), then each
-/// directory from the link's up to the package's own, that one included, while it is empty and
-/// carries the mark [`contained_parent`] gives a directory it made ([`made_by_cowshed`]). A
-/// directory that stood before the link, made by Git, a tool or the user, stays though empty, and
-/// so does every directory above it. It never removes a directory above the package's, anything
-/// the volume holds behind the link, or whatever else holds the path. Returns the paths whose link
-/// it removed.
-pub(crate) fn unlink_removed(
-    checkout: &Path,
-    removed: &[crate::capabilities::RemovedPackageCache],
-) -> Result<Vec<PathBuf>> {
+/// Whether the parent directory of the build-state path `relative` stands in `checkout`, so a
+/// link can hang there. Build state is a cache of what the repository builds: a link hangs only
+/// under a directory the checkout already has, made by Git, a tool or the user, and cowshed makes
+/// none for it (16_build_volumes.md, "One link per checkout"). A parent that is something other
+/// than a directory stands too: the refresh refuses it ([`contained_parent`]). A path inside
+/// cowshed's own `.cowshed`, where it makes its directories, always has one. Reads only.
+pub(crate) fn parent_stands(checkout: &Path, relative: &Path) -> bool {
+    let Some(parent) = relative
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty() && !parent.starts_with(OWN))
+    else {
+        return true;
+    };
+    !matches!(
+        fs::symlink_metadata(checkout.join(parent)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound
+    )
+}
+
+/// Take each of `paths`, which the repository no longer names, off the
+/// checkout: its link, only where the path holds exactly the fixed link ([`is_fixed_link`]), then
+/// each directory above it while it is empty and carries the mark of one cowshed made for a link
+/// ([`made_by_cowshed`]). A directory made by Git, a tool or the user stays though empty, and so
+/// does every directory above it. It never removes anything the volume holds behind the link, or
+/// whatever else holds the path. Says each link it removed on stderr and returns their paths.
+pub(crate) fn unhang(checkout: &Path, paths: &[BuildStatePath]) -> Result<Vec<PathBuf>> {
     let failed = |path: &Path, error: io::Error| {
         CowshedError::integrity(
             format!(
-                "cannot take the build-state link of a package the checkout no longer tracks off \
-                 {}: {error}",
+                "cannot take the build-state link the repository no longer names off {}: {error}",
                 path.display()
             ),
             "repair the path and retry; `cowshed doctor` reports each checkout's build link",
         )
     };
     let mut unlinked = Vec::new();
-    for cache in removed {
-        if !is_fixed_link(checkout, &cache.state) {
-            continue;
-        }
-        let path = cache.state.checkout.as_path();
+    for state in paths {
+        let path = state.checkout.as_path();
         let at = checkout.join(path);
-        fs::remove_file(&at).map_err(|error| failed(&at, error))?;
-        unlinked.push(path.to_owned());
-        let package = checkout.join(&cache.package);
+        if is_fixed_link(checkout, state) {
+            fs::remove_file(&at).map_err(|error| failed(&at, error))?;
+            cowshed_os::eprintln!(
+                "cowshed: took the build-state link off {}: the repository no longer names it, \
+                 and the build volume keeps what it holds",
+                at.display()
+            );
+            unlinked.push(path.to_owned());
+        }
         for directory in at.ancestors().skip(1) {
-            if !directory.starts_with(&package) || !made_by_cowshed(directory) {
+            if directory == checkout || !made_by_cowshed(directory) {
                 break;
             }
             match fs::remove_dir(directory) {
@@ -297,7 +317,7 @@ pub(crate) fn volume_holds(volume: &Path, state: &BuildStatePath) -> io::Result<
 }
 
 /// Whether every directory between `checkout` and `relative`'s parent is a real directory, as
-/// [`contained_parent`] requires before it links there.
+/// [`contained_parent`] requires before anything links there.
 fn real_parents(checkout: &Path, relative: &Path) -> bool {
     let mut parent = checkout.to_path_buf();
     let Some(parents) = relative.parent() else {
@@ -494,28 +514,29 @@ pub fn relative_target(checkout_path: &Path, volume_path: &Path) -> PathBuf {
     target
 }
 
-/// The extended attribute a directory [`contained_parent`] made carries: cowshed's proof that it,
-/// not Git, a tool or the user, made the directory, which [`unlink_removed`] requires before it
-/// removes one. It is the directory's own, so it goes with the directory and travels with it in a
-/// clone; a directory something else made in its place carries none.
+/// The extended attribute of a directory cowshed made for a link, while it still made a link's
+/// missing parents: cowshed's proof that it, not Git, a tool or the user, made the directory,
+/// which [`unhang`] requires before it removes one. It is the directory's own, so it goes with
+/// the directory and travels with it in a clone; a directory something else made in its place
+/// carries none. Nothing sets it any more: a refresh makes no directory for a link.
 const MADE_BY_COWSHED: &std::ffi::CStr = c"user.cowshed.made-for-link";
 
-/// Give the directory `directory` cowshed just made the mark [`made_by_cowshed`] reads. A file
-/// system holding no extended attributes leaves it unmarked, so never removed by cowshed.
+/// Cowshed's own directory in a checkout: the one place it makes directories.
+const OWN: &str = ".cowshed";
+
+/// Give `directory` the mark [`made_by_cowshed`] reads, as a directory cowshed once made for a
+/// link carries it.
+#[cfg(test)]
 fn mark_made(directory: &Path) -> io::Result<()> {
     let path = std::ffi::CString::new(directory.as_os_str().as_bytes())?;
     if platform::set_attribute(&path, MADE_BY_COWSHED, &[1u8]) == 0 {
         return Ok(());
     }
-    let error = io::Error::last_os_error();
-    if error.raw_os_error() == Some(libc::ENOTSUP) {
-        return Ok(());
-    }
-    Err(error)
+    Err(io::Error::last_os_error())
 }
 
-/// Whether `directory` carries the mark [`contained_parent`] gives each directory it makes. Reads
-/// only; a directory it cannot read the mark of is not proven cowshed's.
+/// Whether `directory` carries the mark of a directory cowshed made for a link. Reads only; a
+/// directory it cannot read the mark of is not proven cowshed's.
 fn made_by_cowshed(directory: &Path) -> bool {
     let Ok(path) = std::ffi::CString::new(directory.as_os_str().as_bytes()) else {
         return false;
@@ -523,10 +544,11 @@ fn made_by_cowshed(directory: &Path) -> bool {
     platform::attribute_length(&path, MADE_BY_COWSHED) >= 0
 }
 
-/// The real parent directory of `relative` inside `checkout`, created where missing, and its
-/// file name. No component between the checkout and the parent may be a symlink: a link planted
-/// there would aim the rename and the removal at a directory outside the checkout. Each directory
-/// it creates carries the mark [`made_by_cowshed`] reads, set before anything else can enter it.
+/// The real parent directory of `relative` inside `checkout` and its file name. No component
+/// between the checkout and the parent may be a symlink: a link planted there would aim the
+/// rename and the removal at a directory outside the checkout. A missing directory is an error:
+/// the checkout's directories are the repository's, a tool's or the user's to make, never
+/// cowshed's ([`hung`]). Only inside its own `.cowshed` does it make one.
 pub(crate) fn contained_parent<'a>(
     checkout: &Path,
     relative: &'a Path,
@@ -555,9 +577,8 @@ pub(crate) fn contained_parent<'a>(
                     format!("{} is not a real directory", parent.display()),
                 ));
             }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            Err(error) if error.kind() == io::ErrorKind::NotFound && relative.starts_with(OWN) => {
                 fs::create_dir(&parent)?;
-                mark_made(&parent)?;
             }
             Err(error) => return Err(error),
         }
@@ -590,6 +611,38 @@ fn link_error(path: &Path, error: &io::Error) -> CowshedError {
     )
 }
 
+/// `state`'s fixed link as cowshed made it while it still made a link's missing parents: each one
+/// created and marked ([`made_by_cowshed`]), then the link. Checkouts cloned from those days carry
+/// such directories.
+#[cfg(test)]
+pub(crate) fn link_with_made_parents(checkout: &Path, state: &BuildStatePath) {
+    let path = state.checkout.as_path();
+    let mut parent = checkout.to_path_buf();
+    for component in path.parent().into_iter().flat_map(Path::components) {
+        parent.push(component);
+        if fs::symlink_metadata(&parent).is_err() {
+            fs::create_dir(&parent).unwrap();
+            mark_made(&parent).unwrap();
+        }
+    }
+    std::os::unix::fs::symlink(
+        relative_target(path, state.volume.as_path()),
+        checkout.join(path),
+    )
+    .unwrap();
+}
+
+/// The parent directory of each of `paths` in `checkout`, made as Git, an install or a tool makes
+/// it: where a link can hang ([`parent_stands`]).
+#[cfg(test)]
+pub(crate) fn stand_parents(checkout: &Path, paths: &[BuildStatePath]) {
+    for state in paths {
+        if let Some(parent) = state.checkout.as_path().parent() {
+            fs::create_dir_all(checkout.join(parent)).unwrap();
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -604,6 +657,8 @@ mod tests {
                 uuid::Uuid::new_v4().simple()
             ));
             fs::create_dir_all(root.join("checkout/.cowshed")).unwrap();
+            // What Nx and the repository made before any link: the parents of `paths()`.
+            stand_parents(&root.join("checkout"), &paths());
             fs::create_dir_all(root.join("volume-a")).unwrap();
             fs::create_dir_all(root.join("volume-b")).unwrap();
             Self(root)
@@ -663,7 +718,8 @@ mod tests {
     }
 
     /// A declared path `[build] keep` does not name is a cache, linked like a capability's: where
-    /// nothing is, a refresh makes its link, so a resident `exec` sends the job through it.
+    /// nothing is and its parent directory stands, a refresh makes its link, so a resident `exec`
+    /// sends the job through it. Without the parent there is nothing to link and nothing to make.
     #[test]
     fn a_declared_cache_nothing_occupies_is_missing_its_link() {
         let scratch = Scratch::new("declared-cache");
@@ -671,6 +727,11 @@ mod tests {
         let volume = scratch.volume("volume-a");
         point(&checkout, &volume).unwrap();
         let paths = [BuildStatePath::declared("packages/a/.cache/lmao").unwrap()];
+        assert!(
+            settled(&checkout, &volume, &paths),
+            "no directory for a link to hang under"
+        );
+        stand_parents(&checkout, &paths);
         assert_eq!(
             unsettled(&checkout, &volume, &paths),
             [(PathBuf::from("packages/a/.cache/lmao"), Unsettled::Missing)]
@@ -703,7 +764,7 @@ mod tests {
             !settled(&checkout, &volume, &paths),
             "a declared path that appeared is linked by the refresh"
         );
-        fs::remove_dir_all(checkout.join("upstream")).unwrap();
+        fs::remove_dir(checkout.join("upstream/build")).unwrap();
 
         fs::create_dir_all(volume.join("declared/upstream/build")).unwrap();
         assert!(
@@ -841,7 +902,7 @@ mod tests {
             "the build state is untouched"
         );
         assert!(
-            !checkout.join(".nx").exists(),
+            fs::symlink_metadata(checkout.join(".nx/cache")).is_err(),
             "nothing was linked before the refusal"
         );
         // `cargo clean` removed the link and the next build made a real directory there.
@@ -868,6 +929,7 @@ mod tests {
         let checkout = scratch.checkout();
         let volume = scratch.volume("volume-a");
         point(&checkout, &volume).unwrap();
+        fs::remove_dir_all(checkout.join("packages")).unwrap();
         std::os::unix::fs::symlink(scratch.volume("volume-b"), checkout.join("packages")).unwrap();
         let error = link_paths(&checkout, &volume, &paths()).unwrap_err();
         assert!(error.message.contains("not a real directory"), "{error}");
@@ -883,68 +945,87 @@ mod tests {
         assert!(point(&checkout, &scratch.volume("volume-a")).is_err());
     }
 
-    /// A removed package's cache leaves the checkout by its exact link alone, with only the
-    /// directories cowshed made for that link that it leaves empty: up to the package's own and
-    /// none above it, while a directory that stood before the link, the package's own included,
-    /// stays though empty. The volume keeps what it held. A directory holding anything else stays,
-    /// and a link aimed elsewhere or a real directory at the path is left as it is.
+    /// A path the repository no longer names leaves the checkout by its exact link alone, with
+    /// each directory cowshed once made for a link that this leaves empty, and never one that
+    /// Git, a tool or the user made, though empty. The volume keeps what it held, and a link
+    /// aimed elsewhere or a real directory at a path is left as it is. A link hangs only where
+    /// its parent directory stands, and linking makes none but inside cowshed's own directory.
     #[test]
-    fn unlinking_a_removed_package_s_cache_takes_only_its_exact_link_and_what_it_emptied() {
-        let scratch = Scratch::new("removed-package");
+    fn a_path_no_longer_named_leaves_by_its_link_and_what_cowshed_made_for_it() {
+        let scratch = Scratch::new("unnamed");
         let checkout = scratch.checkout();
         let volume = scratch.volume("volume-a");
         point(&checkout, &volume).unwrap();
-        let removed = |path: &str, package: &str| crate::capabilities::RemovedPackageCache {
-            state: if path.ends_with("node_modules/.cache") {
-                BuildStatePath::new(path, path).unwrap()
-            } else {
-                BuildStatePath::declared(path).unwrap()
-            },
-            package: PathBuf::from(package),
+        let cache = |package: &str| {
+            let path = format!("packages/{package}/node_modules/.cache");
+            BuildStatePath::new(&path, &path).unwrap()
         };
-        let gone = [
-            removed("packages/gone/node_modules/.cache", "packages/gone"),
-            removed("packages/gone/.cache/lmao", "packages/gone"),
-        ];
-        let partial = removed("packages/partial/.cache/lmao", "packages/partial");
-        let foreign = removed("packages/foreign/.cache/lmao", "packages/foreign");
-        let real = removed("packages/real/node_modules/.cache", "packages/real");
-        let own = [
-            removed("packages/own/node_modules/.cache", "packages/own"),
-            removed("packages/own/.cache/lmao", "packages/own"),
-        ];
-        let mut linked: Vec<BuildStatePath> = gone
-            .iter()
-            .chain(&own)
-            .map(|cache| cache.state.clone())
-            .collect();
-        linked.push(partial.state.clone());
-        // The package and its install tree stand before any link: a checkout and an install made them.
-        fs::create_dir_all(checkout.join("packages/own/node_modules")).unwrap();
-        link_paths(&checkout, &volume, &linked).unwrap();
-        for state in &linked {
-            fs::write(
-                volume.join(state.volume.as_path()).join("warm"),
-                b"volume bytes",
-            )
-            .unwrap();
+        let lmao = |package: &str| {
+            BuildStatePath::declared(&format!("packages/{package}/.cache/lmao")).unwrap()
+        };
+        // What a checkout, an install or a tool made, before any link.
+        for stood in [
+            "packages/own/node_modules",
+            "packages/empty",
+            "packages/foreign/.cache",
+            "packages/real/node_modules/.cache",
+            "packages/partial",
+        ] {
+            fs::create_dir_all(checkout.join(stood)).unwrap();
         }
-        fs::create_dir_all(checkout.join("packages/empty")).unwrap();
         fs::write(checkout.join("packages/partial/notes"), b"not cowshed's").unwrap();
-        fs::create_dir_all(checkout.join("packages/foreign/.cache")).unwrap();
         std::os::unix::fs::symlink("elsewhere", checkout.join("packages/foreign/.cache/lmao"))
             .unwrap();
-        fs::create_dir_all(checkout.join("packages/real/node_modules/.cache")).unwrap();
         fs::write(
             checkout.join("packages/real/node_modules/.cache/real"),
             b"not cowshed's",
         )
         .unwrap();
-        let mut caches = gone.to_vec();
-        caches.extend(own.iter().cloned());
-        caches.extend([partial, foreign, real]);
+        // What cowshed once made for a link.
+        let made = [
+            cache("gone"),
+            lmao("gone"),
+            cache("own"),
+            lmao("own"),
+            lmao("partial"),
+        ];
+        for state in &made {
+            link_with_made_parents(&checkout, state);
+            let directory = volume.join(state.volume.as_path());
+            fs::create_dir_all(&directory).unwrap();
+            fs::write(directory.join("warm"), b"volume bytes").unwrap();
+        }
+        for (state, stands) in [
+            (lmao("gone"), true),
+            (lmao("empty"), false),
+            (lmao("absent"), false),
+            (cache("real"), true),
+            (BuildStatePath::new("target", "target").unwrap(), true),
+            (
+                BuildStatePath::new(".cowshed/cache/compile", "compile").unwrap(),
+                true,
+            ),
+        ] {
+            assert_eq!(
+                parent_stands(&checkout, state.checkout.as_path()),
+                stands,
+                "{}",
+                state.checkout.as_path().display()
+            );
+        }
+        let unnamed = [
+            cache("gone"),
+            lmao("gone"),
+            cache("own"),
+            lmao("own"),
+            lmao("partial"),
+            lmao("foreign"),
+            cache("real"),
+            lmao("empty"),
+            lmao("absent"),
+        ];
         assert_eq!(
-            unlink_removed(&checkout, &caches).unwrap(),
+            unhang(&checkout, &unnamed).unwrap(),
             [
                 PathBuf::from("packages/gone/node_modules/.cache"),
                 PathBuf::from("packages/gone/.cache/lmao"),
@@ -961,21 +1042,18 @@ mod tests {
             !checkout.join("packages/own/.cache").exists(),
             "cowshed made it"
         );
-        for stood in ["packages/own", "packages/own/node_modules"] {
+        for stood in [
+            "packages/own/node_modules",
+            "packages/empty",
+            "packages/partial",
+        ] {
             assert!(
                 checkout.join(stood).is_dir(),
                 "{stood} stood before its link"
             );
         }
-        assert!(
-            checkout.join("packages/empty").is_dir(),
-            "above the package's directory"
-        );
         assert!(!checkout.join("packages/partial/.cache").exists());
-        assert_eq!(
-            fs::read(checkout.join("packages/partial/notes")).unwrap(),
-            b"not cowshed's"
-        );
+        assert!(!checkout.join("packages/absent").exists());
         assert_eq!(
             fs::read_link(checkout.join("packages/foreign/.cache/lmao")).unwrap(),
             Path::new("elsewhere")
@@ -984,15 +1062,22 @@ mod tests {
             fs::read(checkout.join("packages/real/node_modules/.cache/real")).unwrap(),
             b"not cowshed's"
         );
-        for state in &linked {
+        for state in &made {
             assert_eq!(
                 fs::read(volume.join(state.volume.as_path()).join("warm")).unwrap(),
                 b"volume bytes"
             );
         }
         assert!(
-            unlink_removed(&checkout, &caches).unwrap().is_empty(),
+            unhang(&checkout, &unnamed).unwrap().is_empty(),
             "nothing is left to take"
         );
+        // Linking makes a directory only inside cowshed's own.
+        let error = link_paths(&checkout, &volume, &[lmao("absent")]).unwrap_err();
+        assert!(error.message.contains("cannot link build state"), "{error}");
+        assert!(!checkout.join("packages/absent").exists());
+        let own = [BuildStatePath::new(".cowshed/cache/compile", "compile").unwrap()];
+        link_paths(&checkout, &volume, &own).unwrap();
+        assert!(is_fixed_link(&checkout, &own[0]));
     }
 }
