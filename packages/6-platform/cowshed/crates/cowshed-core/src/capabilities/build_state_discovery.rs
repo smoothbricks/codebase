@@ -206,14 +206,15 @@ impl BuildStateDiscovery {
 /// JavaScript package contributes its `node_modules/.cache`.
 const DISCOVERY_REVISION: &[u8] = b"cowshed build-state discovery 13";
 
-/// The manifest whose directory, once installed, holds a JavaScript package's tool caches.
+/// A JavaScript package's manifest: where an install makes or removes a package tree.
 const PACKAGE_MANIFEST: &str = "package.json";
 
 /// Track the files Cargo reads, including unstaged edits, but not caller or untracked inputs.
 /// One index query supplies the path set, shared with the detectors' tracked-manifest
 /// conventions; BLAKE3 hashes their working-tree bytes. A tracked `package.json` contributes
-/// whether its package is installed, not its bytes: only that decides its build state, and a
-/// dependency edit must not rediscover Cargo. Source-image clones inherit the matching
+/// its path alone, neither its bytes nor whether it is installed: no build state hangs on
+/// either, and a dependency edit or an install must not rediscover Cargo. Source-image clones
+/// inherit the matching
 /// fingerprint and links; capability config/markers, the expansion of the declared build state
 /// (a newly tracked package joins a pattern) and a new [`DISCOVERY_REVISION`] invalidate it.
 ///
@@ -269,9 +270,7 @@ fn tracked_manifest_fingerprint_reading(workspace: &Path, reads: &mut Reads) -> 
         digest.update(name);
         digest.update(&[0]);
         if relative.file_name() == Some(std::ffi::OsStr::new(PACKAGE_MANIFEST)) {
-            digest.update(&[u8::from(installed_package_reading(
-                workspace, &path, reads,
-            )?)]);
+            digest.update(&[0]);
         } else if super::convention_file_reading(workspace, &path, reads)? {
             let bytes = fs::read(&path).map_err(|error| super::detection_error(&path, error))?;
             digest.update(&[1]);
@@ -823,13 +822,9 @@ pub fn discover_build_state(
         paths: detected.contribution.build_state,
         ..BuildStateDiscovery::default()
     };
-    let caches = javascript_tool_caches(
-        context,
-        config.capabilities(),
-        &detected.active,
-        &mut tracked,
-    )?;
-    merge_build_state(&mut result.paths, caches)?;
+    if let Some(cache) = javascript_compile_cache(&detected.active)? {
+        merge_build_state(&mut result.paths, vec![cache])?;
+    }
     discover_cargo_targets(context, &config, &mut tracked, cargo, &mut result)?;
     let declared: Vec<BuildStatePath> = config
         .build_state()
@@ -1198,51 +1193,19 @@ struct CargoMetadata {
     build_directory: Option<PathBuf>,
 }
 
-/// The JavaScript tool caches of every package a detected JavaScript package manager installed:
-/// a tracked `package.json` beside a real `node_modules` directory. Each contributes its own
-/// `node_modules/.cache` to the build volume. That directory is rewritten on every run, rebuilt
-/// when missing and reused only by the tree that wrote it, which is build state
-/// (16_build_volumes.md); left on the source volume, every run's writes fragment an image that
-/// clones share. A tracked `package.json` the package manager never installed, such as a
-/// fixture's, contributes nothing, and none under `node_modules` is a package of the project.
-/// Any of them active also contributes the checkout's module compile cache,
-/// [`NODE_COMPILE_CACHE_CHECKOUT`] at the volume's [`NODE_COMPILE_CACHE_DIRECTORY`]: Node and Bun
+/// The checkout's module compile cache, [`NODE_COMPILE_CACHE_CHECKOUT`] at the volume's
+/// [`NODE_COMPILE_CACHE_DIRECTORY`], where a JavaScript package manager is active: Node and Bun
 /// rewrite it as modules change and rebuild it when it is missing, and on the source image every
-/// fork cloned main's whole cache.
-fn javascript_tool_caches(
-    context: &DetectionContext<'_>,
-    overrides: &BTreeMap<CapabilityId, super::CapabilityOverride>,
-    active: &[CapabilityId],
-    tracked: &mut TrackedManifests,
-) -> Result<Vec<BuildStatePath>> {
-    let mut caches = Vec::new();
-    for id in [CapabilityId::Bun, CapabilityId::Npm, CapabilityId::Pnpm] {
-        if !active.contains(&id) {
-            continue;
-        }
-        // Every active manager names the one compile cache; the dedup below keeps one.
-        caches.push(BuildStatePath::new(
-            NODE_COMPILE_CACHE_CHECKOUT,
-            NODE_COMPILE_CACHE_DIRECTORY,
-        )?);
-        let selected = overrides
-            .get(&id)
-            .and_then(|setting| setting.directory.as_ref())
-            .map(|directory| context.workspace_root.join(directory))
-            .unwrap_or_else(|| context.workspace_root.to_owned());
-        super::validate_project_directory(context.workspace_root, &selected)?;
-        let prefix = selected
-            .strip_prefix(context.workspace_root)
-            .expect("directory was contained");
-        visit_installed_javascript_trees(context.workspace_root, prefix, tracked, |tree| {
-            let cache = tree.join(".cache");
-            caches.push(BuildStatePath::from_paths(&cache, &cache)?);
-            Ok(())
-        })?;
-    }
-    caches.sort();
-    caches.dedup();
-    Ok(caches)
+/// fork cloned main's whole cache. It is the one JavaScript path a capability contributes. A
+/// package's `node_modules/.cache` is not build state by convention alone: what tools put there
+/// is theirs to place, and a repository whose tools fill it declares it (`[build] state`,
+/// 16_build_volumes.md, "Declared build state").
+fn javascript_compile_cache(active: &[CapabilityId]) -> Result<Option<BuildStatePath>> {
+    [CapabilityId::Bun, CapabilityId::Npm, CapabilityId::Pnpm]
+        .iter()
+        .any(|id| active.contains(id))
+        .then(|| BuildStatePath::new(NODE_COMPILE_CACHE_CHECKOUT, NODE_COMPILE_CACHE_DIRECTORY))
+        .transpose()
 }
 
 /// The package trees already selected by JavaScript build-state discovery, never dependency stores.
@@ -1286,18 +1249,13 @@ fn visit_installed_javascript_trees(
 /// Whether the package whose tracked manifest is `manifest` is installed: the manifest is a file
 /// in the checkout and a real `node_modules` directory sits beside it.
 fn installed_package(workspace: &Path, manifest: &Path) -> Result<bool> {
-    installed_package_reading(workspace, manifest, &mut Reads::ignoring())
-}
-
-fn installed_package_reading(workspace: &Path, manifest: &Path, reads: &mut Reads) -> Result<bool> {
-    if !super::convention_file_reading(workspace, manifest, reads)? {
+    if !super::convention_file_reading(workspace, manifest, &mut Reads::ignoring())? {
         return Ok(false);
     }
     let modules = manifest
         .parent()
         .expect("a manifest path names a file")
         .join("node_modules");
-    reads.within(workspace, &modules);
     match fs::symlink_metadata(&modules) {
         Ok(metadata) => Ok(metadata.is_dir()),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
@@ -2626,25 +2584,20 @@ printf '%s:%s\n' "$index" "$PWD"
         git(fixture, &["add", "-f", "."]);
     }
 
+    /// A JavaScript package manager contributes the module compile cache and nothing per
+    /// package: an installed package's `node_modules/.cache` is no capability's.
     #[test]
-    fn installed_javascript_packages_contribute_their_tool_caches_and_nothing_else_does() {
+    fn a_javascript_package_manager_contributes_only_the_module_compile_cache() {
         let fixture = Fixture::new();
         javascript_workspace(&fixture);
-        let state = cargo_paths(&fixture);
-        assert!(state.findings.is_empty(), "{:?}", state.findings);
-        assert_eq!(
-            state.paths,
+        let compile_cache =
             [
                 BuildStatePath::new(".cowshed/cache/node-compile-cache", "node-compile-cache")
                     .unwrap(),
-                BuildStatePath::new("node_modules/.cache", "node_modules/.cache").unwrap(),
-                BuildStatePath::new(
-                    "packages/app/node_modules/.cache",
-                    "packages/app/node_modules/.cache"
-                )
-                .unwrap(),
-            ]
-        );
+            ];
+        let state = cargo_paths(&fixture);
+        assert!(state.findings.is_empty(), "{:?}", state.findings);
+        assert_eq!(state.paths, compile_cache);
         assert!(
             !fixture.root.join("node_modules/.cache").exists()
                 && !fixture.root.join("packages/fixture/node_modules").exists()
@@ -2652,26 +2605,14 @@ printf '%s:%s\n' "$index" "$PWD"
             "discovery creates nothing"
         );
 
-        // An override narrows the packages to its directory; disabling the package manager, or
-        // removing its convention, contributes none.
+        // Disabling the package manager, or removing its convention, contributes none.
         write(
             &fixture,
             ".cowshed.toml",
             "[capabilities.bun]\ndirectory = \"packages/app\"\n",
         );
         write(&fixture, "packages/app/bun.lock", "{}\n");
-        assert_eq!(
-            cargo_paths(&fixture).paths,
-            [
-                BuildStatePath::new(".cowshed/cache/node-compile-cache", "node-compile-cache")
-                    .unwrap(),
-                BuildStatePath::new(
-                    "packages/app/node_modules/.cache",
-                    "packages/app/node_modules/.cache"
-                )
-                .unwrap(),
-            ]
-        );
+        assert_eq!(cargo_paths(&fixture).paths, compile_cache);
         write(
             &fixture,
             ".cowshed.toml",
@@ -2684,7 +2625,7 @@ printf '%s:%s\n' "$index" "$PWD"
     }
 
     #[test]
-    fn installing_a_package_refreshes_discovery_but_editing_its_manifest_does_not() {
+    fn neither_installing_a_package_nor_editing_its_manifest_refreshes_discovery() {
         let fixture = Fixture::new();
         javascript_workspace(&fixture);
         let before = tracked_manifest_fingerprint(&fixture.root).unwrap();
@@ -2699,18 +2640,16 @@ printf '%s:%s\n' "$index" "$PWD"
             "a dependency edit leaves where tools write unchanged"
         );
         fs::create_dir(fixture.root.join("packages/fixture/node_modules")).unwrap();
-        assert_ne!(
+        assert_eq!(
             before,
             tracked_manifest_fingerprint(&fixture.root).unwrap(),
-            "a newly installed package adds its tool cache"
+            "an install places no build state"
         );
-        fs::remove_dir(fixture.root.join("packages/fixture/node_modules")).unwrap();
-        assert_eq!(before, tracked_manifest_fingerprint(&fixture.root).unwrap());
         fs::remove_file(fixture.root.join("bun.lock")).unwrap();
         assert_ne!(
             before,
             tracked_manifest_fingerprint(&fixture.root).unwrap(),
-            "the package manager's convention decides whether any cache is build state"
+            "the package manager's convention decides whether the compile cache is build state"
         );
     }
 
@@ -2959,8 +2898,8 @@ printf '%s:%s\n' "$index" "$PWD"
     /// A resident exec's build-state fingerprint is kept while every input its reading depended on
     /// keeps its identity (11_shell.md, "Kept readings"): a second call in an unchanged, settled
     /// checkout serves the kept `Arc<str>` with no manifest read, `.git/index.lock` churn leaves
-    /// it standing, and editing a tracked manifest, tracking a new `package.json`, installing a
-    /// package, editing `.cowshed.toml` `[build] state`, or changing `activation.json` each moves
+    /// it standing, and editing a tracked manifest, tracking a new `package.json`,
+    /// editing `.cowshed.toml` `[build] state`, or changing `activation.json` each moves
     /// the answer. A checkout with `.git/commondir` bypasses the memo.
     #[test]
     fn a_kept_fingerprint_stands_while_unchanged_and_moves_on_each_input() {
@@ -3076,14 +3015,10 @@ printf '%s:%s\n' "$index" "$PWD"
             tracked_manifest_fingerprint(&root).unwrap()
         );
 
-        // Control 2b: installing that tracked package moves the fingerprint.
+        // Control 2b: installing that tracked package places no build state and moves nothing.
         fs::create_dir_all(root.join("packages/extra/node_modules")).unwrap();
         let after_install = tracked_manifest_fingerprint_kept(&root).unwrap();
-        assert_ne!(after_install.as_ref(), after_pkg.as_ref());
-        assert_eq!(
-            after_install.as_ref(),
-            tracked_manifest_fingerprint(&root).unwrap()
-        );
+        assert_eq!(after_install.as_ref(), after_pkg.as_ref());
 
         // Control 3: editing .cowshed.toml [build] state moves the fingerprint.
         put(
