@@ -265,9 +265,18 @@ function isVerboseTraceEnabled(explicitVerbose: boolean | undefined): boolean {
   return isTruthyEnvFlag(process.env.LMAO_TEST_TRACE_VERBOSE);
 }
 
+/**
+ * The sink a run writes, named once when the run is configured: what the run reports at its end is the file it
+ * opened, whatever the working directory is by then.
+ */
+type RunSink = { readonly dbPath: string };
+
+function runSink(sqlite: SQLiteWriterConfig | undefined): RunSink | undefined {
+  return sqlite === undefined ? undefined : { dbPath: sqlite.dbPath ?? defaultTraceDbPath() };
+}
 type TracerFactoryOptions<B extends OpContextBinding> = {
   binding: B;
-  sqlite: SQLiteWriterConfig | undefined;
+  sqlite: RunSink | undefined;
   verbose: boolean;
 };
 
@@ -283,7 +292,7 @@ function createRootTracer<B extends OpContextBinding>({
 
   if (sqlite) {
     // Every test process opens this one sink at once; it must already be WAL when its path appears.
-    const db = openWalDatabase(sqlite.dbPath ?? defaultTraceDbPath(), (path) => new Database(path));
+    const db = openWalDatabase(sqlite.dbPath, (path) => new Database(path));
     // liveChildRows: a test's start row is in the sink before its body runs, so a killed run names the test that hung.
     const sqliteTracer = new SQLiteTracer(binding, {
       ...tracerOptions,
@@ -374,12 +383,12 @@ function startTestRun<B extends OpContextBinding>(options: TracerFactoryOptions<
 async function endTestRun<B extends OpContextBinding>(
   scope: 'instance' | 'global',
   run: ActiveTestRun<B>,
-  sqlite: SQLiteWriterConfig | undefined,
+  sqlite: RunSink | undefined,
 ): Promise<void> {
   cleanupDebug(`${scope}.afterAll:start`);
   cleanupDebugActiveHandles(`${scope}.afterAll:handles:start`);
   const sink: TraceSink | undefined = sqlite
-    ? { path: sqlite.dbPath ?? defaultTraceDbPath(), traceId: run.rootCtx.buffer.trace_id }
+    ? { path: sqlite.dbPath, traceId: run.rootCtx.buffer.trace_id }
     : undefined;
   try {
     cleanupDebug(`${scope}.rootTrace:resolve`);
@@ -560,7 +569,7 @@ function createTestTracerInstance<
       const verboseTrace = isVerboseTraceEnabled(options?.verbose);
       runConfig = {
         binding: extendedBinding,
-        sqlite: options?.sqlite,
+        sqlite: runSink(options?.sqlite),
         verbose: verboseTrace,
       };
 
@@ -640,7 +649,7 @@ export function initTraceTestRun<B extends OpContextBinding>(opContext: B, optio
   const verbose = isVerboseTraceEnabled(options?.verbose);
   _globalRunConfig = {
     binding: extendedBinding,
-    sqlite: options?.sqlite,
+    sqlite: runSink(options?.sqlite),
     verbose,
   };
   _globalActiveRun = startTestRun(_globalRunConfig);

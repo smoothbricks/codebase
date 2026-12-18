@@ -78,4 +78,43 @@ describe('the trace sink of a package', () => {
     const root = makeTree({ 'solo/package.json': '{}' });
     expect(traceDbPath(join(root, 'solo')).startsWith(join(root, 'solo'))).toBe(true);
   });
+
+  for (const marker of ['directory', 'worktree file'] as const) {
+    it(`stays inside its own repository checkout (.git ${marker}) under another repository's workspace`, () => {
+      const root = makeTree({
+        'package.json': '{"workspaces":["vendor/*"]}',
+        'vendor/inner/package.json': '{"workspaces":["packages/*"]}',
+        'vendor/inner/packages/app/package.json': '{}',
+        'vendor/inner/packages/app/src/file.ts': '',
+        ...(marker === 'directory'
+          ? { 'vendor/inner/.git/HEAD': 'ref: refs/heads/main\n' }
+          : { 'vendor/inner/.git': 'gitdir: /elsewhere/worktrees/inner\n' }),
+      });
+      const inner = join(root, 'vendor/inner');
+      const sink = join(inner, TRACE_DB_DIRECTORY, 'packages/app', TRACE_DB_FILENAME);
+      expect(defaultTraceDbPath(join(inner, 'packages/app/src'))).toBe(sink);
+      expect(traceDbPath(inner)).toBe(join(inner, TRACE_DB_DIRECTORY, TRACE_DB_FILENAME));
+    });
+  }
+
+  it('keeps a standalone checkout under another repository workspace in its own tree', () => {
+    const root = makeTree({
+      'package.json': '{"workspaces":["vendor/*"]}',
+      'vendor/solo/package.json': '{}',
+      'vendor/solo/.git/HEAD': 'ref: refs/heads/main\n',
+      'vendor/solo/scripts/run.ts': '',
+    });
+    const solo = join(root, 'vendor/solo');
+    expect(defaultTraceDbPath(join(solo, 'scripts'))).toBe(join(solo, TRACE_DB_DIRECTORY, TRACE_DB_FILENAME));
+  });
+
+  it('reads the object form of workspaces as it reads the array', () => {
+    const root = makeTree({
+      'package.json': '{"workspaces":{"packages":["packages/*"]}}',
+      'packages/app/package.json': '{}',
+    });
+    expect(traceDbPath(join(root, 'packages/app'))).toBe(
+      join(root, TRACE_DB_DIRECTORY, 'packages/app', TRACE_DB_FILENAME),
+    );
+  });
 });

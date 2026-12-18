@@ -29,7 +29,9 @@ function readWorkspacePatterns(packageJsonPath: string): readonly string[] | nul
     const parsed: unknown = JSON.parse(readFileSync(packageJsonPath, 'utf8'));
     if (typeof parsed !== 'object' || parsed === null) return null;
     const workspaces: unknown = Reflect.get(parsed, 'workspaces');
-    const patterns = Array.isArray(workspaces) ? workspaces : null;
+    // Both declared forms: the array, and the object whose `packages` holds it.
+    const declared: unknown = Array.isArray(workspaces) ? workspaces : Reflect.get(Object(workspaces), 'packages');
+    const patterns = Array.isArray(declared) ? declared : null;
     if (!patterns) return null;
     return patterns.filter((entry): entry is string => typeof entry === 'string');
   } catch {
@@ -93,11 +95,17 @@ export function resolveConsumerTarget(startDir: string): ConsumerTarget {
   }
 }
 
+/** Whether `directory` is the top of a repository checkout: it holds `.git`, a directory or a worktree's file. */
+function isCheckoutTop(directory: string): boolean {
+  return existsSync(join(directory, '.git'));
+}
+
 function checkoutRoot(directory: string): string {
   let root = directory;
   let at = directory;
   while (true) {
     if (readWorkspacePatterns(join(at, 'package.json')) !== null) root = at;
+    if (isCheckoutTop(at)) return root;
     const parent = dirname(at);
     if (parent === at) return root;
     at = parent;
@@ -114,8 +122,12 @@ function checkoutRoot(directory: string): string {
  * per package (cowshed: 146 build-volume links in one consumer repository).
  *
  * The checkout root is the outermost ancestor whose `package.json` declares
- * `workspaces`: outermost, because a checkout may hold a nested workspace of
- * its own. A package no workspace holds is its own root.
+ * `workspaces`, searched no higher than the top of the package's own
+ * repository checkout (the directory holding `.git`). Outermost, because a
+ * checkout may hold a nested workspace of its own; bounded, because a
+ * checkout cloned under another repository's workspace keeps its sinks in its
+ * own tree, where its own build state is declared. A package no workspace
+ * holds is its own root.
  */
 export function traceDbPath(packageRoot: string): string {
   const directory = resolve(packageRoot);
@@ -125,11 +137,16 @@ export function traceDbPath(packageRoot: string): string {
 
 /**
  * The sink used whenever a caller configures SQLite output without naming one:
- * that of the package `cwd` is in, or of `cwd` itself where no `package.json`
- * is above it.
+ * that of the package `cwd` is in, or of `cwd` itself where its repository
+ * checkout holds no `package.json` at or above it.
  */
 export function defaultTraceDbPath(cwd: string = process.cwd()): string {
-  const target = resolveConsumerTarget(cwd);
-  if (target.kind === 'package') return traceDbPath(target.packageRoot);
-  return traceDbPath(target.kind === 'workspace-root' ? target.workspaceRoot : cwd);
+  const start = resolve(cwd);
+  let at = start;
+  while (!existsSync(join(at, 'package.json'))) {
+    const parent = dirname(at);
+    if (parent === at || isCheckoutTop(at)) return traceDbPath(start);
+    at = parent;
+  }
+  return traceDbPath(at);
 }
