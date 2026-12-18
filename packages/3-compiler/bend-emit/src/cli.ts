@@ -351,9 +351,6 @@ export async function run(argv: readonly string[]): Promise<void> {
     modelName,
     functions: opt('--fns').split(',').filter(Boolean),
     laws: selectedLaws,
-    ...(rest.includes('--all-proven')
-      ? { allProven: { exclude: optRequired('--exclude-fns').split(',').filter(Boolean) } }
-      : {}),
     ...(claimMode !== undefined ? { claimMode } : {}),
     ...(counterexamples.length > 0 ? { counterexamples } : {}),
     machines,
