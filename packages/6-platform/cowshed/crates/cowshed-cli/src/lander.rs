@@ -71,11 +71,16 @@ impl Lander {
         let (end, ended) = oneshot::channel();
         match exit {
             Some(exit) if start_time(self.pid)? == Some(self.started) => {
-                // One thread parked in the kernel's exit notification until the lander ends; the
-                // process ends by `exit`, which does not wait for it.
-                tokio::task::spawn_blocking(move || {
-                    let _ = end.send(exit.wait());
-                });
+                // One detached thread parked in the kernel's exit notification until the lander
+                // ends. It belongs to no runtime: a runtime dropped while the lander still runs (an
+                // exec unwinding a panic) never waits for it, and the process ends without joining
+                // it. As a runtime blocking task it held that drop until the land ended, and the
+                // land waits for this exec: a deadlock.
+                std::thread::Builder::new()
+                    .name("lander-watch".to_owned())
+                    .spawn(move || {
+                        let _ = end.send(exit.wait());
+                    })?;
             }
             Some(_) | None => {
                 let _ = end.send(Ok(()));
@@ -209,6 +214,48 @@ mod tests {
         };
         let mut recycled = Some(other.watch().expect("watch a pid another process holds"));
         assert_eq!(Watch::ended(&mut recycled).await, other.pid);
+    }
+
+    /// The watch of a running lander belongs to no async runtime: it can be made outside one,
+    /// and a runtime dropped while the lander still runs returns without waiting for it. An exec
+    /// that unwinds while its land runs therefore ends, instead of holding the land that waits
+    /// for it.
+    #[test]
+    fn a_lander_watch_belongs_to_no_runtime_and_never_holds_one_open() {
+        let mut stand_in = Command::new("sh")
+            .args(["-c", "read line"])
+            .stdin(Stdio::piped())
+            .spawn()
+            .expect("a stand-in lander");
+        let pid = i32::try_from(stand_in.id()).expect("a pid");
+        let started = super::start_time(pid)
+            .expect("the stand-in's start time")
+            .expect("the stand-in runs");
+        let lander = Lander { pid, started };
+        let mut outside = Some(lander.watch().expect("watch a lander outside any runtime"));
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("a runtime");
+        let inside = runtime
+            .block_on(async { lander.watch() })
+            .expect("watch a lander inside a runtime");
+        drop(runtime);
+        drop(inside);
+        assert!(
+            stand_in.try_wait().expect("the stand-in's state").is_none(),
+            "the runtime was dropped while the lander still runs"
+        );
+        stand_in
+            .stdin
+            .take()
+            .expect("the stand-in's stdin")
+            .write_all(b"end\n")
+            .expect("release the stand-in");
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("a runtime");
+        assert_eq!(runtime.block_on(Watch::ended(&mut outside)), pid);
+        stand_in.wait_bounded().expect("reap the stand-in");
     }
 
     /// A name that is no `<pid>:<start time>` is refused with the name, never taken for a pid.
