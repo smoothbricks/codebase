@@ -103,4 +103,18 @@ describe('resolveConsumerTarget', () => {
     expect(target.kind).toBe('package');
     if (target.kind === 'package') expect(target.packageRoot).toBe(join(root, 'repo', 'pkg'));
   });
+
+  it('finds no consumer above the top of a repository checkout that holds no package.json', () => {
+    const root = makeTree(['repo/vendor/inner/.git', 'repo/vendor/inner/src'], {
+      'repo/package.json': '{"workspaces":["vendor/*"]}',
+    });
+    const target = resolveConsumerTarget(join(root, 'repo', 'vendor', 'inner', 'src'));
+    expect(target.kind).toBe('not-found');
+    if (target.kind === 'not-found') {
+      expect(target.searched).toEqual([
+        join(root, 'repo', 'vendor', 'inner', 'src', 'package.json'),
+        join(root, 'repo', 'vendor', 'inner', 'package.json'),
+      ]);
+    }
+  });
 });

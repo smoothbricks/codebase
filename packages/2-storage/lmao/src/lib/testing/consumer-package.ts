@@ -64,35 +64,45 @@ function expandWorkspaceMembers(workspaceRoot: string, patterns: readonly string
 }
 
 /**
- * Walk up from `startDir` to the nearest directory holding a `package.json`.
+ * The nearest directory at or above `startDir` holding a `package.json`, with
+ * every path probed. The search ends at the top of the repository checkout
+ * `startDir` is in, after probing it: a manifest above that belongs to another
+ * repository, which is not the consumer whose tests are running.
+ */
+function nearestManifest(startDir: string): {
+  readonly directory: string | null;
+  readonly searched: readonly string[];
+} {
+  const searched: string[] = [];
+  let directory = resolve(startDir);
+  while (true) {
+    const packageJsonPath = join(directory, 'package.json');
+    searched.push(packageJsonPath);
+    if (existsSync(packageJsonPath)) return { directory, searched };
+    const parent = dirname(directory);
+    if (parent === directory || isCheckoutTop(directory)) return { directory: null, searched };
+    directory = parent;
+  }
+}
+
+/**
+ * Walk up from `startDir` to the nearest directory holding a `package.json`,
+ * no higher than the top of its repository checkout.
  * A nearest package.json that declares `workspaces` is a workspace-root run
  * (cwd sits at or under the root but inside no member package — a member's own
  * package.json would have been nearer); its members are expanded for the
  * cross-package tracer scan.
  */
 export function resolveConsumerTarget(startDir: string): ConsumerTarget {
-  const searched: string[] = [];
-  let directory = resolve(startDir);
-  while (true) {
-    const packageJsonPath = join(directory, 'package.json');
-    searched.push(packageJsonPath);
-    if (existsSync(packageJsonPath)) {
-      const workspacePatterns = readWorkspacePatterns(packageJsonPath);
-      if (workspacePatterns !== null) {
-        return {
-          kind: 'workspace-root',
-          workspaceRoot: directory,
-          packageRoots: expandWorkspaceMembers(directory, workspacePatterns),
-        };
-      }
-      return { kind: 'package', packageRoot: directory };
-    }
-    const parent = dirname(directory);
-    if (parent === directory) {
-      return { kind: 'not-found', searched };
-    }
-    directory = parent;
-  }
+  const { directory, searched } = nearestManifest(startDir);
+  if (directory === null) return { kind: 'not-found', searched };
+  const workspacePatterns = readWorkspacePatterns(join(directory, 'package.json'));
+  if (workspacePatterns === null) return { kind: 'package', packageRoot: directory };
+  return {
+    kind: 'workspace-root',
+    workspaceRoot: directory,
+    packageRoots: expandWorkspaceMembers(directory, workspacePatterns),
+  };
 }
 
 /** Whether `directory` is the top of a repository checkout: it holds `.git`, a directory or a worktree's file. */
@@ -141,12 +151,5 @@ export function traceDbPath(packageRoot: string): string {
  * checkout holds no `package.json` at or above it.
  */
 export function defaultTraceDbPath(cwd: string = process.cwd()): string {
-  const start = resolve(cwd);
-  let at = start;
-  while (!existsSync(join(at, 'package.json'))) {
-    const parent = dirname(at);
-    if (parent === at || isCheckoutTop(at)) return traceDbPath(start);
-    at = parent;
-  }
-  return traceDbPath(at);
+  return traceDbPath(nearestManifest(cwd).directory ?? cwd);
 }

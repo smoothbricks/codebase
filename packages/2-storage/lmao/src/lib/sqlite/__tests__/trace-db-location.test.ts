@@ -108,6 +108,15 @@ describe('the trace sink of a package', () => {
     expect(defaultTraceDbPath(join(solo, 'scripts'))).toBe(join(solo, TRACE_DB_DIRECTORY, TRACE_DB_FILENAME));
   });
 
+  it('keeps a checkout without any package.json out of the workspace of the repository above it', () => {
+    const root = makeTree({
+      'package.json': '{"workspaces":["vendor/*"]}',
+      'vendor/inner/.git/HEAD': 'ref: refs/heads/main\n',
+      'vendor/inner/src/file.ts': '',
+    });
+    const src = join(root, 'vendor/inner/src');
+    expect(defaultTraceDbPath(src)).toBe(join(src, TRACE_DB_DIRECTORY, TRACE_DB_FILENAME));
+  });
   it('reads the object form of workspaces as it reads the array', () => {
     const root = makeTree({
       'package.json': '{"workspaces":{"packages":["packages/*"]}}',
