@@ -3104,10 +3104,15 @@ describe('@smoothbricks/nx-plugin inferred targets', () => {
         '{workspaceRoot}/**/.cargo/config.toml',
         '!{workspaceRoot}/**/target/**',
       ]);
-      // The root owns the one workspace clippy, run from the workspace root.
-      expect(String(root['cargo-lint']?.options?.commands?.[1])).toContain('clippy --workspace');
-      expect(root['cargo-lint']?.options?.cwd).toBe('.');
-      expect(root['cargo-lint']?.dependsOn).toContain('cargo-fetch');
+      // The root aggregates per-package cargo-lint targets; root lint does not run clippy for untouched crates.
+      expect(root['cargo-lint']?.executor).toBe('nx:noop');
+      expect(root['cargo-lint']?.dependsOn).toEqual(
+        expect.arrayContaining([
+          { projects: ['runtime'], target: 'cargo-lint' },
+          { projects: ['native'], target: 'cargo-lint' },
+          { projects: ['wasm'], target: 'cargo-lint' },
+        ]),
+      );
       expect(root['cargo-test']?.dependsOn).toHaveLength(6);
 
       for (const name of ['shard1', 'shard2', 'exceptions-shard1', 'exceptions-shard2']) {
@@ -3123,8 +3128,12 @@ describe('@smoothbricks/nx-plugin inferred targets', () => {
         'cargo-test-runtime-core-exceptions-shard1',
         'cargo-test-runtime-core-exceptions-shard2',
       ]);
-      // A package owning crates validates through the root's one clippy verdict.
-      expect(runtime['cargo-lint']?.dependsOn).toEqual([{ projects: [rootProject], target: 'cargo-lint' }]);
+      // Each package owning crates lints only its own crates, depending on root cargo-fetch.
+      expect(runtime['cargo-lint']?.executor).toBe('nx:run-commands');
+      expect(runtime['cargo-lint']?.options?.cwd).toBe('.');
+      expect(String(runtime['cargo-lint']?.options?.commands?.[0])).toBe('cargo fmt --check -p runtime-core');
+      expect(String(runtime['cargo-lint']?.options?.commands?.[1])).toContain('clippy -p runtime-core --all-targets');
+      expect(runtime['cargo-lint']?.dependsOn).toContainEqual(rootFetch);
       expect(runtime.lint?.dependsOn).toEqual(['cargo-lint']);
       expect(runtime['cargo-lint-runtime-core']).toBeUndefined();
       expect(runtime.clean).toBeUndefined();
@@ -3243,43 +3252,39 @@ describe('@smoothbricks/nx-plugin inferred targets', () => {
       const group = projects.get('packages/group')?.targets ?? {};
       const inner = projects.get('nested')?.targets ?? {};
       const leaf = projects.get('nested/modules/leaf')?.targets ?? {};
-      // Each cargo workspace root runs one clippy over all its members; the
-      // packages owning crates validate through that verdict.
+      // Each package owning Cargo crates lints only its own crates; workspace-anchored inputs
+      // stay scoped to each package's crate closure instead of coupling the whole workspace.
       expect(outer['cargo-lint']?.options?.cwd).toBe('.');
-      expect(String(outer['cargo-lint']?.options?.commands?.[1])).toContain('clippy --workspace');
-      // Workspace-anchored, because Nx hashes a `{projectRoot}` glob against
-      // only the files its project owns, and the group project owns alpha and
-      // beta: spelled from the root project, those globs hash nothing and the
-      // test build replays stale binaries against edited crates.
-      for (const name of ['cargo-lint']) {
-        expect(outer[name]?.inputs).toEqual(
-          expect.arrayContaining([
-            '{workspaceRoot}/packages/group/crates/alpha/**/*',
-            '{workspaceRoot}/packages/group/crates/beta/**/*',
-          ]),
-        );
-        expect(
-          (outer[name]?.inputs ?? []).filter(
-            (input) => typeof input === 'string' && input.startsWith('{projectRoot}/packages/'),
-          ),
-        ).toEqual([]);
-      }
-      expect(group['cargo-lint']?.dependsOn).toEqual([{ projects: ['outer-root'], target: 'cargo-lint' }]);
+      expect(String(outer['cargo-lint']?.options?.commands?.[1])).toContain('clippy -p host-core --all-targets');
+      expect(group['cargo-lint']?.options?.cwd).toBe('.');
+      expect(String(group['cargo-lint']?.options?.commands?.[1])).toContain(
+        'clippy -p alpha-core -p beta-wasm --all-targets',
+      );
+      expect(group['cargo-lint']?.inputs).toEqual(
+        expect.arrayContaining([
+          '{workspaceRoot}/packages/group/crates/alpha/**/*',
+          '{workspaceRoot}/packages/group/crates/beta/**/*',
+        ]),
+      );
+      expect(group['cargo-lint']?.dependsOn).toContainEqual({ projects: ['outer-root'], target: 'cargo-fetch' });
       expect(group.build?.dependsOn).toEqual(['^build', 'tsc-js']);
       expect(outer['cargo-lint-host-core']).toBeUndefined();
       expect(inner['cargo-lint']?.options).toMatchObject({ cwd: 'nested' });
+      expect(String(inner['cargo-lint']?.options?.commands?.[1])).toContain('clippy -p inner-host --all-targets');
       expect(inner['cargo-lint']?.inputs).toContain('{workspaceRoot}/nested/**/*');
-      expect(inner['cargo-lint']?.inputs).toContain('{workspaceRoot}/nested/modules/leaf/**/*');
       expect(inner['cargo-lint']?.inputs).not.toContain('{workspaceRoot}/packages/group/crates/alpha/**/*');
-      expect(leaf['cargo-lint']?.dependsOn).toEqual([{ projects: ['inner-root'], target: 'cargo-lint' }]);
+      expect(leaf['cargo-lint']?.options).toMatchObject({ cwd: 'nested' });
+      expect(String(leaf['cargo-lint']?.options?.commands?.[1])).toContain('clippy -p inner-leaf --all-targets');
+      expect(leaf['cargo-lint']?.inputs).toContain('{workspaceRoot}/nested/modules/leaf/**/*');
+      expect(leaf['cargo-lint']?.dependsOn).toContainEqual({ projects: ['inner-root'], target: 'cargo-fetch' });
       expect(leaf['cargo-lint-inner-leaf']).toBeUndefined();
       expect(leaf['cargo-test-inner-leaf']?.options?.cwd).toBe('nested');
       expect(leaf['cargo-test-inner-leaf']?.dependsOn).toEqual([{ projects: ['inner-root'], target: 'cargo-fetch' }]);
       expect(resolveDeclaredOverInferred(group, declared, 'cargo-lint')).toMatchObject({
-        executor: 'nx:noop',
+        executor: 'nx:run-commands',
         cache: true,
         outputs: [],
-        dependsOn: [{ projects: ['outer-root'], target: 'cargo-lint' }, 'prepare-check'],
+        dependsOn: [{ projects: ['outer-root'], target: 'cargo-fetch' }, 'prepare-check'],
       });
       expect(resolveDeclaredOverInferred(group, declared, 'lint')?.dependsOn).toEqual(['cargo-lint', 'custom-check']);
     } finally {

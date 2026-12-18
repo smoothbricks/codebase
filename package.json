@@ -298,17 +298,6 @@
           "storage": "tmp/local-registry/storage"
         }
       },
-      "cargo-lint": {
-        "inputs": [
-          "rustWorkspace",
-          {
-            "env": "LMAO_GIT_REVISION"
-          },
-          {
-            "externalDependencies": []
-          }
-        ]
-      },
       "cargo-lint-cross": {
         "inputs": [
           "rustWorkspace",

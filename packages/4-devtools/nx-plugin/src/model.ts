@@ -30,6 +30,8 @@ export {
   CARGO_FETCH_TARGET,
   CARGO_FROZEN_PREFIX,
   CARGO_LINT_CLIPPY_COMMAND,
+  cargoLintClippyCommand,
+  cargoLintFmtCommand,
   CARGO_LINUX_TRIPLE,
   cargoCrossTestArchiveFile,
   cargoCrossTestArchiveTargetName,

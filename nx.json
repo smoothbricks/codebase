@@ -74,9 +74,12 @@
     "cargo-test": {
       "inputs": ["default", "^dependencyDefault", { "externalDependencies": [] }]
     },
-    "cargo-lint": {
-      "inputs": [{ "externalDependencies": [] }]
-    },
+    "cargo-lint": [
+      {
+        "filter": { "executor": "nx:noop" },
+        "inputs": [{ "externalDependencies": [] }]
+      }
+    ],
     "lint": [
       {
         "cache": true

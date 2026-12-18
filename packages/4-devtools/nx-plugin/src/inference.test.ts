@@ -356,7 +356,7 @@ describe('@smoothbricks/nx-plugin/model and /inference contracts', () => {
       hasTestScript: false,
       hasExistingTestTarget: false,
     });
-    expect(rootPlan.validationTargets).toEqual(['cargo-lint']);
+    expect(rootPlan.validationTargets).toEqual([]);
     expect(rootPlan.targets[CARGO_TEST_TARGET]?.dependsOn).toEqual([
       { projects: ['core'], target: 'cargo-test-core-crate-shard1' },
       { projects: ['core'], target: 'cargo-test-core-crate-shard2' },
@@ -374,7 +374,8 @@ describe('@smoothbricks/nx-plugin/model and /inference contracts', () => {
     expect(rootPlan.targets[CARGO_CROSS_LINT_TARGET]?.dependsOn).toEqual([
       { projects: ['codegen'], target: 'generate' },
     ]);
-    expect(rootPlan.targets['cargo-lint']?.dependsOn).toEqual([{ projects: ['codegen'], target: 'generate' }]);
+    expect(rootPlan.targets['cargo-lint']?.executor).toBe('nx:noop');
+    expect(rootPlan.targets['cargo-lint']?.dependsOn).toEqual([{ projects: ['core'], target: 'cargo-lint' }]);
     expect(rootPlan.targets.mutation?.executor).toBe(BOUNDED_EXEC_EXECUTOR);
     expect(rootPlan.targets.mutation?.dependsOn).toEqual([{ projects: ['codegen'], target: 'generate' }]);
     expect(rootPlan.targets.bench?.executor).toBe('nx:run-commands');
@@ -408,10 +409,7 @@ describe('@smoothbricks/nx-plugin/model and /inference contracts', () => {
       cargoClosureInputs: null,
     });
     expect(finalizedRoot.targets[CARGO_FETCH_TARGET]).toBeDefined();
-    expect(finalizedRoot.targets['cargo-lint']?.dependsOn).toEqual([
-      CARGO_FETCH_TARGET,
-      { projects: ['codegen'], target: 'generate' },
-    ]);
+    expect(finalizedRoot.targets['cargo-lint']?.dependsOn).toEqual([{ projects: ['core'], target: 'cargo-lint' }]);
     expect(finalizedRoot.targets[`${CARGO_TEST_GROUP_PREFIX}host-exclusive`]?.inputs).toContainEqual({
       env: 'CARGO_BUILD_TARGET',
     });
@@ -438,9 +436,12 @@ describe('@smoothbricks/nx-plugin/model and /inference contracts', () => {
       'cargo-test-core-crate-shard1',
       'cargo-test-core-crate-shard2',
     ]);
-    expect(memberPlan.targets['cargo-lint']?.dependsOn).toEqual([
-      { projects: ['@example/root'], target: 'cargo-lint' },
-    ]);
+    expect(memberPlan.targets['cargo-lint']?.executor).toBe('nx:run-commands');
+    expect(memberPlan.targets['cargo-lint']?.options).toMatchObject({
+      cwd: '.',
+      commands: ['cargo fmt --check -p core-crate', expect.stringContaining('clippy -p core-crate --all-targets')],
+    });
+    expect(memberPlan.targets['cargo-lint']?.dependsOn).toEqual([{ projects: ['codegen'], target: 'generate' }]);
     expect(memberPlan.targets.test?.dependsOn).toEqual([CARGO_TEST_TARGET]);
 
     const fetchTarget = inferCargoFetchTarget({

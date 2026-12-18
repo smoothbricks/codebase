@@ -188,6 +188,24 @@ export const CARGO_LINT_CLIPPY_COMMAND = cargoFrozen(
   `clippy --workspace --all-targets --target-dir target/cargo-lint ${CARGO_DENY_WARNINGS}`,
 );
 
+/**
+ * Per-package `cargo clippy` command scoping lint to the given Cargo member packages
+ * (or `--workspace` when empty), sharing `target/cargo-lint` without coupling unrelated crates.
+ */
+export function cargoLintClippyCommand(packages: readonly string[]): string {
+  const scope = packages.length > 0 ? packages.map((pkg) => `-p ${pkg}`).join(' ') : '--workspace';
+  return cargoFrozen(`clippy ${scope} --all-targets --target-dir target/cargo-lint ${CARGO_DENY_WARNINGS}`);
+}
+
+/**
+ * Per-package `cargo fmt --check` command scoping formatting checks to the given Cargo member
+ * packages (or `--all` when empty).
+ */
+export function cargoLintFmtCommand(packages: readonly string[]): string {
+  if (packages.length === 0) return 'cargo fmt --all --check';
+  return `cargo fmt --check ${packages.map((pkg) => `-p ${pkg}`).join(' ')}`;
+}
+
 /** Root `package.json` script name, in the repo's `verb:qualifier` style. */
 export const CROSS_CHECK_SCRIPT_NAME = 'check:linux';
 
