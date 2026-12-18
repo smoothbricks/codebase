@@ -313,17 +313,45 @@ function linkTree(link: { readonly path: string }): string {
  * The bins a manifest declares, by name to the package-relative file: `bin` as an object, or as one string named
  * for the package without its scope, as an install reads it. A name that would leave .bin is not a bin.
  */
-function declaredBins(manifest: unknown, name: string): Map<string, string> {
-  const bin = typeof manifest === 'object' && manifest !== null ? Reflect.get(manifest, 'bin') : undefined;
-  const entries: [string, unknown][] =
+interface PackageJsonBinSlice {
+  readonly bin?: string | Readonly<Record<string, string>>;
+}
+
+/** @establish Parses package.json bin declarations into a closed PackageJsonBinSlice. */
+function readPackageJsonBinSlice(manifestPath: string): PackageJsonBinSlice | null {
+  let text: string;
+  try {
+    text = readFileSync(manifestPath, 'utf8');
+  } catch (error) {
+    if (error instanceof Error && 'code' in error && error.code === 'ENOENT') return null;
+    throw error;
+  }
+  const raw: unknown = JSON.parse(text);
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return {};
+  const bin: unknown = Reflect.get(raw, 'bin');
+  if (typeof bin === 'string') return { bin };
+  if (typeof bin === 'object' && bin !== null && !Array.isArray(bin)) {
+    const map: Record<string, string> = {};
+    for (const key of Object.keys(bin)) {
+      const value: unknown = Reflect.get(bin, key);
+      if (typeof value === 'string') map[key] = value;
+    }
+    return { bin: map };
+  }
+  return {};
+}
+
+function declaredBins(manifest: PackageJsonBinSlice, name: string): Map<string, string> {
+  const bin = manifest.bin;
+  const entries: [string, string][] =
     typeof bin === 'string'
       ? [[name.slice(name.lastIndexOf('/') + 1), bin]]
-      : typeof bin === 'object' && bin !== null
+      : bin !== undefined
         ? Object.entries(bin)
         : [];
   const bins = new Map<string, string>();
   for (const [binName, file] of entries) {
-    if (typeof file !== 'string' || binName === '' || binName.includes('/') || binName.startsWith('.')) continue;
+    if (binName === '' || binName.includes('/') || binName.startsWith('.')) continue;
     bins.set(binName, path.posix.normalize(file));
   }
   return bins;
@@ -343,13 +371,8 @@ function refreshDeveloperBins(root: string): void {
   const changed: string[] = [];
   for (const link of live) {
     if (blocked.has(link.path)) continue;
-    let manifest: unknown;
-    try {
-      manifest = JSON.parse(readFileSync(path.join(root, link.path, 'package.json'), 'utf8'));
-    } catch (error) {
-      if (error instanceof Error && 'code' in error && error.code === 'ENOENT') continue;
-      throw error;
-    }
+    const manifest = readPackageJsonBinSlice(path.join(root, link.path, 'package.json'));
+    if (manifest === null) continue;
     const binDirectory = path.join(root, linkTree(link), '.bin');
     const alias = path.relative(binDirectory, path.join(root, link.path)).split(path.sep).join('/');
     const wanted = new Map(
@@ -984,9 +1007,13 @@ interface BuildInputRecord {
 }
 
 /** The file boundary parses JSON once, then the pure decoder validates its data and provenance together. */
+function parseBuildInputRecordJson(jsonText: string, record: string): BuildInputRecord {
+  return decodeBuildInputRecord(JSON.parse(jsonText), record);
+}
+
 function readBuildInputRecord(workspaceRoot: string, record: string): BuildInputRecord {
   const location = path.join(workspaceRoot, record);
-  return decodeBuildInputRecord(JSON.parse(readFileSync(location, 'utf8')), location);
+  return parseBuildInputRecordJson(readFileSync(location, 'utf8'), location);
 }
 
 /** Parse once: provenance selects the unit, and the same validated inputs judge its currentness. */
@@ -1217,37 +1244,110 @@ function cachedBuildInputRecords(directory: string): string[] {
  * A cached build that leaves a recorded unit stale is a cache-key defect (its inputs miss something its outputs
  * depend on), never a reason to skip the cache.
  */
+interface NxTargetDeclarationSlice {
+  readonly defaultConfiguration?: string;
+  readonly outputs: readonly string[];
+  readonly inputs: readonly string[];
+}
+
+interface StaleBuildPackageManifestSlice {
+  readonly name?: string;
+  readonly files?: readonly string[];
+  readonly hasFilesField: boolean;
+  readonly nxName?: string;
+  readonly nxTargets?: Readonly<Record<string, NxTargetDeclarationSlice>>;
+}
+
+/** @establish Parses package.json build and target metadata into a closed StaleBuildPackageManifestSlice. */
+function readStaleBuildPackageManifest(manifestPath: string): StaleBuildPackageManifestSlice {
+  const raw: unknown = JSON.parse(readFileSync(manifestPath, 'utf8'));
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
+    return { hasFilesField: false };
+  }
+  const name: unknown = Reflect.get(raw, 'name');
+  const rawFiles: unknown = Reflect.get(raw, 'files');
+  const files =
+    Array.isArray(rawFiles) && rawFiles.every((pattern): pattern is string => typeof pattern === 'string')
+      ? rawFiles
+      : undefined;
+  const nxDeclared: unknown = Reflect.get(raw, 'nx');
+  const nxName: unknown = isObject(nxDeclared) ? Reflect.get(nxDeclared, 'name') : undefined;
+  const rawTargets: unknown = isObject(nxDeclared) ? Reflect.get(nxDeclared, 'targets') : undefined;
+  let nxTargets: Record<string, NxTargetDeclarationSlice> | undefined;
+  if (isObject(rawTargets) && !Array.isArray(rawTargets)) {
+    nxTargets = {};
+    for (const targetName of Object.keys(rawTargets)) {
+      const def: unknown = Reflect.get(rawTargets, targetName);
+      if (!isObject(def) || Array.isArray(def)) continue;
+      const defaultConfig: unknown = Reflect.get(def, 'defaultConfiguration');
+      const rawOutputs: unknown = Reflect.get(def, 'outputs');
+      const rawInputs: unknown = Reflect.get(def, 'inputs');
+      nxTargets[targetName] = {
+        ...(typeof defaultConfig === 'string' ? { defaultConfiguration: defaultConfig } : {}),
+        outputs: Array.isArray(rawOutputs) ? rawOutputs.filter((item): item is string => typeof item === 'string') : [],
+        inputs: Array.isArray(rawInputs) ? rawInputs.filter((item): item is string => typeof item === 'string') : [],
+      };
+    }
+  }
+  return {
+    ...(typeof name === 'string' ? { name } : {}),
+    ...(files !== undefined ? { files } : {}),
+    hasFilesField: rawFiles !== undefined,
+    ...(typeof nxName === 'string' ? { nxName } : {}),
+    ...(nxTargets !== undefined ? { nxTargets } : {}),
+  };
+}
+
+interface TsconfigLibSlice {
+  readonly outDir?: string;
+  readonly include: readonly string[];
+  readonly exclude: readonly string[];
+}
+
+/** @establish Reads compilerOptions.outDir, include, and exclude from tsconfig.lib.json when present. */
+function readTsconfigLibSlice(configPath: string): TsconfigLibSlice | null {
+  let text: string;
+  try {
+    text = readFileSync(configPath, 'utf8');
+  } catch (error) {
+    if (error instanceof Error && 'code' in error && error.code === 'ENOENT') return null;
+    throw error;
+  }
+  const parsed: unknown = Bun.JSONC.parse(text);
+  if (!isObject(parsed) || Array.isArray(parsed)) {
+    return { include: [], exclude: [] };
+  }
+  const compilerOptions: unknown = Reflect.get(parsed, 'compilerOptions');
+  const outDir: unknown = isObject(compilerOptions) ? Reflect.get(compilerOptions, 'outDir') : undefined;
+  const rawInclude: unknown = Reflect.get(parsed, 'include');
+  const rawExclude: unknown = Reflect.get(parsed, 'exclude');
+  return {
+    ...(typeof outDir === 'string' ? { outDir } : {}),
+    include: Array.isArray(rawInclude) ? rawInclude.filter((entry): entry is string => typeof entry === 'string') : [],
+    exclude: Array.isArray(rawExclude) ? rawExclude.filter((entry): entry is string => typeof entry === 'string') : [],
+  };
+}
+
 export function staleBuilds(packageName: string, directory: string): StaleBuild[] {
-  const manifest: unknown = JSON.parse(readFileSync(path.join(directory, 'package.json'), 'utf8'));
-  const manifestRecord = typeof manifest === 'object' && manifest !== null ? manifest : {};
+  const manifest = readStaleBuildPackageManifest(path.join(directory, 'package.json'));
   // Packages without declared builds or development receipts need no Git build-state inspection.
   const cachedRecords = cachedBuildInputRecords(directory);
-  const nxDeclared = Reflect.get(manifestRecord, 'nx');
-  if (
-    cachedRecords.length === 0 &&
-    Reflect.get(manifestRecord, 'files') === undefined &&
-    !existsSync(path.join(directory, 'tsconfig.lib.json')) &&
-    (typeof nxDeclared !== 'object' || nxDeclared === null || Reflect.get(nxDeclared, 'targets') === undefined)
-  )
+  const tsconfig = readTsconfigLibSlice(path.join(directory, 'tsconfig.lib.json'));
+  const outDir = tsconfig?.outDir;
+  if (cachedRecords.length === 0 && !manifest.hasFilesField && tsconfig === null && manifest.nxTargets === undefined)
     return [];
   const workspaceRoot = realpathSync(gitText(directory, ['rev-parse', '--show-toplevel']));
   const tracked = new Set(gitText(workspaceRoot, ['ls-files', '-z']).split('\0').filter(Boolean));
   const packagePath = path.relative(workspaceRoot, realpathSync(directory));
   const host = `${process.platform}-${process.arch}`;
-  const targets = isObject(nxDeclared) ? Reflect.get(nxDeclared, 'targets') : undefined;
-  const nxName: unknown = isObject(nxDeclared) ? Reflect.get(nxDeclared, 'name') : undefined;
-  const project = typeof nxName === 'string' ? nxName : packageName;
+  const targets = manifest.nxTargets;
+  const project = manifest.nxName ?? packageName;
   const rebuild = `nx run ${project}:build`;
-  const configPath = path.join(directory, 'tsconfig.lib.json');
-  const parsed: unknown = existsSync(configPath) ? Bun.JSONC.parse(readFileSync(configPath, 'utf8')) : undefined;
-  const config: object = isObject(parsed) ? parsed : {};
-  const compilerOptions: unknown = Reflect.get(config, 'compilerOptions');
-  const outDir: unknown = isObject(compilerOptions) ? Reflect.get(compilerOptions, 'outDir') : undefined;
   // The TypeScript emit's output is a default build's too, though no target of the manifest declares it.
-  const emit = typeof outDir === 'string' ? { outDir, directory: path.join(packagePath, outDir) } : undefined;
+  const emit = outDir !== undefined ? { outDir, directory: path.join(packagePath, outDir) } : undefined;
   let published: string[];
   try {
-    published = packedFiles(directory, manifestRecord);
+    published = packedFiles(directory, manifest);
   } catch (error) {
     if (!(error instanceof SnapshotRefusal)) throw error;
     published = [];
@@ -1337,24 +1437,17 @@ export function staleBuilds(packageName: string, directory: string): StaleBuild[
   const units: BuildUnit[] = [];
 
   if (emit !== undefined && !receipts.some(({ unit }) => unit === emit.directory)) {
-    const globs = (key: string) => {
-      const value: unknown = Reflect.get(config, key);
-      return Array.isArray(value) ? value.filter((entry): entry is string => typeof entry === 'string') : [];
-    };
-    const files = Reflect.get(manifestRecord, 'files');
-    const publishes =
-      Array.isArray(files) &&
-      files.some(
-        (entry) => typeof entry === 'string' && (emit.outDir === entry || emit.outDir.startsWith(`${entry}/`)),
-      );
+    const publishes = (manifest.files ?? []).some(
+      (entry) => emit.outDir === entry || emit.outDir.startsWith(`${entry}/`),
+    );
     units.push({
       label: `${path.join(packagePath, 'tsconfig.lib.json')} (outDir ${emit.outDir})`,
       // Claimed with the unit, so a leftover build info is judged by no unit at all.
       outputs: claim(under(emit.directory)).filter((file) => !file.endsWith('.tsbuildinfo')),
       inputs: [
         ...trackedMatching([
-          ...globs('include').map((glob) => path.join(packagePath, glob)),
-          ...globs('exclude').map((glob) => `!${path.join(packagePath, glob)}`),
+          ...(tsconfig?.include ?? []).map((glob) => path.join(packagePath, glob)),
+          ...(tsconfig?.exclude ?? []).map((glob) => `!${path.join(packagePath, glob)}`),
         ]),
         path.join(packagePath, 'tsconfig.lib.json'),
       ],
@@ -1363,18 +1456,13 @@ export function staleBuilds(packageName: string, directory: string): StaleBuild[
   }
 
   const resolve = (pattern: string) => resolveRoots(pattern, packagePath);
-  for (const [target, definition] of Object.entries(typeof targets === 'object' && targets !== null ? targets : {})) {
-    if (typeof definition !== 'object' || definition === null) continue;
-    const strings = (key: string) => {
-      const value = Reflect.get(definition, key);
-      return Array.isArray(value) ? value.filter((entry): entry is string => typeof entry === 'string') : [];
-    };
+  for (const [target, definition] of Object.entries(targets ?? {})) {
     // A declared output names a directory with or without its trailing slash; the files under it are the same.
     const outputs = claim(
-      strings('outputs').flatMap((output) => under(path.normalize(resolve(output)).replace(/\/+$/, ''))),
+      definition.outputs.flatMap((output) => under(path.normalize(resolve(output)).replace(/\/+$/, ''))),
     );
     if (outputs.length === 0) continue;
-    const fileInputs = strings('inputs').filter(
+    const fileInputs = definition.inputs.filter(
       (input) => input.includes('{projectRoot}') || input.includes('{workspaceRoot}'),
     );
     units.push({
@@ -1471,7 +1559,12 @@ interface DeclaredLink {
  */
 function readDeclaredLinks(root: string): DeclaredLink[] {
   const manifestPath = path.join(root, 'package.json');
-  const manifest: unknown = JSON.parse(readFileSync(manifestPath, 'utf8'));
+  return parseDeclaredLinksManifestJson(readFileSync(manifestPath, 'utf8'), manifestPath);
+}
+
+/** @establish Parses smoo.developerLinks from root package.json into closed DeclaredLink entries. */
+function parseDeclaredLinksManifestJson(jsonText: string, manifestPath: string): DeclaredLink[] {
+  const manifest: unknown = JSON.parse(jsonText);
   const smoo = typeof manifest === 'object' && manifest !== null ? Reflect.get(manifest, 'smoo') : undefined;
   const declared = typeof smoo === 'object' && smoo !== null ? Reflect.get(smoo, 'developerLinks') : undefined;
   if (declared === undefined) {
@@ -1480,7 +1573,8 @@ function readDeclaredLinks(root: string): DeclaredLink[] {
   if (typeof declared !== 'object' || declared === null || Array.isArray(declared)) {
     throw new Error(`${manifestPath}: smoo.developerLinks must map package names to checkout directories`);
   }
-  return Object.entries(declared).map(([name, declaration]): DeclaredLink => {
+  return Object.keys(declared).map((name): DeclaredLink => {
+    const declaration: unknown = Reflect.get(declared, name);
     if (!PACKAGE_NAME.test(name)) {
       throw new Error(`${manifestPath}: smoo.developerLinks key ${JSON.stringify(name)} is not a package name`);
     }
@@ -1562,15 +1656,21 @@ const DECLARED_RECORD = path.join('node_modules', '.smoo-declared-links');
 
 function readDeclaredRecord(root: string): Map<string, DeclaredLinkReceipt> {
   const file = path.join(root, DECLARED_RECORD);
-  let input: unknown;
+  let text: string;
   try {
-    input = JSON.parse(readFileSync(file, 'utf8'));
+    text = readFileSync(file, 'utf8');
   } catch (error) {
     if (error instanceof Error && 'code' in error && error.code === 'ENOENT') return new Map();
     throw error;
   }
+  return parseDeclaredLinkReceiptsJson(text, file);
+}
+
+/** @establish Parses .smoo-declared-links JSON into closed DeclaredLinkReceipt records. */
+function parseDeclaredLinkReceiptsJson(jsonText: string, file: string): Map<string, DeclaredLinkReceipt> {
   // This raw bootstrap script runs before packages or Typia transforms exist,
   // like readDeclaredLinks. Malformed ownership is never treated as none.
+  const input: unknown = JSON.parse(jsonText);
   if (!Array.isArray(input)) throw new Error(`${file}: expected declared-link receipts`);
   const recorded = new Map<string, DeclaredLinkReceipt>();
   for (const row of input) {

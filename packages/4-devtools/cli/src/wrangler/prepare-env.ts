@@ -26,15 +26,16 @@ import { readWranglerSourceConfig } from './source-config.js';
 
 // ── runtime narrowing (wrangler TOML/JSON is external data — no casts) ───────
 
+type WranglerTomlVarValue = string | number | boolean;
+
 interface WranglerTomlRoot {
   env?: Record<string, WranglerEnvBlock | undefined>;
 }
 
 interface WranglerEnvBlock {
-  vars?: Record<string, unknown>;
+  vars?: Record<string, WranglerTomlVarValue>;
   kv_namespaces?: WranglerKvRow[];
   d1_databases?: WranglerD1Row[];
-  [key: string]: unknown;
 }
 
 interface WranglerKvRow {
@@ -53,14 +54,7 @@ interface WranglerSecretRow {
 }
 
 const isWranglerTomlRoot = typia.createIs<WranglerTomlRoot>();
-// smoo-lint-ignore NO-TYPIA-ON-OPEN-BAG -- Wrangler env block preserves arbitrary user-declared Cloudflare bindings
 const isWranglerEnvBlock = typia.createIs<WranglerEnvBlock>();
-const isWranglerKvRow = typia.createIs<WranglerKvRow>();
-const isWranglerD1Row = typia.createIs<WranglerD1Row>();
-const isWranglerSecretRow = typia.createIs<WranglerSecretRow>();
-const isKvNamespaceRow = typia.createIs<{ id: string; title: string }>();
-const isD1DatabaseRow = typia.createIs<{ uuid: string; name: string }>();
-
 // ── wrangler.toml editors (CST: read via getStaticTOMLValue, write via
 // node-range splice — comment/format-preserving by construction, no regex) ─────
 
@@ -93,21 +87,18 @@ function kvIn(toml: string, table: AST.TOMLTable, key: string): AST.TOMLKeyValue
 }
 
 /** The `<field>` KV of the `[[env.<env>.<arrayKey>]]` table whose `binding` matches, or null. */
+type WranglerBindingArrayKey = 'kv_namespaces' | 'd1_databases';
+
 function arrayTableKv(
   toml: string,
   env: string,
-  arrayKey: string,
+  arrayKey: WranglerBindingArrayKey,
   binding: string,
   field: string,
 ): AST.TOMLKeyValue | null {
   const block = envRecord(toml, env);
-  const rows = Array.isArray(block?.[arrayKey]) ? block[arrayKey] : [];
-  const index = rows.findIndex((row) => {
-    if (arrayKey === 'd1_databases') {
-      return isWranglerD1Row(row) && row.binding === binding;
-    }
-    return isWranglerKvRow(row) && row.binding === binding;
-  });
+  const rows = block?.[arrayKey] ?? [];
+  const index = rows.findIndex((row) => row.binding === binding);
   if (index < 0) return null;
   const table = tables(toml).find((t) => t.kind === 'array' && sameKey(t.resolvedKey, ['env', env, arrayKey, index]));
   return table ? kvIn(toml, table, field) : null;
@@ -227,7 +218,7 @@ export function blankD1Ids(toml: string, env: string): string {
 }
 
 /** Blank one field across every `[[env.<env>.<arrayKey>]]` table (value..EOL -> `""`). */
-function blankArrayField(toml: string, env: string, arrayKey: string, field: string): string {
+function blankArrayField(toml: string, env: string, arrayKey: WranglerBindingArrayKey, field: string): string {
   const edits = tables(toml)
     .filter(
       (t) =>
@@ -288,8 +279,7 @@ export function parseDevVarsExample(text: string): string[] {
  * reading it is format-blind; the editors below are the TOML half of the flow.
  */
 export function readManifest(root: string, env: string): Manifest {
-  const declared: unknown = readWranglerSourceConfig(root).document.env?.[env];
-  const block = isWranglerEnvBlock(declared) ? declared : null;
+  const block = readWranglerSourceConfig(root).document.env?.[env];
   const vars = Object.keys(block?.vars ?? {});
   const kvBindings = (block?.kv_namespaces ?? []).flatMap((row) =>
     typeof row.binding === 'string' ? [row.binding] : [],
@@ -329,24 +319,14 @@ export interface KvNamespace {
   title: string;
 }
 
-function asKvNamespaces(json: unknown): KvNamespace[] {
-  if (!Array.isArray(json)) return [];
-  return json.filter(isKvNamespaceRow);
-}
-
-function asSecretNames(json: unknown): string[] {
-  if (!Array.isArray(json)) return [];
-  return json.flatMap((row) => (isWranglerSecretRow(row) && typeof row.name === 'string' ? [row.name] : []));
-}
-
-const parseKvNamespacesJson = typia.json.createIsParse<Array<{ id: string; title: string }>>();
-const parseD1DatabasesJson = typia.json.createIsParse<Array<{ uuid: string; name: string }>>();
+const parseKvNamespacesJson = typia.json.createIsParse<KvNamespace[]>();
+const parseD1DatabasesJson = typia.json.createIsParse<D1Database[]>();
 const parseSecretRowsJson = typia.json.createIsParse<WranglerSecretRow[]>();
 
 /** Live KV namespaces on the account (`kv namespace list` emits a pure JSON array); `[]` when offline/unauthenticated. */
 export async function listNamespaces(cwd: string): Promise<KvNamespace[]> {
   try {
-    return asKvNamespaces(parseKvNamespacesJson(await runText('wrangler', ['kv', 'namespace', 'list'], cwd)));
+    return parseKvNamespacesJson(await runText('wrangler', ['kv', 'namespace', 'list'], cwd)) ?? [];
   } catch {
     return [];
   }
@@ -377,15 +357,10 @@ export interface D1Database {
   name: string;
 }
 
-function asD1Databases(json: unknown): D1Database[] {
-  if (!Array.isArray(json)) return [];
-  return json.filter(isD1DatabaseRow);
-}
-
 /** Live D1 databases on the account (`d1 list --json`); `[]` when offline/unauthenticated. */
 export async function listD1Databases(cwd: string): Promise<D1Database[]> {
   try {
-    return asD1Databases(parseD1DatabasesJson(await runText('wrangler', ['d1', 'list', '--json'], cwd)));
+    return parseD1DatabasesJson(await runText('wrangler', ['d1', 'list', '--json'], cwd)) ?? [];
   } catch {
     return [];
   }
@@ -414,9 +389,9 @@ async function reListD1(name: string, cwd: string): Promise<string | null> {
 /** Current secret names on the worker for `env`; `[]` when none/unreachable (Cloudflare allows setting pre-deploy). */
 export async function listSecretNames(env: string, cwd: string): Promise<string[]> {
   try {
-    return asSecretNames(
-      parseSecretRowsJson(await runText('wrangler', ['secret', 'list', '--format', 'json', '--env', env], cwd)),
-    );
+    const rows =
+      parseSecretRowsJson(await runText('wrangler', ['secret', 'list', '--format', 'json', '--env', env], cwd)) ?? [];
+    return rows.flatMap((row) => (typeof row.name === 'string' ? [row.name] : []));
   } catch {
     return [];
   }

@@ -27,7 +27,6 @@ export interface WranglerSourceConfig {
   document: WranglerDocument;
 }
 
-// smoo-lint-ignore NO-TYPIA-ON-OPEN-BAG -- Wrangler source config preserves arbitrary user-declared Wrangler fields
 const isWranglerDocument = typia.createIs<WranglerDocument>();
 
 /**
@@ -93,19 +92,21 @@ function assertJsonRepresentable(value: unknown, path: string, file: string): vo
     }
     return;
   }
-  if (isPlainObject(value)) {
-    for (const [key, item] of Object.entries(value)) {
-      assertJsonRepresentable(item, path ? `${path}.${key}` : key, file);
+  if (value instanceof Date) {
+    throw new Error(
+      `${file} declares a bare TOML date or time at ${path}, which JSON cannot carry; quote it as a string.`,
+    );
+  }
+  if (typeof value === 'object') {
+    const prototype: unknown = Object.getPrototypeOf(value);
+    if (prototype === Object.prototype || prototype === null) {
+      for (const [key, item] of Object.entries(value)) {
+        assertJsonRepresentable(item, path ? `${path}.${key}` : key, file);
+      }
+      return;
     }
-    return;
   }
   throw new Error(
-    `${file} declares a bare TOML ${value instanceof Date ? 'date or time' : typeof value} at ${path}, which JSON cannot carry; quote it as a string.`,
+    `${file} declares a bare TOML ${typeof value} at ${path}, which JSON cannot carry; quote it as a string.`,
   );
-}
-
-function isPlainObject(value: unknown): value is Record<string, unknown> {
-  if (typeof value !== 'object' || value === null) return false;
-  const prototype: unknown = Object.getPrototypeOf(value);
-  return prototype === Object.prototype || prototype === null;
 }

@@ -11,6 +11,8 @@
  * That mapping lives in the block index, not the file database.
  */
 
+import typia from 'typia';
+
 // --- Schema types matching the Python msgspec Struct ---
 
 export interface FileStat {
@@ -30,7 +32,6 @@ export interface FileDBData {
   files: Record<string, FileStat>;
   targets: string[];
 }
-
 // --- Public API ---
 
 export class FileDB {
@@ -53,16 +54,7 @@ export class FileDB {
       return { version: '', files: {}, targets: [] };
     }
 
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(raw);
-    } catch {
-      // WHY: malformed JSON is recoverable — treat as empty so the plugin doesn't crash
-      this.clear();
-      return { version: '', files: {}, targets: [] };
-    }
-
-    const data = parseFileDB(parsed);
+    const data = parseFileDB(raw);
     this.targets = new Set(data.targets);
     this.files = new Map(Object.entries(data.files));
     return data;
@@ -116,20 +108,24 @@ function posixJoin(...segments: string[]): string {
 
 // --- Validation via Typia ---
 
-import typia from 'typia';
+const parseFileDBRaw = typia.json.createIsParse<FileDBRaw>();
 
-const validateFileDB = typia.createValidate<FileDBRaw>();
-
-function parseFileDB(raw: unknown): FileDBData {
-  const result = validateFileDB(raw);
-  if (!result.success) {
+function parseFileDB(raw: string): FileDBData {
+  let parsed: FileDBRaw | null;
+  try {
+    parsed = parseFileDBRaw(raw);
+  } catch {
+    // WHY: malformed JSON is recoverable — treat as empty so the plugin doesn't crash
+    return { version: '', files: {}, targets: [] };
+  }
+  if (parsed === null) {
     // WHY: invalid data is recoverable — treat as empty so the plugin doesn't crash
     return { version: '', files: {}, targets: [] };
   }
   // WHY: normalize optional fields to required with defaults
   return {
-    version: result.data.version ?? '',
-    files: result.data.files ?? {},
-    targets: result.data.targets ?? [],
+    version: parsed.version ?? '',
+    files: parsed.files ?? {},
+    targets: parsed.targets ?? [],
   };
 }

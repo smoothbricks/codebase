@@ -1,21 +1,17 @@
 import typia from 'typia';
 import { formatValidationErrors } from '../lib/json.js';
-import { assertOneZonePerRoute, type StageConfigFields } from './stage.js';
+import { assertOneZonePerRoute, type StageConfigFields, type WranglerEnvironment } from './stage.js';
 
 /**
  * A Wrangler configuration with no `env` blocks: the shape build tools emit
  * once they have resolved an environment (the Cloudflare Vite and Astro
- * adapters write one under the build output). Unknown keys are carried
- * through verbatim so a deploy never loses a binding this module does not
- * model.
+ * adapters write one under the build output).
  */
 export interface FlatWranglerConfig extends StageConfigFields {
-  env?: unknown;
+  env?: Record<string, WranglerEnvironment | undefined>;
 }
 
-// smoo-lint-ignore NO-TYPIA-ON-OPEN-BAG -- Wrangler JSON config preserves arbitrary user-declared Wrangler fields
 const parseFlatWranglerConfigText = typia.json.createValidateParse<FlatWranglerConfig>();
-
 /** Reads a build-generated Wrangler JSON, refusing anything that is not already resolved for one stage. */
 export function parseFlatWranglerConfig(json: string): FlatWranglerConfig {
   const result = parseFlatWranglerConfigText(json);

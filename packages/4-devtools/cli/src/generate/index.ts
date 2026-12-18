@@ -1,3 +1,4 @@
+import typia from 'typia';
 import { run } from '../lib/run.js';
 
 const plugin = '@smoothbricks/nx-plugin';
@@ -17,6 +18,14 @@ const plugin = '@smoothbricks/nx-plugin';
 //   2. Register it in packages/nx-plugin/generators.json
 //   3. Add a variants entry below
 
+export interface GenerateFlags {
+  readonly dryRun: boolean;
+  readonly public: boolean;
+  readonly wasm: boolean;
+}
+
+type VariantOptionFlag = '--public' | '--wasm';
+
 export interface GenerateVariant {
   /** Nx generator name inside @smoothbricks/nx-plugin (e.g. 'create-package'). */
   generator: string;
@@ -30,9 +39,27 @@ export interface GenerateVariant {
 
 interface VariantOption {
   /** Commander flag syntax (e.g. '--public'). */
-  flag: string;
+  flag: VariantOptionFlag;
   /** Help text for this flag. */
   description: string;
+}
+
+const isGenerateFlags = typia.createIs<GenerateFlags>();
+
+export function assertGenerateFlags(flags: GenerateFlags): GenerateFlags {
+  if (!isGenerateFlags(flags)) {
+    throw new Error('Invalid generator options.');
+  }
+  return flags;
+}
+
+function isFlagEnabled(flags: GenerateFlags, flag: VariantOptionFlag): boolean {
+  switch (flag) {
+    case '--public':
+      return flags.public;
+    case '--wasm':
+      return flags.wasm;
+  }
 }
 
 export const variants: Record<string, GenerateVariant> = {
@@ -55,16 +82,7 @@ export const variants: Record<string, GenerateVariant> = {
   },
 };
 
-// ---------------------------------------------------------------------------
-// Dispatch
-// ---------------------------------------------------------------------------
-
-export async function generate(
-  root: string,
-  variantName: string,
-  name: string,
-  options: Record<string, unknown>,
-): Promise<void> {
+export function buildGenerateArgs(variantName: string, name: string, flags: GenerateFlags): string[] {
   const variant = variants[variantName];
   if (!variant) {
     const known = Object.keys(variants).join(', ');
@@ -73,20 +91,29 @@ export async function generate(
 
   const args = ['g', `${plugin}:${variant.generator}`, ...variant.args(name)];
   for (const opt of variant.options ?? []) {
-    const key = opt.flag.replace(/^--/, '');
-    if (options[key]) {
+    if (isFlagEnabled(flags, opt.flag)) {
       args.push(opt.flag);
     }
   }
-  if (options.dryRun) {
+  if (flags.dryRun) {
     args.push('--dry-run');
   }
+  return args;
+}
+
+// ---------------------------------------------------------------------------
+// Dispatch
+// ---------------------------------------------------------------------------
+
+export async function generate(root: string, variantName: string, name: string, flags: GenerateFlags): Promise<void> {
+  const validated = assertGenerateFlags(flags);
+  const args = buildGenerateArgs(variantName, name, validated);
 
   await run('nx', args, root);
 
   // Sync TypeScript project references so the new package is immediately
   // visible in the build graph without a manual `nx sync` step.
-  if (!options.dryRun) {
+  if (!validated.dryRun) {
     await run('nx', ['sync'], root);
   }
 }

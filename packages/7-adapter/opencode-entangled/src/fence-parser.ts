@@ -4,6 +4,8 @@ import { lex, parse } from 'fenceparser';
 
 const fenceparser = (input: string) => parse(lex(input));
 
+export type FenceAttributeValue = string | number | boolean;
+
 export interface ParsedBlock {
   /** Block identifier from #name */
   id?: string;
@@ -18,13 +20,13 @@ export interface ParsedBlock {
   /** <<ref>> references found in the body */
   refs: string[];
   /** Raw attributes parsed from {} */
-  attrs: Record<string, unknown>;
+  attrs: Record<string, FenceAttributeValue>;
 }
 
 // WHY: fenceparser doesn't handle CSS-like #id or .class tokens — it throws on '#' and '.'
 // We extract those ourselves, then pass the remainder to fenceparser for key=value parsing.
 // We must skip over quoted strings so that e.g. file="foo.ts" doesn't match .ts as a class.
-function parseAttrString(raw: string): { id?: string; classes: string[]; rest: Record<string, unknown> } {
+function parseAttrString(raw: string): { id?: string; classes: string[]; rest: Record<string, FenceAttributeValue> } {
   let id: string | undefined;
   const classes: string[] = [];
   const remaining: string[] = [];
@@ -62,10 +64,14 @@ function parseAttrString(raw: string): { id?: string; classes: string[]; rest: R
     i++;
   }
 
-  let rest: Record<string, unknown> = {};
+  const rest: Record<string, FenceAttributeValue> = {};
   const trimmed = remaining.join('').trim();
   if (trimmed.length > 0) {
-    rest = fenceparser(trimmed);
+    for (const [key, value] of Object.entries(fenceparser(trimmed))) {
+      if (typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean') {
+        rest[key] = value;
+      }
+    }
   }
 
   return { id, classes, rest };
@@ -138,9 +144,8 @@ export function parseFences(markdown: string): ParsedBlock[] {
     }
 
     // Build merged attrs record for the raw output
-    const attrs: Record<string, unknown> = { ...rest };
+    const attrs: Record<string, FenceAttributeValue> = { ...rest };
     if (id) attrs.id = id;
-
     blocks.push({
       ...(id != null && { id }),
       ...(file != null && { file }),

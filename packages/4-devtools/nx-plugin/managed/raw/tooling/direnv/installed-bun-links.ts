@@ -40,6 +40,25 @@ export class BunInstallIntegrityError extends Error {
   }
 }
 
+interface PackageJsonManifestSlice {
+  readonly name?: string;
+  readonly version?: string;
+}
+
+/** @establish Validates installed package.json manifest slice at the pre-install bootstrap boundary. */
+function readInstalledPackageManifest(manifestPath: string): PackageJsonManifestSlice {
+  const raw: unknown = JSON.parse(readFileSync(manifestPath, 'utf8'));
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
+    throw new TypeError(`${manifestPath} is not a package manifest`);
+  }
+  const name: unknown = Reflect.get(raw, 'name');
+  const version: unknown = Reflect.get(raw, 'version');
+  return {
+    ...(typeof name === 'string' ? { name } : {}),
+    ...(typeof version === 'string' ? { version } : {}),
+  };
+}
+
 /**
  * Link/manifest admission only, once before an install writes its success receipt. `members` is the node_modules
  * directory of every workspace member, beside its manifest.
@@ -71,7 +90,7 @@ export function verifyInstalledBunLinks(
     if (unreadable.has(candidate)) return;
     select(candidate, symbolicLink);
     operation = 'read installed package manifest';
-    JSON.parse(readFileSync(path.join(candidate, 'package.json'), 'utf8'));
+    readInstalledPackageManifest(path.join(candidate, 'package.json'));
   };
   const aliases = (tree: string, symbolicLink = false): void => {
     select(tree, symbolicLink);

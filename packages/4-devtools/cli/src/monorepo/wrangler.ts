@@ -168,7 +168,7 @@ function validateRequiredSecretsDeclared(root: string, project: WranglerProject)
     return 0; // an unreadable config is reported by the deploy path with its own message
   }
   for (const [envName, env] of Object.entries(document.env ?? {})) {
-    const required = requiredSecretsOf(env?.secrets);
+    const required = env?.secrets?.required ?? [];
     for (const name of required) {
       if (!declared.has(name)) {
         console.log(
@@ -184,10 +184,4 @@ function validateRequiredSecretsDeclared(root: string, project: WranglerProject)
     }
   }
   return problems;
-}
-
-function requiredSecretsOf(secrets: unknown): string[] {
-  if (typeof secrets !== 'object' || secrets === null) return [];
-  const required = Reflect.get(secrets, 'required');
-  return Array.isArray(required) ? required.filter((name): name is string => typeof name === 'string') : [];
 }

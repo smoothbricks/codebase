@@ -273,7 +273,7 @@ function planSnapshot(source: string, name: string, declaration: SnapshotDeclara
   const root = providerRoot(directory);
   const nodes = new Map<string, PlanNode>();
   const pending = [directory];
-  const packages = new Map<string, Record<string, unknown>>();
+  const packages = new Map<string, PackageJsonManifestSlice>();
   const entries = new Set<string>();
   const inside = (target: string): string => {
     const relative = path.relative(root, target);
@@ -327,7 +327,7 @@ function planSnapshot(source: string, name: string, declaration: SnapshotDeclara
   for (let next = pending.pop(); next !== undefined; next = pending.pop()) {
     if (packages.has(next)) continue;
     const manifestPath = path.join(next, 'package.json');
-    const manifest = readManifest(manifestPath);
+    const manifest = readPackageJsonManifestSlice(manifestPath);
     packages.set(next, manifest);
     addFile(manifestPath, 'provider');
     for (const file of packedFiles(next, manifest)) addFile(file, 'provider');
@@ -344,17 +344,10 @@ function planSnapshot(source: string, name: string, declaration: SnapshotDeclara
  * The files a package's manifest `files` publishes, absolute. Shared with the linked-package digest, so the two
  * agree on what a source-linked package is made of. A package that publishes nothing refuses.
  */
-export function packedFiles(
-  directory: string,
-  manifest: { readonly name?: unknown; readonly files?: unknown },
-): string[] {
-  const name = typeof manifest.name === 'string' ? manifest.name : directory;
+export function packedFiles(directory: string, manifest: PackageJsonManifestSlice): string[] {
+  const name = manifest.name ?? directory;
   const packed = manifest.files;
-  if (
-    !Array.isArray(packed) ||
-    packed.length === 0 ||
-    !packed.every((pattern): pattern is string => typeof pattern === 'string')
-  ) {
+  if (packed === undefined || packed.length === 0) {
     throw new SnapshotRefusal(`source-linked ${name} at ${directory} has no declared source/output file closure`);
   }
   const excluded = packed.filter((pattern) => pattern.startsWith('!')).map((pattern) => new Bun.Glob(pattern.slice(1)));
@@ -382,7 +375,7 @@ function providerRoot(directory: string): string {
     const manifestPath = path.join(at, 'package.json');
     if (
       lstatSync(manifestPath, { throwIfNoEntry: false }) !== undefined &&
-      readManifest(manifestPath).workspaces !== undefined
+      readPackageJsonManifestSlice(manifestPath).hasWorkspaces === true
     ) {
       return at;
     }
@@ -406,7 +399,21 @@ function bunCacheRoot(root: string): string {
   return realpathSync(run.stdout.trim());
 }
 
-function readManifest(manifestPath: string): Record<string, unknown> {
+export interface PackageExportTarget {
+  readonly at: string;
+  readonly target: string;
+}
+
+export interface PackageJsonManifestSlice {
+  readonly name?: string;
+  readonly version?: string;
+  readonly files?: readonly string[];
+  readonly hasWorkspaces?: boolean;
+  readonly exportTargets?: readonly PackageExportTarget[];
+}
+
+/** @establish Parses package.json into a closed PackageJsonManifestSlice at the file boundary. */
+function readPackageJsonManifestSlice(manifestPath: string): PackageJsonManifestSlice {
   let manifest: unknown;
   try {
     manifest = JSON.parse(readFileSync(manifestPath, 'utf8'));
@@ -416,7 +423,49 @@ function readManifest(manifestPath: string): Record<string, unknown> {
   if (typeof manifest !== 'object' || manifest === null || Array.isArray(manifest)) {
     throw new SnapshotRefusal(`${manifestPath} is not a package manifest`);
   }
-  return Object.fromEntries(Object.entries(manifest));
+  const name: unknown = Reflect.get(manifest, 'name');
+  const version: unknown = Reflect.get(manifest, 'version');
+  const rawFiles: unknown = Reflect.get(manifest, 'files');
+  const files =
+    Array.isArray(rawFiles) && rawFiles.every((pattern): pattern is string => typeof pattern === 'string')
+      ? rawFiles
+      : undefined;
+  const hasWorkspaces = Reflect.get(manifest, 'workspaces') !== undefined;
+  const exportTargets: PackageExportTarget[] = [];
+  const stack: { readonly value: unknown; readonly at: string }[] = [
+    { value: Reflect.get(manifest, 'exports'), at: '.' },
+  ];
+  const seen = new Set<object>();
+  for (let frame = stack.pop(); frame !== undefined; frame = stack.pop()) {
+    const current = frame.value;
+    if (typeof current === 'string') {
+      exportTargets.push({ at: frame.at, target: current });
+    } else if (Array.isArray(current)) {
+      if (seen.has(current)) continue;
+      seen.add(current);
+      for (let idx = current.length - 1; idx >= 0; idx -= 1) {
+        stack.push({ value: current[idx], at: frame.at });
+      }
+    } else if (typeof current === 'object' && current !== null) {
+      if (seen.has(current)) continue;
+      seen.add(current);
+      const keys = Object.keys(current);
+      for (let idx = keys.length - 1; idx >= 0; idx -= 1) {
+        const key = keys[idx] ?? '';
+        stack.push({
+          value: Reflect.get(current, key),
+          at: key.startsWith('.') ? key : `${frame.at} (${key})`,
+        });
+      }
+    }
+  }
+  return {
+    ...(typeof name === 'string' ? { name } : {}),
+    ...(typeof version === 'string' ? { version } : {}),
+    ...(files !== undefined ? { files } : {}),
+    ...(hasWorkspaces ? { hasWorkspaces: true } : {}),
+    ...(exportTargets.length > 0 ? { exportTargets } : {}),
+  };
 }
 
 /**
@@ -534,23 +583,16 @@ function nativeArtifact(specifier: string, directory: string): string {
 /** Every relative target a package's `exports` names must be a file the snapshot publishes. */
 function assertExportsPublished(
   directory: string,
-  manifest: Record<string, unknown>,
+  manifest: PackageJsonManifestSlice,
   root: string,
   nodes: ReadonlyMap<string, PlanNode>,
 ): void {
-  const visit = (value: unknown, at: string) => {
-    if (typeof value === 'string') {
-      if (!value.startsWith('./') || value.includes('*')) return;
-      if (nodes.get(path.relative(root, path.resolve(directory, value)))?.type !== 'file') {
-        throw new SnapshotRefusal(`${directory} exports ${at} as ${value}, which it does not publish`);
-      }
-    } else if (Array.isArray(value)) {
-      for (const item of value) visit(item, at);
-    } else if (typeof value === 'object' && value !== null) {
-      for (const [key, item] of Object.entries(value)) visit(item, key.startsWith('.') ? key : `${at} (${key})`);
+  for (const { at, target } of manifest.exportTargets ?? []) {
+    if (!target.startsWith('./') || target.includes('*')) continue;
+    if (nodes.get(path.relative(root, path.resolve(directory, target)))?.type !== 'file') {
+      throw new SnapshotRefusal(`${directory} exports ${at} as ${target}, which it does not publish`);
     }
-  };
-  visit(manifest.exports, '.');
+  }
 }
 
 /** Each planned file's identity as the filesystem states it: any write to it moves a field. */
@@ -875,18 +917,30 @@ function publish(incoming: string, sealed: string, id: string): void {
  * The project's main checkout: the anchor of genuine sibling directories (developer-links.ts `declaredTarget`), and
  * the checkout whose store a fork imports a pin from. A cowshed marker names it without reading main's tree.
  */
-export function linkAnchor(root: string): string {
-  let marker: unknown;
+interface CowshedWorkspaceMarker {
+  readonly projectRoot?: string;
+}
+
+/** @establish Decodes .cowshed/workspace.json into a closed CowshedWorkspaceMarker. */
+function readCowshedWorkspaceMarker(markerPath: string): CowshedWorkspaceMarker | null {
+  let text: string;
   try {
-    marker = JSON.parse(readFileSync(path.join(root, '.cowshed', 'workspace.json'), 'utf8'));
+    text = readFileSync(markerPath, 'utf8');
   } catch (error) {
     if (error instanceof Error && 'code' in error && error.code === 'ENOENT') {
-      return root;
+      return null;
     }
     throw error;
   }
-  const projectRoot = typeof marker === 'object' && marker !== null ? Reflect.get(marker, 'projectRoot') : undefined;
-  return typeof projectRoot === 'string' && path.isAbsolute(projectRoot) ? projectRoot : root;
+  const raw: unknown = JSON.parse(text);
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return {};
+  const projectRoot: unknown = Reflect.get(raw, 'projectRoot');
+  return typeof projectRoot === 'string' ? { projectRoot } : {};
+}
+
+export function linkAnchor(root: string): string {
+  const marker = readCowshedWorkspaceMarker(path.join(root, '.cowshed', 'workspace.json'));
+  return marker?.projectRoot !== undefined && path.isAbsolute(marker.projectRoot) ? marker.projectRoot : root;
 }
 
 /**
@@ -981,14 +1035,14 @@ export function newestSealedSnapshot(
 
 /** A sealed snapshot's receipt, or null when `directory` holds none. Its census is not verified here. */
 export function readSealed(directory: string): SnapshotReceipt | null {
-  let input: unknown;
+  let text: string;
   try {
-    input = JSON.parse(readFileSync(path.join(directory, SNAPSHOT_RECEIPT), 'utf8'));
+    text = readFileSync(path.join(directory, SNAPSHOT_RECEIPT), 'utf8');
   } catch (error) {
     if (error instanceof Error && 'code' in error && error.code === 'ENOENT') return null;
     throw error;
   }
-  const receipt = parseReceipt(input, directory);
+  const receipt = parseReceipt(text, directory);
   if (receipt.id !== path.basename(directory)) {
     throw new SnapshotRefusal(`${directory} holds the receipt of snapshot ${receipt.id}`);
   }
@@ -1070,11 +1124,15 @@ export function verifySnapshot(directory: string): SnapshotReceipt {
   return receipt;
 }
 
-/** Hand-validated: this runs before Typia or any package is installed. Malformed is never treated as absent. */
-function parseReceipt(input: unknown, directory: string): SnapshotReceipt {
+/**
+ * Hand-validated: this runs before Typia or any package is installed. Malformed is never treated as absent.
+ * @establish Closed boundary parser for .linked-snapshot.json SnapshotReceipt.
+ */
+function parseReceipt(jsonText: string, directory: string): SnapshotReceipt {
   const fail = (what: string): never => {
     throw new SnapshotRefusal(`${path.join(directory, SNAPSHOT_RECEIPT)}: ${what}`);
   };
+  const input: unknown = JSON.parse(jsonText);
   if (typeof input !== 'object' || input === null) return fail('not a snapshot receipt');
   const field = (name: string): unknown => Reflect.get(input, name);
   const text = (value: unknown, what: string): string =>

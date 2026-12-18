@@ -1,7 +1,12 @@
 import { beforeEach, describe, expect, it } from 'bun:test';
 import { BlockIndex } from '../block-index.js';
 import { FileDB } from '../filedb.js';
-import { createTangleStitchHook, type HookInput, type RunCommandResult } from '../hooks/tangle-stitch.js';
+import {
+  createTangleStitchHook,
+  type HookInput,
+  type HookOutput,
+  type RunCommandResult,
+} from '../hooks/tangle-stitch.js';
 
 function md(...lines: string[]): string {
   return lines.join('\n');
@@ -34,7 +39,7 @@ describe('tangle-stitch hook', () => {
   let commandResult: RunCommandResult;
   let readFileStore: Record<string, string>;
   let readFile: (path: string) => Promise<string>;
-  let hook: (input: HookInput, output: Record<string, unknown>) => Promise<void>;
+  let hook: (input: HookInput, output: HookOutput) => Promise<void>;
 
   beforeEach(async () => {
     index = new BlockIndex();
@@ -71,7 +76,7 @@ describe('tangle-stitch hook', () => {
   // --- Tool filtering ---
 
   it('edit on .ts tangle target runs entangled stitch', async () => {
-    const output: Record<string, unknown> = {};
+    const output: HookOutput = {};
     await hook({ tool: 'edit', sessionID: 's1', callID: 'c1', args: { file_path: 'src/greet.ts' } }, output);
 
     expect(commands).toHaveLength(1);
@@ -80,7 +85,7 @@ describe('tangle-stitch hook', () => {
   });
 
   it('edit on .md with blocks runs entangled tangle', async () => {
-    const output: Record<string, unknown> = {};
+    const output: HookOutput = {};
     await hook({ tool: 'edit', sessionID: 's1', callID: 'c1', args: { file_path: 'docs/main.md' } }, output);
 
     expect(commands).toHaveLength(1);
@@ -89,7 +94,7 @@ describe('tangle-stitch hook', () => {
   });
 
   it('write on .ts tangle target runs entangled stitch', async () => {
-    const output: Record<string, unknown> = {};
+    const output: HookOutput = {};
     await hook({ tool: 'write', sessionID: 's1', callID: 'c1', args: { file_path: 'src/greet.ts' } }, output);
 
     expect(commands).toHaveLength(1);
@@ -97,7 +102,7 @@ describe('tangle-stitch hook', () => {
   });
 
   it('edit on non-managed file runs no command', async () => {
-    const output: Record<string, unknown> = {};
+    const output: HookOutput = {};
     await hook({ tool: 'edit', sessionID: 's1', callID: 'c1', args: { file_path: 'random.ts' } }, output);
 
     expect(commands).toHaveLength(0);
@@ -105,14 +110,14 @@ describe('tangle-stitch hook', () => {
   });
 
   it('read tool triggers no action', async () => {
-    const output: Record<string, unknown> = {};
+    const output: HookOutput = {};
     await hook({ tool: 'read', sessionID: 's1', callID: 'c1', args: { file_path: 'src/greet.ts' } }, output);
 
     expect(commands).toHaveLength(0);
   });
 
   it('bash tool triggers no action', async () => {
-    const output: Record<string, unknown> = {};
+    const output: HookOutput = {};
     await hook({ tool: 'bash', sessionID: 's1', callID: 'c1', args: { command: 'ls' } }, output);
 
     expect(commands).toHaveLength(0);
@@ -121,7 +126,7 @@ describe('tangle-stitch hook', () => {
   // --- .md without blocks ---
 
   it('edit on .md without blocks runs no command', async () => {
-    const output: Record<string, unknown> = {};
+    const output: HookOutput = {};
     // WHY: this .md has no code blocks in the index, so tangle would be pointless
     await hook({ tool: 'edit', sessionID: 's1', callID: 'c1', args: { file_path: 'empty.md' } }, output);
 
@@ -132,7 +137,7 @@ describe('tangle-stitch hook', () => {
 
   it('entangled command failure appends error info to output.output', async () => {
     commandResult = failureResult();
-    const output: Record<string, unknown> = {};
+    const output: HookOutput = {};
     await hook({ tool: 'edit', sessionID: 's1', callID: 'c1', args: { file_path: 'docs/main.md' } }, output);
 
     expect(commands).toHaveLength(1);
@@ -146,7 +151,7 @@ describe('tangle-stitch hook', () => {
 
   it('entangled stitch failure appends error info to output.output', async () => {
     commandResult = failureResult();
-    const output: Record<string, unknown> = {};
+    const output: HookOutput = {};
     await hook({ tool: 'edit', sessionID: 's1', callID: 'c1', args: { file_path: 'src/greet.ts' } }, output);
 
     const errorMessage = output.output;
@@ -156,7 +161,7 @@ describe('tangle-stitch hook', () => {
   });
 
   it('successful command does not append error info to output', async () => {
-    const output: Record<string, unknown> = {};
+    const output: HookOutput = {};
     await hook({ tool: 'edit', sessionID: 's1', callID: 'c1', args: { file_path: 'docs/main.md' } }, output);
 
     expect(output.output).toBeUndefined();
@@ -173,7 +178,7 @@ describe('tangle-stitch hook', () => {
     // WHY: after tangle, readFile returns updated content; the hook should re-index it
     readFileStore['docs/main.md'] = updatedMd;
 
-    const output: Record<string, unknown> = {};
+    const output: HookOutput = {};
     await hook({ tool: 'edit', sessionID: 's1', callID: 'c1', args: { file_path: 'docs/main.md' } }, output);
 
     const entry = index.get('greet');
@@ -189,7 +194,7 @@ describe('tangle-stitch hook', () => {
     );
     readFileStore['docs/main.md'] = updatedMd;
 
-    const output: Record<string, unknown> = {};
+    const output: HookOutput = {};
     await hook({ tool: 'edit', sessionID: 's1', callID: 'c1', args: { file_path: 'src/greet.ts' } }, output);
 
     const entry = index.get('greet');
@@ -206,7 +211,7 @@ describe('tangle-stitch hook', () => {
     );
     readFileStore['docs/main.md'] = updatedMd;
 
-    const output: Record<string, unknown> = {};
+    const output: HookOutput = {};
     await hook({ tool: 'edit', sessionID: 's1', callID: 'c1', args: { file_path: 'docs/main.md' } }, output);
 
     // WHY: on failure, the index should keep the old content

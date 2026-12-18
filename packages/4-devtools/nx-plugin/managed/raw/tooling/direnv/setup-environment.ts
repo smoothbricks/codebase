@@ -577,8 +577,8 @@ async function repairMissingPayload(requested: string): Promise<Error | undefine
     if (owned === '' || owned === '..' || owned.startsWith(`..${path.sep}`) || path.isAbsolute(owned)) {
       return new Error(`Installed package is not owned by this checkout: ${alias} -> ${installed}`);
     }
-    const manifest: unknown = JSON.parse(readFileSync(path.join(installed, 'package.json'), 'utf8'));
-    if (!payloadObject(manifest) || typeof manifest.name !== 'string' || typeof manifest.version !== 'string') {
+    const manifest = parsePackageJsonManifestSlice(readFileSync(path.join(installed, 'package.json'), 'utf8'));
+    if (manifest.name === undefined || manifest.version === undefined) {
       return new Error(`Installed package has no name/version: ${alias}`);
     }
     const identity = `${manifest.name}@${manifest.version}`;
@@ -609,11 +609,11 @@ async function repairMissingPayload(requested: string): Promise<Error | undefine
         return new Error(`Prior successful installation witness does not match ${name}`);
       }
     }
-    const lock: unknown = Bun.JSONC.parse(readFileSync(path.join(projectRoot, 'bun.lock'), 'utf8'));
-    if (!payloadObject(lock) || !payloadObject(lock.packages)) return new Error('bun.lock has no package records');
+    const lock = parseBunLockSlice(readFileSync(path.join(projectRoot, 'bun.lock'), 'utf8'));
+    if (lock === null) return new Error('bun.lock has no package records');
     const integrities = new Set<string>();
-    for (const entry of Object.values(lock.packages)) {
-      if (Array.isArray(entry) && entry[0] === identity && typeof entry[3] === 'string') integrities.add(entry[3]);
+    for (const entry of lock.packages) {
+      if (entry.identity === identity) integrities.add(entry.integrity);
     }
     if (integrities.size !== 1) return new Error(`bun.lock does not uniquely bind registry integrity for ${identity}`);
     const integrity = integrities.values().next().value;
@@ -641,13 +641,8 @@ async function repairMissingPayload(requested: string): Promise<Error | undefine
     const metadata = await runSetupCommand(`bun info ${identity} dist --json`, $`bun info ${identity} dist --json`, {
       quiet: true,
     });
-    const dist: unknown = JSON.parse(new TextDecoder().decode(metadata.stdout));
-    if (
-      !payloadObject(dist) ||
-      typeof dist.tarball !== 'string' ||
-      typeof dist.integrity !== 'string' ||
-      !dist.integrity.split(/\s+/).includes(integrity)
-    ) {
+    const dist = parseRegistryDistMetadata(new TextDecoder().decode(metadata.stdout));
+    if (dist === null || !dist.integrity.split(/\s+/).includes(integrity)) {
       return new Error(`Registry dist metadata does not match locked integrity for ${identity}`);
     }
     const response = await fetch(dist.tarball);
@@ -665,12 +660,8 @@ async function repairMissingPayload(requested: string): Promise<Error | undefine
       return new Error(`Locked registry tarball has no single package directory: ${identity}`);
     }
     const published = path.join(publication, 'package');
-    const publishedManifest: unknown = JSON.parse(readFileSync(path.join(published, 'package.json'), 'utf8'));
-    if (
-      !payloadObject(publishedManifest) ||
-      publishedManifest.name !== manifest.name ||
-      publishedManifest.version !== manifest.version
-    ) {
+    const publishedManifest = parsePackageJsonManifestSlice(readFileSync(path.join(published, 'package.json'), 'utf8'));
+    if (publishedManifest.name !== manifest.name || publishedManifest.version !== manifest.version) {
       return new Error(`Locked tarball package identity differs from installed ${identity}`);
     }
     const publishedRequest = path.join(published, path.relative(alias, request));
@@ -772,8 +763,111 @@ async function repairMissingPayload(requested: string): Promise<Error | undefine
   return failure;
 }
 
-function payloadObject(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
+interface PackageJsonManifestSlice {
+  readonly name?: string;
+  readonly version?: string;
+  readonly workspaces: readonly string[];
+  readonly patchedDependencies: readonly string[];
+  readonly declaresNativeTypeScript: boolean;
+}
+
+interface BunLockPackageTuple {
+  readonly identity: string;
+  readonly integrity: string;
+}
+
+interface BunLockSlice {
+  readonly packages: readonly BunLockPackageTuple[];
+}
+
+interface RegistryDistMetadata {
+  readonly tarball: string;
+  readonly integrity: string;
+}
+
+interface TypeScriptCompilerApiSlice {
+  readonly version?: string;
+  readonly hasReadConfigFile: boolean;
+}
+
+/** @establish AOT-lowered closed-schema parser for PackageJsonManifestSlice (pre-install bootstrap, zero typia runtime import). */
+export function parsePackageJsonManifestSlice(jsonText: string): PackageJsonManifestSlice {
+  const raw: unknown = JSON.parse(jsonText);
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
+    return { workspaces: [], patchedDependencies: [], declaresNativeTypeScript: false };
+  }
+  const name = field(raw, 'name');
+  const version = field(raw, 'version');
+  const rawWorkspaces = field(raw, 'workspaces');
+  const workspaces = Array.isArray(rawWorkspaces)
+    ? stringList(rawWorkspaces)
+    : stringList(field(rawWorkspaces, 'packages'));
+  const rawPatched = field(raw, 'patchedDependencies');
+  const patchedDependencies =
+    typeof rawPatched !== 'object' || rawPatched === null || Array.isArray(rawPatched)
+      ? []
+      : stringList(Object.values(rawPatched));
+  const hasNativeInDev = typeof field(field(raw, 'devDependencies'), '@typescript/native') === 'string';
+  const hasNativeInProd = typeof field(field(raw, 'dependencies'), '@typescript/native') === 'string';
+  return {
+    ...(typeof name === 'string' ? { name } : {}),
+    ...(typeof version === 'string' ? { version } : {}),
+    workspaces,
+    patchedDependencies,
+    declaresNativeTypeScript: hasNativeInDev || hasNativeInProd,
+  };
+}
+
+function tryReadPackageJsonManifestSlice(manifestPath: string): PackageJsonManifestSlice | null {
+  const bytes = readFileIfPresent(manifestPath);
+  if (bytes === null) return null;
+  try {
+    return parsePackageJsonManifestSlice(bytes.toString('utf8'));
+  } catch (error) {
+    if (error instanceof SyntaxError) return null;
+    throw error;
+  }
+}
+
+/** @establish Parses bun.lock JSONC into a closed BunLockSlice. */
+function parseBunLockSlice(jsoncText: string): BunLockSlice | null {
+  const raw: unknown = Bun.JSONC.parse(jsoncText);
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return null;
+  const rawPackages: unknown = Reflect.get(raw, 'packages');
+  if (typeof rawPackages !== 'object' || rawPackages === null || Array.isArray(rawPackages)) return null;
+  const packages: BunLockPackageTuple[] = [];
+  for (const key of Object.keys(rawPackages)) {
+    const entry: unknown = Reflect.get(rawPackages, key);
+    if (Array.isArray(entry) && typeof entry[0] === 'string' && typeof entry[3] === 'string') {
+      packages.push({ identity: entry[0], integrity: entry[3] });
+    }
+  }
+  return { packages };
+}
+
+/** @establish Parses registry dist JSON output into a closed RegistryDistMetadata record. */
+function parseRegistryDistMetadata(jsonText: string): RegistryDistMetadata | null {
+  const raw: unknown = JSON.parse(jsonText);
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return null;
+  const tarball: unknown = Reflect.get(raw, 'tarball');
+  const integrity: unknown = Reflect.get(raw, 'integrity');
+  if (typeof tarball !== 'string' || typeof integrity !== 'string') return null;
+  return { tarball, integrity };
+}
+
+/** @establish Loads and validates the installed TypeScript compiler API into a closed TypeScriptCompilerApiSlice. */
+function loadTypeScriptCompilerApi(typescriptRoot: string): TypeScriptCompilerApiSlice {
+  const requireFromInstall = createRequire(path.join(typescriptRoot, 'package.json'));
+  const loaded: unknown = requireFromInstall(typescriptRoot);
+  if (typeof loaded !== 'object' || loaded === null || Array.isArray(loaded)) {
+    return { hasReadConfigFile: false };
+  }
+  const version = field(loaded, 'version');
+  const readConfigFile = field(loaded, 'readConfigFile');
+  return {
+    ...(typeof version === 'string' ? { version } : {}),
+    hasReadConfigFile: typeof readConfigFile === 'function',
+  };
 }
 
 function verifyPayloadIntegrity(bytes: Uint8Array, integrity: string): Error | undefined {
@@ -980,10 +1074,8 @@ function bunInstallStamp(inputs: readonly string[]): {
  * is the one bunInstallInputs owns: both workspace forms, full glob patterns, exclusions.
  */
 function workspaceMemberModules(root: string): string[] {
-  const rootManifest = parseOrUndefined(() => JSON.parse(readFileSync(path.join(root, 'package.json'), 'utf8')));
-  const workspaces = field(rootManifest, 'workspaces');
-  const memberPatterns = Array.isArray(workspaces) ? stringList(workspaces) : stringList(field(workspaces, 'packages'));
-  return workspaceFiles(memberPatterns, 'package.json').map((manifestPath) =>
+  const rootManifest = tryReadPackageJsonManifestSlice(path.join(root, 'package.json'));
+  return workspaceFiles(rootManifest?.workspaces ?? [], 'package.json').map((manifestPath) =>
     path.join(root, path.dirname(manifestPath), 'node_modules'),
   );
 }
@@ -1207,14 +1299,9 @@ function cargoFetcher(workspace: string): Installer {
  * it applies.
  */
 function bunInstallInputs(): string[] {
-  const manifest = parseOrUndefined(() => JSON.parse(readFileSync(path.join(projectRoot, 'package.json'), 'utf8')));
-  const workspaces = field(manifest, 'workspaces');
-  const patterns = Array.isArray(workspaces) ? stringList(workspaces) : stringList(field(workspaces, 'packages'));
-  const patchedDependencies = field(manifest, 'patchedDependencies');
-  const patches =
-    typeof patchedDependencies === 'object' && patchedDependencies !== null
-      ? stringList(Object.values(patchedDependencies))
-      : [];
+  const manifest = tryReadPackageJsonManifestSlice(path.join(projectRoot, 'package.json'));
+  const patterns = manifest?.workspaces ?? [];
+  const patches = manifest?.patchedDependencies ?? [];
   const inputs = ['package.json', 'bun.lock', 'bun.lockb', 'bunfig.toml', ...workspaceFiles(patterns, 'package.json')];
   return [...new Set([...inputs, ...patches])].sort();
 }
@@ -1321,14 +1408,9 @@ function inputsDigest(identity: readonly string[], inputs: readonly string[]): s
   return hasher.digest('hex');
 }
 
-function readInstallStamp(file: string): InstallStamp | null {
-  const bytes = readFileIfPresent(file);
-  if (bytes === null) {
-    return null;
-  }
-  // A torn or foreign stamp proves nothing was installed, which is what an
-  // absent one says too: the installer runs and writes a fresh one.
-  const parsed = parseOrUndefined(() => JSON.parse(bytes.toString('utf8')));
+/** @establish AOT-lowered closed-schema parser for InstallStamp (.smoo-install). */
+export function parseInstallStampJson(jsonText: string): InstallStamp | null {
+  const parsed = parseOrUndefined(() => JSON.parse(jsonText));
   const inputs = field(parsed, 'inputs');
   if (typeof inputs !== 'string') return null;
   const recordedLocks = field(parsed, 'lockfiles');
@@ -1342,6 +1424,16 @@ function readInstallStamp(file: string): InstallStamp | null {
     lockfiles[name] = digest;
   }
   return { inputs, lockfiles };
+}
+
+function readInstallStamp(file: string): InstallStamp | null {
+  const bytes = readFileIfPresent(file);
+  if (bytes === null) {
+    return null;
+  }
+  // A torn or foreign stamp proves nothing was installed, which is what an
+  // absent one says too: the installer runs and writes a fresh one.
+  return parseInstallStampJson(bytes.toString('utf8'));
 }
 
 function writeInstallStamp(file: string, stamp: InstallStamp): void {
@@ -1395,17 +1487,7 @@ function ensureTypeScriptApiPackage(root: string): void {
 
 /** Whether the root manifest declares the native compiler, in either dependency field. */
 function declaresNativeTypeScript(root: string): boolean {
-  const rootPackageJson = path.join(root, 'package.json');
-  if (!existsSync(rootPackageJson)) return false;
-  try {
-    const pkg: unknown = JSON.parse(readFileSync(rootPackageJson, 'utf8'));
-    if (!payloadObject(pkg)) return false;
-    return [pkg.devDependencies, pkg.dependencies].some(
-      (dependencies) => payloadObject(dependencies) && typeof dependencies['@typescript/native'] === 'string',
-    );
-  } catch {
-    return false;
-  }
+  return tryReadPackageJsonManifestSlice(path.join(root, 'package.json'))?.declaresNativeTypeScript === true;
 }
 function findInstalledTypeScriptApiPackage(root: string): string | null {
   const bunStore = path.join(root, 'node_modules', '.bun');
@@ -1454,14 +1536,11 @@ function assertTypescriptApiAt(typescriptRoot: string, expectedTarget: string): 
   if (!existsSync(typescriptRoot)) {
     throw new Error(`Missing ${typescriptRoot} after linking TypeScript ${TYPESCRIPT_API_VERSION} API package`);
   }
-  const requireFromInstall = createRequire(path.join(typescriptRoot, 'package.json'));
-  const typed: unknown = requireFromInstall(typescriptRoot);
-  const api: Record<string, unknown> = payloadObject(typed) ? typed : {};
-  const version = typeof api.version === 'string' ? api.version : undefined;
-  if (typeof api.readConfigFile !== 'function' || version !== TYPESCRIPT_API_VERSION) {
+  const api = loadTypeScriptCompilerApi(typescriptRoot);
+  if (!api.hasReadConfigFile || api.version !== TYPESCRIPT_API_VERSION) {
     throw new Error(
       `${typescriptRoot} must export TypeScript ${TYPESCRIPT_API_VERSION} compiler API (readConfigFile). ` +
-        `Resolved version ${version ?? 'unknown'} (expected link target ${expectedTarget}). ` +
+        `Resolved version ${api.version ?? 'unknown'} (expected link target ${expectedTarget}). ` +
         'Bun isolated linking races .bun/node_modules/typescript between typescript@6 and ' +
         "@typescript/native's TS7. See https://github.com/oven-sh/bun/issues/40355.",
     );

@@ -1,13 +1,53 @@
 import type { BlockIndex } from '../block-index.js';
 import type { FileDB } from '../filedb.js';
 
+export type HookToolArgs =
+  | {
+      file_path: string;
+      filePath?: string;
+      path?: string;
+      old_string?: string;
+      new_string?: string;
+      content?: string;
+    }
+  | {
+      filePath: string;
+      file_path?: string;
+      path?: string;
+      oldString?: string;
+      newString?: string;
+      content?: string;
+    }
+  | {
+      path: string;
+      file_path?: string;
+      filePath?: string;
+      content?: string;
+    }
+  | {
+      command: string;
+      file_path?: undefined;
+      filePath?: undefined;
+      path?: undefined;
+    }
+  | {
+      file_path?: undefined;
+      filePath?: undefined;
+      path?: undefined;
+      command?: undefined;
+    };
+
 export interface HookInput {
   tool: string;
   sessionID: string;
   callID: string;
-  args: Record<string, unknown>;
+  args: HookToolArgs;
 }
 
+export interface HookOutput {
+  title?: string;
+  output?: string;
+}
 export interface RunCommandResult {
   stdout: string;
   stderr: string;
@@ -22,7 +62,7 @@ export function createTangleStitchHook(
   filedb: FileDB,
   runCommand: RunCommand,
   readFile: (path: string) => Promise<string>,
-): (input: HookInput, output: Record<string, unknown>) => Promise<void> {
+): (input: HookInput, output: HookOutput) => Promise<void> {
   return async (input, output) => {
     if (input.tool !== 'edit' && input.tool !== 'write') return;
 
@@ -37,7 +77,7 @@ export function createTangleStitchHook(
   };
 }
 
-function extractFilePath(args: Record<string, unknown>): string | undefined {
+function extractFilePath(args: HookToolArgs): string | undefined {
   // WHY: OpenCode edit/write tools pass the file path as `file_path` or `filePath`
   const raw = args.file_path ?? args.filePath ?? args.path;
   return typeof raw === 'string' ? raw : undefined;
@@ -49,7 +89,7 @@ async function handleMarkdownEdit(
   filedb: FileDB,
   runCommand: RunCommand,
   readFile: (path: string) => Promise<string>,
-  output: Record<string, unknown>,
+  output: HookOutput,
 ): Promise<void> {
   const blocks = index.listBlocks(mdPath);
   // WHY: only run tangle if this .md file actually has code blocks we track
@@ -83,7 +123,7 @@ async function handleTangleTargetEdit(
   filedb: FileDB,
   runCommand: RunCommand,
   readFile: (path: string) => Promise<string>,
-  output: Record<string, unknown>,
+  output: HookOutput,
 ): Promise<void> {
   const result = await runCommand('entangled', ['stitch']);
   if (result.exitCode !== 0) {
@@ -112,7 +152,7 @@ async function handleTangleTargetEdit(
   }
 }
 
-function appendError(output: Record<string, unknown>, command: string, result: RunCommandResult): void {
+function appendError(output: HookOutput, command: string, result: RunCommandResult): void {
   const errorInfo = `[${command}] failed (exit ${result.exitCode}):\n${result.stderr || result.stdout}`;
   // WHY: append to existing output so the LLM sees the error alongside the tool result.
   // The plugin's tool.execute.after output type has { title, output, metadata } — no error field.

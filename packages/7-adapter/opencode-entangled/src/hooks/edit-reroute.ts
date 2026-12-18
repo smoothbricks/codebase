@@ -6,10 +6,31 @@ interface HookInput {
   callID: string;
 }
 
-interface HookOutput {
-  args: Record<string, unknown>;
+interface FileEditHookArgs {
+  filePath: string;
+  oldString?: string;
+  newString?: string;
+  content?: string;
 }
 
+interface CommandHookArgs {
+  command: string;
+  filePath?: undefined;
+}
+
+interface UnroutedHookArgs {
+  filePath?: undefined;
+  oldString?: string;
+  newString?: string;
+  content?: string;
+  command?: undefined;
+}
+
+type EditRerouteArgs = FileEditHookArgs | CommandHookArgs | UnroutedHookArgs;
+
+interface HookOutput {
+  args: EditRerouteArgs;
+}
 const INTERCEPTED_TOOLS = new Set(['edit', 'write']);
 
 /**
@@ -23,9 +44,8 @@ export function createEditRerouteHook(index: BlockIndex): (input: HookInput, out
   return async (input, output) => {
     if (!INTERCEPTED_TOOLS.has(input.tool)) return;
 
+    if (typeof output.args.filePath !== 'string') return;
     const filePath = output.args.filePath;
-    if (typeof filePath !== 'string') return;
-
     // Only intercept .md files — .ts tangle targets pass through (tangle-stitch handles sync)
     if (!filePath.endsWith('.md')) return;
 
@@ -50,7 +70,7 @@ export function createEditRerouteHook(index: BlockIndex): (input: HookInput, out
       // WHY: a write to a .md file that contains tangled blocks likely targets the first block's
       // tangle output. If no block has a target, pass through.
       const targetBlock = blocks.find((b) => b.target != null);
-      if (targetBlock) {
+      if (targetBlock?.target !== undefined) {
         output.args.filePath = targetBlock.target;
       }
     }

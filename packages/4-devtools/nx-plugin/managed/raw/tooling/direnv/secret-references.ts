@@ -226,10 +226,6 @@ export function dependentGroups(group: SecretGroup): readonly SecretGroup[] {
   return DEPENDENT_GROUPS[group] ?? [];
 }
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-
 function isNonemptyEnvValue(value: string | undefined): value is string {
   return value !== undefined && value.length > 0;
 }
@@ -238,33 +234,35 @@ function isNonemptyEnvValue(value: string | undefined): value is string {
  * Validates the `smoo.secrets` map out of an already-parsed package.json.
  * Absent `smoo` or `smoo.secrets` is an empty map; a malformed declaration
  * throws naming the offending variable — never a value.
+ * @establish Closed boundary parser for smoo.secrets declarations.
  */
 export function parseSmooSecrets(packageJson: unknown): Readonly<Record<string, SecretSpec>> {
-  if (!isRecord(packageJson)) return {};
-  const smoo = packageJson.smoo;
-  if (!isRecord(smoo)) return {};
-  const secrets = smoo.secrets;
-  if (secrets === undefined) return {};
-  if (!isRecord(secrets)) {
+  if (typeof packageJson !== 'object' || packageJson === null || Array.isArray(packageJson)) return {};
+  const smoo: unknown = Reflect.get(packageJson, 'smoo');
+  if (typeof smoo !== 'object' || smoo === null || Array.isArray(smoo)) return {};
+  const declaredSecrets: unknown = Reflect.get(smoo, 'secrets');
+  if (declaredSecrets === undefined) return {};
+  if (typeof declaredSecrets !== 'object' || declaredSecrets === null || Array.isArray(declaredSecrets)) {
     throw new Error('smoo.secrets must map environment variable names to { command: [string, ...] }');
   }
   const parsed: Record<string, SecretSpec> = {};
-  for (const [name, spec] of Object.entries(secrets)) {
-    parsed[name] = parseSecretSpec(name, spec);
+  for (const name of Object.keys(declaredSecrets)) {
+    parsed[name] = parseSecretSpec(name, Reflect.get(declaredSecrets, name));
   }
   return parsed;
 }
 
+/** @establish Validates a single secret command specification at the manifest boundary. */
 function parseSecretSpec(name: string, spec: unknown): SecretSpec {
   if (!ENV_NAME.test(name)) {
     throw new Error(
       `smoo.secrets: "${name}" is not a valid environment variable name (expected [A-Za-z_][A-Za-z0-9_]*)`,
     );
   }
-  if (!isRecord(spec)) {
+  if (typeof spec !== 'object' || spec === null || Array.isArray(spec)) {
     throw new Error(`smoo.secrets.${name}: each entry must be an object with a command array`);
   }
-  const raw = spec.command;
+  const raw: unknown = Reflect.get(spec, 'command');
   if (!Array.isArray(raw) || raw.length === 0) {
     throw new Error(`smoo.secrets.${name}.command: must be an array of at least one string`);
   }
@@ -274,7 +272,7 @@ function parseSecretSpec(name: string, spec: unknown): SecretSpec {
     }
   }
   const [first, ...rest] = raw;
-  const group = spec.group;
+  const group: unknown = Reflect.get(spec, 'group');
   if (group === undefined) {
     return { command: [first, ...rest] };
   }
@@ -306,23 +304,24 @@ export interface RemoteCacheSpec {
  * Validates the `smoo.remoteCache` block out of an already-parsed
  * package.json. Absent `smoo` or `smoo.remoteCache` is no cache; a malformed
  * declaration throws naming the field.
+ * @establish Closed boundary parser for smoo.remoteCache declarations.
  */
 export function parseSmooRemoteCache(packageJson: unknown): RemoteCacheSpec | null {
-  if (!isRecord(packageJson)) return null;
-  const smoo = packageJson.smoo;
-  if (!isRecord(smoo)) return null;
-  const remoteCache = smoo.remoteCache;
+  if (typeof packageJson !== 'object' || packageJson === null || Array.isArray(packageJson)) return null;
+  const smoo: unknown = Reflect.get(packageJson, 'smoo');
+  if (typeof smoo !== 'object' || smoo === null || Array.isArray(smoo)) return null;
+  const remoteCache: unknown = Reflect.get(smoo, 'remoteCache');
   if (remoteCache === undefined) return null;
-  if (!isRecord(remoteCache)) {
+  if (typeof remoteCache !== 'object' || remoteCache === null || Array.isArray(remoteCache)) {
     throw new Error('smoo.remoteCache must be an object with { server or serverVariable, tokenSecret }');
   }
-  const server = remoteCache.server;
-  const serverVariable = remoteCache.serverVariable;
-  const auth = remoteCache.auth ?? 'token';
+  const server: unknown = Reflect.get(remoteCache, 'server');
+  const serverVariable: unknown = Reflect.get(remoteCache, 'serverVariable');
+  const auth: unknown = Reflect.get(remoteCache, 'auth') ?? 'token';
   if (auth !== 'token' && auth !== 'oidc') {
     throw new Error('smoo.remoteCache.auth must be "token" or "oidc"');
   }
-  const tokenSecret = remoteCache.tokenSecret;
+  const tokenSecret: unknown = Reflect.get(remoteCache, 'tokenSecret');
   if (server !== undefined && serverVariable !== undefined) {
     throw new Error('smoo.remoteCache names its public origin twice; declare server or serverVariable, not both');
   }
@@ -356,11 +355,12 @@ export function parseSmooRemoteCache(packageJson: unknown): RemoteCacheSpec | nu
     parsedTokenSecret = tokenSecret;
   }
   const extraServerEnv: string[] = [];
-  if (remoteCache.extraServerEnv !== undefined) {
-    if (!Array.isArray(remoteCache.extraServerEnv)) {
+  const rawExtraServerEnv: unknown = Reflect.get(remoteCache, 'extraServerEnv');
+  if (rawExtraServerEnv !== undefined) {
+    if (!Array.isArray(rawExtraServerEnv)) {
       throw new Error('smoo.remoteCache.extraServerEnv must be an array of upper-case variable names');
     }
-    for (const envName of remoteCache.extraServerEnv) {
+    for (const envName of rawExtraServerEnv) {
       if (typeof envName !== 'string' || !ENV_NAME.test(envName)) {
         throw new Error('smoo.remoteCache.extraServerEnv must contain upper-case environment variable names');
       }
@@ -637,11 +637,16 @@ function indexOfBytes(haystack: Uint8Array, needle: Uint8Array, from: number): n
  * `smoo secrets run` prints and the routing below read the same value, so the
  * groups a developer is offered are exactly the groups that resolve.
  */
+interface PackageJsonManifestSlice {
+  readonly secrets: Readonly<Record<string, SecretSpec>>;
+  readonly remoteCache: RemoteCacheSpec | null;
+}
+
 export function readSecretGroups(root: string): readonly GroupedSecret[] {
-  const packageJson = readPackageJson(root);
-  return groupSecrets(parseSmooSecrets(packageJson), {
+  const manifest = readPackageJsonManifestSlice(root);
+  return groupSecrets(manifest.secrets, {
     registryIntentEnvs: registryAuthEnvNames(readNpmrcText(root)),
-    cacheTokenEnv: parseSmooRemoteCache(packageJson)?.tokenSecret ?? null,
+    cacheTokenEnv: manifest.remoteCache?.tokenSecret ?? null,
   });
 }
 
@@ -661,7 +666,22 @@ export async function resolveSecretEnvironment(options: SecretResolutionOptions)
   });
 }
 
-function readPackageJson(root: string): unknown {
+function parsePackageJsonManifestSlice(text: string, packageJsonPath: string): PackageJsonManifestSlice {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch (error) {
+    throw new Error(
+      `smoo secrets: ${packageJsonPath} is not valid JSON (${error instanceof Error ? error.message : String(error)})`,
+    );
+  }
+  return {
+    secrets: parseSmooSecrets(parsed),
+    remoteCache: parseSmooRemoteCache(parsed),
+  };
+}
+
+function readPackageJsonManifestSlice(root: string): PackageJsonManifestSlice {
   const packageJsonPath = join(root, 'package.json');
   let text: string;
   try {
@@ -671,15 +691,7 @@ function readPackageJson(root: string): unknown {
       `smoo secrets: cannot read ${packageJsonPath} (${error instanceof Error ? error.message : String(error)})`,
     );
   }
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(text);
-  } catch (error) {
-    throw new Error(
-      `smoo secrets: ${packageJsonPath} is not valid JSON (${error instanceof Error ? error.message : String(error)})`,
-    );
-  }
-  return parsed;
+  return parsePackageJsonManifestSlice(text, packageJsonPath);
 }
 function readNpmrcText(root: string): string | null {
   const npmrcPath = join(root, '.npmrc');

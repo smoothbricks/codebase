@@ -349,9 +349,18 @@ function buildProgram(): Command {
       sub.option(opt.flag, opt.description);
     }
     sub.option('--dry-run', 'preview changes without writing');
-    sub.action(async (name: string, options: Record<string, string | boolean | undefined>) => {
-      const { generate } = await import('./generate/index.js');
-      await generate(await findRepoRoot(), variantName, name, options);
+    sub.action(async (name: string, options: { dryRun?: boolean; public?: boolean; wasm?: boolean }) => {
+      const { assertGenerateFlags, generate } = await import('./generate/index.js');
+      await generate(
+        await findRepoRoot(),
+        variantName,
+        name,
+        assertGenerateFlags({
+          dryRun: options.dryRun === true,
+          public: options.public === true,
+          wasm: options.wasm === true,
+        }),
+      );
     });
   }
 
