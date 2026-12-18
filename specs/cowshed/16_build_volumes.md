@@ -357,9 +357,9 @@ gets no build volume and pays nothing.
 A tool's own per-checkout state that no capability names belongs inside one that is named, never in the source tree
 beside an output. Content-keyed or per-run tool state is not an output, and written into the source tree it churns the
 source image that every fork clones: lmao's SQLite trace sink is rewritten page by page on every test run. The trace
-sink therefore lives in `.cache/lmao`, a directory of its own that the project declares as build state
-(`packages/*/.cache/lmao`, below). A package's `.cache/` itself cannot be build state, because build tools declare their
-outputs there.
+sink therefore lives in `.cache/lmao`, a directory of its own that the project declares as build state (`.cache/lmao` at
+the checkout root, each package's sink under its own path inside it). A package's `.cache/` itself cannot be build
+state, because build tools declare their outputs there.
 
 ### Declared build state
 

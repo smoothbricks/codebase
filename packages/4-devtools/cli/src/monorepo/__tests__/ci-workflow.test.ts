@@ -158,8 +158,7 @@ describe('CI workflow definition', () => {
       expect(upload?.with?.['include-hidden-files']).toBe(true);
       expect(upload?.with?.['if-no-files-found']).toBe('ignore');
       expect(upload?.with?.path?.trim().split('\n')).toEqual([
-        'packages/*/.cache/lmao/trace-results.db*',
-        'packages/*/*/.cache/lmao/trace-results.db*',
+        '.cache/lmao/**/trace-results.db*',
         "${{ job.status == 'failure' && format('{0}/project-graph.json', env.NX_WORKSPACE_DATA_DIRECTORY || '.nx/workspace-data') || '' }}",
         "${{ job.status == 'failure' && format('{0}/d/daemon.log', env.NX_WORKSPACE_DATA_DIRECTORY || '.nx/workspace-data') || '' }}",
       ]);

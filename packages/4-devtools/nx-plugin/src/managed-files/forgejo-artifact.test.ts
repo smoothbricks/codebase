@@ -216,7 +216,7 @@ describe('forgejo artifact bootstrap', () => {
     const inputs = {
       INPUT_NAME: 'trace db',
       'INPUT_IF-NO-FILES-FOUND': 'error',
-      INPUT_PATH: 'packages/*/.cache/lmao/trace-results.db*\nother/dir',
+      INPUT_PATH: '.cache/lmao/**/trace-results.db*\nother/dir',
       'INPUT_RETENTION-DAYS': '',
     };
     const outcome = run({ environment: { ...inputs, FIXTURE_MARKER: 'passed through' } });

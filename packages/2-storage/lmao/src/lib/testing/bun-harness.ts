@@ -24,10 +24,10 @@
  * // test-setup.ts (preload)
  * import { mock } from 'bun:test';
  * import * as bunTest from 'bun:test';
- * import { DEFAULT_TRACE_DB_PATH, initTraceTestRun, createBunTestMock } from '@smoothbricks/lmao/testing/bun';
+ * import { defaultTraceDbPath, initTraceTestRun, createBunTestMock } from '@smoothbricks/lmao/testing/bun';
  * import { myOpContext } from './src/opContext.js';
  *
- * initTraceTestRun(myOpContext, { sqlite: { dbPath: DEFAULT_TRACE_DB_PATH } });
+ * initTraceTestRun(myOpContext, { sqlite: { dbPath: defaultTraceDbPath() } });
  * mock.module('bun:test', () => createBunTestMock(bunTest));
  *
  * // my-test.test.ts — uses bun:test directly, no import changes needed
@@ -61,7 +61,6 @@ import type { SchemaFields } from '../schema/types.js';
 import { isSpanContext } from '../spanContext.js';
 import { openWalDatabase } from '../sqlite/sqlite-wal.js';
 import type { SQLiteWriterConfig } from '../sqlite/sqlite-writer.js';
-import { DEFAULT_TRACE_DB_PATH, TRACE_DB_DIRECTORY, TRACE_DB_FILENAME } from '../sqlite/trace-db-path.js';
 import type { Tracer } from '../tracer.js';
 import { createTraceRoot } from '../traceRoot.universal.js';
 import { CompositeTracer } from '../tracers/CompositeTracer.js';
@@ -69,10 +68,12 @@ import { SQLiteTracer } from '../tracers/SQLiteTracer.js';
 import { StdioTracer } from '../tracers/StdioTracer.js';
 import { TestTracer as InMemoryTestTracer } from '../tracers/TestTracer.js';
 import type { AnySpanBuffer } from '../types.js';
+import { defaultTraceDbPath, traceDbPath } from './consumer-package.js';
 
 // Preloads wire `sqlite.dbPath` from here rather than spelling the sink path, which is only safe under a directory
 // project walkers and watchers ignore.
-export { DEFAULT_TRACE_DB_PATH, TRACE_DB_DIRECTORY, TRACE_DB_FILENAME } from '../sqlite/trace-db-path.js';
+export { TRACE_DB_DIRECTORY, TRACE_DB_FILENAME } from '../sqlite/trace-db-path.js';
+export { defaultTraceDbPath, traceDbPath } from './consumer-package.js';
 
 /** bun:test expect() errors start with 'expect(received).' — distinguishes assertion failures from other throws */
 function isExpectError(error: unknown): boolean {
@@ -282,7 +283,7 @@ function createRootTracer<B extends OpContextBinding>({
 
   if (sqlite) {
     // Every test process opens this one sink at once; it must already be WAL when its path appears.
-    const db = openWalDatabase(sqlite.dbPath ?? DEFAULT_TRACE_DB_PATH, (path) => new Database(path));
+    const db = openWalDatabase(sqlite.dbPath ?? defaultTraceDbPath(), (path) => new Database(path));
     // liveChildRows: a test's start row is in the sink before its body runs, so a killed run names the test that hung.
     const sqliteTracer = new SQLiteTracer(binding, {
       ...tracerOptions,
@@ -378,7 +379,7 @@ async function endTestRun<B extends OpContextBinding>(
   cleanupDebug(`${scope}.afterAll:start`);
   cleanupDebugActiveHandles(`${scope}.afterAll:handles:start`);
   const sink: TraceSink | undefined = sqlite
-    ? { path: sqlite.dbPath ?? DEFAULT_TRACE_DB_PATH, traceId: run.rootCtx.buffer.trace_id }
+    ? { path: sqlite.dbPath ?? defaultTraceDbPath(), traceId: run.rootCtx.buffer.trace_id }
     : undefined;
   try {
     cleanupDebug(`${scope}.rootTrace:resolve`);
@@ -951,9 +952,9 @@ export type AutoSetupTarget =
  * target (see `resolveConsumerTarget` in `./consumer-package.js`).
  *
  * A package target imports that package's own `src/test-suite-tracer.ts` (if
- * present) and writes the sink under the package root. A workspace-root target
- * scans the member packages' tracer modules so cross-package runs keep the
- * merged-schema behavior, writing the sink under the workspace root.
+ * present). A workspace-root target scans the member packages' tracer modules
+ * so cross-package runs keep the merged-schema behavior. Either writes the
+ * sink `traceDbPath` names for its root, under the checkout's `.cache/lmao`.
  *
  * Per-package `useTestSpan()` delegates to the global `useTestSpan()` from this
  * module which checks `_activeSuiteTracer` — set by the root preload via
@@ -970,7 +971,7 @@ export async function autoSetupBunTestTracing(target: AutoSetupTarget): Promise<
   const installSuite = (opContext: OpContextBinding, mergedSchema: Record<string, unknown>, dbDir: string): boolean => {
     const hasCustomSchema = Object.keys(mergedSchema).length > 0;
     const suite = makeBunTestSuiteTracer(opContext, {
-      sqlite: { dbPath: join(dbDir, TRACE_DB_DIRECTORY, TRACE_DB_FILENAME) },
+      sqlite: { dbPath: traceDbPath(dbDir) },
       extraTestColumns: hasCustomSchema && isSchemaFieldsRecord(mergedSchema) ? mergedSchema : undefined,
     });
 

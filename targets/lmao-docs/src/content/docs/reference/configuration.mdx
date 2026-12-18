@@ -56,9 +56,11 @@ Common config fields: `maxFlushInterval`, `minFlushInterval`, `capacityThreshold
 
 `initTraceTestRun(opContext, options)` accepts:
 
-- `sqlite` — write results to a database. On Node/bun, `{ dbPath: DEFAULT_TRACE_DB_PATH }`; on vitest, also pass
-  `createDatabase: createNodeSQLiteDatabase`. `DEFAULT_TRACE_DB_PATH` is exported by every testing entry point and
-  resolves to `.cache/lmao/trace-results.db`, under the `.cache` directory project walkers and file watchers skip. Point
+- `sqlite` — write results to a database. On bun, `{ dbPath: defaultTraceDbPath() }`; on vitest, also pass
+  `createDatabase: createNodeSQLiteDatabase`. `defaultTraceDbPath` is exported by `@smoothbricks/lmao/testing/bun` and
+  `@smoothbricks/lmao/sqlite/node`, and
+  resolves to `.cache/lmao/<package path>/trace-results.db` under the checkout root, inside the `.cache` directory
+  project walkers and file watchers skip. Point
   `dbPath` somewhere else only if that location is skipped too — a SQLite database keeps journal sidecars beside itself,
   and a watched directory whose membership moves mid-build invalidates the build.
 - `verbose` — extra logging.

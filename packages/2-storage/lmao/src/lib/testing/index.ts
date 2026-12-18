@@ -128,7 +128,6 @@ export { TraceQuery, type TraceQueryResult } from './trace-query.js';
 // =============================================================================
 
 export {
-  DEFAULT_TRACE_DB_PATH,
   SQLiteAsyncTraceWriter,
   SQLiteTraceWriter,
   type SQLiteWriterConfig,

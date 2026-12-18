@@ -1730,7 +1730,7 @@ ${renderCiWorkflowSteps(followUpCleanupStep(numbers), options)}`;
 }
 
 /**
- * Every package's lmao trace sink, with its WAL sidecars: a run killed before a
+ * Every package's lmao trace sink, under the checkout's one sink directory, with its WAL sidecars: a run killed before a
  * checkpoint leaves its committed frames in `-wal`, and without them the
  * uploaded database reads `no such table: spans`. lmao's
  * `TRACE_DB_DIRECTORY`/`TRACE_DB_FILENAME` own the path; the plugin cannot
@@ -1738,14 +1738,11 @@ ${renderCiWorkflowSteps(followUpCleanupStep(numbers), options)}`;
  * this glob to them.
  */
 /**
- * Depth-bounded globs covering flat (`packages/<pkg>`) and layered (`packages/<layer>/<pkg>`)
- * workspace layouts without `packages/**`, which caused `actions/upload-artifact` to spend
+ * One recursive glob, confined to the checkout's sink directory, which holds
+ * nothing but sinks: `packages/**` made `actions/upload-artifact` spend
  * 4-6 minutes walking nested `node_modules/` and Rust `target/` trees.
  */
-export const TRACE_DB_ARTIFACT_GLOBS = [
-  'packages/*/.cache/lmao/trace-results.db*',
-  'packages/*/*/.cache/lmao/trace-results.db*',
-] as const;
+export const TRACE_DB_ARTIFACT_GLOBS = ['.cache/lmao/**/trace-results.db*'] as const;
 
 export const TRACE_DB_ARTIFACT_GLOB = TRACE_DB_ARTIFACT_GLOBS.join('\n');
 

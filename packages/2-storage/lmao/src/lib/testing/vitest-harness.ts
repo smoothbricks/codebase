@@ -16,8 +16,9 @@
  * });
  *
  * // test-setup.ts
- * import { DEFAULT_TRACE_DB_PATH, initTraceTestRun } from '@smoothbricks/lmao/testing/vitest';
- * initTraceTestRun(myOpContext, { sqlite: { dbPath: DEFAULT_TRACE_DB_PATH } });
+ * import { createNodeSQLiteDatabase, defaultTraceDbPath } from '@smoothbricks/lmao/sqlite/node';
+ * import { initTraceTestRun } from '@smoothbricks/lmao/testing/vitest';
+ * initTraceTestRun(myOpContext, { sqlite: { dbPath: defaultTraceDbPath(), createDatabase: createNodeSQLiteDatabase } });
  *
  * // my-test.test.ts
  * import { describe, it, expect, useTestSpan } from '@smoothbricks/lmao/testing/vitest';
@@ -43,8 +44,6 @@ import { S } from '../schema/builder.js';
 import { extendSchema } from '../schema/extend.js';
 import { isSpanContext } from '../spanContext.js';
 import type { AsyncSQLiteDatabase, SyncSQLiteDatabase } from '../sqlite/sqlite-db.js';
-import type { SQLiteWriterConfig } from '../sqlite/sqlite-writer.js';
-import { DEFAULT_TRACE_DB_PATH } from '../sqlite/trace-db-path.js';
 import { Tracer } from '../tracer.js';
 import { createTraceRoot } from '../traceRoot.universal.js';
 import { CompositeTracer } from '../tracers/CompositeTracer.js';
@@ -191,24 +190,30 @@ function writeDescribeTag(tag: unknown, describePath: string | null): void {
   }
 }
 
-type SQLiteRuntimeConfig = SQLiteWriterConfig &
-  (
-    | {
-        /**
-         * Node/bun style synchronous SQLite driver (for example better-sqlite3). Workers share one sink, so it must
-         * already be WAL when its path appears: `createNodeSQLiteDatabase` from `@smoothbricks/lmao/sqlite/node` does
-         * that, and `openWalDatabase` from the same entry does it for any other driver. This module leaves it to the
-         * caller because it also loads inside workerd, where its sink is the async driver.
-         */
-        createDatabase: (path: string) => SyncSQLiteDatabase;
-        createAsyncDatabase?: never;
-      }
-    | {
-        /** Async SQLite driver (for example Cloudflare D1 adapter). */
-        createAsyncDatabase: (path: string) => AsyncSQLiteDatabase | Promise<AsyncSQLiteDatabase>;
-        createDatabase?: never;
-      }
-  );
+type SQLiteRuntimeConfig = {
+  /**
+   * The sink's path: `defaultTraceDbPath()` or `traceDbPath(packageRoot)` from `@smoothbricks/lmao/sqlite/node`.
+   * The caller resolves it because this module also loads inside workerd, which has no filesystem to find the
+   * checkout root in.
+   */
+  dbPath: string;
+} & (
+  | {
+      /**
+       * Node/bun style synchronous SQLite driver (for example better-sqlite3). Workers share one sink, so it must
+       * already be WAL when its path appears: `createNodeSQLiteDatabase` from `@smoothbricks/lmao/sqlite/node` does
+       * that, and `openWalDatabase` from the same entry does it for any other driver. This module leaves it to the
+       * caller because it also loads inside workerd, where its sink is the async driver.
+       */
+      createDatabase: (path: string) => SyncSQLiteDatabase;
+      createAsyncDatabase?: never;
+    }
+  | {
+      /** Async SQLite driver (for example Cloudflare D1 adapter). */
+      createAsyncDatabase: (path: string) => AsyncSQLiteDatabase | Promise<AsyncSQLiteDatabase>;
+      createDatabase?: never;
+    }
+);
 
 type InitTraceTestRunOptions = {
   /**
@@ -261,13 +266,12 @@ function createRootTracer<B extends OpContextBinding>({
 
   let sqliteTracer: Tracer<B> | null = null;
   if (sqlite?.createAsyncDatabase) {
-    const dbPath = sqlite.dbPath ?? DEFAULT_TRACE_DB_PATH;
     sqliteTracer = new SQLiteAsyncTracer(binding, {
       ...tracerOptions,
-      db: sqlite.createAsyncDatabase(dbPath),
+      db: sqlite.createAsyncDatabase(sqlite.dbPath),
     });
   } else if (sqlite?.createDatabase) {
-    const db = sqlite.createDatabase(sqlite.dbPath ?? DEFAULT_TRACE_DB_PATH);
+    const db = sqlite.createDatabase(sqlite.dbPath);
     sqliteTracer = new SQLiteTracer(binding, {
       ...tracerOptions,
       db,
@@ -448,7 +452,7 @@ export function makeVitestTestTracer<B extends OpContextBinding>(config: VitestH
           await tracer.flush();
           if (options?.sqlite) {
             const traceId = rootCtx.buffer.trace_id;
-            const dbPath = options.sqlite.dbPath ?? DEFAULT_TRACE_DB_PATH;
+            const dbPath = options.sqlite.dbPath;
             console.log(`\n[trace] trace_id: ${traceId} → ${dbPath}`);
           }
         } finally {
@@ -598,9 +602,9 @@ export const it: VitestIt = new Proxy(_it, {
   },
 });
 
-// Setup files wire `sqlite.dbPath` from here rather than spelling the sink path, which is only safe under a directory
-// project walkers and watchers ignore.
-export { DEFAULT_TRACE_DB_PATH, TRACE_DB_DIRECTORY, TRACE_DB_FILENAME } from '../sqlite/trace-db-path.js';
+// Setup files name the sink's directory and file from here; its path comes from `@smoothbricks/lmao/sqlite/node`,
+// which resolves it under a directory project walkers and watchers ignore.
+export { TRACE_DB_DIRECTORY, TRACE_DB_FILENAME } from '../sqlite/trace-db-path.js';
 // Re-export everything else unchanged
 export {
   _afterAll as afterAll,

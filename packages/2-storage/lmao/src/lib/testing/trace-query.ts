@@ -11,9 +11,10 @@
  * @example
  * ```typescript
  * import { Database } from 'bun:sqlite';
- * import { DEFAULT_TRACE_DB_PATH, TraceQuery } from '@smoothbricks/lmao/testing';
+ * import { defaultTraceDbPath } from '@smoothbricks/lmao/sqlite/node';
+ * import { TraceQuery } from '@smoothbricks/lmao/testing';
  *
- * const query = new TraceQuery(new Database(DEFAULT_TRACE_DB_PATH));
+ * const query = new TraceQuery(new Database(defaultTraceDbPath()));
  * console.log(query.failures());
  * console.log(query.slowest(undefined, 10));
  * query.close();

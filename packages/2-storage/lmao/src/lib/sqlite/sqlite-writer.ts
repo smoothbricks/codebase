@@ -54,7 +54,7 @@ const UNRECOVERABLE_JOURNAL_MODES: Record<string, true> = { memory: true, off: t
 const SHARED_FLUSH_ROWS_PER_TURN = 4096;
 
 export interface SQLiteWriterConfig {
-  /** Path to SQLite file. Defaults to `DEFAULT_TRACE_DB_PATH` from `./trace-db-path.js`. */
+  /** Path to SQLite file. Defaults to `defaultTraceDbPath()` from `../testing/consumer-package.js`. */
   dbPath?: string;
 }
 

@@ -6,6 +6,7 @@ import { makeVitestTestTracer } from '../../vitest-harness.js';
 const tracer = makeVitestTestTracer({ binding: defineOpContext({ logSchema: defineLogSchema({}) }) });
 tracer.initTraceTestRun({
   sqlite: {
+    dbPath: 'refused.db',
     createAsyncDatabase: () => ({
       async exec() {
         throw new Error('trace-persistence-refused');

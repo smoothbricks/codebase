@@ -24,10 +24,10 @@ This is the procedural checklist for wiring trace-testing into a package. For th
    ```ts
    import * as bunTest from 'bun:test';
    import { mock } from 'bun:test';
-   import { createBunTestMock, DEFAULT_TRACE_DB_PATH, initTraceTestRun } from '@smoothbricks/lmao/testing/bun';
+   import { createBunTestMock, defaultTraceDbPath, initTraceTestRun } from '@smoothbricks/lmao/testing/bun';
    import { opContext } from './src/op-context.js';
 
-   initTraceTestRun(opContext, { sqlite: { dbPath: DEFAULT_TRACE_DB_PATH } });
+   initTraceTestRun(opContext, { sqlite: { dbPath: defaultTraceDbPath() } });
    mock.module('bun:test', () => createBunTestMock(bunTest));
    ```
 
@@ -38,8 +38,9 @@ This is the procedural checklist for wiring trace-testing into a package. For th
    preload = ["./test-trace-setup.ts"]
    ```
 
-4. **Ignore the results database.** `DEFAULT_TRACE_DB_PATH` is `.cache/lmao/trace-results.db` under the package the
-   tests run in, so ignore the directory:
+4. **Ignore the results database.** `defaultTraceDbPath()` is `.cache/lmao/<package path>/trace-results.db` under the
+   checkout root (the outermost directory above the package whose `package.json` declares `workspaces`; a package
+   outside any workspace is its own root), so ignore the directory:
 
    ```text
    .cache/
@@ -47,9 +48,9 @@ This is the procedural checklist for wiring trace-testing into a package. For th
 
    The sink must live under a directory name project walkers and file watchers skip. A SQLite database keeps journal
    sidecars beside itself, so a compiler that snapshots and watches that directory would see its own inputs move
-   mid-build and refuse to reuse the result. `.cache/lmao` holds nothing but the sink, so a workspace manager that keeps
-   build state off the source tree can hold exactly that directory (cowshed: `.cowshed.toml`
-   `[build] state = ["packages/*/.cache/lmao"]`).
+   mid-build and refuse to reuse the result. `.cache/lmao` holds nothing but the sinks of the checkout's packages, so a
+   workspace manager that keeps build state off the source tree can hold exactly that one directory (cowshed:
+   `.cowshed.toml` `[build] state = [".cache/lmao"]`).
 
 5. **Write tests as usual.** Import `describe`/`it`/`expect` from `bun:test`; use `useTestSpan()` and the query helpers
    to assert on the span tree.

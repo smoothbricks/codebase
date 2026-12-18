@@ -20,8 +20,8 @@ Registers a trace test run. Options include `sqlite` (write results to a databas
 
 ```ts
 // bun
-import { createBunTestMock, DEFAULT_TRACE_DB_PATH, initTraceTestRun } from '@smoothbricks/lmao/testing/bun';
-initTraceTestRun(opContext, { sqlite: { dbPath: DEFAULT_TRACE_DB_PATH } });
+import { createBunTestMock, defaultTraceDbPath, initTraceTestRun } from '@smoothbricks/lmao/testing/bun';
+initTraceTestRun(opContext, { sqlite: { dbPath: defaultTraceDbPath() } });
 ```
 
 On vitest, import from `@smoothbricks/lmao/testing/vitest` and provide

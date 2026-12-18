@@ -40,7 +40,7 @@
     "build:watch": "nx run-many -t build --watch",
     "check:linux": "env -i HOME=\"$HOME\" USER=\"$USER\" LOGNAME=\"$LOGNAME\" TERM=\"$TERM\" LANG=\"$LANG\" SSH_AUTH_SOCK=\"$SSH_AUTH_SOCK\" PATH=\"$PATH\" direnv exec \"$PWD\" nx run-many -t cargo-lint-cross",
     "clean:node_modules": "rm -rf node_modules && find e* t* p* -type d -name node_modules -print0 | xargs -0 rm -rvf",
-    "clean:trace-db": "bun -e \"import { rmSync } from 'node:fs'; import { dirname, join } from 'node:path'; import { TRACE_DB_DIRECTORY } from './packages/2-storage/lmao/src/lib/sqlite/trace-db-path.ts'; for (const manifest of new Bun.Glob('{package.json,tooling/package.json,packages/*/*/package.json,targets/*/package.json}').scanSync()) { rmSync(join(dirname(manifest), TRACE_DB_DIRECTORY), { recursive: true, force: true }); }\"",
+    "clean:trace-db": "bun -e \"import { rmSync } from 'node:fs'; import { TRACE_DB_DIRECTORY } from './packages/2-storage/lmao/src/lib/sqlite/trace-db-path.ts'; rmSync(TRACE_DB_DIRECTORY, { recursive: true, force: true });\"",
     "format:changed": "git-format-staged --config .git-format-staged.yml --also-unstaged",
     "format:staged": "git-format-staged --config .git-format-staged.yml",
     "link:all": "bun run build:all && for pkg in packages/*/*; do (cd $pkg && bun link); done",

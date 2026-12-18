@@ -262,20 +262,22 @@ describe('order processing', () => {
 ```
 
 Setup is wiring-only: a preload/setup file calls
-`initTraceTestRun(opContext, { sqlite: { dbPath: DEFAULT_TRACE_DB_PATH } })` and installs a transparent mock so tests
+`initTraceTestRun(opContext, { sqlite: { dbPath: defaultTraceDbPath() } })` and installs a transparent mock so tests
 import `describe`/`it`/`expect` from their native runner as usual. Every test body the mock's `it`/`test` registers runs
 in its own child span of the run's root trace, named by the label it registered, whatever modifier registered it
 (`.only`, `.concurrent`, `.skipIf`, `.each`, …). An `.each` row's span carries the label template: the runner formats
 each row's title from the row's values itself, and the harness never re-encodes them. `describe` labels, through the
 same modifiers, form the `describe` column's path, and a function label is recorded by its name. Under Bun, a body that
 declares `done` settles on `done`, or on the promise it returns, as Bun settles it. Bun and Vitest are both supported
-(`@smoothbricks/lmao/testing/bun` · `@smoothbricks/lmao/testing/vitest`). `DEFAULT_TRACE_DB_PATH` resolves to
-`.cache/lmao/trace-results.db` under the package or workspace root. Project walkers and file watchers skip `.cache`,
-which the sink needs because a SQLite database churns its directory's membership through journal sidecars and a compiler
-watching that directory would call its own transform generation incoherent. And `.cache/lmao` holds only the sink, its
-SQLite sidecars and persistent publication gate, so a workspace manager can hold exactly that directory (cowshed:
-`.cowshed.toml` `[build] state = ["packages/*/.cache/lmao"]`). Traces flush to a SQLite sink you can query with the
-`TraceQuery` API or the `sqlite3` CLI. See the docs for the full harness setup, the SQLite schema, and query recipes.
+(`@smoothbricks/lmao/testing/bun` · `@smoothbricks/lmao/testing/vitest`). `defaultTraceDbPath()` resolves to
+`.cache/lmao/<package path>/trace-results.db` under the checkout root, the outermost directory above the package whose
+`package.json` declares `workspaces` (a package outside any workspace is its own root). Project walkers and file
+watchers skip `.cache`, which the sink needs because a SQLite database churns its directory's membership through journal
+sidecars and a compiler watching that directory would call its own transform generation incoherent. And `.cache/lmao`
+holds only sinks, their SQLite sidecars and persistent publication gates, one directory for the whole checkout, so a
+workspace manager can hold exactly that directory with one entry (cowshed: `.cowshed.toml`
+`[build] state = [".cache/lmao"]`). Traces flush to a SQLite sink you can query with the `TraceQuery` API or the
+`sqlite3` CLI. See the docs for the full harness setup, the SQLite schema, and query recipes.
 
 The trace level is free in production. A `ctx.log.trace('<what> no-op').reason(...)` statement inside an existing span
 is compiled away whole, arguments included, by `@smoothbricks/lmao-ttsc` in every compile whose `NODE_ENV` is not
@@ -368,8 +370,8 @@ These constraints are defined by the deterministic scheduler and trace-testing s
    (`benches/overhead.rs` harness; gate comparison TBD).
 4. **Deterministic encoding:** sorted dictionaries, no HashMap-iteration-order or float-formatting leakage into emitted
    bytes.
-5. **Tracer-agnostic queries:** the same selector must run against SQLite (`DEFAULT_TRACE_DB_PATH` parity) and
-   in-process Arrow batches.
+5. **Tracer-agnostic queries:** the same selector must run against SQLite (the test sink, `defaultTraceDbPath()`, in
+   parity) and in-process Arrow batches.
 
 ### TDD workflow
 

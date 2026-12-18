@@ -11,6 +11,7 @@ import { openWalDatabase } from './sqlite-wal.js';
 import { carrySinkWriteLock } from './sqlite-write-lock.js';
 
 export { openWalDatabase };
+export { defaultTraceDbPath, traceDbPath } from '../testing/consumer-package.js';
 
 function toSyncStatement(statement: {
   run(...params: unknown[]): unknown;

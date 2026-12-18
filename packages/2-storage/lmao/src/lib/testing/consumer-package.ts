@@ -10,7 +10,8 @@
  */
 
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, join, relative, resolve } from 'node:path';
+import { TRACE_DB_DIRECTORY, TRACE_DB_FILENAME } from '../sqlite/trace-db-path.js';
 
 export type ConsumerTarget =
   | { readonly kind: 'package'; readonly packageRoot: string }
@@ -90,4 +91,45 @@ export function resolveConsumerTarget(startDir: string): ConsumerTarget {
     }
     directory = parent;
   }
+}
+
+function checkoutRoot(directory: string): string {
+  let root = directory;
+  let at = directory;
+  while (true) {
+    if (readWorkspacePatterns(join(at, 'package.json')) !== null) root = at;
+    const parent = dirname(at);
+    if (parent === at) return root;
+    at = parent;
+  }
+}
+
+/**
+ * The trace sink of the package at `packageRoot`:
+ * `<checkout root>/.cache/lmao/<package path>/trace-results.db`.
+ *
+ * One directory at the checkout root holds every package's sink, each under
+ * the package's path from that root, so a workspace manager declares one path
+ * for the whole checkout, where a directory in each package cost it one entry
+ * per package (cowshed: 146 build-volume links in one consumer repository).
+ *
+ * The checkout root is the outermost ancestor whose `package.json` declares
+ * `workspaces`: outermost, because a checkout may hold a nested workspace of
+ * its own. A package no workspace holds is its own root.
+ */
+export function traceDbPath(packageRoot: string): string {
+  const directory = resolve(packageRoot);
+  const root = checkoutRoot(directory);
+  return join(root, TRACE_DB_DIRECTORY, relative(root, directory), TRACE_DB_FILENAME);
+}
+
+/**
+ * The sink used whenever a caller configures SQLite output without naming one:
+ * that of the package `cwd` is in, or of `cwd` itself where no `package.json`
+ * is above it.
+ */
+export function defaultTraceDbPath(cwd: string = process.cwd()): string {
+  const target = resolveConsumerTarget(cwd);
+  if (target.kind === 'package') return traceDbPath(target.packageRoot);
+  return traceDbPath(target.kind === 'workspace-root' ? target.workspaceRoot : cwd);
 }

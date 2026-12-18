@@ -38,8 +38,8 @@ is the host-installed CLI of `packages/6-platform/cowshed`.
   bytes), fast-forwards `main` on green and retires the shed, then pushes `main` and runs the declared after-land
   commands.
 - **Nx**: the build and test runner. `@smoothbricks/nx-plugin` infers most targets.
-- **LMAO spans**: the traces `@smoothbricks/lmao` records. Tests flush them to each package's SQLite sink
-  (`<package>/.cache/lmao/trace-results.db`); `TraceQuery` or the `sqlite3` CLI reads them
+- **LMAO spans**: the traces `@smoothbricks/lmao` records. Tests flush them to each package's SQLite sink under the
+  checkout root (`.cache/lmao/<package path>/trace-results.db`); `TraceQuery` or the `sqlite3` CLI reads them
   (`targets/lmao-docs/src/content/docs/reference/trace-testing.mdx`).
 - **Brief**: `agent-todo/<unit>.md` holds a unit's gaps and evidence. **Specs** (`specs/`) state the target design in
   present tense.
