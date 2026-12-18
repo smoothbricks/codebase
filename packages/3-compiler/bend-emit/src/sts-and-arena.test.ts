@@ -1117,3 +1117,60 @@ export const phaseHasBoundedInt: HasAspect<Phase, BoundedInt<0, 2>> = true;
     expect(strictTypeErrors(consumerPath)).toEqual([]);
   });
 });
+
+test('sts-module inlines short-circuit Bool/pick conditionals, hoists multi-use UInt32 coercions, and masks power-of-2 U32.mod', async () => {
+  await withTempDir(async (dir) => {
+    const bendPath = join(dir, 'pack_sync.bend');
+    const stsPath = join(dir, 'pack_sync.sts.ts');
+    writeFileSync(
+      bendPath,
+      [
+        'import Base',
+        '',
+        'def pick_u32(+c: Bool, +t: U32, +f: U32) -> U32:',
+        '  match c:',
+        '    case True{}:',
+        '      t',
+        '    case False{}:',
+        '      f',
+        '',
+        'def decide_sync(+status: U32, +committed_offset: U32, +file_size: U32) -> U32:',
+        '  pick_u32(',
+        '    Bool.and(U32.is_eq(committed_offset, file_size), U32.is_eq(status, 1)),',
+        '    0,',
+        '    pick_u32(',
+        '      Bool.and(',
+        '        U32.is_ge(committed_offset, 48),',
+        '        Bool.and(',
+        '          U32.is_eq(U32.mod(committed_offset, 8), 0),',
+        '          Bool.and(U32.is_lt(committed_offset, file_size), Bool.not(U32.is_eq(status, 3)))',
+        '        )',
+        '      ),',
+        '      1,',
+        '      2',
+        '    )',
+        '  )',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+
+    await run([bendPath, '--fns', 'decide_sync', '--code-only', '--sts-module', stsPath]);
+    const src = readFileSync(stsPath, 'utf8');
+    expect(src).not.toContain('function Bool_and(');
+    expect(src).not.toContain('function Bool_not(');
+    expect(src).not.toContain('function pick_u32(');
+    expect(src).not.toContain('function u32_mod_nz(');
+    expect(src).toContain('&&');
+    expect(src).toContain('& 7');
+    expect(src).toContain('const __u_committed_offset');
+    expect(strictTypeErrors(stsPath)).toEqual([]);
+
+    const mod: unknown = await import(stsPath);
+    const decideSync = getExportFn(mod, 'decide_sync');
+    expect(decideSync(1, 8192, 8192)).toBe(0);
+    expect(decideSync(2, 4096, 8192)).toBe(1);
+    expect(decideSync(2, 4099, 8192)).toBe(2);
+    expect(decideSync(3, 4096, 8192)).toBe(2);
+  });
+});

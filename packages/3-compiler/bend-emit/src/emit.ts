@@ -3289,40 +3289,23 @@ function emitTsMachines(p: Program): string {
   return o;
 }
 
-function collectUsesListAppend(fns: readonly Fn[]): boolean {
-  let used = false;
-  const walkExpr = (e: Expr): void => {
-    if (e.k === 'append') used = true;
-    for (const c of children(e)) walkExpr(c);
-  };
-  const walkStmt = (s: Stmt): void => {
-    switch (s.k) {
-      case 'ret':
-        walkExpr(s.e);
-        break;
-      case 'let':
-        walkExpr(s.e);
-        walkStmt(s.body);
-        break;
-      case 'unreachable':
-        break;
-      case 'match':
-        for (const a of s.arms) walkStmt(a.body);
-        if (s.dflt !== null) walkStmt(s.dflt);
-        break;
-    }
-  };
-  for (const f of fns) walkStmt(f.body);
-  return used;
-}
-
 // Pure Scoped TypeScript (STS) 48-bit exact Nat helpers with zero BigInt usage.
 // Compiles cleanly under scriptc --tier static-only with zero dynamic fallbacks.
 type StsNatRepr = 'u32' | 'u64' | 'f64';
 
+interface StsCondInlineRule {
+  readonly params: readonly Param[];
+  readonly scrutIdx: number;
+  readonly trueExpr: Expr;
+  readonly falseExpr: Expr;
+}
+
 interface StsEmitCtx {
   readonly natRepr: StsNatRepr;
   readonly nullaryAdts: ReadonlyMap<string, ReadonlyMap<string, number>>;
+  readonly condRules: ReadonlyMap<string, StsCondInlineRule>;
+  readonly u32VarMap: ReadonlyMap<string, string>;
+  readonly knownU32Vars: ReadonlySet<string>;
 }
 
 function stsTy(t: Ty, ctx: StsEmitCtx): string {
@@ -3502,10 +3485,92 @@ function stsU32Helpers(
   return o;
 }
 
+function u32ModMaskExpr(e: Expr): string {
+  if (e.k !== 'u32') return '';
+  const divisor = e.v >>> 0;
+  if (divisor === 0) return '';
+  const shift = 31 - Math.clz32(divisor);
+  return (1 << shift) >>> 0 === divisor ? String(divisor - 1) : '';
+}
+
+function countRawVarUsesExpr(root: Expr, target: string): number {
+  let total = 0;
+  const stack: Expr[] = [root];
+  while (stack.length > 0) {
+    const cur = stack.pop();
+    if (cur === undefined) continue;
+    if (cur.k === 'var') {
+      if (cur.n === target) total += 1;
+      continue;
+    }
+    for (const ch of children(cur)) stack.push(ch);
+  }
+  return total;
+}
+
+function expandStsInlineCall(
+  e: Expr,
+  condRules: ReadonlyMap<string, StsCondInlineRule>,
+): { readonly cond: Expr; readonly trueExpr: Expr; readonly falseExpr: Expr } | null {
+  if (e.k !== 'call') return null;
+  const rule = condRules.get(e.f);
+  if (rule === undefined || rule.params.length !== e.args.length) return null;
+  const cond = e.args[rule.scrutIdx];
+  if (cond === undefined) return null;
+  const subst = new Map<string, Expr>();
+  for (let i = 0; i < rule.params.length; i++) {
+    const param = rule.params[i];
+    const arg = e.args[i];
+    if (param !== undefined && arg !== undefined) subst.set(param.name, arg);
+  }
+  return {
+    cond,
+    trueExpr: substExpr(rule.trueExpr, subst),
+    falseExpr: substExpr(rule.falseExpr, subst),
+  };
+}
+
+function isGuaranteedStsU32Expr(root: Expr, ctx: StsEmitCtx): boolean {
+  const stack: Expr[] = [root];
+  for (;;) {
+    const cur = stack.pop();
+    if (cur === undefined) break;
+    switch (cur.k) {
+      case 'u32':
+      case 'u32bin':
+      case 'u32un':
+      case 'u32shift':
+      case 'u32fromnat':
+        break;
+      case 'nat':
+      case 'natbin':
+      case 'natun':
+        if (ctx.natRepr !== 'u32') return false;
+        break;
+      case 'var':
+        if (!ctx.u32VarMap.has(cur.n) && !ctx.knownU32Vars.has(cur.n)) return false;
+        break;
+      case 'call': {
+        const exp = expandStsInlineCall(cur, ctx.condRules);
+        if (exp === null) return false;
+        stack.push(exp.trueExpr, exp.falseExpr);
+        break;
+      }
+      default:
+        return false;
+    }
+  }
+  return true;
+}
+
+function stsU32Operand(e: Expr, ctx: StsEmitCtx): string {
+  return isGuaranteedStsU32Expr(e, ctx) ? stsExpr(e, ctx) : `((${stsExpr(e, ctx)}) >>> 0)`;
+}
+
 function stsExpr(e: Expr, ctx: StsEmitCtx): string {
   switch (e.k) {
     case 'var':
-      return e.n;
+      return ctx.u32VarMap.get(e.n) ?? e.n;
     case 'nat':
       return String(e.v);
     case 'u32':
@@ -3516,11 +3581,16 @@ function stsExpr(e: Expr, ctx: StsEmitCtx): string {
       return `nat_${e.op}(${stsExpr(e.a, ctx)}, ${stsExpr(e.b, ctx)})`;
     case 'natun':
       return `nat_${e.op}(${stsExpr(e.a, ctx)})`;
-    case 'u32bin':
+    case 'u32bin': {
+      const maskCode = e.op === 'mod' ? u32ModMaskExpr(e.b) : '';
+      if (maskCode !== '') {
+        return `((${stsU32Operand(e.a, ctx)} & ${maskCode}) >>> 0)`;
+      }
       if ((e.op === 'div' || e.op === 'mod') && e.b.k === 'u32' && e.b.v >>> 0 !== 0) {
         return `u32_${e.op}_nz(${stsExpr(e.a, ctx)}, (${stsExpr(e.b, ctx)} as UInt32 & NonZero))`;
       }
       return `u32_${e.op}(${stsExpr(e.a, ctx)}, ${stsExpr(e.b, ctx)})`;
+    }
     case 'u32un':
       return `u32_${e.op}(${stsExpr(e.a, ctx)})`;
     case 'u32shift':
@@ -3531,7 +3601,7 @@ function stsExpr(e: Expr, ctx: StsEmitCtx): string {
       return `u32_from_nat(${stsExpr(e.a, ctx)})`;
     case 'cmp':
       return e.ty === 'u32' || ctx.natRepr === 'u32'
-        ? `(((${stsExpr(e.a, ctx)}) >>> 0) ${tsRel(e.op)} ((${stsExpr(e.b, ctx)}) >>> 0))`
+        ? `(${stsU32Operand(e.a, ctx)} ${tsRel(e.op)} ${stsU32Operand(e.b, ctx)})`
         : `(${stsExpr(e.a, ctx)} ${tsRel(e.op)} ${stsExpr(e.b, ctx)})`;
     case 'append':
       return `list_append(${stsExpr(e.a, ctx)}, ${stsExpr(e.b, ctx)})`;
@@ -3549,8 +3619,25 @@ function stsExpr(e: Expr, ctx: StsEmitCtx): string {
       const info = ctorInfoFor(e.ctor, e.ty);
       return `{ $: "${e.ctor}"${info.fields.map((f, i) => `, ${f.name}: ${stsExpr(e.args[i] ?? refuse('missing field'), ctx)}`).join('')} }`;
     }
-    case 'call':
+    case 'call': {
+      const exp = expandStsInlineCall(e, ctx.condRules);
+      if (exp !== null) {
+        const cCode = stsExpr(exp.cond, ctx);
+        if (exp.trueExpr.k === 'bool' && exp.falseExpr.k === 'bool') {
+          if (!exp.trueExpr.v && exp.falseExpr.v) return `(!${cCode})`;
+          if (exp.trueExpr.v && !exp.falseExpr.v) return cCode;
+          return String(exp.trueExpr.v);
+        }
+        if (exp.falseExpr.k === 'bool' && !exp.falseExpr.v) {
+          return `(${cCode} && ${stsExpr(exp.trueExpr, ctx)})`;
+        }
+        if (exp.trueExpr.k === 'bool' && exp.trueExpr.v) {
+          return `(${cCode} || ${stsExpr(exp.falseExpr, ctx)})`;
+        }
+        return `(${cCode} ? ${stsExpr(exp.trueExpr, ctx)} : ${stsExpr(exp.falseExpr, ctx)})`;
+      }
       return `${id(e.f)}(${e.args.map((a) => stsExpr(a, ctx)).join(', ')})`;
+    }
   }
 }
 
@@ -3568,12 +3655,19 @@ function stsStmt(s: Stmt, ind: string, tco: TcoCtx | null, ctx: StsEmitCtx): str
         return `${temps}${assigns}${ind}continue tail;\n`;
       }
       return `${ind}return ${stsExpr(s.e, ctx)};\n`;
-    case 'let':
-      return `${ind}const ${s.n}: ${stsTy(s.ty, ctx)} = ${stsExpr(s.e, ctx)};\n${stsStmt(s.body, ind, tco, ctx)}`;
+    case 'let': {
+      const initCode = stsExpr(s.e, ctx);
+      const nextCtx =
+        (s.ty.k === 'u32' || (s.ty.k === 'nat' && ctx.natRepr === 'u32')) && isGuaranteedStsU32Expr(s.e, ctx)
+          ? { ...ctx, knownU32Vars: new Set([...ctx.knownU32Vars, s.n]) }
+          : ctx;
+      return `${ind}const ${s.n}: ${stsTy(s.ty, ctx)} = ${initCode};\n${stsStmt(s.body, ind, tco, nextCtx)}`;
+    }
     case 'unreachable':
       return `${ind}throw new Error("unreachable");\n`;
     case 'match': {
       const t = s.ty;
+      const scrutExpr = ctx.u32VarMap.get(s.scrut) ?? s.scrut;
       const arm = (c: string): Arm | undefined => s.arms.find((a) => a.ctor === c);
       const body = (a: Arm | undefined, ind2: string): string =>
         a !== undefined
@@ -3584,20 +3678,26 @@ function stsStmt(s: Stmt, ind: string, tco: TcoCtx | null, ctx: StsEmitCtx): str
       if (t.k === 'nat') {
         const pb = arm('Succ')?.binds[0];
         const succ = body(arm('Succ'), `${ind}  `);
+        const predInit =
+          ctx.natRepr === 'u32'
+            ? ctx.u32VarMap.has(s.scrut) || ctx.knownU32Vars.has(s.scrut)
+              ? `(${scrutExpr} - 1) >>> 0`
+              : `((${scrutExpr} >>> 0) - 1) >>> 0`
+            : `${scrutExpr} - 1`;
         const bound =
           pb !== undefined && new RegExp(`\\b${pb.n}\\b`).test(succ)
-            ? `${ind}  const ${pb.n}: ${stsTy(NAT, ctx)} = ${ctx.natRepr === 'u32' ? `((${s.scrut} >>> 0) - 1) >>> 0` : `${s.scrut} - 1`};\n`
+            ? `${ind}  const ${pb.n}: ${stsTy(NAT, ctx)} = ${predInit};\n`
             : '';
-        return `${ind}if (${s.scrut} === 0) {\n${body(arm('Zero'), `${ind}  `)}${ind}} else {\n${bound}${succ}${ind}}\n`;
+        return `${ind}if (${scrutExpr} === 0) {\n${body(arm('Zero'), `${ind}  `)}${ind}} else {\n${bound}${succ}${ind}}\n`;
       }
       if (t.k === 'bool')
-        return `${ind}if (${s.scrut}) {\n${body(arm('True'), `${ind}  `)}${ind}} else {\n${body(arm('False'), `${ind}  `)}${ind}}\n`;
+        return `${ind}if (${scrutExpr}) {\n${body(arm('True'), `${ind}  `)}${ind}} else {\n${body(arm('False'), `${ind}  `)}${ind}}\n`;
       if (t.k === 'u32') return refuse('STS target does not support pattern matching directly on U32');
       if (t.k === 'adt') {
         const nullaryMap = ctx.nullaryAdts.get(tyName(t));
         if (nullaryMap !== undefined) {
           const ctors = adtCtors(t);
-          let out = `${ind}switch (${s.scrut}) {\n`;
+          let out = `${ind}switch (${scrutExpr}) {\n`;
           ctors.forEach((c, ci) => {
             const tag = nullaryMap.get(c.name) ?? 0;
             const label = ci === ctors.length - 1 ? 'default' : `case ${tag}`;
@@ -3621,18 +3721,18 @@ function stsStmt(s: Stmt, ind: string, tco: TcoCtx | null, ctx: StsEmitCtx): str
         let out = '';
         a?.binds.forEach((b, i) => {
           if (new RegExp(`\\b${b.n}\\b`).test(arms))
-            out += `${ind}const ${b.n}: ${stsTy(b.ty, ctx)} = ${s.scrut}.${c.fields[i]?.name ?? refuse('field')};\n`;
+            out += `${ind}const ${b.n}: ${stsTy(b.ty, ctx)} = ${scrutExpr}.${c.fields[i]?.name ?? refuse('field')};\n`;
         });
         return `${out}${arms}`;
       }
-      let out = `${ind}switch (${s.scrut}.$) {\n`;
+      let out = `${ind}switch (${scrutExpr}.$) {\n`;
       for (const c of ctors) {
         const a = arm(c.name);
         out += `${ind}  case "${c.name}": {\n`;
         const arms = body(a, `${ind}    `);
         a?.binds.forEach((b, i) => {
           if (new RegExp(`\\b${b.n}\\b`).test(arms))
-            out += `${ind}    const ${b.n}: ${stsTy(b.ty, ctx)} = ${s.scrut}.${c.fields[i]?.name ?? refuse('field')};\n`;
+            out += `${ind}    const ${b.n}: ${stsTy(b.ty, ctx)} = ${scrutExpr}.${c.fields[i]?.name ?? refuse('field')};\n`;
         });
         out += `${arms}${ind}  }\n`;
       }
@@ -3732,10 +3832,124 @@ function emitSts(
       }
     }
   }
-  const ctx: StsEmitCtx = { natRepr, nullaryAdts };
   const noThrowFns = computeNoThrowFns(p.fns, natRepr, nullaryAdts);
+  const condRules = new Map<string, StsCondInlineRule>();
+  for (const f of p.fns) {
+    if (f.recursive || !noThrowFns.has(f.name) || f.body.k !== 'match' || f.body.ty.k !== 'bool') continue;
+    const matchStmt = f.body;
+    const scrutIdx = f.params.findIndex((param) => param.name === matchStmt.scrut && param.ty.k === 'bool');
+    if (scrutIdx < 0) continue;
+    const trueArm = matchStmt.arms.find((a) => a.ctor === 'True')?.body ?? matchStmt.dflt;
+    const falseArm = matchStmt.arms.find((a) => a.ctor === 'False')?.body ?? matchStmt.dflt;
+    if (trueArm === null || falseArm === null || trueArm.k !== 'ret' || falseArm.k !== 'ret') continue;
+    const trueExpr = trueArm.e;
+    const falseExpr = falseArm.e;
+    if (countRawVarUsesExpr(trueExpr, matchStmt.scrut) > 0 || countRawVarUsesExpr(falseExpr, matchStmt.scrut) > 0) {
+      continue;
+    }
+    const linearInOtherParams = f.params.every(
+      (param, idx) =>
+        idx === scrutIdx || countRawVarUsesExpr(trueExpr, param.name) + countRawVarUsesExpr(falseExpr, param.name) <= 1,
+    );
+    if (!linearInOtherParams) continue;
+    condRules.set(f.name, { params: f.params, scrutIdx, trueExpr, falseExpr });
+  }
+
+  const fnByName = new Map(p.fns.map((f) => [f.name, f]));
+  const liveFnNames = new Set<string>();
+  const reachQueue: string[] = [];
+  for (const expName of meta.exportedNames) {
+    if (fnByName.has(expName) && !liveFnNames.has(expName)) {
+      liveFnNames.add(expName);
+      reachQueue.push(expName);
+    }
+  }
+  const markCallsInExpr = (e: Expr): void => {
+    const exp = expandStsInlineCall(e, condRules);
+    if (exp !== null) {
+      markCallsInExpr(exp.cond);
+      markCallsInExpr(exp.trueExpr);
+      markCallsInExpr(exp.falseExpr);
+      return;
+    }
+    if (e.k === 'call' && fnByName.has(e.f) && !liveFnNames.has(e.f)) {
+      liveFnNames.add(e.f);
+      reachQueue.push(e.f);
+    }
+    for (const ch of children(e)) markCallsInExpr(ch);
+  };
+  const markCallsInStmt = (s: Stmt): void => {
+    if (s.k === 'ret') markCallsInExpr(s.e);
+    else if (s.k === 'let') {
+      markCallsInExpr(s.e);
+      markCallsInStmt(s.body);
+    } else if (s.k === 'match') {
+      for (const a of s.arms) markCallsInStmt(a.body);
+      if (s.dflt !== null) markCallsInStmt(s.dflt);
+    }
+  };
+  while (reachQueue.length > 0) {
+    const nextName = reachQueue.pop();
+    if (nextName === undefined) continue;
+    const fn = fnByName.get(nextName);
+    if (fn !== undefined) markCallsInStmt(fn.body);
+  }
+  const emittedFns = p.fns.filter((f) => liveFnNames.has(f.name));
+
+  const liveNatOps = new Set<NatBinOp | NatUnOp>();
+  const liveU32Ops = new Set<U32Op>();
+  const usedDivMod = { div: false, divNz: false, mod: false, modNz: false };
+  let usesAppend = false;
+  const walkExpandedOpsExpr = (e: Expr): void => {
+    const exp = expandStsInlineCall(e, condRules);
+    if (exp !== null) {
+      walkExpandedOpsExpr(exp.cond);
+      walkExpandedOpsExpr(exp.trueExpr);
+      walkExpandedOpsExpr(exp.falseExpr);
+      return;
+    }
+    if (e.k === 'append') usesAppend = true;
+    else if (e.k === 'natbin' || e.k === 'natun') liveNatOps.add(e.op);
+    else if (e.k === 'u32un' || e.k === 'u32shift' || e.k === 'u32tonat') liveU32Ops.add(e.op);
+    else if (e.k === 'u32fromnat') liveU32Ops.add('from_nat');
+    else if (e.k === 'u32bin') {
+      if (e.op === 'mod' && u32ModMaskExpr(e.b) !== '') {
+        walkExpandedOpsExpr(e.a);
+        return;
+      }
+      liveU32Ops.add(e.op);
+      const isNz = e.b.k === 'u32' && e.b.v >>> 0 !== 0;
+      if (e.op === 'div') {
+        if (isNz) usedDivMod.divNz = true;
+        else usedDivMod.div = true;
+      } else if (e.op === 'mod') {
+        if (isNz) usedDivMod.modNz = true;
+        else usedDivMod.mod = true;
+      }
+    }
+    for (const ch of children(e)) walkExpandedOpsExpr(ch);
+  };
+  const walkExpandedOpsStmt = (s: Stmt): void => {
+    if (s.k === 'ret') walkExpandedOpsExpr(s.e);
+    else if (s.k === 'let') {
+      walkExpandedOpsExpr(s.e);
+      walkExpandedOpsStmt(s.body);
+    } else if (s.k === 'match') {
+      for (const a of s.arms) walkExpandedOpsStmt(a.body);
+      if (s.dflt !== null) walkExpandedOpsStmt(s.dflt);
+    }
+  };
+  for (const f of emittedFns) walkExpandedOpsStmt(f.body);
+
+  const baseCtx: StsEmitCtx = {
+    natRepr,
+    nullaryAdts,
+    condRules,
+    u32VarMap: new Map(),
+    knownU32Vars: new Set(),
+  };
   const usesLists = p.lists.length > 0;
-  const usesAppend = usesLists && collectUsesListAppend(p.fns);
+  usesAppend = usesLists && usesAppend;
   let o = `// GENERATED by bend-emit (${meta.targetLabel}) from a checked Bend book. Do not edit.\n`;
   o += `// Model: ${meta.modelName}, checked by bend2 (${BEND_REVISION}) before emission.\n`;
   o += `// Closure digest (blake3): ${meta.closureDigest}\n`;
@@ -3752,33 +3966,8 @@ function emitSts(
       'export type List<T> = { readonly $: "Nil" } | { readonly $: "Con"; readonly head: T; readonly tail: List<T> };\n';
     o += 'export const NIL: { readonly $: "Nil" } = { $: "Nil" };\n';
   }
-  o += stsNatHelpers(p.natOps, natRepr);
-  const usedDivMod = { div: false, divNz: false, mod: false, modNz: false };
-  const walkDivModExpr = (e: Expr): void => {
-    if (e.k === 'u32bin') {
-      const isNz = e.b.k === 'u32' && e.b.v >>> 0 !== 0;
-      if (e.op === 'div') {
-        if (isNz) usedDivMod.divNz = true;
-        else usedDivMod.div = true;
-      } else if (e.op === 'mod') {
-        if (isNz) usedDivMod.modNz = true;
-        else usedDivMod.mod = true;
-      }
-    }
-    for (const ch of children(e)) walkDivModExpr(ch);
-  };
-  const walkDivModStmt = (s: Stmt): void => {
-    if (s.k === 'ret') walkDivModExpr(s.e);
-    else if (s.k === 'let') {
-      walkDivModExpr(s.e);
-      walkDivModStmt(s.body);
-    } else if (s.k === 'match') {
-      for (const a of s.arms) walkDivModStmt(a.body);
-      if (s.dflt !== null) walkDivModStmt(s.dflt);
-    }
-  };
-  for (const f of p.fns) walkDivModStmt(f.body);
-  o += stsU32Helpers(p.u32Ops, natRepr, usedDivMod);
+  o += stsNatHelpers(liveNatOps, natRepr);
+  o += stsU32Helpers(liveU32Ops, natRepr, usedDivMod);
   if (usesAppend) {
     o +=
       'function list_append<T>(a: List<T>, b: List<T>): List<T> { const xs: T[] = []; for (let c = a; c.$ === "Con"; c = c.tail) xs.push(c.head); let r = b; for (let i = xs.length - 1; i >= 0; i--) { const h = xs[i]; if (h === undefined) throw new Error("index"); r = { $: "Con", head: h, tail: r }; } return r; }\n';
@@ -3796,21 +3985,69 @@ function emitSts(
       o += `export type ${an} = ${ctors
         .map(
           (c) =>
-            `{ readonly $: "${c.name}"${c.fields.map((f) => `; readonly ${f.name}: ${stsTy(f.ty, ctx)}`).join('')} }`,
+            `{ readonly $: "${c.name}"${c.fields.map((f) => `; readonly ${f.name}: ${stsTy(f.ty, baseCtx)}`).join('')} }`,
         )
         .join(' | ')};\n`;
     }
   }
-  for (const f of p.fns) {
+  for (const f of emittedFns) {
     const exp = meta.exportedNames.has(f.name) ? 'export ' : '';
-    const rawRet = stsTy(f.ret, ctx);
+    const rawRet = stsTy(f.ret, baseCtx);
     const retTy = noThrowFns.has(f.name) ? `NoThrow<${rawRet}>` : rawRet;
-    const paramsStr = f.params.map((x) => `${x.name}: ${stsTy(x.ty, ctx)}`).join(', ');
+    const paramsStr = f.params.map((x) => `${x.name}: ${stsTy(x.ty, baseCtx)}`).join(', ');
     if (f.tailRecursive) {
       const tco: TcoCtx = { name: f.name, params: f.params };
-      o += `\n${exp}function ${id(f.name)}(${paramsStr}): ${retTy} {\n  tail: for (;;) {\n${stsStmt(f.body, '    ', tco, ctx)}  }\n}\n`;
+      o += `\n${exp}function ${id(f.name)}(${paramsStr}): ${retTy} {\n  tail: for (;;) {\n${stsStmt(f.body, '    ', tco, baseCtx)}  }\n}\n`;
     } else {
-      o += `\n${exp}function ${id(f.name)}(${paramsStr}): ${retTy} {\n${stsStmt(f.body, '  ', null, ctx)}}\n`;
+      const varUses = new Map<string, number>();
+      const countExpandedVarExpr = (e: Expr): void => {
+        const inlined = expandStsInlineCall(e, condRules);
+        if (inlined !== null) {
+          countExpandedVarExpr(inlined.cond);
+          countExpandedVarExpr(inlined.trueExpr);
+          countExpandedVarExpr(inlined.falseExpr);
+          return;
+        }
+        if (e.k === 'var') {
+          varUses.set(e.n, (varUses.get(e.n) ?? 0) + 1);
+          return;
+        }
+        for (const ch of children(e)) countExpandedVarExpr(ch);
+      };
+      const countExpandedVarStmt = (s: Stmt): void => {
+        if (s.k === 'ret') countExpandedVarExpr(s.e);
+        else if (s.k === 'let') {
+          countExpandedVarExpr(s.e);
+          countExpandedVarStmt(s.body);
+        } else if (s.k === 'match') {
+          varUses.set(s.scrut, (varUses.get(s.scrut) ?? 0) + 1);
+          for (const a of s.arms) countExpandedVarStmt(a.body);
+          if (s.dflt !== null) countExpandedVarStmt(s.dflt);
+        }
+      };
+      countExpandedVarStmt(f.body);
+      const u32VarMap = new Map<string, string>();
+      const knownU32Vars = new Set<string>();
+      let hoisted = '';
+      for (const param of f.params) {
+        if (
+          (param.ty.k === 'u32' || (param.ty.k === 'nat' && natRepr === 'u32')) &&
+          (varUses.get(param.name) ?? 0) >= 2
+        ) {
+          const alias = `__u_${param.name}`;
+          u32VarMap.set(param.name, alias);
+          knownU32Vars.add(alias);
+          hoisted += `  const ${alias}: UInt32 = ${param.name} >>> 0;\n`;
+        }
+      }
+      const fnCtx: StsEmitCtx = {
+        natRepr,
+        nullaryAdts,
+        condRules,
+        u32VarMap,
+        knownU32Vars,
+      };
+      o += `\n${exp}function ${id(f.name)}(${paramsStr}): ${retTy} {\n${hoisted}${stsStmt(f.body, '  ', null, fnCtx)}}\n`;
     }
   }
   return o;
