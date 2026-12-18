@@ -341,6 +341,18 @@ test('sts-module + --proven-kernel emits zero-bloat static STS with closure prov
   });
 });
 
+test('--all-proven selects the book laws and the functions their statements call', async () => {
+  await withTempDir(async (dir) => {
+    const input = join(dir, 'selection.bend');
+    const output = join(dir, 'selection.ts');
+    writeFileSync(input, INTERVAL_BOOK, 'utf8');
+    await run([input, '--all-proven', '--proven-kernel', '--sts-module', output]);
+    const kernel = await import(output);
+    expect(kernel.BEND_PROVEN_LAWS).toEqual(['top_never_elides', 'zero_width_is_zero', 'clamp_even_at_zero']);
+    expect(kernel.clamp_even(0, 0, 10)).toBe(true);
+    expect(kernel.unused_helper).toBeUndefined();
+  });
+});
 test('--proven-kernel refuses uncovered roots and unproven laws', async () => {
   await withTempDir(async (dir) => {
     const bendPath = join(dir, 'uncovered.bend');

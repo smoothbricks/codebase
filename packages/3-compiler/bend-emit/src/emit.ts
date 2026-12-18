@@ -4475,7 +4475,32 @@ export interface EmitManifest {
   readonly artifacts: readonly ArtifactManifestEntry[];
 }
 
+function selectBookKernel(
+  include: readonly string[],
+  exclude: readonly string[],
+): { functions: string[]; laws: string[] } {
+  const roots = new Set<string>();
+  const laws: string[] = [];
+  for (const key of new Set(BOOK.order)) {
+    const def = BOOK.tlds[key];
+    if (def?.$ !== 'Def' || def.b === true || (def.m ?? '') !== '' || !isProofDef(BOOK, def)) continue;
+    const deps: TermDeps = { defs: new Set(), adts: new Set() };
+    canonicalTerm(def.T, 0, deps);
+    let selected = false;
+    for (const name of deps.defs) {
+      const fn = BOOK.tlds[name];
+      if (fn?.$ !== 'Def' || fn.b === true || (fn.m ?? '') !== '' || isProofDef(BOOK, fn)) continue;
+      if ((include.length > 0 && !include.includes(name)) || exclude.includes(name)) continue;
+      selected = true;
+      roots.add(name);
+    }
+    if (selected) laws.push(key);
+  }
+  for (const name of include) if (!roots.has(name)) refuse(`no book law selects ${name}`);
+  return { functions: [...roots], laws };
+}
 export interface EmitOptions {
+  readonly allProven?: { readonly exclude: readonly string[] };
   readonly target: Target;
   readonly modelName?: string;
   readonly functions?: readonly string[];
@@ -4598,6 +4623,7 @@ function emitBook({
   modelName,
   functions = [],
   laws: names = [],
+  allProven: selection,
   claimMode,
   counterexamples = [],
   machines: machineSpecs = [],
@@ -4606,6 +4632,11 @@ function emitBook({
   propertyLength = 12,
   noCorpus = [],
 }: EmitOptions): Emission {
+  if (selection !== undefined) {
+    if (claimMode !== 'proven-kernel' || names.length > 0)
+      refuse('--all-proven requires --proven-kernel and no explicit --laws');
+    ({ functions, laws: names } = selectBookKernel(functions, selection.exclude));
+  }
   if (claimMode === 'code-only' && names.length > 0) {
     refuse('--code-only cannot be combined with --laws');
   }
