@@ -6,7 +6,14 @@ import { join } from 'node:path';
 import { guardEvent } from './__tests__/counted-cargo.js';
 import { fixtureNxEnv, stopFixtureNxDaemon, withNxFixture } from './__tests__/fixture-nx-env.js';
 import { whenChanged } from './path-change.js';
-import { awaitExit, isRunning, ownedWorkspaceSocketDirectory, processesOf, terminate } from './testing.js';
+import {
+  awaitExit,
+  DAEMON_STOPPED_FOR_COMMAND,
+  isRunning,
+  ownedWorkspaceSocketDirectory,
+  processesOf,
+  terminate,
+} from './testing.js';
 
 /**
  * Guards the daemon-claim hunk of `patches/nx@24.1.1.patch`. Every stock Nx 24.0.3 daemon overwrites the workspace's
@@ -72,6 +79,28 @@ function nx(workspace: string, env: Record<string, string>, ...args: string[]): 
   return ran.stdout;
 }
 
+/**
+ * `nx show projects` under `env`, which must list this fixture's one project, and whether `serving` answered it or
+ * stopped for it. A command's first request makes the daemon prove its watcher with a probe, which fseventsd can drop
+ * under host load: the daemon then tells the command so and stops, and the command goes on without it
+ * (specs/cowshed/16_build_volumes.md, "A daemon answers from the files as they are"). That notice, and the daemon's
+ * exit after it, is the one outcome accepted in place of its answer; any other stop fails the caller's next check.
+ */
+async function shownBy(
+  workspace: string,
+  env: Record<string, string>,
+  serving: DaemonRecord,
+  label: string,
+): Promise<'answered' | 'stopped'> {
+  const servingProcess = await processesOf([serving.processId]);
+  const ran = spawnSync('bun', [nxEntry, 'show', 'projects', '--json'], { cwd: workspace, env, encoding: 'utf8' });
+  expect(ran.status, `${label}: nx show projects\n${ran.stdout}${ran.stderr}`).toBe(0);
+  expect(JSON.parse(ran.stdout), label).toEqual(['p']);
+  if (!ran.stderr.includes(DAEMON_STOPPED_FOR_COMMAND)) return 'answered';
+  await awaitExit(servingProcess, `${label}: the daemon ${serving.processId}, which stopped for the command`);
+  return 'stopped';
+}
+
 async function startedDaemon(workspace: string, env: Record<string, string>): Promise<DaemonRecord> {
   nx(workspace, env, 'daemon', '--start');
   const record = await daemonRecord(workspace);
@@ -96,7 +125,7 @@ async function withSocketDir<T>(workspace: string, slot: 'a' | 'b', body: (dir: 
 /**
  * A second daemon started under `challengerEnv` while `serving` runs under `servingEnv`: it must exit, and leave the
  * record and the serving daemon alone. The two share a socket path only when their environments name one. `label` is
- * the case the step came from, and leads every diagnostic.
+ * the case the step came from, and leads every diagnostic. Answers whether the serving daemon answered or stopped.
  */
 async function secondDaemonDefers(
   workspace: string,
@@ -104,7 +133,7 @@ async function secondDaemonDefers(
   servingEnv: Record<string, string>,
   challengerEnv: Record<string, string>,
   label: string,
-): Promise<void> {
+): Promise<'answered' | 'stopped'> {
   // What a second client does when its probe found no daemon: start one. The record is judged whole once its directory
   // is watched and after every change there, so whether the second daemon took it cannot be missed.
   const stopWatching = new AbortController();
@@ -143,8 +172,9 @@ async function secondDaemonDefers(
     expect(isRunning(serving.processId), label).toBe(true);
 
     // The serving daemon still answers on its socket: no client starts another.
-    expect(JSON.parse(nx(workspace, servingEnv, 'show', 'projects', '--json')), label).toEqual(['p']);
+    if ((await shownBy(workspace, servingEnv, serving, label)) === 'stopped') return 'stopped';
     expect(await daemonRecord(workspace), label).toEqual(serving);
+    return 'answered';
   } finally {
     if (second.pid !== undefined && second.exitCode === null) {
       terminate(second.pid);
@@ -170,11 +200,9 @@ it('a serving daemon keeps its workspace: second daemons defer, and clients on o
           // The daemon takes on each client's environment, and NX_SOCKET_DIR is part of it: clients that name another
           // socket directory are served by this same daemon.
           const clientLabel = 'keeps serving clients whose socket directory differs from the one it bound';
-          expect(JSON.parse(nx(workspace, env, 'show', 'projects', '--json')), clientLabel).toEqual(['p']);
-          expect(
-            JSON.parse(nx(workspace, { ...env, NX_SOCKET_DIR: otherDir }, 'show', 'projects', '--json')),
-            clientLabel,
-          ).toEqual(['p']);
+          for (const clientEnv of [env, { ...env, NX_SOCKET_DIR: otherDir }]) {
+            if ((await shownBy(workspace, clientEnv, serving, clientLabel)) === 'stopped') return;
+          }
           expect(await daemonRecord(workspace), clientLabel).toEqual(serving);
           expect(isRunning(serving.processId), clientLabel).toBe(true);
 
@@ -191,7 +219,8 @@ it('a serving daemon keeps its workspace: second daemons defer, and clients on o
             },
           ];
           for (const challenger of challengers) {
-            await secondDaemonDefers(workspace, serving, servingEnv, challenger.env, challenger.label);
+            const outcome = await secondDaemonDefers(workspace, serving, servingEnv, challenger.env, challenger.label);
+            if (outcome === 'stopped') return;
           }
         } finally {
           // Stopped under the environment that started it, before the caller removes the socket directory it bound.
