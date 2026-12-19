@@ -8,7 +8,7 @@ import { fixtureNxEnv, stopFixtureNxDaemon, withNxFixture } from './__tests__/fi
 import { whenChanged } from './path-change.js';
 import {
   awaitExit,
-  DAEMON_STOPPED_FOR_COMMAND,
+  daemonStoppedForWatcher,
   isRunning,
   ownedWorkspaceSocketDirectory,
   processesOf,
@@ -96,7 +96,7 @@ async function shownBy(
   const ran = spawnSync('bun', [nxEntry, 'show', 'projects', '--json'], { cwd: workspace, env, encoding: 'utf8' });
   expect(ran.status, `${label}: nx show projects\n${ran.stdout}${ran.stderr}`).toBe(0);
   expect(JSON.parse(ran.stdout), label).toEqual(['p']);
-  if (!ran.stderr.includes(DAEMON_STOPPED_FOR_COMMAND)) return 'answered';
+  if ((await daemonStoppedForWatcher({ command: ran.stderr })) === undefined) return 'answered';
   await awaitExit(servingProcess, `${label}: the daemon ${serving.processId}, which stopped for the command`);
   return 'stopped';
 }

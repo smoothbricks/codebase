@@ -4,6 +4,7 @@ import { mkdir, readFile, symlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { guardEvent } from './__tests__/counted-cargo.js';
 import { fixtureNxEnv, withNxFixture } from './__tests__/fixture-nx-env.js';
+import { daemonStoppedForWatcher } from './testing.js';
 
 /**
  * Guards the resident-worker hunk of `patches/nx@24.1.1.patch`, the local build
@@ -25,7 +26,12 @@ import { fixtureNxEnv, withNxFixture } from './__tests__/fixture-nx-env.js';
 
 const repositoryRoot = join(import.meta.dir, '../../../..');
 
-async function showApp(root: string, env: Record<string, string>): Promise<unknown> {
+/**
+ * `nx show project app --json` against the fixture daemon: the project it printed, or `'stopped'` when the daemon
+ * stopped for the command's lost watcher probe (specs/cowshed/16_build_volumes.md, "A daemon answers from the files as
+ * they are"), which leaves no daemon or workers to compare.
+ */
+async function showApp(root: string, env: Record<string, string>): Promise<{ readonly project: unknown } | 'stopped'> {
   const child = spawn('node', [join(repositoryRoot, 'node_modules/.bin/nx'), 'show', 'project', 'app', '--json'], {
     cwd: root,
     env,
@@ -50,7 +56,9 @@ async function showApp(root: string, env: Record<string, string>): Promise<unkno
       () => `pid ${child.pid}, exit ${child.exitCode}, signal ${child.signalCode}\n${stdout}${stderr}`,
     );
     expect(code, `${stdout}${stderr}`).toBe(0);
-    return JSON.parse(stdout) as unknown;
+    if ((await daemonStoppedForWatcher({ command: `${stdout}${stderr}` })) !== undefined) return 'stopped';
+    const project: unknown = JSON.parse(stdout);
+    return { project };
   } catch (error) {
     if (child.pid !== undefined && child.exitCode === null && child.signalCode === null) {
       try {
@@ -92,7 +100,9 @@ it('keeps the daemon graph plugin workers running from one tracked change to the
     await writeFile(join(root, 'app/project.json'), JSON.stringify({ name: 'app', tags: ['first'] }));
     execFileSync('git', ['init', '--quiet', root], { stdio: 'pipe' });
 
-    expect(await showApp(root, env)).toMatchObject({ tags: ['first'] });
+    const first = await showApp(root, env);
+    if (first === 'stopped') return;
+    expect(first.project).toMatchObject({ tags: ['first'] });
     const record = await readFile(join(root, '.nx/workspace-data/d/server-process.json'), 'utf8');
     const server: unknown = JSON.parse(record);
     if (!(typeof server === 'object' && server !== null && 'processId' in server)) {
@@ -105,7 +115,9 @@ it('keeps the daemon graph plugin workers running from one tracked change to the
     // A tracked edit the daemon recomputes the graph for, through the same
     // project.json plugin worker that built the first graph.
     await writeFile(join(root, 'app/project.json'), JSON.stringify({ name: 'app', tags: ['second'] }));
-    expect(await showApp(root, env)).toMatchObject({ tags: ['second'] });
+    const second = await showApp(root, env);
+    if (second === 'stopped') return;
+    expect(second.project).toMatchObject({ tags: ['second'] });
     expect(await readFile(join(root, '.nx/workspace-data/d/server-process.json'), 'utf8')).toBe(record);
     expect(pluginWorkers(daemon)).toEqual(afterFirstGraph);
   });

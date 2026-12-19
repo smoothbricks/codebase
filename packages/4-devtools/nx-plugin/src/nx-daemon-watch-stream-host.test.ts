@@ -145,7 +145,7 @@ describe('the daemon answers from the files as they are when a request arrives',
       if (process.platform === 'darwin') {
         const log = await readFile(join(workspace, '.nx/workspace-data/d/daemon.log'), 'utf8');
         expect(log, `${DOT_HIDDEN_CASE}: no refused probe`).not.toContain('cannot be proven current');
-        const stopped = await daemonStoppedForWatcher(workspace);
+        const stopped = await daemonStoppedForWatcher({ workspaceData: join(workspace, '.nx', 'workspace-data') });
         expect(stopped ?? log, `${DOT_HIDDEN_CASE}: the probe came back, or its loss stopped the daemon`).toMatch(
           /watcher current: probe came back|watcher stream stopped/,
         );
@@ -173,7 +173,7 @@ describe('the daemon answers from the files as they are when a request arrives',
         const shown = nx(workspace, env, [], 'show', 'projects', '--json');
         expect(shown.status, shown.output).toBe(0);
         const log = await readFile(join(workspace, '.nx/workspace-data/d/daemon.log'), 'utf8');
-        const stopped = await daemonStoppedForWatcher(workspace);
+        const stopped = await daemonStoppedForWatcher({ workspaceData: join(workspace, '.nx', 'workspace-data') });
         expect(stopped ?? log, 'the worker asked the daemon for files').toMatch(
           /Handled json message GLOB|watcher stream stopped/,
         );

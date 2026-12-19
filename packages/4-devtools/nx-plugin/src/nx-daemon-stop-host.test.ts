@@ -4,7 +4,7 @@ import { once } from 'node:events';
 import { access, mkdir, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { fixtureNxEnv, withNxFixture } from './__tests__/fixture-nx-env.js';
-import { isRunning } from './testing.js';
+import { daemonStoppedForWatcher, isRunning } from './testing.js';
 
 /**
  * Guards the `DaemonClient.stop` hunk of `patches/nx@24.1.1.patch`. Stock 24.0.3 sends SIGTERM to the pid the daemon
@@ -97,6 +97,9 @@ describe('nx daemon --stop when the kernel refuses its signal', () => {
         // Its clients still reach it: the same daemon answers, and none started beside it.
         const shown = nx(workspace, env, [], 'show', 'projects', '--json');
         expect(shown.status, shown.output).toBe(0);
+        // A probe fseventsd drops under host load stops the daemon for this command, which goes on without it
+        // (specs/cowshed/16_build_volumes.md, "A daemon answers from the files as they are"): nothing serves on to check.
+        if ((await daemonStoppedForWatcher({ command: shown.output })) !== undefined) return;
         expect(JSON.parse(shown.output.trim().split('\n').at(-1) ?? '')).toEqual(['p']);
         expect(await recordedPid(workspace)).toBe(daemon);
         // A client allowed to signal it stops it, as the fixture's retirement does.

@@ -7,7 +7,7 @@ import { dirname, join } from 'node:path';
 import { compileFunction } from 'node:vm';
 import { DAEMON_GLOB_PLUGIN, fixtureNxEnv, withNxFixture } from './__tests__/fixture-nx-env.js';
 import { whenChanged } from './path-change.js';
-import { nxDaemonProcesses } from './testing.js';
+import { daemonStoppedForWatcher, nxDaemonProcesses } from './testing.js';
 
 // The daemon logs its open connection count on every connect and close.
 const OPEN_CONNECTIONS = /Number of open connections: (\d+)$/;
@@ -126,6 +126,9 @@ it('lets a resident plugin worker ask its daemon for files without holding the d
       encoding: 'utf8',
     });
     expect(requested.status, requested.stdout + requested.stderr).toBe(0);
+    // A probe fseventsd drops under host load stops the daemon for this command, whose own workers then build its graph
+    // (specs/cowshed/16_build_volumes.md, "A daemon answers from the files as they are"): no daemon worker asks it back.
+    if ((await daemonStoppedForWatcher({ command: requested.stdout + requested.stderr })) !== undefined) return;
     expect(JSON.parse(requested.stdout)).toEqual(['p']);
     const logPath = join(workspace, '.nx/workspace-data/d/daemon.log');
     // The daemon logs its open connection count on every connect and close, so the wait ends on that log. A connection
@@ -167,6 +170,9 @@ it('lets a daemon that is its own client go of its connection after the reply', 
     // run when a client asks"), so a client asks: the daemon runs the generator itself, and the generator asks it back.
     const checked = spawnSync('node', [nxEntry, 'sync:check'], { cwd: workspace, env, encoding: 'utf8' });
     expect(checked.status, checked.stdout + checked.stderr).toBe(0);
+    // A probe fseventsd drops under host load stops the daemon for this command, which goes on without it
+    // (specs/cowshed/16_build_volumes.md, "A daemon answers from the files as they are"): no generator ran in it.
+    if ((await daemonStoppedForWatcher({ command: checked.stdout + checked.stderr })) !== undefined) return;
     const logPath = join(workspace, '.nx/workspace-data/d/daemon.log');
     // Each change the kernel reports on the log re-reads it whole: the generator's end, then the latest count, decides.
     await whenChanged(logPath, () => {

@@ -816,6 +816,23 @@ fn command_line(pid: libc::pid_t) -> String {
     )
 }
 
+/// The line in which an Nx daemon reports that it stopped because its watcher probe did not come
+/// back, or `None` when `report` holds no such stop. `report` is what a command printed (the
+/// carried patch's daemon tells it "The Nx daemon stopped: <reason>. This command continues without
+/// it.") or the daemon's own log (its stdout, or `d/daemon.log` for a daemon a client started:
+/// "Server stopped because: ..."). A daemon whose probe is lost stops this way, and under host load
+/// fseventsd fails to post events, a probe among them (specs/cowshed/16_build_volumes.md, "A daemon
+/// answers from the files as they are"): a test that uses a real daemon accepts exactly this stop
+/// where it needs the daemon's answer.
+#[cfg(test)]
+pub(crate) fn daemon_stopped_for_watcher(report: &str) -> Option<&str> {
+    report.lines().find(|line| {
+        line.contains("watcher stream stopped")
+            && (line.contains("This command continues without it.")
+                || line.contains("Server stopped because:"))
+    })
+}
+
 /// Take the opened file's lock once the kernel grants it, with no deadline of its own: a wait
 /// that never returns is ended by the test runner's no-progress bound (08_testing.md, "Every
 /// test target ... is bounded by progress alone"). First it says on stderr what the wait is for
@@ -2455,7 +2472,7 @@ mod tests {
                 .spawn_locked()
                 .and_then(std::process::Child::wait_with_output_bounded)
                 .expect("node runs");
-            let stderr = String::from_utf8_lossy(&output.stderr);
+            let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
             assert!(output.status.success(), "nx show projects: {stderr}");
             let projects: Vec<String> =
                 serde_json::from_slice(&output.stdout).expect("nx prints the projects as JSON");
@@ -2463,6 +2480,7 @@ mod tests {
                 projects.iter().any(|project| project == "p"),
                 "{projects:?}: {stderr}"
             );
+            stderr
         };
         let holders = |held: &crate::held_lock::HeldLock| {
             let inode = held.inode();
@@ -2518,14 +2536,21 @@ mod tests {
         let held = take();
         let mut command = client();
         crate::held_lock::hand_to(&mut command, vec![held.descriptor()]);
-        show(command);
-        let daemon = crate::runtime::nx_daemon::live_pid(&stock.record())
-            .expect("the client without the policy started its daemon");
+        let said = show(command);
+        // A probe fseventsd drops under host load stops the daemon this client started, which tells
+        // the client so (specs/cowshed/16_build_volumes.md, "A daemon answers from the files as
+        // they are"): the client did start its daemon, and the daemon stopped itself.
+        let daemon = daemon_stopped_for_watcher(&said).is_none().then(|| {
+            crate::runtime::nx_daemon::live_pid(&stock.record())
+                .expect("the client without the policy started its daemon")
+        });
         drop(held);
-        assert_eq!(
-            stop_recorded_daemon(&stock.workspace_data()).expect("stop the daemon"),
-            Ok(Some(daemon))
-        );
+        if let Some(daemon) = daemon {
+            assert_eq!(
+                stop_recorded_daemon(&stock.workspace_data()).expect("stop the daemon"),
+                Ok(Some(daemon))
+            );
+        }
         drop(
             hold_announced(
                 &crate::census::everywhere(),

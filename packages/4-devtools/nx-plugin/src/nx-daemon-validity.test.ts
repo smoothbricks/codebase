@@ -17,7 +17,7 @@ import { DAEMON_GLOB_PLUGIN, fixtureNxEnv, withNxFixture } from './__tests__/fix
 import { whenFound } from './path-change.js';
 import {
   awaitExit,
-  DAEMON_STOPPED_FOR_COMMAND,
+  daemonStoppedForWatcher,
   isRunning,
   type ProcessEntry,
   processesOf,
@@ -1078,7 +1078,13 @@ for (const host of ['kept', 'cli']) {
         // A step's probe that fseventsd drops under host load stops the kept daemon, which tells the step so: the outcome
         // specs/cowshed/16_build_volumes.md ("A daemon answers from the files as they are") gives, and the only one
         // accepted in place of the daemon's answer.
-        if (kept !== undefined && code !== 0 && diagnostic.includes(DAEMON_STOPPED_FOR_COMMAND)) return;
+        if (
+          kept !== undefined &&
+          code !== 0 &&
+          (await daemonStoppedForWatcher({ command: diagnostic })) !== undefined
+        ) {
+          return;
+        }
         expect(code, diagnostic).toBe(0);
         if (kept !== undefined) {
           expect((await daemonRecord(workspace))?.processId).toBe(kept.daemon.record.processId);

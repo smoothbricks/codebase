@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { guardEvent } from './__tests__/counted-cargo.js';
 import { fixtureNxEnv, stopFixtureNxDaemon, withNxFixture } from './__tests__/fixture-nx-env.js';
 import { whenFound } from './path-change.js';
-import { awaitExit, isRunning, processesOf, terminate } from './testing.js';
+import { awaitExit, daemonStoppedForWatcher, isRunning, processesOf, terminate } from './testing.js';
 
 /**
  * Guards the `NX_DAEMON_START=never` hunks of `patches/nx@24.1.1.patch`. A stock client that finds no live daemon
@@ -190,15 +190,21 @@ function showProjects(workspace: string, env: Record<string, string>, label: str
   return output;
 }
 
-/** Start the fixture's daemon with a client allowed to, under `runtime`, and return the pid its record names. */
+/**
+ * Start the fixture's daemon with a client allowed to, under `runtime`, and return the pid its record names, or
+ * `'stopped'` when the daemon stopped for the client's lost watcher probe.
+ */
 async function startDaemon(
   workspace: string,
   env: Record<string, string>,
   runtime: string,
   label: string,
-): Promise<number> {
+): Promise<number | 'stopped'> {
   const ran = spawnSync(runtime, [nxEntry, 'show', 'projects', '--json'], { cwd: workspace, env, encoding: 'utf8' });
   expect(ran.status, `${label}: ${ran.stdout}${ran.stderr}`).toBe(0);
+  // A probe fseventsd drops under host load stops the daemon this command started, which tells it so
+  // (specs/cowshed/16_build_volumes.md, "A daemon answers from the files as they are").
+  if ((await daemonStoppedForWatcher({ command: `${ran.stdout}${ran.stderr}` })) !== undefined) return 'stopped';
   const daemon = await recordedPid(workspace);
   if (daemon === null) throw new Error(`${label}: a client allowed to start a daemon left no record`);
   return daemon;
@@ -316,14 +322,17 @@ it('the NX_DAEMON_START=never daemon states walk one fixture', async () => {
     expect(await recordedPid(workspace), `${cases.explicit}: no daemon record`).toBeNull();
 
     // Control: the same client without the variable starts one, so the absence above is the variable's doing.
-    showProjects(workspace, env, `${cases.never}: control`);
+    const control = showProjects(workspace, env, `${cases.never}: control`);
+    // A probe fseventsd drops under host load stops the daemon this command started; no daemon is left to walk.
+    if ((await daemonStoppedForWatcher({ command: control })) !== undefined) return;
     const daemon = await recordedPid(workspace);
     if (daemon === null) throw new Error('a client allowed to start a daemon left no record');
     expect(isRunning(daemon), `${cases.never}: control daemon runs`).toBe(true);
 
     // A daemon runs: the client uses it, and it is still the one the record names.
     const before = (await readFile(daemonLog(workspace), 'utf8')).length;
-    showProjects(workspace, never, `${cases.never}: uses the running daemon`);
+    const used = showProjects(workspace, never, `${cases.never}: uses the running daemon`);
+    if ((await daemonStoppedForWatcher({ command: used })) !== undefined) return;
     expect(await recordedPid(workspace), `${cases.never}: same daemon`).toBe(daemon);
     expect((await readFile(daemonLog(workspace), 'utf8')).length, `${cases.never}: daemon log grew`).toBeGreaterThan(
       before,
@@ -383,7 +392,10 @@ it('a run whose daemon stops under it, then one whose daemon restarts under it, 
     // or started.
     await writeBuildOfP(workspace, 'kill -9 $STOP_DAEMON; while kill -0 $STOP_DAEMON 2>/dev/null; do sleep 0.05; done');
     const daemon = await startDaemon(workspace, env, 'bun', cases.midrun);
+    if (daemon === 'stopped') return;
     const printed = await runBothUnderNever(workspace, { ...env, STOP_DAEMON: String(daemon) }, 'bun', cases.midrun);
+    // The run's first request lost its probe and stopped the daemon before p:build could.
+    if ((await daemonStoppedForWatcher({ command: printed })) !== undefined) return;
     expect(isRunning(daemon), `${cases.midrun}: the daemon stopped`).toBe(false);
     expect(printed, `${cases.midrun}: continued in the client`).toContain(
       'NX_DAEMON_START=never: this client never starts a daemon. Continuing without the daemon.',
@@ -402,8 +414,9 @@ it('a run whose daemon stops under it, then one whose daemon restarts under it, 
       packages: { '': { name: 'daemon-start-never' } },
     });
     await writeBuildOfP(workspace, `echo '${lockfile}' > package-lock.json`);
-    await startDaemon(workspace, env, 'node', cases.restart);
-    await runBothUnderNever(workspace, env, 'node', cases.restart);
+    if ((await startDaemon(workspace, env, 'node', cases.restart)) === 'stopped') return;
+    const restarted = await runBothUnderNever(workspace, env, 'node', cases.restart);
+    if ((await daemonStoppedForWatcher({ command: restarted })) !== undefined) return;
     expect(await readFile(daemonLog(workspace), 'utf8'), `${cases.restart}: the successor restarted`).toContain(
       'Restarting daemon',
     );

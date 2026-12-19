@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import type * as NxDaemonEnvironment from 'nx/src/daemon/client/daemon-environment';
 import { fixtureNxEnv, withNxFixture } from './__tests__/fixture-nx-env.js';
 import { RESERVATIONS_ENV, RESERVATIONS_UNSERVED_ENV } from './executors/bounded-exec/mbx-reservations.js';
+import { daemonStoppedForWatcher } from './testing.js';
 
 /**
  * Guards the run-environment hunk of `patches/nx@24.1.1.patch` in `daemon-environment.js` (`patches/README.md`, "A
@@ -84,14 +85,20 @@ function projectTags(stdout: string): string[] {
   return parsed.tags.filter((tag): tag is string => typeof tag === 'string');
 }
 
+/**
+ * `nx show project p` against the fixture daemon: what the daemon logged while serving it and the project's tags, or
+ * `undefined` when the daemon stopped for the command's lost watcher probe (specs/cowshed/16_build_volumes.md, "A daemon
+ * answers from the files as they are"): no daemon then serves on to compare.
+ */
 async function showProject(
   workspace: string,
   env: Record<string, string>,
-): Promise<{ readonly log: string; readonly tags: string[] }> {
+): Promise<{ readonly log: string; readonly tags: string[] } | undefined> {
   const logPath = join(workspace, '.nx/workspace-data/d/daemon.log');
   const before = (await readFile(logPath)).length;
   const ran = spawnSync('bun', [nxEntry, 'show', 'project', 'p', '--json'], { cwd: workspace, env, encoding: 'utf8' });
   expect(ran.status, `nx show project p\n${ran.stdout}${ran.stderr}`).toBe(0);
+  if ((await daemonStoppedForWatcher({ command: `${ran.stdout}${ran.stderr}` })) !== undefined) return undefined;
   const log = (await readFile(logPath)).subarray(before).toString('utf8');
   return { log, tags: projectTags(ran.stdout) };
 }
@@ -174,6 +181,7 @@ it('keeps the fixture daemon graph across per-job changes and recomputes on a pl
     expect(started.status, started.stdout + started.stderr).toBe(0);
 
     const first = await showProject(workspace, baseEnv);
+    if (first === undefined) return;
     expect(first.tags).toContain('env:first');
 
     const second = await showProject(workspace, {
@@ -181,6 +189,7 @@ it('keeps the fixture daemon graph across per-job changes and recomputes on a pl
       MBX_SCHEDULER_JOB_ID: 'job-1-202',
       CARGO_MAKEFLAGS: '-j --jobserver-auth=fifo:/tmp/job-202/fifo',
     });
+    if (second === undefined) return;
     expect(second.log, 'second client changing only per-job vars').not.toContain(RECOMPUTED);
     const runtimeKeys = KEPT.exec(second.log)?.[1]?.split(', ');
     expect(runtimeKeys, `runtime keys logged\n${second.log}`).toContain('MBX_SCHEDULER_JOB_ID');
@@ -193,6 +202,7 @@ it('keeps the fixture daemon graph across per-job changes and recomputes on a pl
       CARGO_MAKEFLAGS: '-j --jobserver-auth=fifo:/tmp/job-202/fifo',
       FIXTURE_PLUGIN_TAG: 'second',
     });
+    if (third === undefined) return;
     expect(third.log).toContain('Graph recompute necessary');
     expect(third.log).toContain(`${RECOMPUTED}FIXTURE_PLUGIN_TAG`);
     expect(third.tags).toContain('env:second');

@@ -10,6 +10,9 @@ import { guardEvent } from './__tests__/counted-cargo.js';
 import { fixtureNxEnv, withNxFixture } from './__tests__/fixture-nx-env.js';
 import { daemonStoppedForWatcher, isRunning, terminate } from './testing.js';
 
+/** The workspace data directory `fixtureNxEnv` gives a fixture's daemons. */
+const workspaceData = (workspace: string) => join(workspace, '.nx', 'workspace-data');
+
 /**
  * Guards the daemon's ignore-file stop. Nx 23.2.1's daemon stopped itself on every watcher event for a `.gitignore` or
  * `.nxignore`, whatever the file then held. A rewrite with the same bytes (a checkout, a formatter) reports such an
@@ -74,6 +77,27 @@ daemonClient
   });
 `;
 
+/**
+ * Runs `nx show projects` against the workspace's daemon, which may not start one, and answers what it printed. A
+ * command's first request makes the daemon prove its watcher and walk the files, so every write made before it reaches
+ * the daemon: one fseventsd dropped is in that walk (specs/cowshed/16_build_volumes.md, "A daemon answers from the
+ * files as they are"). A test that waits on the daemon's reaction to its writes runs one after them, rather than wait on
+ * a watch event that may never come.
+ */
+async function command(workspace: string, env: Record<string, string>): Promise<string> {
+  const child = spawn('bun', [nxEntry, 'show', 'projects'], {
+    cwd: workspace,
+    env: { ...env, NX_DAEMON_START: 'never' },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  let output = '';
+  child.stdout.setEncoding('utf8').on('data', (text: string) => (output += text));
+  child.stderr.setEncoding('utf8').on('data', (text: string) => (output += text));
+  const [code] = await guardEvent(once(child, 'close'), 'nx show projects', () => output);
+  expect(code, output).toBe(0);
+  return output;
+}
+
 async function recordedDaemon(workspace: string): Promise<number> {
   const record: unknown = JSON.parse(
     await readFile(join(workspace, '.nx/workspace-data/d/server-process.json'), 'utf8'),
@@ -133,15 +157,24 @@ it('keeps serving when a watched ignore file is rewritten with the bytes the dae
     const client = watchClient(workspace, env);
     try {
       const registered = await client.next('the file watcher to register');
-      if (registered.kind !== 'ready' && (await daemonStoppedForWatcher(workspace)) !== undefined) return;
+      if (
+        registered.kind !== 'ready' &&
+        (await daemonStoppedForWatcher({ workspaceData: workspaceData(workspace) })) !== undefined
+      )
+        return;
       expect(registered).toEqual({ kind: 'ready', details: [] });
 
       // The same bytes, then a tracked edit: the edit's notification arrives on this connection.
       await writeFile(join(workspace, '.gitignore'), IGNORE);
       await writeFile(join(workspace, 'p', 'a.txt'), 'a\n');
+      await command(workspace, env);
       for (;;) {
         const event = await client.next('the tracked edit after a same-bytes .gitignore rewrite');
-        if (event.kind !== 'changed' && (await daemonStoppedForWatcher(workspace)) !== undefined) return;
+        if (
+          event.kind !== 'changed' &&
+          (await daemonStoppedForWatcher({ workspaceData: workspaceData(workspace) })) !== undefined
+        )
+          return;
         expect(
           event.kind,
           `the daemon closed its watcher on unchanged ignore bytes: ${JSON.stringify(client.seen)}`,
@@ -154,6 +187,7 @@ it('keeps serving when a watched ignore file is rewritten with the bytes the dae
       // Control: new bytes still change the daemon's ignore rules, so it stops and closes the connection.
       await writeFile(join(workspace, '.gitignore'), `${IGNORE}out\n`);
       await writeFile(join(workspace, 'p', 'b.txt'), 'b\n');
+      await command(workspace, env);
       for (;;) {
         const event = await client.next('the daemon to stop for a .gitignore with new bytes');
         if (event.kind === 'reconnecting') break;
@@ -192,12 +226,14 @@ it('stops when an ignore file changes after the watcher read it and before the d
     const daemon = spawn(process.execPath, [daemonStart], { cwd: workspace, env, stdio: ['ignore', 'pipe', 'pipe'] });
     let output = '';
     let rewritten = false;
+    const listening = Promise.withResolvers<void>();
     const read = (text: string) => {
       output += text;
       if (!rewritten && output.includes('watching started')) {
         rewritten = true;
         writeFileSync(join(workspace, 'z', '.gitignore'), '');
       }
+      if (output.includes('Started listening on')) listening.resolve();
     };
     daemon.stdout.setEncoding('utf8').on('data', read);
     daemon.stderr.setEncoding('utf8').on('data', read);
@@ -205,8 +241,17 @@ it('stops when an ignore file changes after the watcher read it and before the d
     try {
       // Unpatched by this repair, the event for the rewrite compares equal to the context's bytes and the daemon
       // serves on with the filter's stale rules.
-      const code = await guardEvent(exited, 'the daemon to stop for the rewritten .gitignore', () => output);
+      // A command after the rewrite makes the daemon prove its watcher and walk, so the rewrite reaches it though
+      // fseventsd dropped its event; a stop for the command's lost probe is the outcome spec 16 gives instead.
+      await guardEvent(
+        Promise.race([listening.promise, exited]),
+        'the daemon to listen after the rewrite',
+        () => output,
+      );
       expect(rewritten, output).toBe(true);
+      if (daemon.exitCode === null) await command(workspace, env);
+      const code = await guardEvent(exited, 'the daemon to stop for the rewritten .gitignore', () => output);
+      if ((await daemonStoppedForWatcher({ daemonOutput: output })) !== undefined) return;
       expect(code, output).toBe(0);
       expect(output).toContain('Stopping the daemon the set of ignored files changed (native)');
     } finally {
@@ -306,7 +351,11 @@ it('answers an explicit update for an ignore file whose adopted table hash is st
     const serving = await recordedDaemon(workspace);
     try {
       const said = await explicitUpdate(workspace, daemonEnv);
-      if (said.has('error') && (await daemonStoppedForWatcher(workspace)) !== undefined) return;
+      if (
+        said.has('error') &&
+        (await daemonStoppedForWatcher({ workspaceData: workspaceData(workspace) })) !== undefined
+      )
+        return;
       // The fixture holds: the daemon's table proves the adopted bytes, not the ones on disk.
       expect(said.get('before'), JSON.stringify([...said])).not.toBe(current);
       // Unpatched by this repair, the update stops the daemon before it answers, its filter already holding these bytes.
@@ -318,7 +367,11 @@ it('answers an explicit update for an ignore file whose adopted table hash is st
       // Control: rewritten with the same bytes after the daemon started, it still keeps serving.
       await writeFile(join(workspace, '.nxignore'), 'dist\nout\n');
       const same = await explicitUpdate(workspace, daemonEnv);
-      if (same.has('error') && (await daemonStoppedForWatcher(workspace)) !== undefined) return;
+      if (
+        same.has('error') &&
+        (await daemonStoppedForWatcher({ workspaceData: workspaceData(workspace) })) !== undefined
+      )
+        return;
       expect(same.has('updated'), JSON.stringify([...same])).toBe(true);
       expect(isRunning(serving)).toBe(true);
 
@@ -326,7 +379,7 @@ it('answers an explicit update for an ignore file whose adopted table hash is st
       await writeFile(join(workspace, '.nxignore'), 'dist\nout\ngen\n');
       const stale = await explicitUpdate(workspace, daemonEnv);
       expect(stale.has('updated'), JSON.stringify([...stale])).toBe(false);
-      if ((await daemonStoppedForWatcher(workspace)) === undefined) {
+      if ((await daemonStoppedForWatcher({ workspaceData: workspaceData(workspace) })) === undefined) {
         const log = await readFile(join(workspace, '.nx/workspace-data/d/daemon.log'), 'utf8');
         expect(log).toContain('Stopping the daemon the set of ignored files changed (native)');
       }

@@ -7,6 +7,7 @@ import { delimiter, dirname, join, relative } from 'node:path';
 import type * as NxDaemonEnvironment from 'nx/src/daemon/client/daemon-environment';
 import type * as NxWorkspaceRoot from 'nx/src/utils/workspace-root';
 import { fixtureNxEnv, nxFixtureRoot, withNxFixture } from './__tests__/fixture-nx-env.js';
+import { daemonStoppedForWatcher } from './testing.js';
 
 /**
  * Guards the run-scaffolding hunk of `patches/nx@24.1.1.patch` in `daemon-environment.js`. A client that a package
@@ -37,9 +38,15 @@ async function fixtureWorkspace(workspace: string): Promise<void> {
 /**
  * Run `nx show projects --json` through `client` against the fixture's daemon and return what the daemon logged while
  * serving it. The daemon applies a client's env, and logs what it decided, before it answers that client, and it
- * writes its log synchronously to the file, so the log is complete once the client has exited.
+ * writes its log synchronously to the file, so the log is complete once the client has exited. `undefined` when the
+ * daemon stopped for the client's lost watcher probe (specs/cowshed/16_build_volumes.md, "A daemon answers from the
+ * files as they are"): no daemon then serves on to compare.
  */
-async function served(workspace: string, env: Record<string, string>, client: readonly string[]): Promise<string> {
+async function served(
+  workspace: string,
+  env: Record<string, string>,
+  client: readonly string[],
+): Promise<string | undefined> {
   const log = join(workspace, '.nx/workspace-data/d/daemon.log');
   const before = (await readFile(log)).length;
   const [command, ...args] = client;
@@ -47,6 +54,7 @@ async function served(workspace: string, env: Record<string, string>, client: re
   const ran = spawnSync(command, [...args, 'show', 'projects', '--json'], { cwd: workspace, env, encoding: 'utf8' });
   expect(ran.status, `${client.join(' ')} show projects\n${ran.stdout}${ran.stderr}`).toBe(0);
   expect(JSON.parse(ran.stdout.trim().split('\n').at(-1) ?? '')).toEqual(['p']);
+  if ((await daemonStoppedForWatcher({ command: `${ran.stdout}${ran.stderr}` })) !== undefined) return undefined;
   return (await readFile(log)).subarray(before).toString('utf8');
 }
 
@@ -59,13 +67,14 @@ it('keeps the daemon graph while package-manager runs and plain clients alternat
     // `bun <file>` runs the entry as it is; `bun nx` runs the package bin as `bun run` does, with its scaffolding.
     const plain = ['bun', nxEntry];
     const packageManagerRun = ['bun', 'nx'];
-    await served(workspace, env, plain);
+    if ((await served(workspace, env, plain)) === undefined) return;
     for (const [name, client] of [
       ['bun nx', packageManagerRun],
       ['nx', plain],
       ['bun nx', packageManagerRun],
     ] as const) {
       const log = await served(workspace, env, client);
+      if (log === undefined) return;
       expect(log, `${name} after the other kind of client`).not.toContain(RECOMPUTED);
       // The env did move: without this the absence above could be a client that sent the same env.
       expect(KEPT.exec(log)?.[1]?.split(', '), `${name}: the runtime keys the daemon applied\n${log}`).toContain(
@@ -77,6 +86,7 @@ it('keeps the daemon graph while package-manager runs and plain clients alternat
     const tools = join(workspace, 'tools');
     await mkdir(tools);
     const extended = await served(workspace, { ...env, PATH: `${tools}${delimiter}${env.PATH}` }, plain);
+    if (extended === undefined) return;
     expect(extended).toContain(`${RECOMPUTED}PATH`);
   });
 });

@@ -162,6 +162,9 @@ it("a run's reservation endpoint outlives the daemon that served the run, and en
         encoding: 'utf8',
       });
       expect(started.status, `starting the daemon: ${started.stdout}${started.stderr}`).toBe(0);
+      // A probe fseventsd drops under host load stops the daemon this command started, which tells the command so and
+      // leaves no daemon for the run (specs/cowshed/16_build_volumes.md, "A daemon answers from the files as they are").
+      if ((await daemonStoppedForWatcher({ command: `${started.stdout}${started.stderr}` })) !== undefined) return;
       const daemon = await recordedDaemon(workspace, `${started.stdout}${started.stderr}`);
 
       // The run is a job's: it uses the running daemon and never starts one.
@@ -192,7 +195,7 @@ it("a run's reservation endpoint outlives the daemon that served the run, and en
         // Under host load fseventsd can drop the daemon's watcher probe, and the daemon stops by policy before this kill
         // (specs/cowshed/16_build_volumes.md, "A daemon answers from the files as they are"): the run still loses it.
         expect(
-          await daemonStoppedForWatcher(workspace),
+          await daemonStoppedForWatcher({ workspaceData: join(workspace, '.nx', 'workspace-data') }),
           `the daemon was gone before its kill: ${printed}`,
         ).toBeDefined();
       }

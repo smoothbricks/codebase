@@ -264,34 +264,42 @@ export async function nxDaemonProcesses(workspace: string): Promise<ProcessEntry
 }
 
 /**
- * What the carried Nx patch's daemon tells a command it stops for, its watcher not proven current
- * (`daemon/server/server.js`: "The Nx daemon stopped: <reason>. This command continues without it."). A probe
- * fseventsd drops under host load ends a healthy daemon this way (specs/cowshed/16_build_volumes.md, "A daemon answers
- * from the files as they are"), and a test that uses a real daemon accepts it where a command printed it.
+ * Where an Nx daemon reports that it stopped for a lost watcher probe ({@link daemonStoppedForWatcher}).
+ *
+ * - `command`: what a command printed, stdout and stderr together. The daemon tells the command it stops for.
+ * - `daemonOutput`: what a daemon the test spawned itself printed. Its log is its own stdout.
+ * - `workspaceData`: the workspace data directory of a daemon an Nx client started. The client points the daemon's
+ *   stdout at `d/daemon.log` there.
  */
-export const DAEMON_STOPPED_FOR_COMMAND = 'This command continues without it.';
+export type DaemonStopReport =
+  { readonly command: string } | { readonly daemonOutput: string } | { readonly workspaceData: string };
 
 /**
- * Why the Nx daemon of `workspace` stopped for its file watcher, the line its log
- * gives, or `undefined` when its log says no such stop. A probe that did not come
- * back stops the daemon and its client continues without it
- * (specs/cowshed/16_build_volumes.md, "A daemon answers from the files as they
- * are"); under host load fseventsd drops events, a probe among them, so a test
- * that uses a real daemon checks that outcome where it would check the daemon's
- * answer. `workspaceData` is the daemon's workspace data directory. Only a daemon an Nx client
- * started logs there (the client points its stdout at daemon.log); one a test spawns itself logs to
- * its own stdout, and a test reads that, or the notice its command printed, instead.
+ * The line in which an Nx daemon reports that it stopped because its watcher probe did not come back, or `undefined`
+ * when `report` holds no such stop. A daemon whose probe is lost for `DAEMON_VALIDITY_SAFETY_INTERVAL_MS` tells its
+ * command "watcher stream stopped", which continues without it, and stops (specs/cowshed/16_build_volumes.md, "A
+ * daemon answers from the files as they are"). Under host load fseventsd fails to post events, a probe among them, so a
+ * test that uses a real daemon accepts exactly this stop where it needs the daemon's answer; any other stop is no
+ * answer to it.
  */
-export async function daemonStoppedForWatcher(
-  workspace: string,
-  workspaceData = join(workspace, '.nx', 'workspace-data'),
-): Promise<string | undefined> {
-  const log = join(workspaceData, 'd', 'daemon.log');
-  if (!existsSync(log)) {
-    return undefined;
+export async function daemonStoppedForWatcher(report: DaemonStopReport): Promise<string | undefined> {
+  if ('command' in report) {
+    // The carried patch's `daemon/server/server.js`: "The Nx daemon stopped: <reason>. This command continues without it."
+    return report.command
+      .split('\n')
+      .find((line) => line.includes('watcher stream stopped') && line.includes('This command continues without it.'));
   }
-  const lines = (await readFile(log, 'utf8')).split('\n');
-  return lines.find((line) => line.includes('Server stopped because:') && line.includes('watcher stream stopped'));
+  let log: string;
+  if ('daemonOutput' in report) {
+    log = report.daemonOutput;
+  } else {
+    const path = join(report.workspaceData, 'd', 'daemon.log');
+    if (!existsSync(path)) return undefined;
+    log = await readFile(path, 'utf8');
+  }
+  return log
+    .split('\n')
+    .find((line) => line.includes('Server stopped because:') && line.includes('watcher stream stopped'));
 }
 /**
  * Release the Nx daemon `workspace` started and wait until the daemon and

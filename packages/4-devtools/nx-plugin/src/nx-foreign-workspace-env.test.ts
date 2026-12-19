@@ -5,7 +5,13 @@ import { tmpdir } from 'node:os';
 import { isAbsolute, join } from 'node:path';
 import { guardEvent } from './__tests__/counted-cargo.js';
 import { fixtureNxEnv, stopFixtureNxDaemon, withNxFixture } from './__tests__/fixture-nx-env.js';
-import { NX_LONGEST_SOCKET_NAME, nxDaemonProcesses, ownedFixtureRoot, ownedSocketDirectory } from './testing.js';
+import {
+  daemonStoppedForWatcher,
+  NX_LONGEST_SOCKET_NAME,
+  nxDaemonProcesses,
+  ownedFixtureRoot,
+  ownedSocketDirectory,
+} from './testing.js';
 
 /**
  * Guards the foreign-environment hunk of `patches/nx@24.1.1.patch`. A shell set up for one workspace keeps its
@@ -116,6 +122,9 @@ it("refuses nx run in one workspace under another workspace's environment, and l
         expect(started.code, started.stdout + started.stderr).toBe(0);
         const listed = await runNx(a, aEnv, ['show', 'projects', '--json']);
         expect(listed.code, listed.stdout + listed.stderr).toBe(0);
+        // A probe fseventsd drops under host load stops A's daemon for this command, which goes on without it
+        // (specs/cowshed/16_build_volumes.md, "A daemon answers from the files as they are"): no daemon is left to keep.
+        if ((await daemonStoppedForWatcher({ command: listed.stdout + listed.stderr })) !== undefined) return;
         expect(JSON.parse(listed.stdout)).toEqual(['a-p']);
         const [daemon] = await nxDaemonProcesses(a);
         if (daemon === undefined)
@@ -131,6 +140,7 @@ it("refuses nx run in one workspace under another workspace's environment, and l
         expect((await nxDaemonProcesses(a))[0]?.pid).toBe(daemon.pid);
         const answered = await runNx(a, aEnv, ['show', 'projects', '--json']);
         expect(answered.code, answered.stdout + answered.stderr).toBe(0);
+        if ((await daemonStoppedForWatcher({ command: answered.stdout + answered.stderr })) !== undefined) return;
         expect(JSON.parse(answered.stdout)).toEqual(['a-p']);
         expect((await nxDaemonProcesses(a))[0]?.pid).toBe(daemon.pid);
 

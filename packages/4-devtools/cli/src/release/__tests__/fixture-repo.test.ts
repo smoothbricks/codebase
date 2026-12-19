@@ -205,7 +205,9 @@ describe('release planning with fixture git repositories', () => {
       daemonPids = (await nxDaemonProcesses(root)).map((entry) => entry.pid);
       // The fixture's own daemon, by the marker its escaped client started it with.
       daemonOwned = daemonPids[0] !== undefined && (await fixtureDaemonOwnedBy(daemonPids[0], root));
-      stoppedForWatcher = daemonPids.length === 0 && (await daemonStoppedForWatcher(root)) !== undefined;
+      stoppedForWatcher =
+        daemonPids.length === 0 &&
+        (await daemonStoppedForWatcher({ workspaceData: join(root, '.nx', 'workspace-data') })) !== undefined;
       throw new Error('the fixture body failed on purpose');
     });
 
@@ -220,7 +222,7 @@ describe('release planning with fixture git repositories', () => {
       await runFixtureNx(root, ['show', 'projects'], FIXTURE_STARTS_ITS_OWN_DAEMON);
       const daemon = await nxDaemonProcesses(root);
       // A daemon its lost watcher probe already stopped (fseventsd under host load) leaves nothing to retire.
-      const gone = daemon.length === 0 && (await daemonStoppedForWatcher(root)) !== undefined;
+      const gone = daemon.length === 0 && (await daemonStoppedForWatcher({ workspaceData: join(root, '.nx', 'workspace-data') })) !== undefined;
       if (!gone && !(await fixtureDaemonOwnedBy(daemon[0]?.pid ?? 0, root))) throw new Error('not the fixture daemon');
       console.log('ABANDONED_FIXTURE_PIDS ' + daemon.map((entry) => entry.pid).join(' '));
     `);

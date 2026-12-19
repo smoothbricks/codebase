@@ -7,7 +7,7 @@ import typia from 'typia';
 import { guardEvent } from './__tests__/counted-cargo.js';
 import { fixtureNxEnv, withNxFixture } from './__tests__/fixture-nx-env.js';
 import { whenChanged } from './path-change.js';
-import { DAEMON_STOPPED_FOR_COMMAND } from './testing.js';
+import { daemonStoppedForWatcher } from './testing.js';
 
 const nodeModules = join(import.meta.dir, '../../../../node_modules');
 const patched = '@fixture/patched';
@@ -212,7 +212,7 @@ for (const replacement of [false, true]) {
         // no daemon.log is written: the notice the command printed is the evidence, and a later command finds no daemon.
         let stopped = false;
         for (const row of [added, edited]) {
-          stopped ||= row.stderr.includes(DAEMON_STOPPED_FOR_COMMAND);
+          stopped ||= (await daemonStoppedForWatcher({ command: row.stderr })) !== undefined;
           expect(row.daemon || stopped, `the daemon answered, or it stopped for this command:\n${row.stderr}`).toBe(
             true,
           );
