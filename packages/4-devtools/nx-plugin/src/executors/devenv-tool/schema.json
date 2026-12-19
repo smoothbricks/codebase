@@ -1,0 +1,36 @@
+{
+  "$schema": "https://json-schema.org/schema",
+  "version": 2,
+  "title": "devenv on-demand tool executor",
+  "description": "Realize a single pinned package attribute from devenv.lock on demand inside an Nx task and write a cached receipt",
+  "type": "object",
+  "properties": {
+    "input": {
+      "type": "string",
+      "description": "Flake input name in devenv.lock (e.g. scriptc)"
+    },
+    "attribute": {
+      "type": "string",
+      "description": "Nix package attribute under packages.<system>.<attribute> (e.g. runtime-darwin-arm64)"
+    },
+    "outputFile": {
+      "type": "string",
+      "description": "Receipt JSON path relative to the workspace root"
+    },
+    "devenvLock": {
+      "type": "string",
+      "description": "Optional devenv.lock path relative to the workspace root"
+    },
+    "mode": {
+      "type": "string",
+      "enum": ["raw", "scriptc-runtime"],
+      "description": "Realization mode: raw store path receipt or scriptc runtime pack toolchain overlay"
+    },
+    "scriptcTarget": {
+      "type": "string",
+      "description": "Runtime pack target name in scriptc.json (e.g. darwin-arm64, linux-arm64-musl) when mode is scriptc-runtime"
+    }
+  },
+  "required": ["input", "attribute", "outputFile"],
+  "additionalProperties": false
+}

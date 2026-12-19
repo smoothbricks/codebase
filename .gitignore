@@ -91,3 +91,7 @@ mutants.out*/
 # Root-anchored so the nested tracked lock is unaffected.
 /.devenv/
 /devenv.lock
+
+# Generated dev-only Go workspace files synthesized by smoo-nx-ttsc-go-work.
+go.work
+go.work.sum

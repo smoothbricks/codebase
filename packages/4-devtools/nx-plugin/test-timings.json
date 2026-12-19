@@ -193,6 +193,7 @@
     "src/platform-targets.test.ts": 50,
     "src/native-bin-trampoline.test.ts": 50,
     "src/artifact-inference.test.ts": 100,
-    "src/dependson-overrides-policy.test.ts": 100
+    "src/dependson-overrides-policy.test.ts": 100,
+    "src/executors/devenv-tool/executor.test.ts": 25
   }
 }

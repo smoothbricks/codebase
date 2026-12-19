@@ -1,7 +1,7 @@
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
-import { readdirSync, readFileSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { copyFile, mkdir, rm, writeFile } from 'node:fs/promises';
 import { dirname, isAbsolute, join, relative } from 'node:path';
 import ts from 'typescript';
@@ -32,6 +32,10 @@ export interface ScriptcInvocation {
   readonly triple: string;
   /** Optional canonical LLVM target CPU (e.g. `apple-m5`, `x86-64-v3`). */
   readonly targetCpu?: string;
+  /** Optional SCRIPTC_TOOLCHAIN manifest resolved from an on-demand devenv-tool receipt. */
+  readonly toolchainManifest?: string;
+  /** Optional SCRIPTC_RUNTIME_PACK directory resolved from an on-demand devenv-tool receipt. */
+  readonly runtimePackDir?: string;
   /** The staged FFI manifest, when the package calls C. */
   readonly ffi?: string;
 }
@@ -143,6 +147,7 @@ export async function runScriptcNative(
       );
       if (ffi === undefined) return { success: false };
     }
+    const receiptEnv = resolveToolchainFromReceipt(context.root, options.toolchainReceipt);
     const binaries = join(cwd, options.outputDirectory);
     await mkdir(binaries, { recursive: true });
     const outputs = Object.keys(options.entries).map((name) => join(binaries, name));
@@ -153,6 +158,8 @@ export async function runScriptcNative(
         cwd,
         triple: options.triple,
         ...(options.targetCpu === undefined ? {} : { targetCpu: options.targetCpu }),
+        ...(receiptEnv.toolchainManifest === undefined ? {} : { toolchainManifest: receiptEnv.toolchainManifest }),
+        ...(receiptEnv.runtimePackDir === undefined ? {} : { runtimePackDir: receiptEnv.runtimePackDir }),
         ...(ffi === undefined ? {} : { ffi }),
       };
       if (!(await runner.build(invocation))) {
@@ -345,8 +352,48 @@ export function scriptcBuildArguments(invocation: ScriptcInvocation): string[] {
  * unless the caller opted in. Each task builds its package and exits, and scriptc's resident codegen server captures
  * streams with `tmpfile()` under `/tmp`, which a sandboxed workspace denies in favor of `TMPDIR`.
  */
+interface ScriptcToolchainReceipt {
+  readonly storePath?: string;
+  readonly toolchainManifest?: string;
+}
+
+const parseToolchainReceipt = typia.json.createIsParse<ScriptcToolchainReceipt>();
+
+function resolveToolchainFromReceipt(
+  workspaceRoot: string,
+  receiptPath: string | undefined,
+): { readonly toolchainManifest?: string; readonly runtimePackDir?: string } {
+  if (receiptPath === undefined || receiptPath.trim() === '') return {};
+  const absReceipt = isAbsolute(receiptPath) ? receiptPath : join(workspaceRoot, receiptPath);
+  if (!existsSync(absReceipt)) return {};
+  try {
+    const parsed = parseToolchainReceipt(readFileSync(absReceipt, 'utf8'));
+    if (parsed === null) return {};
+    const toolchainManifest =
+      parsed.toolchainManifest !== undefined &&
+      parsed.toolchainManifest.trim() !== '' &&
+      existsSync(parsed.toolchainManifest)
+        ? parsed.toolchainManifest
+        : undefined;
+    const runtimePackDir =
+      parsed.storePath !== undefined &&
+      parsed.storePath.trim() !== '' &&
+      (existsSync(join(parsed.storePath, 'runtime-pack.json')) || existsSync(join(parsed.storePath, 'artifacts')))
+        ? parsed.storePath
+        : undefined;
+    if (toolchainManifest !== undefined) {
+      return { toolchainManifest };
+    }
+    return {
+      ...(runtimePackDir === undefined ? {} : { runtimePackDir }),
+    };
+  } catch {
+    return {};
+  }
+}
+
 export function scriptcBuildEnv(
-  invocation: Pick<ScriptcInvocation, 'triple'>,
+  invocation: Pick<ScriptcInvocation, 'triple' | 'toolchainManifest' | 'runtimePackDir'>,
   env: NodeJS.ProcessEnv = process.env,
 ): NodeJS.ProcessEnv {
   return {
@@ -354,6 +401,8 @@ export function scriptcBuildEnv(
     SCRIPTC_TARGET: invocation.triple,
     SCRIPTC_CC: 'zigcc',
     SCRIPTC_CODEGEN_SERVER: env.SCRIPTC_CODEGEN_SERVER ?? '0',
+    ...(invocation.toolchainManifest === undefined ? {} : { SCRIPTC_TOOLCHAIN: invocation.toolchainManifest }),
+    ...(invocation.runtimePackDir === undefined ? {} : { SCRIPTC_RUNTIME_PACK: invocation.runtimePackDir }),
   };
 }
 

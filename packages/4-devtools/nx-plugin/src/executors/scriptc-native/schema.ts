@@ -31,6 +31,8 @@ export interface ScriptcNativeOptions {
   entries: Record<string, string>;
   /** Optional canonical LLVM target CPU (e.g. `apple-m5`, `x86-64-v3`) passed as `--target-cpu=<cpu>`. */
   targetCpu?: string;
+  /** Optional devenv-tool receipt JSON path (relative to workspace root) providing an on-demand SCRIPTC_TOOLCHAIN manifest. */
+  toolchainReceipt?: string;
   /** Absent for a package that calls no C. */
   ffi?: ScriptcNativeFfi;
 }

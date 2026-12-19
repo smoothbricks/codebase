@@ -58,6 +58,11 @@
       "hasher": "./dist/executors/wrangler-deploy/hasher.js",
       "schema": "./src/executors/wrangler-deploy/schema.json",
       "description": "Deploy a stage with smoo wrangler deploy-stage, cached on the artifact and the stage while the stage serves that artifact's version"
+    },
+    "devenv-tool": {
+      "implementation": "./dist/executors/devenv-tool/executor.js",
+      "schema": "./src/executors/devenv-tool/schema.json",
+      "description": "Realize a single pinned package attribute from devenv.lock on demand inside an Nx task and write a cached receipt"
     }
   }
 }

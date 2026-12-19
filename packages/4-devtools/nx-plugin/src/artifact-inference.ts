@@ -1,4 +1,4 @@
-import { existsSync, readdirSync, readFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import type { CreateNodesResult, TargetConfiguration } from 'nx/src/devkit-exports.js';
 import typia from 'typia';
@@ -343,9 +343,19 @@ export function matchesLightweightGlob(pattern: string, candidatePath: string): 
 /**
  * Default JS `Map`-backed output matcher for Node/Bun when no custom host backend is injected.
  */
+interface DirPrefixTrieNode {
+  readonly children: Map<string, DirPrefixTrieNode>;
+  readonly entries: OutputProducerEntry[];
+}
+
+function createDirPrefixTrieNode(): DirPrefixTrieNode {
+  return { children: new Map<string, DirPrefixTrieNode>(), entries: [] };
+}
+
 export class OutputProducerIndex implements ArtifactOutputMatcher {
   readonly #exact = new Map<string, OutputProducerEntry[]>();
-  readonly #dirPrefixes: { readonly prefix: string; readonly entry: OutputProducerEntry }[] = [];
+  readonly #dirPrefixRoot: DirPrefixTrieNode = createDirPrefixTrieNode();
+  #hasDirPrefixes = false;
   readonly #globs: { readonly pattern: string; readonly entry: OutputProducerEntry }[] = [];
   readonly #negations = new Map<string, string[]>();
   readonly hasProducers: boolean;
@@ -381,12 +391,29 @@ export class OutputProducerIndex implements ArtifactOutputMatcher {
           this.#exact.set(norm, existing);
           const lastSeg = norm.slice(norm.lastIndexOf('/') + 1);
           if (interpolated.endsWith('/') || !lastSeg.includes('.')) {
-            this.#dirPrefixes.push({ prefix: `${norm}/`, entry });
+            this.#insertDirPrefix(norm, entry);
           }
         }
       }
     }
     this.hasProducers = anyProducer;
+  }
+
+  #insertDirPrefix(normDir: string, entry: OutputProducerEntry): void {
+    let node = this.#dirPrefixRoot;
+    for (const seg of normDir.split('/')) {
+      if (seg === '') continue;
+      let next = node.children.get(seg);
+      if (next === undefined) {
+        next = createDirPrefixTrieNode();
+        node.children.set(seg, next);
+      }
+      node = next;
+    }
+    if (!node.entries.some((existing) => existing.key === entry.key)) {
+      node.entries.push(entry);
+      this.#hasDirPrefixes = true;
+    }
   }
 
   #isExcluded(entryKey: string, normPath: string): boolean {
@@ -417,8 +444,17 @@ export class OutputProducerIndex implements ArtifactOutputMatcher {
     if (exact !== undefined) {
       for (const entry of exact) add(entry);
     }
-    for (const { prefix, entry } of this.#dirPrefixes) {
-      if (norm.startsWith(prefix)) add(entry);
+    if (this.#hasDirPrefixes) {
+      let node: DirPrefixTrieNode | undefined = this.#dirPrefixRoot;
+      const segs = norm.split('/');
+      // Only strict ancestor directories match a prefix (the exact path was checked via #exact).
+      for (let i = 0; i < segs.length - 1; i += 1) {
+        const seg = segs[i];
+        if (seg === undefined) break;
+        node = node.children.get(seg);
+        if (node === undefined) break;
+        for (const entry of node.entries) add(entry);
+      }
     }
     for (const { pattern, entry } of this.#globs) {
       if (matchesLightweightGlob(pattern, norm)) add(entry);
@@ -1168,6 +1204,68 @@ const HASHED_TS_PLAIN_MEMO = new BoundedMapMemoCache<readonly string[]>(8192);
 const HASHED_TS_LITERALS_MEMO = new BoundedMapMemoCache<readonly string[]>(8192);
 const HASHED_RS_INCLUDE_MEMO = new BoundedMapMemoCache<readonly string[]>(8192);
 
+interface DiskSpecifierCacheEntry {
+  hash?: string;
+  mtimeMs?: number;
+  size?: number;
+  tsPlain?: readonly string[];
+  tsLiterals?: readonly string[];
+  rsIncludes?: readonly string[];
+}
+
+interface DiskSpecifierCacheFile {
+  readonly version: 1;
+  readonly entries: Record<string, DiskSpecifierCacheEntry>;
+}
+
+const DISK_SPECIFIER_CACHE_REL = '.nx/workspace-data/smoo-artifact-specifiers-v1.json';
+const MAX_DISK_CACHE_ENTRIES = 16384;
+
+const parseDiskSpecifierCacheFile = typia.json.createIsParse<DiskSpecifierCacheFile>();
+
+function loadDiskSpecifierCache(workspaceRoot: string): Map<string, DiskSpecifierCacheEntry> {
+  const map = new Map<string, DiskSpecifierCacheEntry>();
+  const cachePath = join(workspaceRoot, DISK_SPECIFIER_CACHE_REL);
+  if (!existsSync(cachePath)) return map;
+  try {
+    const parsed = parseDiskSpecifierCacheFile(readFileSync(cachePath, 'utf8'));
+    if (parsed !== null) {
+      for (const [k, v] of Object.entries(parsed.entries)) {
+        map.set(k, { ...v });
+      }
+    }
+  } catch {
+    // Ignore corrupted or concurrently rewritten cache; it will be rebuilt.
+  }
+  return map;
+}
+
+function saveDiskSpecifierCache(workspaceRoot: string, entries: Map<string, DiskSpecifierCacheEntry>): void {
+  const nxDir = join(workspaceRoot, '.nx');
+  if (!existsSync(nxDir)) return;
+  const cachePath = join(workspaceRoot, DISK_SPECIFIER_CACHE_REL);
+  const obj: Record<string, DiskSpecifierCacheEntry> = {};
+  let count = 0;
+  for (const [k, v] of entries) {
+    if (count >= MAX_DISK_CACHE_ENTRIES) break;
+    obj[k] = v;
+    count += 1;
+  }
+  const payload: DiskSpecifierCacheFile = { version: 1, entries: obj };
+  const tmpPath = `${cachePath}.${String(process.pid)}.${Math.random().toString(36).slice(2)}.tmp`;
+  try {
+    mkdirSync(dirname(cachePath), { recursive: true });
+    writeFileSync(tmpPath, JSON.stringify(payload));
+    renameSync(tmpPath, cachePath);
+  } catch {
+    try {
+      rmSync(tmpPath, { force: true });
+    } catch {
+      // Ignore cleanup errors on read-only workspaces.
+    }
+  }
+}
+
 function applyWorkspaceArtifactInferenceCore(
   workspaceRoot: string,
   rawTuples: readonly (readonly [string, CreateNodesResult])[],
@@ -1386,23 +1484,87 @@ function applyWorkspaceArtifactInferenceCore(
     }
   };
 
+  const diskCache = loadDiskSpecifierCache(workspaceRoot);
+  let diskCacheDirty = false;
+  const statMemo = new Map<string, { readonly mtimeMs: number; readonly size: number } | null>();
+  const getFileStat = (rel: string): { readonly mtimeMs: number; readonly size: number } | null => {
+    const cached = statMemo.get(rel);
+    if (cached !== undefined) return cached;
+    try {
+      const st = statSync(join(workspaceRoot, rel));
+      const info = { mtimeMs: st.mtimeMs, size: st.size };
+      statMemo.set(rel, info);
+      return info;
+    } catch {
+      statMemo.set(rel, null);
+      return null;
+    }
+  };
+  const matchDiskEntry = (entry: IndexedWorkspaceFile): DiskSpecifierCacheEntry | null => {
+    const existing = diskCache.get(entry.file);
+    if (existing === undefined) return null;
+    if (entry.hash !== undefined && entry.hash !== '') {
+      return existing.hash === entry.hash ? existing : null;
+    }
+    const st = getFileStat(entry.file);
+    if (st === null) return null;
+    return existing.mtimeMs === st.mtimeMs && existing.size === st.size ? existing : null;
+  };
+  const upsertDiskEntry = (
+    entry: IndexedWorkspaceFile,
+    field: 'tsPlain' | 'tsLiterals' | 'rsIncludes',
+    value: readonly string[],
+  ): void => {
+    const matched = matchDiskEntry(entry);
+    if (matched !== null) {
+      matched[field] = value;
+      diskCacheDirty = true;
+      return;
+    }
+    const next: DiskSpecifierCacheEntry = {};
+    if (entry.hash !== undefined && entry.hash !== '') {
+      next.hash = entry.hash;
+    } else {
+      const st = getFileStat(entry.file);
+      if (st === null) return;
+      next.mtimeMs = st.mtimeMs;
+      next.size = st.size;
+    }
+    next[field] = value;
+    diskCache.set(entry.file, next);
+    diskCacheDirty = true;
+  };
+
   const getTsSpecifiersForFile = (entry: IndexedWorkspaceFile, includeDistLiterals: boolean): readonly string[] => {
+    const field = includeDistLiterals ? 'tsLiterals' : 'tsPlain';
     if (entry.hash !== undefined && entry.hash !== '') {
       const globalMemo = includeDistLiterals ? HASHED_TS_LITERALS_MEMO : HASHED_TS_PLAIN_MEMO;
       const hashKey = `${entry.file}\0${entry.hash}`;
       const hit = globalMemo.get(hashKey);
       if (hit !== undefined) return hit;
+      const diskHit = matchDiskEntry(entry)?.[field];
+      if (diskHit !== undefined) {
+        globalMemo.set(hashKey, diskHit);
+        return diskHit;
+      }
       const text = readWorkspaceFile(entry.file);
       const specs = text === null ? [] : extractTypeScriptSpecifiers(text, includeDistLiterals);
       globalMemo.set(hashKey, specs);
+      upsertDiskEntry(entry, field, specs);
       return specs;
     }
     const localMemo = includeDistLiterals ? localSpecLiterals : localSpecPlain;
     const hit = localMemo.get(entry.file);
     if (hit !== undefined) return hit;
+    const diskHit = matchDiskEntry(entry)?.[field];
+    if (diskHit !== undefined) {
+      localMemo.set(entry.file, diskHit);
+      return diskHit;
+    }
     const text = readWorkspaceFile(entry.file);
     const specs = text === null ? [] : extractTypeScriptSpecifiers(text, includeDistLiterals);
     localMemo.set(entry.file, specs);
+    upsertDiskEntry(entry, field, specs);
     return specs;
   };
 
@@ -1411,16 +1573,28 @@ function applyWorkspaceArtifactInferenceCore(
       const hashKey = `${entry.file}\0${entry.hash}`;
       const hit = HASHED_RS_INCLUDE_MEMO.get(hashKey);
       if (hit !== undefined) return hit;
+      const diskHit = matchDiskEntry(entry)?.rsIncludes;
+      if (diskHit !== undefined) {
+        HASHED_RS_INCLUDE_MEMO.set(hashKey, diskHit);
+        return diskHit;
+      }
       const text = readWorkspaceFile(entry.file);
       const incs = text === null ? [] : extractRustIncludePaths(text);
       HASHED_RS_INCLUDE_MEMO.set(hashKey, incs);
+      upsertDiskEntry(entry, 'rsIncludes', incs);
       return incs;
     }
     const hit = localRsIncludes.get(entry.file);
     if (hit !== undefined) return hit;
+    const diskHit = matchDiskEntry(entry)?.rsIncludes;
+    if (diskHit !== undefined) {
+      localRsIncludes.set(entry.file, diskHit);
+      return diskHit;
+    }
     const text = readWorkspaceFile(entry.file);
     const incs = text === null ? [] : extractRustIncludePaths(text);
     localRsIncludes.set(entry.file, incs);
+    upsertDiskEntry(entry, 'rsIncludes', incs);
     return incs;
   };
 
@@ -1530,7 +1704,7 @@ function applyWorkspaceArtifactInferenceCore(
   const formatEdge = (owner: string, prodProj: string, prodTarget: string): string =>
     prodProj === owner ? prodTarget : `${prodProj}:${prodTarget}`;
 
-  return rawTuples.map(([manifestFile, result]) => {
+  const updated = rawTuples.map(([manifestFile, result]) => {
     const root = dirname(manifestFile);
     const proj = result.projects?.[root];
     if (proj?.name === undefined) return [manifestFile, result] as const;
@@ -1762,6 +1936,10 @@ function applyWorkspaceArtifactInferenceCore(
       },
     ] as const;
   });
+  if (diskCacheDirty) {
+    saveDiskSpecifierCache(workspaceRoot, diskCache);
+  }
+  return updated;
 }
 
 export function applyWorkspaceArtifactInference(

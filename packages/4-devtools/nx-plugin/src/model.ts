@@ -11,6 +11,7 @@
 import { cargoCrossTestTargetName } from './cross-check-policy.js';
 import type { AllVerdictsOptions } from './executors/all-verdicts/schema.js';
 import type { BoundedExecOptions, NativeTestOptions } from './executors/bounded-exec/schema.js';
+import type { DevenvToolOptions } from './executors/devenv-tool/schema.js';
 import type { ScriptcNativeOptions } from './executors/scriptc-native/schema.js';
 import type { TypeScriptEmitOptions } from './executors/typescript-emit/schema.js';
 
@@ -402,6 +403,7 @@ export type TargetOptionsSpec =
   | TypeScriptEmitOptions
   | AllVerdictsOptions
   | ScriptcNativeOptions
+  | DevenvToolOptions
   | CargoZigbuildOptions
   | ShardTimingsTargetOptions;
 

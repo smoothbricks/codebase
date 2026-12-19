@@ -59,12 +59,9 @@ in {
       # Cargo's cache in managed CI: setup-devenv puts this mbx's Cargo shim first on PATH when smoo.mbxRemote
       # is declared. On a cowshed host the installed mbx serves Cargo instead (specs/cowshed/05_gateway.md).
       inputs.mbx.packages.${pkgs.stdenv.hostPlatform.system}.mbx
-      # Pinned SmoothBricks scriptc fork (provides `scriptc` with wasm32-wasi & --keep-exports).
-      (
-        if pkgs.stdenv.hostPlatform.isLinux
-        then inputs.scriptc.packages.${pkgs.stdenv.hostPlatform.system}.scriptc-cross
-        else inputs.scriptc.packages.${pkgs.stdenv.hostPlatform.system}.default
-      )
+      # Pinned SmoothBricks scriptc fork (host-native runtime in the default shell; cross-platform
+      # runtimes are realized on demand by @smoothbricks/nx-plugin:devenv-tool inside Nx builds).
+      inputs.scriptc.packages.${pkgs.stdenv.hostPlatform.system}.default
       # Go comes from ./devenv.smoo.nix (languages.go), one version for every
       # repository for the same reason as the Rust toolchain: a compiler is part
       # of a cache key. packages/lmao-ttsc/plugin builds against it.

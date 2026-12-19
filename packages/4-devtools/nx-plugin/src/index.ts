@@ -106,6 +106,7 @@ import {
 } from './eslint-sources.js';
 import { closeRunReservations, serveRunReservations } from './executors/bounded-exec/mbx-reservations.js';
 import { closeRunCpuPool, serveRunCpuPool } from './executors/bounded-exec/run-cpu-pool.js';
+import { devenvLockHasInput } from './executors/devenv-tool/executor.js';
 import { ffiPathProblem } from './executors/scriptc-native/ffi-paths.js';
 import {
   cargoCommandNpmPackages,
@@ -1371,6 +1372,17 @@ function createNodesHandler(hostPlatform: NapiPlatform | null): CreateNodesHandl
     const hasBunToolchainNamedInput = context.nxJsonConfiguration.namedInputs?.bunToolchain !== undefined;
     const parsedTsconfigs = new Map<string, unknown>();
     const nativeTestExpectations = new Map<string, InferredNativeTestExpectation>();
+    let rootProjectName: string | null = null;
+    if (existsSync(join(context.workspaceRoot, 'package.json'))) {
+      try {
+        const rootPkg = await readPackageJson(join(context.workspaceRoot, 'package.json'));
+        const candidateName = rootPkg.nx?.name ?? rootPkg.name;
+        if (typeof candidateName === 'string' && candidateName.length > 0) rootProjectName = candidateName;
+      } catch {
+        // Ignore unreadable root manifest here; createProjectTargets surfaces parse errors.
+      }
+    }
+    const devenvScriptc = detectDevenvScriptcContext(context.workspaceRoot, rootProjectName);
 
     await Promise.all(
       projectConfigurationFiles.map(async (packageJsonPath) => {
@@ -1400,6 +1412,7 @@ function createNodesHandler(hostPlatform: NapiPlatform | null): CreateNodesHandl
               parsedTsconfigs,
               nativeTestExpectations,
               workspacePlatforms,
+              devenvScriptc,
             ),
           ]);
         } catch (error) {
@@ -1769,6 +1782,105 @@ async function readWorkspacePlatforms(workspaceRoot: string, options: unknown): 
   return resolvePackagePlatforms(raw);
 }
 
+const SCRIPTC_TRIPLE_TO_RUNTIME_TARGET: Readonly<Record<string, string>> = {
+  'aarch64-apple-darwin': 'darwin-arm64',
+  'x86_64-apple-darwin': 'darwin-x64',
+  'aarch64-linux-musl': 'linux-arm64-musl',
+  'aarch64-linux-gnu': 'linux-arm64-gnu',
+  'x86_64-linux-musl': 'linux-x64-musl',
+  'x86_64-linux-gnu': 'linux-x64-gnu',
+};
+
+const ALL_SCRIPTC_RUNTIME_TARGETS = [
+  'darwin-arm64',
+  'darwin-x64',
+  'linux-arm64-musl',
+  'linux-arm64-gnu',
+  'linux-x64-musl',
+  'linux-x64-gnu',
+] as const;
+
+interface DevenvScriptcContext {
+  readonly lockFileRel: string;
+  readonly rootProjectName: string;
+}
+
+function detectDevenvScriptcContext(
+  workspaceRoot: string,
+  rootProjectName: string | null,
+): DevenvScriptcContext | null {
+  if (rootProjectName === null) return null;
+  for (const rel of ['tooling/direnv/devenv.lock', 'devenv.lock']) {
+    const abs = join(workspaceRoot, rel);
+    if (existsSync(abs) && devenvLockHasInput(abs, 'scriptc')) {
+      return { lockFileRel: rel, rootProjectName };
+    }
+  }
+  return null;
+}
+
+function hostDefaultScriptcRuntimeTarget(hostPlatform: NapiPlatform | null): string | null {
+  if (hostPlatform === null) return null;
+  if (hostPlatform.targetFamily === 'macos') {
+    return hostPlatform.architecture === 'arm64' ? 'darwin-arm64' : 'darwin-x64';
+  }
+  if (hostPlatform.targetFamily === 'linux') {
+    return hostPlatform.architecture === 'arm64' ? 'linux-arm64-gnu' : 'linux-x64-gnu';
+  }
+  return null;
+}
+
+function devenvScriptcRuntimeTargets(
+  devenvScriptc: DevenvScriptcContext,
+  pluginInstalled: boolean,
+): Record<string, InferredTargetConfig> {
+  const targets: Record<string, InferredTargetConfig> = {};
+  for (const runtimeTarget of ALL_SCRIPTC_RUNTIME_TARGETS) {
+    const outputFile = `.cache/devenv-tools/scriptc-runtime-${runtimeTarget}/receipt.json`;
+    targets[`devenv-tool-scriptc-runtime-${runtimeTarget}`] = pluginInstalled
+      ? {
+          executor: '@smoothbricks/nx-plugin:devenv-tool',
+          cache: false,
+          inputs: [`{workspaceRoot}/${devenvScriptc.lockFileRel}`],
+          outputs: [`{workspaceRoot}/.cache/devenv-tools/scriptc-runtime-${runtimeTarget}`],
+          options: {
+            input: 'scriptc',
+            attribute: `runtime-${runtimeTarget}`,
+            outputFile,
+            devenvLock: devenvScriptc.lockFileRel,
+            mode: 'scriptc-runtime',
+            scriptcTarget: runtimeTarget,
+          },
+        }
+      : {
+          executor: 'nx:run-commands',
+          cache: false,
+          inputs: [`{workspaceRoot}/${devenvScriptc.lockFileRel}`],
+          outputs: [`{workspaceRoot}/.cache/devenv-tools/scriptc-runtime-${runtimeTarget}`],
+          options: {
+            command: [
+              'node',
+              'packages/4-devtools/nx-plugin/dist/executors/devenv-tool/cli.js',
+              '--input',
+              'scriptc',
+              '--attribute',
+              `runtime-${runtimeTarget}`,
+              '--output-file',
+              outputFile,
+              '--devenv-lock',
+              devenvScriptc.lockFileRel,
+              '--mode',
+              'scriptc-runtime',
+              '--scriptc-target',
+              runtimeTarget,
+            ].join(' '),
+            cwd: '{workspaceRoot}',
+          },
+        };
+  }
+  return targets;
+}
+
 function scriptcPlatformTargets(
   packageJson: PackageJson,
   packageJsonPath: string,
@@ -1776,6 +1888,8 @@ function scriptcPlatformTargets(
   libTsconfigPath: string,
   toolchainInputs: readonly TaskInputSpec[],
   effectivePlatforms: readonly string[] = [],
+  hostPlatform: NapiPlatform | null = null,
+  devenvScriptc: DevenvScriptcContext | null = null,
 ): Record<string, InferredTargetConfig> {
   if (packageJson.scriptc === undefined) {
     return {};
@@ -1825,9 +1939,16 @@ function scriptcPlatformTargets(
     }
   }
 
+  const hostDefaultRuntime = hostDefaultScriptcRuntimeTarget(hostPlatform);
   for (const spec of specs) {
     const outputDirectory = `dist/bin/${platformBinDirectory(spec.canonical)}`;
     const targetCpu = spec.isaClass !== undefined && spec.isaClass !== 'baseline' ? spec.isaClass : undefined;
+    const runtimeTarget = SCRIPTC_TRIPLE_TO_RUNTIME_TARGET[spec.base.triple];
+    const needsOnDemandRuntime =
+      devenvScriptc !== null && runtimeTarget !== undefined && runtimeTarget !== hostDefaultRuntime;
+    const toolchainReceipt = needsOnDemandRuntime
+      ? `.cache/devenv-tools/scriptc-runtime-${runtimeTarget}/receipt.json`
+      : undefined;
     targets[scriptcTargetName(spec.base, spec.isaClass)] = {
       executor: '@smoothbricks/nx-plugin:scriptc-native',
       cache: true,
@@ -1842,7 +1963,16 @@ function scriptcPlatformTargets(
       ],
       outputs: [...entries.keys()].map((name) => `{projectRoot}/${outputDirectory}/${name}`),
       // The emit type-checks against its dependencies' emitted JavaScript, as tsc-js does.
-      dependsOn: ['^*-js'],
+      // Cross-platform targets also wait on their on-demand devenv-tool runtime realization.
+      dependsOn: needsOnDemandRuntime
+        ? [
+            '^*-js',
+            {
+              target: `devenv-tool-scriptc-runtime-${runtimeTarget}`,
+              projects: [devenvScriptc.rootProjectName],
+            },
+          ]
+        : ['^*-js'],
       options: {
         cwd: projectRoot,
         tsConfig: 'tsconfig.lib.json',
@@ -1850,6 +1980,7 @@ function scriptcPlatformTargets(
         outputDirectory,
         entries: modules,
         ...(targetCpu === undefined ? {} : { targetCpu }),
+        ...(toolchainReceipt === undefined ? {} : { toolchainReceipt }),
         ...(ffi === undefined ? {} : { ffi }),
       },
     };
@@ -1870,6 +2001,7 @@ async function createProjectTargets(
   parsedTsconfigs: Map<string, unknown>,
   nativeTestExpectations: Map<string, InferredNativeTestExpectation>,
   workspacePlatforms: readonly string[] = [],
+  devenvScriptc: DevenvScriptcContext | null = null,
 ) {
   const projectRoot = dirname(packageJsonPath);
   const absoluteProjectRoot = join(workspaceRoot, projectRoot);
@@ -2146,6 +2278,9 @@ async function createProjectTargets(
   }
   Object.assign(targets, tsInference.targets);
   validationTargets.push(...tsInference.validationTargets);
+  if (projectRoot === '.' && devenvScriptc !== null) {
+    Object.assign(targets, devenvScriptcRuntimeTargets(devenvScriptc, pluginInstalledIn(workspaceRoot)));
+  }
   if (hasLibTsconfig) {
     Object.assign(
       targets,
@@ -2156,6 +2291,8 @@ async function createProjectTargets(
         libTsconfigPath,
         [...toolchainInputs, TYPECHECK_COMPILER_INPUT, ...compileEnvInputs],
         effectivePlatforms,
+        hostPlatform,
+        devenvScriptc,
       ),
     );
   }

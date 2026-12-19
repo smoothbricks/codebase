@@ -57,6 +57,10 @@
       },
       "required": ["manifest", "declarations", "sources"],
       "additionalProperties": false
+    },
+    "toolchainReceipt": {
+      "type": "string",
+      "description": "Optional devenv-tool receipt JSON path (relative to workspace root) providing an on-demand SCRIPTC_TOOLCHAIN manifest"
     }
   },
   "required": ["cwd", "tsConfig", "triple", "outputDirectory", "entries"],
