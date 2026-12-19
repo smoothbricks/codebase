@@ -611,7 +611,7 @@ test('gets NAPI_RS_NATIVE_LIBRARY_PATH', () => {
       mkdirSync(path.join(root, 'packages/4-devtools/other/dist/bin/darwin-arm64'), { recursive: true });
 
       writeFileSync(path.join(root, 'bun.lock'), 'lock-v1\n');
-      writeFileSync(path.join(root, 'patches/ttsc@0.40.1.patch'), 'patch-v1\n');
+      writeFileSync(path.join(root, 'patches/demo@1.0.0.patch'), 'patch-v1\n');
       writeFileSync(path.join(root, 'packages/1-base/aspects/dist/index.js'), 'export const v = 1;\n');
       writeFileSync(path.join(root, 'packages/4-devtools/demo/src/demo.test.ts'), 'export {};\n');
       writeFileSync(path.join(root, 'packages/4-devtools/demo/.env.test'), 'A=1\n');
@@ -663,7 +663,7 @@ test('gets NAPI_RS_NATIVE_LIBRARY_PATH', () => {
       expect(afterLock).not.toBe(afterUpstreamDist);
 
       // patches/*.patch change MUST re-key demo:test.
-      writeFileSync(path.join(root, 'patches/ttsc@0.40.1.patch'), 'patch-v2\n');
+      writeFileSync(path.join(root, 'patches/demo@1.0.0.patch'), 'patch-v2\n');
       const afterPatch = keyFor();
       expect(afterPatch).not.toBe(afterLock);
 

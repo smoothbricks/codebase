@@ -2,8 +2,6 @@ import { afterEach, beforeEach, describe, expect, it, spyOn } from 'bun:test';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { managedAssetsRoot } from '@smoothbricks/nx-plugin/managed-assets';
-import { managedTtscPatch } from '@smoothbricks/nx-plugin/managed-files/files';
 import { checkPolicyFailures } from './index.js';
 import {
   applyDevenvPackageDefaults,
@@ -338,7 +336,7 @@ ${extra}  ];
     }
   });
 
-  it('refuses a registered ttsc patch whose bytes are not the managed copy', async () => {
+  it('refuses and removes retired ttsc@0.40.1 patch registrations', async () => {
     const root = await mkdtemp(join(tmpdir(), 'smoo-tool-validation-'));
     try {
       await writeJson(join(root, 'package.json'), {
@@ -350,14 +348,14 @@ ${extra}  ];
           '@nx/js': '24.1.1',
           '@smoothbricks/nx-plugin': '^0.4.0',
           '@types/bun': '1.3.99',
-          nx: '24.1.0',
-          ttsc: managedTtscPatch.version,
-          typescript: '^6.0.0',
+          nx: '24.1.1',
+          ttsc: '0.40.1',
+          typescript: '^6.0.3',
           '@typescript/native': 'npm:typescript@^7.0.2',
         },
-        patchedDependencies: { [managedTtscPatch.key]: managedTtscPatch.path },
+        patchedDependencies: { 'ttsc@0.40.1': 'patches/ttsc@0.40.1.patch' },
       });
-      await writeFile(join(root, 'bun.lock'), lockfileWithTtsc(managedTtscPatch.version));
+      await writeFile(join(root, 'bun.lock'), lockfileWithTtsc('0.40.1'));
       await writeJson(join(root, 'tooling/package.json'), {
         name: '@fixture/tooling',
         private: true,
@@ -383,21 +381,11 @@ ${extra}  ];
 }
 `,
       );
+      expect(validateToolConfig(root)).toBe(1);
       await applyToolConfigDefaults(root);
-      const managed = await readFile(join(managedAssetsRoot, 'raw', managedTtscPatch.path));
-      const consumer = join(root, managedTtscPatch.path);
-
-      // Missing: the registration names a file the checkout does not hold.
-      expect(validateToolConfig(root)).toBe(1);
-
-      // Drifted: one byte past the managed copy is another compiler.
-      await mkdir(dirname(consumer), { recursive: true });
-      await writeFile(consumer, Buffer.concat([managed, Buffer.from('\\n')]));
-      expect(validateToolConfig(root)).toBe(1);
-
-      // The managed bytes themselves pass.
-      await writeFile(consumer, managed);
       expect(validateToolConfig(root)).toBe(0);
+      const rootPackage = JSON.parse(await readFile(join(root, 'package.json'), 'utf8'));
+      expect(rootPackage.patchedDependencies?.['ttsc@0.40.1']).toBeUndefined();
     } finally {
       await rm(root, { recursive: true, force: true });
     }

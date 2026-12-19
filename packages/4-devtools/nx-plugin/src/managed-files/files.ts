@@ -89,13 +89,6 @@ export interface ManagedFileContext {
   goCrossTestManifests?: readonly CiGoCrossTestManifest[];
 }
 
-/** Temporary upstream compiler repairs distributed to smoo-managed Bun workspaces. */
-export const managedTtscPatch = {
-  version: '0.40.1',
-  key: 'ttsc@0.40.1',
-  path: 'patches/ttsc@0.40.1.patch',
-} as const;
-
 /** Maintained Nx 24.1.1 repairs, applied as an ordinary Bun patchedDependency over the registry release. */
 export const managedNxPatch = {
   version: '24.1.1',
@@ -104,11 +97,6 @@ export const managedNxPatch = {
 } as const;
 
 const managedFiles: ManagedFileDescriptor[] = [
-  {
-    kind: 'raw',
-    source: managedTtscPatch.path,
-    target: managedTtscPatch.path,
-  },
   {
     kind: 'raw',
     source: managedNxPatch.path,

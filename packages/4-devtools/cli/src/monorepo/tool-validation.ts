@@ -1,7 +1,5 @@
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import { managedAssetsRoot } from '@smoothbricks/nx-plugin/managed-assets';
-import { managedTtscPatch } from '@smoothbricks/nx-plugin/managed-files/files';
 import { workspaceUsesReact } from '@smoothbricks/nx-plugin/workspace-manifest';
 import typia from 'typia';
 import { cliPackageVersion, isSmoothBricksCodebasePackageName } from '../lib/cli-package.js';
@@ -84,7 +82,11 @@ const rootDevDependencies: RequiredDependency[] = [
   // ttsc participates in cache keys and vendors the Go SDK that
   // `smoo monorepo check` matches against devenv's pinned Go, so it is an exact
   // pin the repository owns, read back from bun.lock rather than restated here.
-  { name: 'ttsc', fallbackVersion: managedTtscPatch.version, pinnedFromLockfile: true },
+  {
+    name: 'ttsc',
+    fallbackVersion: 'github:vizanto/ttsc#d272400f15722ec85c150329918443d3ec2ebb72',
+    pinnedFromLockfile: true,
+  },
   // Nx and typescript-eslint still load the TypeScript JS API (6.x).
   // Emit is delegated to ttsc by the Nx plugin targets; typecheck runs SMOO_TYPECHECK_TSC.
   { name: 'typescript', fallbackVersion: '^6.0.3', minimumVersion: '6.0.0', prefix: '^' },
@@ -139,9 +141,9 @@ const ignoredNativeManifestDirectories = new Set([
   'vendor',
 ]);
 
-// Every ttsc registration but the managed one names a release smoo no longer repairs, the rule the Nx patch follows.
+// All ttsc@* patch registrations are obsolete now that workspaces consume the vizanto/ttsc fork directly.
 function obsoleteTtscPatchKeys(patches: Record<string, string> | undefined): string[] {
-  return Object.keys(patches ?? {}).filter((key) => key.startsWith('ttsc@') && key !== managedTtscPatch.key);
+  return Object.keys(patches ?? {}).filter((key) => key.startsWith('ttsc@'));
 }
 
 export async function applyToolConfigDefaults(root: string): Promise<void> {
@@ -177,7 +179,7 @@ export function validateToolConfig(root: string): number {
   return (
     validateRootDevDependencies(context.policy, context.rootPackage, root) +
     validateCliPinnedPackages(root) +
-    validateTtscPatch(root, context.rootPackage) +
+    validateTtscPatch(context.rootPackage) +
     validateTtscCowshedCache(root) +
     validateToolingPackage(root, context.policy) +
     validateToolingWorkspace(context.rootPackage) +
@@ -390,44 +392,15 @@ function removeObsoleteTtscPatch(pkg: PackageJson): boolean {
 }
 
 function syncTtscPatch(pkg: PackageJson): boolean {
-  let changed = removeObsoleteTtscPatch(pkg);
-  if (dependencyVersion(pkg, 'devDependencies', pkg.devDependencies, 'ttsc')?.version === managedTtscPatch.version) {
-    const patches = pkg.patchedDependencies ?? {};
-    changed = setStringProperty(patches, managedTtscPatch.key, managedTtscPatch.path) || changed;
-    pkg.patchedDependencies = patches;
-  }
-  return changed;
+  return removeObsoleteTtscPatch(pkg);
 }
 
-// The managed patch is compiler code, not derived configuration: a copy whose bytes differ from the one the installed
-// nx-plugin ships builds every TypeScript project with another compiler than the fleet's, so a registered copy must be
-// byte-identical to it.
-function validateTtscPatch(root: string, rootPackage: PackageJson | null): number {
+function validateTtscPatch(rootPackage: PackageJson | null): number {
   const patches = rootPackage?.patchedDependencies;
   let failures = 0;
   for (const key of obsoleteTtscPatchKeys(patches)) {
     console.error(`package.json patchedDependencies.${key} is obsolete; run smoo monorepo update`);
     failures++;
-  }
-  if (
-    rootPackage !== null &&
-    dependencyVersion(rootPackage, 'devDependencies', rootPackage.devDependencies, 'ttsc')?.version ===
-      managedTtscPatch.version &&
-    patches?.[managedTtscPatch.key] !== managedTtscPatch.path
-  ) {
-    console.error(
-      `package.json patchedDependencies.${managedTtscPatch.key} must be ${managedTtscPatch.path}; run smoo monorepo update`,
-    );
-    failures++;
-  } else if (patches?.[managedTtscPatch.key] === managedTtscPatch.path) {
-    const managed = join(managedAssetsRoot, 'raw', managedTtscPatch.path);
-    const consumer = join(root, managedTtscPatch.path);
-    if (!existsSync(consumer) || !readFileSync(consumer).equals(readFileSync(managed))) {
-      console.error(
-        `${managedTtscPatch.path} is not the managed copy @smoothbricks/nx-plugin ships (${managed}); run smoo monorepo update`,
-      );
-      failures++;
-    }
   }
   return failures;
 }

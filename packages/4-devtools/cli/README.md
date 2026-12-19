@@ -405,33 +405,33 @@ compiler API, so workspace `typescript` stays on TypeScript 6. Because the root 
 ([oven-sh/bun#33834](https://github.com/oven-sh/bun/issues/33834)): TypeScript 7 under the unscoped name breaks Nx API
 calls such as `readConfigFile`.
 
-For `ttsc@0.40.1`, smoo temporarily distributes `patches/ttsc@0.40.1.patch` and registers it in the root
-`patchedDependencies` before `smoo monorepo update` runs Bun installation; it removes every other `ttsc@` registration.
-The patch repairs import-extension handling during the compiler's internal forced-emission diagnostic pass; user
-`--noEmit` still writes no output. It also makes a source-plugin build lock waiter inspect the holder before it reports
-a published binary: a process that finds the binary still takes the cache key's lock to register as its reader, so a
-holder killed while it held that lock is proven gone and retired instead of outwaited for ttsc's 600 s admission budget,
-and a live or unprovable holder is never retired. A lock inspection whose read of `current/generation` straddles a
-handoff of the key reports the key released instead of throwing "ttsc plugin build lock has no valid generation": after
-a publication every reader takes and frees the key in turn, so the read can land after one reader retired `current/` and
-before the next published its own. Only the same `current/` directory, by device and inode, before and after a read that
-found no valid generation is refused as malformed. ttsc's own go invocations run in workspace mode (`GOWORK=auto`),
-where go accepts only `-mod=readonly` or `-mod=vendor`, so the patch drops a caller's `-mod` flag from their `GOFLAGS`
-and keeps the rest: a host shell exporting `GOFLAGS=-mod=mod` failed its entry rebuilding a tool, "selecting Go packages
-for plugin `typia` failed". A plugin source's link at or below a name the go tool passes over (`.`/`_`-prefixed, or
-`testdata`) is skipped like one in a pruned directory instead of refusing the module: go neither compiles nor embeds it,
-and cowshed's `.cache/lmao` build-state link inside a package that is also a Go plugin module cost that module its
-recorded source identity, so every load copied it and ran `go` 21 more times. An emit whose caller sets
-`TTSC_WRITE_IF_CHANGED=1` writes an output only when its bytes differ (`driver/rewrite.go` `DefaultWriteFile`), as a
-watch child's (`TTSC_WATCH_WRITE_IF_CHANGED`) already does: an emit after one source edit rewrote every `.js`, `.d.ts`
-and map in place, file churn every copy-on-write clone of the checkout pays for. It is an opt-in because a caller that
-finds stale outputs by which files the emit did not touch (the `typescript-emit` executor through nx-plugin 0.7.9, and
-any checkout whose plugin dist predates the patch, which `bun install` applies first) would remove every unchanged
-output. The executor sets it and prunes `outDir` by ttsc's `--verbose` emitted-file list instead. The bootstrap emits
-that build the plugin before Nx can run (the shell entry and `tooling/ttsc-emit.ts`) set it too: they prune nothing, and
-one that rewrote the plugin's dist moved every stamp Nx recorded for it, so the plugin's `tsc-js` restored its dist from
-the cache, removing the directory while other tasks resolved their executors from it. ttsc's utility-plugin host, which
-links a plugin's Go library (lmao-ttsc's, a consumer's lint plugins), printed only
+Workspaces consume the `vizanto/ttsc` fork directly (carrying the compiler repairs formerly distributed in
+`patches/ttsc@0.40.1.patch`), and `smoo monorepo update` removes any obsolete `ttsc@*` registration from root
+`patchedDependencies`. The fork carries import-extension handling during the compiler's internal forced-emission
+diagnostic pass; user `--noEmit` still writes no output. It also makes a source-plugin build lock waiter inspect the
+holder before it reports a published binary: a process that finds the binary still takes the cache key's lock to
+register as its reader, so a holder killed while it held that lock is proven gone and retired instead of outwaited for
+ttsc's 600 s admission budget, and a live or unprovable holder is never retired. A lock inspection whose read of
+`current/generation` straddles a handoff of the key reports the key released instead of throwing "ttsc plugin build lock
+has no valid generation": after a publication every reader takes and frees the key in turn, so the read can land after
+one reader retired `current/` and before the next published its own. Only the same `current/` directory, by device and
+inode, before and after a read that found no valid generation is refused as malformed. ttsc's own go invocations run in
+workspace mode (`GOWORK=auto`), where go accepts only `-mod=readonly` or `-mod=vendor`, so the patch drops a caller's
+`-mod` flag from their `GOFLAGS` and keeps the rest: a host shell exporting `GOFLAGS=-mod=mod` failed its entry
+rebuilding a tool, "selecting Go packages for plugin `typia` failed". A plugin source's link at or below a name the go
+tool passes over (`.`/`_`-prefixed, or `testdata`) is skipped like one in a pruned directory instead of refusing the
+module: go neither compiles nor embeds it, and cowshed's `.cache/lmao` build-state link inside a package that is also a
+Go plugin module cost that module its recorded source identity, so every load copied it and ran `go` 21 more times. An
+emit whose caller sets `TTSC_WRITE_IF_CHANGED=1` writes an output only when its bytes differ (`driver/rewrite.go`
+`DefaultWriteFile`), as a watch child's (`TTSC_WATCH_WRITE_IF_CHANGED`) already does: an emit after one source edit
+rewrote every `.js`, `.d.ts` and map in place, file churn every copy-on-write clone of the checkout pays for. It is an
+opt-in because a caller that finds stale outputs by which files the emit did not touch (the `typescript-emit` executor
+through nx-plugin 0.7.9, and any checkout whose plugin dist predates the patch, which `bun install` applies first) would
+remove every unchanged output. The executor sets it and prunes `outDir` by ttsc's `--verbose` emitted-file list instead.
+The bootstrap emits that build the plugin before Nx can run (the shell entry and `tooling/ttsc-emit.ts`) set it too:
+they prune nothing, and one that rewrote the plugin's dist moved every stamp Nx recorded for it, so the plugin's
+`tsc-js` restored its dist from the cache, removing the directory while other tasks resolved their executors from it.
+ttsc's utility-plugin host, which links a plugin's Go library (lmao-ttsc's, a consumer's lint plugins), printed only
 `// ttsc utility: plugins=N emit=true` and a count under `--verbose`, so the executor refused its emits; the patch makes
 it print the build lane's header (`tsconfig=… cwd=… emit=…`) and one `  + <path>` line per emitted file
 (`utility/host.go` `RunBuildWithIO`), and it writes through the same `DefaultWriteFile`. A linked plugin that writes a
