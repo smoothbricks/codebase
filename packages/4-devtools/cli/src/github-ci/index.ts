@@ -312,6 +312,30 @@ export async function githubCiNxRunMany(
   return expanded;
 }
 
+/**
+ * Runs the selected targets only, never their dependencies, on what those dependencies left on disk: an artifact a
+ * previous job built and uploaded (a cross-built test archive on the Mac). Nx hashes no outputs of a dependency it
+ * excluded, so each selected target must key the arrived files' bytes itself.
+ */
+export async function githubCiNxRunArrived(
+  root: string,
+  options: NxRunManyOptions,
+  dependencies: GithubCiNxRunManyDependencies = {},
+): Promise<ExpandedNxTargetRuns> {
+  const expanded = expandNxTargetRuns(await (dependencies.readProjectTargets ?? readProjectTargets)(root), options);
+  if (expanded.unmatchedGlobs.length > 0) {
+    console.log(`No Nx targets matched target glob(s): ${expanded.unmatchedGlobs.join(', ')}; skipping.`);
+  }
+  if (expanded.runs.length > 0) {
+    const args = [...nxRunManyBatchArgs(expanded.runs, options.configuration), '--exclude-task-dependencies'];
+    if (dependencies.runNx !== undefined) await dependencies.runNx(args, root);
+    else {
+      const status = await runNxStatus(args, root);
+      if (status !== 0) throw new Error(`nx ${args.join(' ')} failed with exit code ${status}`);
+    }
+  }
+  return expanded;
+}
 export async function githubCiApplyOutputs(
   root: string,
   directories: string[],

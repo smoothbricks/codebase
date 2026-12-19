@@ -40,8 +40,6 @@ import {
   CARGO_ZIGBUILD_EXECUTOR,
   cargoCrossTestArchiveFile,
   cargoCrossTestArchiveTargetName,
-  cargoCrossTestBuildKeyFile,
-  cargoCrossTestBuildTargetName,
   cargoCrossTestCrateArchiveTargetName,
   cargoCrossTestCrateTargetName,
   cargoCrossTestTargetName,
@@ -2490,15 +2488,18 @@ export function finalizeProjectInference(facts: FinalizeProjectInferenceFacts): 
 }
 
 /**
- * One foreign triple's test archive, and the target that EXECUTES it.
+ * One triple's test archives, and the targets that EXECUTE them.
  *
- * The one place a test archive exists: binaries built on one platform and run
- * on another travel as a file, while a same-platform run executes
- * its selected Cargo test binaries where they were built. Same tool config
- * layering and `--workspace-remap .` on the run as the in-place runners;
- * `--target <triple>` and an archive file per triple, because those archives
- * coexist as declared Nx outputs and one path for two triples would let a
- * restored cache serve the wrong machine's binaries.
+ * Cargo tests split into an archive build and a run on the target OS: the archive
+ * build runs anywhere its triple can be compiled (a Darwin archive on Linux
+ * through the sealed darwinCross SDK), and the run executes the archived binaries
+ * where the triple is native. Each slice of a crate (see `planCargoArchiveSlices`)
+ * is one `cargo-nextest nextest archive` whose tarball is the target's declared
+ * output, so it caches and travels on its own. Same tool config layering and
+ * `--workspace-remap .` on the run as the in-place runners; `--target <triple>`
+ * and an archive file per triple, because those archives coexist as declared Nx
+ * outputs and one path for two triples would let a restored cache serve the wrong
+ * machine's binaries.
  *
  * `cargo-nextest` where every other cargo target spells `cargo --frozen`, and
  * that is measured, not stylistic: cargo overwrites `CARGO` with its own path
@@ -2512,14 +2513,15 @@ export function finalizeProjectInference(facts: FinalizeProjectInferenceFacts): 
  * inputs itself: both are otherwise attached by matching the
  * `cargo --frozen` prefix in a command, and this command does not carry it.
  *
- * The RUNNER declares no dependency on the archive. That is the whole point of
- * splitting the pair: it runs on a machine where the triple is native and the
- * archive arrived as a file, so a dependency edge would ask that machine to
- * cross-build what it was sent. It is cached on the archive's own bytes, the
+ * The RUNNER depends on its archive and is keyed on the archive's bytes, the
  * binaries it runs, never on the sources: a key of sources would vouch for
- * binaries this machine did not build. It is also the one cargo target that
- * needs no cargo: `nextest run --archive-file` extracts prebuilt binaries and
- * never invokes cargo (measured, zero invocations).
+ * binaries this machine did not build. Two inputs say so, one per way the
+ * archive comes. As its dependency's output, which makes Nx hash the runner
+ * only after the archive is built. As the file's own bytes, because CI runs the
+ * runner with task dependencies excluded on the machine the archive arrived on,
+ * and Nx hashes no outputs of a dependency it excluded. It is also the one cargo
+ * target that needs no cargo: `nextest run --archive-file` extracts prebuilt
+ * binaries and never invokes cargo (measured, zero invocations).
  */
 export function createCargoCrossTestTargets(
   slicesFor: (
@@ -2536,37 +2538,23 @@ export function createCargoCrossTestTargets(
   toolConfig: string,
   crossTarget: { readonly target: string; readonly cargo?: string },
   pluginInstalled: boolean,
-  projectName: string,
-  pluginProject: string | undefined,
 ): Record<string, InferredTargetConfig> {
   const projectRoot = readPlan.projectRoot;
   const { target: triple, cargo } = crossTarget;
   const archiveExecutor = 'nx:run-commands';
   const runExecutor = BOUNDED_EXEC_EXECUTOR;
-  const archiveInputs: TaskInputSpec[] = [
-    ...readPlan.workspaceCargoReads.inputs,
-    `{projectRoot}/${NEXTEST_REPO_CONFIG_PATH}`,
-  ];
-  const workspaceDependsOn = readPlan.workspaceCargoReads.dependsOn ?? [];
-  const archiveHelperRel = posixJoin(
-    posixRelative(projectRoot, '.'),
-    'node_modules/@smoothbricks/nx-plugin/dist/bin/smoo-nx-cross-test-archive.js',
-  );
-  const pluginDep: TaskDependencySpec[] =
-    pluginProject !== undefined && pluginProject !== projectName
-      ? [{ projects: [pluginProject], target: 'build' }]
-      : [];
 
-  const makeFallbackArchiveTarget = (
+  const makeArchiveTarget = (
     archiveFile: string,
-    selectionFlag: string,
+    selectionFlags: string,
     inputs: readonly TaskInputSpec[],
     extraDependsOn: readonly TaskDependencySpec[],
-    lockNodes: string[],
+    /** The lock reach the inputs lack: a crate's closure inputs already name its lock scope. */
+    lockInputs: readonly TaskInputSpec[],
   ): InferredTargetConfig => {
     const archiveCommand = [
       `mkdir -p ${posixDirname(archiveFile)}`,
-      `cargo-nextest nextest archive ${selectionFlag} --target ${triple} --frozen ` +
+      `cargo-nextest nextest archive ${selectionFlags} --target ${triple} --frozen ` +
         `--archive-file ${archiveFile} --user-config-file none ${toolConfig}`,
     ].join(' && ');
     return {
@@ -2575,13 +2563,14 @@ export function createCargoCrossTestTargets(
       cache: true,
       inputs: [
         ...inputs,
+        `{projectRoot}/${NEXTEST_REPO_CONFIG_PATH}`,
         ...cargoToolchainInputs(),
         ...(cargo === undefined ? [] : [`{projectRoot}/${cargo}`]),
         cargoRuntimeInput(projectRoot, 'rustc -vV && cargo -V && cargo nextest --version'),
         {
           externalDependencies: cargoCommandNpmPackages({ executor: archiveExecutor }, archiveCommand, pluginInstalled),
         },
-        ...(lockNodes.length > 0 ? [{ externalDependencies: lockNodes }] : []),
+        ...lockInputs,
       ],
       outputs: [`{projectRoot}/${archiveFile}`],
       dependsOn: [CARGO_FETCH_TARGET, ...extraDependsOn],
@@ -2593,7 +2582,7 @@ export function createCargoCrossTestTargets(
     };
   };
 
-  const makeRunnerTarget = (archiveFile: string, lockNode: string): InferredTargetConfig => {
+  const makeRunnerTarget = (archiveFile: string, archiveTarget: string, lockNode: string): InferredTargetConfig => {
     const runCommand =
       `cargo-nextest nextest run --archive-file ${archiveFile} --workspace-remap . ` +
       `--no-tests=pass --user-config-file none ${toolConfig}`;
@@ -2602,6 +2591,9 @@ export function createCargoCrossTestTargets(
       metadata: { platform: archiveRunnerPlatform(triple) },
       cache: true,
       inputs: [
+        // The dependency's output defers Nx's hash until the archive is built (nx hash-task.js
+        // readsDependencyOutputs); the file's bytes key the run when CI excludes that dependency.
+        { dependentTasksOutputFiles: posixJoin(projectRoot, archiveFile), transitive: false },
         arrivedFileHashInput(posixJoin(projectRoot, archiveFile)),
         `{projectRoot}/${NEXTEST_REPO_CONFIG_PATH}`,
         fileHashInput(PLUGIN_NEXTEST_CONFIG_PATH),
@@ -2611,7 +2603,7 @@ export function createCargoCrossTestTargets(
         { externalDependencies: [lockNode] },
       ],
       outputs: [],
-      dependsOn: [],
+      dependsOn: [archiveTarget],
       options: {
         command: runCommand,
         cwd: projectRoot,
@@ -2624,111 +2616,45 @@ export function createCargoCrossTestTargets(
   const plans = [...readPlan.packages].sort((left, right) => left.packageName.localeCompare(right.packageName));
   if (plans.length === 0) {
     const archiveFile = cargoCrossTestArchiveFile(triple);
+    const archiveTarget = cargoCrossTestArchiveTargetName(triple);
+    const lockNode = cargoLockNodeName(projectRoot);
     return {
-      [cargoCrossTestArchiveTargetName(triple)]: makeFallbackArchiveTarget(
+      [archiveTarget]: makeArchiveTarget(
         archiveFile,
         '--workspace',
-        archiveInputs,
-        workspaceDependsOn,
-        [cargoLockNodeName(projectRoot)],
+        readPlan.workspaceCargoReads.inputs,
+        readPlan.workspaceCargoReads.dependsOn ?? [],
+        [{ externalDependencies: [lockNode] }],
       ),
-      [cargoCrossTestTargetName(triple)]: makeRunnerTarget(archiveFile, cargoLockNodeName(projectRoot)),
+      [cargoCrossTestTargetName(triple)]: makeRunnerTarget(archiveFile, archiveTarget, lockNode),
     };
   }
 
-  // Two-stage zero-lock cross-test archiving:
-  //   1. `cargo-cross-test-build-<triple>` compiles every workspace test binary in ONE multicore
-  //      Cargo invocation across all CPU cores (eliminating per-slice `target/.cargo-lock` contention)
-  //      and writes a 64-byte deterministic build key beside the compiled metadata in `target/`.
-  //   2. Per-slice `cargo-cross-test-crate-archive-<slice>-<triple>` leaves pack each slice's
-  //      `.tar.zst` in parallel with zero Cargo invocations (falling back to `cargo-nextest archive`
-  //      only if `target/` lacks a matching build key or custom `archive.include` is configured).
-  const buildTargetName = cargoCrossTestBuildTargetName(triple);
-  const keyFile = cargoCrossTestBuildKeyFile(triple);
-  const buildCommand = `node ${archiveHelperRel} build --triple ${triple} --key-file ${keyFile} ${toolConfig}`;
-
-  const makeBuildTarget = (): InferredTargetConfig => ({
-    executor: archiveExecutor,
-    metadata: { ...CARGO_PRODUCER_METADATA, platform: archiveRunnerPlatform(triple), targetTriple: triple },
-    cache: true,
-    inputs: [
-      ...archiveInputs,
-      ...cargoToolchainInputs(),
-      ...(cargo === undefined ? [] : [`{projectRoot}/${cargo}`]),
-      cargoRuntimeInput(projectRoot, 'rustc -vV && cargo -V && cargo nextest --version'),
-      {
-        externalDependencies: cargoCommandNpmPackages({ executor: archiveExecutor }, buildCommand, pluginInstalled),
-      },
-      { externalDependencies: [cargoLockNodeName(projectRoot)] },
-    ],
-    outputs: [`{projectRoot}/${keyFile}`],
-    dependsOn: [CARGO_FETCH_TARGET, ...pluginDep, ...workspaceDependsOn],
-    options: {
-      command: buildCommand,
-      cwd: projectRoot,
-      ...(cargo === undefined ? {} : { env: { CARGO: cargo } }),
-    },
-  });
-
-  const makePackTarget = (
-    pkgName: string,
-    archiveFile: string,
-    sliceFlags: readonly string[],
-    inputs: readonly TaskInputSpec[],
-    extraDependsOn: readonly TaskDependencySpec[],
-  ): InferredTargetConfig => {
-    const flags = sliceFlags.length > 0 ? ` ${sliceFlags.join(' ')}` : '';
-    const packCommand =
-      `node ${archiveHelperRel} pack --triple ${triple} --package ${pkgName} ` +
-      `--key-file ${keyFile} --archive-file ${archiveFile}${flags} ${toolConfig}`;
-    return {
-      executor: archiveExecutor,
-      metadata: { ...CARGO_PRODUCER_METADATA, platform: archiveRunnerPlatform(triple), targetTriple: triple },
-      cache: true,
-      inputs: [
-        ...inputs,
-        ...cargoToolchainInputs(),
-        ...(cargo === undefined ? [] : [`{projectRoot}/${cargo}`]),
-        cargoRuntimeInput(projectRoot, 'rustc -vV && cargo -V && cargo nextest --version'),
-        {
-          externalDependencies: cargoCommandNpmPackages({ executor: archiveExecutor }, packCommand, pluginInstalled),
-        },
-      ],
-      outputs: [`{projectRoot}/${archiveFile}`],
-      dependsOn: [CARGO_FETCH_TARGET, buildTargetName, ...pluginDep, ...extraDependsOn],
-      options: {
-        command: packCommand,
-        cwd: projectRoot,
-        ...(cargo === undefined ? {} : { env: { CARGO: cargo } }),
-      },
-    };
-  };
-
   const out: Record<string, InferredTargetConfig> = {};
-  out[buildTargetName] = makeBuildTarget();
   const leafArchiveNames: string[] = [];
   const leafRunnerNames: string[] = [];
   for (const plan of plans) {
     const pkgName = plan.packageName;
     const lockNode = cargoLockNodeName(posixJoin(projectRoot, plan.dir));
-    const slices = slicesFor(plan.dir, pkgName);
-    for (const slice of slices) {
+    // invariant[QUAD-NESTED-LOOP; bound <= 16]: a crate splits into a few slices of its integration tests
+    for (const slice of slicesFor(plan.dir, pkgName)) {
       const archiveFile = cargoCrossTestArchiveFile(triple, slice.id);
       const leafArchiveName = cargoCrossTestCrateArchiveTargetName(slice.id, triple);
       const leafRunnerName = cargoCrossTestCrateTargetName(slice.id, triple);
-      const sliceFlags = [
+      const selection = [
+        `--package ${pkgName}`,
         ...(slice.lib ? ['--lib'] : []),
         ...(slice.bins ? ['--bins'] : []),
-        ...slice.tests.flatMap((name) => ['--test', name]),
-      ];
-      out[leafArchiveName] = makePackTarget(
-        pkgName,
+        ...slice.tests.map((name) => `--test ${name}`),
+      ].join(' ');
+      out[leafArchiveName] = makeArchiveTarget(
         archiveFile,
-        sliceFlags,
+        selection,
         plan.reads.inputs,
         plan.reads.dependsOn ?? [],
+        [],
       );
-      out[leafRunnerName] = makeRunnerTarget(archiveFile, lockNode);
+      out[leafRunnerName] = makeRunnerTarget(archiveFile, leafArchiveName, lockNode);
       leafArchiveNames.push(leafArchiveName);
       leafRunnerNames.push(leafRunnerName);
     }

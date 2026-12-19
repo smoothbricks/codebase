@@ -265,20 +265,6 @@ export function cargoCrossTestArchiveTargetName(triple: string): string {
 }
 
 /**
- * Single multicore Cargo compilation stage for `triple`: compiles all workspace test binaries
- * once across all CPU cores without per-slice `.cargo-lock` contention so per-slice archive
- * targets can pack `.tar.zst` files in parallel.
- */
-export function cargoCrossTestBuildTargetName(triple: string): string {
-  return `cargo-cross-test-build-${triple}`;
-}
-
-/** Tiny deterministic build key file written by `cargo-cross-test-build-<triple>`. */
-export function cargoCrossTestBuildKeyFile(triple: string): string {
-  return `.cache/nextest/cross-build-${triple}.key`;
-}
-
-/**
  * Per-crate cross-compiled test archive target, sitting under `cargo-cross-test-`
  * (so it never enters the `build` aggregate or per-crate `cargo-test-` coverage)
  * and distinct from the workspace-level `cargo-cross-test-archive-<triple>`
@@ -294,9 +280,12 @@ export function cargoCrossTestTargetName(triple: string): string {
   return `cargo-cross-test-${triple}`;
 }
 
-/** The bounded runner that executes one crate's cross-compiled test archive. */
+/**
+ * The bounded runner that executes one slice's test archive. `run-`, not `crate-`, so a glob selects the runners
+ * apart from their archives (`cargo-cross-test-crate-archive-…`): CI runs exactly these with their archives arrived.
+ */
 export function cargoCrossTestCrateTargetName(packageName: string, triple: string): string {
-  return `cargo-cross-test-crate-${packageName}-${triple}`;
+  return `cargo-cross-test-run-${packageName}-${triple}`;
 }
 
 /** Directory holding per-crate cross-compiled test archives for `triple`, relative to the cargo workspace root. */
@@ -317,7 +306,6 @@ export function cargoCrossTestArchiveFile(triple: string, packageName?: string):
 }
 
 const CARGO_CROSS_TEST_ARCHIVE_PREFIX = cargoCrossTestArchiveTargetName('');
-const CARGO_CROSS_TEST_BUILD_PREFIX = cargoCrossTestBuildTargetName('');
 const CARGO_CROSS_TEST_CRATE_ARCHIVE_PREFIX = 'cargo-cross-test-crate-archive-';
 
 /** Inverse of `cargoCrossTestArchiveTargetName`; null for per-crate leaf archives and every other target. */
@@ -335,13 +323,6 @@ export function isCargoCrossTestCrateArchiveTargetForTriple(targetName: string, 
     targetName.startsWith(CARGO_CROSS_TEST_CRATE_ARCHIVE_PREFIX) &&
     targetName.endsWith(suffix) &&
     targetName.length > CARGO_CROSS_TEST_CRATE_ARCHIVE_PREFIX.length + suffix.length
-  );
-}
-
-/** Whether `targetName` is a cross-test multicore build stage target (`cargo-cross-test-build-<triple>`). */
-export function isCargoCrossTestBuildTarget(targetName: string): boolean {
-  return (
-    targetName.startsWith(CARGO_CROSS_TEST_BUILD_PREFIX) && targetName.length > CARGO_CROSS_TEST_BUILD_PREFIX.length
   );
 }
 

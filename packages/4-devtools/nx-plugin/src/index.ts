@@ -2062,12 +2062,9 @@ async function createProjectTargets(
             (dir, name) => cargoCrateArchiveSlices(join(workspaceRoot, cargoWorkspace.projectRoot), dir, name),
             arrivedFileHashInput,
             cargoReadPlan,
-
             nextestToolConfigArg(cargoWorkspace.projectRoot),
             crossTarget,
             pluginInstalledIn(workspaceRoot),
-            projectName,
-            nativeTools?.plugin,
           ),
         );
       }
