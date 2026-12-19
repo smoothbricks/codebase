@@ -1695,7 +1695,7 @@ second build cache: no task executes and scratch is removed after success or fai
   [03_caches.md §Wiring](./03_caches.md#wiring), independent of whichever filesystem a client happens to discover. The
   hosted CI action's separate bound is `20GB`.
 
-### The Nx daemon stays on
+### The Nx daemon stays on <a id="smoo/cowshed!n/nx-daemon-stays-on"></a>
 
 For a normal run, cowshed never sets `NX_DAEMON=false`, and never withholds the daemon to work around state problems.
 The read-only cache-reuse advisor bypasses the daemon and computes in-process, without stopping, restarting or
@@ -1747,8 +1747,15 @@ map, and the probe's bookkeeping must not reach either candidate image.
   that takes a probe the watcher reports fails closed the same way. A write another process makes while a command runs
   is seen as the stream delivers it; one the stream drops is in the next command's walk. Linux inotify has no daemon
   between the kernel and the watcher that can stop serving it, so there the daemon only settles its watch, and an
-  overflow is Nx 24's own rescan. (`patches/README.md`, "A stopped watcher stream is never served from".)
-  - **Enforced by**: `packages/4-devtools/nx-plugin/src/nx-daemon-watch-stream-host.test.ts` (`nx-plugin:test-host`).
+  overflow is Nx 24's own rescan. (`patches/README.md`, "A stopped watcher stream is never served from".) Nx 24's watch
+  reads its ignore rules once, as it starts, so a watch event or an applied change naming an ignore file whose bytes the
+  watch's filter may not hold stops the daemon, while a same-bytes rewrite, or an ignore file no rule comes from, keeps
+  it. Under host load fseventsd fails to post events to its clients, so a probe can be lost on a stream that is not
+  stopped; the client continuing without the daemon is then the outcome this policy gives, and a test that uses a real
+  daemon accepts it rather than requiring the daemon's answer.
+  - **Enforced by**: `packages/4-devtools/nx-plugin/src/nx-daemon-watch-stream-host.test.ts` (`nx-plugin:test-host`) on
+    the real stream; `packages/4-devtools/nx-plugin/src/nx-daemon-watcher-proof-admission.test.ts` and
+    `packages/4-devtools/nx-plugin/src/nx-daemon-ignore-filter-verdict.test.ts` for the decisions, as tables.
 - An isolated plugin's full file-index read uses the index of its graph host. A daemon keeps one watched index; a CLI
   building the graph itself already publishes its index for workers. A kept worker reads that publication again only
   when its indexed files change. An old snapshot cannot answer for a missing current index, even when a newly tracked
