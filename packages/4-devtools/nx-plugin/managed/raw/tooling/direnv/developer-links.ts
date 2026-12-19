@@ -147,10 +147,13 @@ import type {
 } from '@smoothbricks/nx-plugin/managed-assets';
 import {
   asJsonObject,
+  assertExportsPublished,
+  collectExportTargets,
   type JsonObject,
   type JsonValue as RawJsonValue,
   linkAnchor,
   newestSealedSnapshot,
+  type PackageExportTarget,
   packedFiles,
   pinnedSnapshot,
   pluginProbe,
@@ -2452,6 +2455,7 @@ interface WorkspacePackageSummary {
   readonly project: string;
   readonly hasCargoThreadFfi: boolean;
   readonly files: ManifestFilesSummary;
+  readonly exportTargets: readonly PackageExportTarget[];
   readonly hasBuildScript: boolean;
 }
 
@@ -2478,7 +2482,8 @@ function summarizeManifestFiles(filesVal: JsonValue | undefined): ManifestFilesS
 }
 
 function readWorkspacePackageSummary(pkgDir: string): WorkspacePackageSummary {
-  const pkgObj = jsonObjectFields(parseJsonDocument(readFileSync(path.join(pkgDir, 'package.json'), 'utf8'), false));
+  const manifestText = readFileSync(path.join(pkgDir, 'package.json'), 'utf8');
+  const pkgObj = jsonObjectFields(parseJsonDocument(manifestText, false));
   const manifestName = jsonStringValue(jsonField(pkgObj, 'name'));
   const pkgName = manifestName ?? pkgDir;
   const nxObj = jsonObjectFields(jsonField(pkgObj, 'nx'));
@@ -2487,6 +2492,8 @@ function readWorkspacePackageSummary(pkgDir: string): WorkspacePackageSummary {
   const nxTargets = jsonObjectFields(jsonField(nxObj, 'targets'));
   const hasCargoThreadFfi = jsonField(nxTargets, 'cargo-thread-ffi') !== undefined;
   const files = summarizeManifestFiles(jsonField(pkgObj, 'files'));
+  const manifest: RawJsonValue = JSON.parse(manifestText);
+  const exportTargets = collectExportTargets(asJsonObject(manifest)?.exports);
   const scripts = jsonObjectFields(jsonField(pkgObj, 'scripts'));
   const hasBuildScript = jsonStringValue(jsonField(scripts, 'build')) !== undefined;
   return {
@@ -2496,6 +2503,7 @@ function readWorkspacePackageSummary(pkgDir: string): WorkspacePackageSummary {
     project,
     hasCargoThreadFfi,
     files,
+    exportTargets,
     hasBuildScript,
   };
 }
@@ -2623,6 +2631,12 @@ function sealWorkspacePackageIntoSlice(collector: SliceCollector, summary: Works
   if (existsSync(distRecord)) addSliceFile(collector, distRecord);
   addSliceFiles(collector, cachedBuildInputRecords(summary.dir));
   addSliceFiles(collector, collectTsconfigFiles(path.join(summary.dir, 'tsconfig.json'), collector.canonicalWorktree));
+  assertExportsPublished(
+    summary.dir,
+    { exportTargets: summary.exportTargets },
+    collector.canonicalWorktree,
+    collector.nodes,
+  );
   collectPackageNodeModulesLinks(collector, summary.dir);
 }
 

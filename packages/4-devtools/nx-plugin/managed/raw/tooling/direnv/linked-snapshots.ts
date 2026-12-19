@@ -457,7 +457,7 @@ function pushArrayExportFrames(items: readonly JsonValue[], at: string, stack: E
   }
 }
 
-function collectExportTargets(exportsField: JsonValue | undefined): PackageExportTarget[] {
+export function collectExportTargets(exportsField: JsonValue | undefined): PackageExportTarget[] {
   const exportTargets: PackageExportTarget[] = [];
   const stack: ExportWalkFrame[] = [{ value: exportsField, at: '.' }];
   const seen = new Set<JsonArray | JsonObject>();
@@ -620,11 +620,11 @@ function nativeArtifact(specifier: string, directory: string): string {
 }
 
 /** Every relative target a package's `exports` names must be a file the snapshot publishes. */
-function assertExportsPublished(
+export function assertExportsPublished(
   directory: string,
   manifest: PackageJsonManifestSlice,
   root: string,
-  nodes: ReadonlyMap<string, PlanNode>,
+  nodes: ReadonlyMap<string, { readonly type: 'file' | 'symlink' }>,
 ): void {
   for (const { at, target } of manifest.exportTargets ?? []) {
     if (!target.startsWith('./') || target.includes('*')) continue;

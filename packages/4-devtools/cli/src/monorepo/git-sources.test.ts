@@ -35,9 +35,96 @@ function git(cwd: string, args: string[]): string {
   return res.stdout.trim();
 }
 
-function writeJson(filePath: string, value: unknown): void {
+/** A JSON document as the fixtures write it. */
+type JsonFixture = string | number | boolean | null | readonly JsonFixture[] | { readonly [key: string]: JsonFixture };
+
+function writeJson(filePath: string, value: JsonFixture): void {
   mkdirSync(dirname(filePath), { recursive: true });
   writeFileSync(filePath, `${JSON.stringify(value, null, 2)}\n`);
+}
+
+interface ProviderRepository {
+  readonly bareRemote: string;
+  readonly siblingDir: string;
+  readonly head: string;
+}
+
+/** The `.` export of `@provider/sched`: its built entry alone, or also a source condition. */
+type SchedRootExport = string | { readonly source: string; readonly default: string };
+
+/**
+ * A provider checkout on main holding one workspace package, `@provider/sched`, whose build writes dist/index.js, with
+ * a bare remote it has not pushed to.
+ */
+function providerRepository(
+  sandbox: string,
+  files: readonly string[],
+  rootExport: SchedRootExport,
+): ProviderRepository {
+  const bareRemote = join(sandbox, 'provider-remote.git');
+  const siblingDir = join(sandbox, 'workspace', 'provider');
+  mkdirSync(bareRemote, { recursive: true });
+  git(bareRemote, ['init', '--bare', '--initial-branch=main']);
+  mkdirSync(siblingDir, { recursive: true });
+  git(siblingDir, ['init', '--initial-branch=main']);
+  git(siblingDir, ['config', 'commit.gpgsign', 'false']);
+  git(siblingDir, ['remote', 'add', 'origin', bareRemote]);
+  writeJson(join(siblingDir, 'package.json'), { name: '@provider/root', private: true, workspaces: ['packages/*'] });
+  writeJson(join(siblingDir, 'packages/sched/package.json'), {
+    name: '@provider/sched',
+    version: '0.0.1',
+    type: 'module',
+    files,
+    exports: {
+      './package.json': './package.json',
+      '.': rootExport,
+    },
+    scripts: {
+      build: 'mkdir -p dist && printf "export const answer = 42;\\n" > dist/index.js',
+    },
+  });
+  mkdirSync(join(siblingDir, 'packages/sched/src'), { recursive: true });
+  writeFileSync(join(siblingDir, 'packages/sched/src/index.ts'), 'export const answer = 42;\n');
+  git(siblingDir, ['add', '.']);
+  git(siblingDir, ['commit', '-m', 'feat: initial provider package']);
+  return { bareRemote, siblingDir, head: git(siblingDir, ['rev-parse', 'HEAD']) };
+}
+
+/** A consumer workspace whose app depends on Bun's installed stub of `@provider/sched`, declared as a git source. */
+function consumerWorkspace(consumerDir: string, remote: string, rev: string): void {
+  writeJson(join(consumerDir, 'package.json'), {
+    name: '@consumer/root',
+    private: true,
+    workspaces: ['packages/*'],
+    smoo: {
+      gitSources: { provider: { remote, rev } },
+      developerLinks: { '@provider/sched': '../provider/packages/sched' },
+    },
+  });
+  writeJson(join(consumerDir, 'bun.lock'), {
+    lockfileVersion: 1,
+    workspaces: {
+      '': { name: '@consumer/root' },
+      'packages/app': { name: '@consumer/app', dependencies: { '@provider/sched': '0.0.0-bootstrap.0' } },
+    },
+  });
+  writeJson(join(consumerDir, 'packages/app/package.json'), {
+    name: '@consumer/app',
+    version: '0.0.0',
+    dependencies: { '@provider/sched': '0.0.0-bootstrap.0' },
+  });
+  // Simulate Bun's installed stub link into node_modules/.bun
+  const stubStorePkg = join(
+    consumerDir,
+    'node_modules/.bun/@provider+sched@0.0.0-bootstrap.0/node_modules/@provider/sched',
+  );
+  writeJson(join(stubStorePkg, 'package.json'), { name: '@provider/sched', version: '0.0.0-bootstrap.0' });
+  mkdirSync(join(consumerDir, 'packages/app/node_modules/@provider'), { recursive: true });
+  spawnSync(
+    'ln',
+    ['-s', '../../../../node_modules/.bun/@provider+sched@0.0.0-bootstrap.0/node_modules/@provider/sched', 'sched'],
+    { cwd: join(consumerDir, 'packages/app/node_modules/@provider') },
+  );
 }
 
 describe('smoo.gitSources policy, remote-verified pinning, and slice materialization', () => {
@@ -85,87 +172,17 @@ describe('smoo.gitSources policy, remote-verified pinning, and slice materializa
   it('refuses dirty or unpushed sibling commits with UNPUSHED_LINK_REV, pins pushed HEAD, and materializes built slices in CI / absent-sibling mode', async () => {
     const sandbox = mkdtempSync(join(tmpdir(), 'smoo-git-sources-e2e-'));
     const cacheDir = join(sandbox, 'git-cache');
-    const bareRemote = join(sandbox, 'provider-remote.git');
-    const siblingDir = join(sandbox, 'workspace', 'provider');
     const consumerDir = join(sandbox, 'workspace', 'consumer');
     const prevCache = process.env.SMOO_GIT_SOURCES_CACHE;
     const prevGhActions = process.env.GITHUB_ACTIONS;
 
     try {
-      mkdirSync(bareRemote, { recursive: true });
-      git(bareRemote, ['init', '--bare', '--initial-branch=main']);
-
-      mkdirSync(siblingDir, { recursive: true });
-      git(siblingDir, ['init', '--initial-branch=main']);
-      git(siblingDir, ['config', 'commit.gpgsign', 'false']);
-      git(siblingDir, ['remote', 'add', 'origin', bareRemote]);
-
-      writeJson(join(siblingDir, 'package.json'), {
-        name: '@provider/root',
-        private: true,
-        workspaces: ['packages/*'],
-      });
-      writeJson(join(siblingDir, 'packages/sched/package.json'), {
-        name: '@provider/sched',
-        version: '0.0.1',
-        type: 'module',
-        files: ['dist', 'src'],
-        exports: {
-          './package.json': './package.json',
-          '.': './dist/index.js',
-        },
-        scripts: {
-          build: 'mkdir -p dist && printf "export const answer = 42;\\n" > dist/index.js',
-        },
-      });
-      mkdirSync(join(siblingDir, 'packages/sched/src'), { recursive: true });
-      writeFileSync(join(siblingDir, 'packages/sched/src/index.ts'), 'export const answer = 42;\n');
-
-      git(siblingDir, ['add', '.']);
-      git(siblingDir, ['commit', '-m', 'feat: initial provider package']);
-      const unpushedHead = git(siblingDir, ['rev-parse', 'HEAD']);
-
-      // Set up consumer workspace with an installed stub for @provider/sched
-      writeJson(join(consumerDir, 'package.json'), {
-        name: '@consumer/root',
-        private: true,
-        workspaces: ['packages/*'],
-        smoo: {
-          gitSources: {
-            provider: {
-              remote: bareRemote,
-              rev: '0000000000000000000000000000000000000000',
-            },
-          },
-          developerLinks: {
-            '@provider/sched': '../provider/packages/sched',
-          },
-        },
-      });
-      writeJson(join(consumerDir, 'bun.lock'), {
-        lockfileVersion: 1,
-        workspaces: {
-          '': { name: '@consumer/root' },
-          'packages/app': { name: '@consumer/app', dependencies: { '@provider/sched': '0.0.0-bootstrap.0' } },
-        },
-      });
-      writeJson(join(consumerDir, 'packages/app/package.json'), {
-        name: '@consumer/app',
-        version: '0.0.0',
-        dependencies: { '@provider/sched': '0.0.0-bootstrap.0' },
-      });
-      // Simulate Bun's installed stub link into node_modules/.bun
-      const stubStorePkg = join(
-        consumerDir,
-        'node_modules/.bun/@provider+sched@0.0.0-bootstrap.0/node_modules/@provider/sched',
-      );
-      writeJson(join(stubStorePkg, 'package.json'), { name: '@provider/sched', version: '0.0.0-bootstrap.0' });
-      mkdirSync(join(consumerDir, 'packages/app/node_modules/@provider'), { recursive: true });
-      spawnSync(
-        'ln',
-        ['-s', '../../../../node_modules/.bun/@provider+sched@0.0.0-bootstrap.0/node_modules/@provider/sched', 'sched'],
-        { cwd: join(consumerDir, 'packages/app/node_modules/@provider') },
-      );
+      const {
+        bareRemote,
+        siblingDir,
+        head: unpushedHead,
+      } = providerRepository(sandbox, ['dist', 'src'], './dist/index.js');
+      consumerWorkspace(consumerDir, bareRemote, '0000000000000000000000000000000000000000');
 
       // 1. Unpushed commit refuses with UNPUSHED_LINK_REV
       await expect(pinGitSources(consumerDir)).rejects.toThrow(/UNPUSHED_LINK_REV/);
@@ -200,6 +217,37 @@ describe('smoo.gitSources policy, remote-verified pinning, and slice materializa
       rmSync(bareRemote, { recursive: true, force: true });
       await linkGitSources(consumerDir);
       expect(readFileSync(join(linkedAlias, 'dist/index.js'), 'utf8')).toContain('answer = 42');
+    } finally {
+      if (prevCache === undefined) delete process.env.SMOO_GIT_SOURCES_CACHE;
+      else process.env.SMOO_GIT_SOURCES_CACHE = prevCache;
+      if (prevGhActions === undefined) delete process.env.GITHUB_ACTIONS;
+      else process.env.GITHUB_ACTIONS = prevGhActions;
+      rmSync(sandbox, { recursive: true, force: true });
+    }
+  });
+
+  it('refuses to seal a package whose export target its files do not publish', async () => {
+    const sandbox = mkdtempSync(join(tmpdir(), 'smoo-git-sources-unpublished-'));
+    const consumerDir = join(sandbox, 'workspace', 'consumer');
+    const prevCache = process.env.SMOO_GIT_SOURCES_CACHE;
+    const prevGhActions = process.env.GITHUB_ACTIONS;
+
+    try {
+      // The source condition names src/index.ts, which `files` leaves out of the package.
+      const { bareRemote, siblingDir, head } = providerRepository(sandbox, ['dist'], {
+        source: './src/index.ts',
+        default: './dist/index.js',
+      });
+      git(siblingDir, ['push', '-u', 'origin', 'main']);
+      consumerWorkspace(consumerDir, bareRemote, head);
+      rmSync(siblingDir, { recursive: true, force: true });
+      process.env.SMOO_GIT_SOURCES_CACHE = join(sandbox, 'git-cache');
+      process.env.GITHUB_ACTIONS = 'true';
+
+      await expect(linkGitSources(consumerDir)).rejects.toThrow(
+        'exports . (source) as ./src/index.ts, which it does not publish',
+      );
+      expect(existsSync(join(consumerDir, 'packages/app/node_modules/@provider/sched/dist/index.js'))).toBe(false);
     } finally {
       if (prevCache === undefined) delete process.env.SMOO_GIT_SOURCES_CACHE;
       else process.env.SMOO_GIT_SOURCES_CACHE = prevCache;
