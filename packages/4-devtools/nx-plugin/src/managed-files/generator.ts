@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { availableParallelism } from 'node:os';
 import { createProjectGraphAsync, getProjects, joinPathFragments, readJson, type Tree } from 'nx/src/devkit-exports.js';
 import { renderTypecheckTestFiles, treeSourceListing } from '../typecheck-test-policy.js';
 import { ESLINT_CONFIG_FILES, type PackageJson } from '../workspace-manifest.js';
@@ -66,9 +67,20 @@ export async function generateManagedFilesForContext(
     .digest('hex');
   const files = await renderedOnChange(tree, key, async (reading) => {
     const rendered = [...renderManagedFiles(context), ...renderTypecheckTestFiles(reading, listing)];
-    for (const file of rendered) {
-      if (file.content !== null) file.content = await formatContent(reading.root, file.target, file.content);
-    }
+    const toFormat = rendered.filter((file) => file.content !== null);
+    const concurrency = Math.max(1, Math.min(8, availableParallelism(), toFormat.length));
+    let nextIndex = 0;
+    await Promise.all(
+      Array.from({ length: concurrency }, async () => {
+        while (nextIndex < toFormat.length) {
+          const idx = nextIndex++;
+          const file = toFormat[idx];
+          if (file !== undefined && file.content !== null) {
+            file.content = await formatContent(reading.root, file.target, file.content);
+          }
+        }
+      }),
+    );
     return rendered;
   });
   const paths =

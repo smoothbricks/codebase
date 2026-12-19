@@ -1,4 +1,4 @@
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { existsSync, writeFileSync } from 'node:fs';
 import { delimiter, dirname, join, resolve } from 'node:path';
 import { matchesTidyPatterns, readTidyHookPatterns } from '../tidy-sources.js';
@@ -39,7 +39,7 @@ export async function formatManagedContent(root: string, target: string, content
   if (patterns !== null && !matchesTidyPatterns(target, patterns)) {
     return content;
   }
-  return formatWithTidy(join(root, target), content);
+  return formatWithTidyAsync(join(root, target), content);
 }
 
 /**
@@ -84,6 +84,53 @@ export function formatWithTidy(path: string, text: string): string {
     throw new Error(`${path}: tidy returned no content for generated content:\n${child.stderr}`);
   }
   return child.stdout;
+}
+
+/** Async variant of {@link formatWithTidy} so managed-file formatting can run concurrently across files. */
+export async function formatWithTidyAsync(path: string, text: string): Promise<string> {
+  const binary = tidyBinary();
+  if (binary === null) {
+    reportMissingTidy(path);
+    return text;
+  }
+  const absolute = resolve(path);
+  const cwd = nearestExistingDirectory(dirname(absolute));
+  return await new Promise<string>((resolvePromise, rejectPromise) => {
+    const child = spawn(binary, tidyHookArguments(absolute), { cwd, stdio: ['pipe', 'pipe', 'pipe'] });
+    const stdoutChunks: Buffer[] = [];
+    const stderrChunks: Buffer[] = [];
+    child.stdout.on('data', (chunk: Buffer) => stdoutChunks.push(chunk));
+    child.stderr.on('data', (chunk: Buffer) => stderrChunks.push(chunk));
+    child.stdin.on('error', () => {
+      // Child may exit early (e.g. ENOENT or immediate error) before consuming stdin; error/close handles it.
+    });
+    child.on('error', (error: NodeJS.ErrnoException) => {
+      if (error.code === 'ENOENT') {
+        reportMissingTidy(path);
+        resolvePromise(text);
+        return;
+      }
+      rejectPromise(new Error(`${path}: tidy could not be run to format generated content`, { cause: error }));
+    });
+    child.on('close', (status, signal) => {
+      const stdout = Buffer.concat(stdoutChunks).toString('utf8');
+      const stderr = Buffer.concat(stderrChunks).toString('utf8');
+      if (status !== 0) {
+        rejectPromise(
+          new Error(
+            `${path}: tidy exited ${status ?? `on signal ${signal}`}, so generated content cannot be written in the bytes the commit hook would leave:\n${stderr}`,
+          ),
+        );
+        return;
+      }
+      if (stdout === '' && text !== '') {
+        rejectPromise(new Error(`${path}: tidy returned no content for generated content:\n${stderr}`));
+        return;
+      }
+      resolvePromise(stdout);
+    });
+    child.stdin.end(text, 'utf8');
+  });
 }
 
 function reportMissingTidy(path: string): void {

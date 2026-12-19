@@ -1,6 +1,6 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { join, posix } from 'node:path';
-import { minimatch } from 'minimatch';
+import { Minimatch } from 'minimatch';
 import { parse as parseYaml } from 'yaml';
 import { TIDY_SOURCES_TOKEN } from './executors/all-verdicts/schema.js';
 import { runtimeInput, shellWord } from './runtime-input.js';
@@ -31,30 +31,64 @@ function isRecord(value: unknown): value is Record<string, unknown> {
  * formatter entry is absent. Keeping this as the single source of truth means every `!exclusion` a repository adds to
  * its commit hook is honored identically by managed-file writers and by Nx's inferred `tidy check`.
  */
+interface CachedTidyPatterns {
+  readonly raw: string;
+  readonly patterns: readonly string[] | null;
+}
+
+const tidyPatternsCache = new Map<string, CachedTidyPatterns>();
+
+interface CompiledHookPattern {
+  readonly negated: boolean;
+  readonly matcher: Minimatch;
+}
+
+const compiledPatternsCache = new WeakMap<readonly string[], readonly CompiledHookPattern[]>();
+
+function compileHookPatterns(patterns: readonly string[]): readonly CompiledHookPattern[] {
+  const cached = compiledPatternsCache.get(patterns);
+  if (cached !== undefined) return cached;
+  const compiled: CompiledHookPattern[] = patterns.map((pattern) => {
+    const negated = pattern.startsWith('!');
+    const body = negated ? pattern.slice(1) : pattern;
+    return {
+      negated,
+      matcher: new Minimatch(body, { dot: true, matchBase: !body.includes('/') }),
+    };
+  });
+  compiledPatternsCache.set(patterns, compiled);
+  return compiled;
+}
+
 export function readTidyHookPatterns(workspaceRoot: string): readonly string[] | null {
   const path = join(workspaceRoot, GIT_FORMAT_STAGED_FILE);
-  if (!existsSync(path)) return null;
+  if (!existsSync(path)) {
+    tidyPatternsCache.delete(path);
+    return null;
+  }
+  const raw = readFileSync(path, 'utf8');
+  const cached = tidyPatternsCache.get(path);
+  if (cached !== undefined && cached.raw === raw) return cached.patterns;
+
   let parsed: unknown;
   try {
-    parsed = parseYaml(readFileSync(path, 'utf8'));
+    parsed = parseYaml(raw);
   } catch (error) {
     throw new Error(`${path}: could not parse YAML`, { cause: error });
   }
-  if (!isRecord(parsed) || !isRecord(parsed.formatters)) return null;
-  const tidy = parsed.formatters.tidy;
-  if (!isRecord(tidy) || !Array.isArray(tidy.patterns)) return null;
-  const patterns: string[] = [];
-  for (const entry of tidy.patterns) {
-    if (typeof entry === 'string' && entry.length > 0) patterns.push(entry);
+  let patterns: readonly string[] | null = null;
+  if (isRecord(parsed) && isRecord(parsed.formatters)) {
+    const tidy = parsed.formatters.tidy;
+    if (isRecord(tidy) && Array.isArray(tidy.patterns)) {
+      const list: string[] = [];
+      for (const entry of tidy.patterns) {
+        if (typeof entry === 'string' && entry.length > 0) list.push(entry);
+      }
+      patterns = list;
+    }
   }
+  tidyPatternsCache.set(path, { raw, patterns });
   return patterns;
-}
-
-function matchHookPattern(workspaceRelativePath: string, pattern: string): boolean {
-  return minimatch(workspaceRelativePath, pattern, {
-    dot: true,
-    matchBase: !pattern.includes('/'),
-  });
 }
 
 /**
@@ -63,11 +97,12 @@ function matchHookPattern(workspaceRelativePath: string, pattern: string): boole
  */
 export function matchesTidyPatterns(workspaceRelativePath: string, patterns: readonly string[]): boolean {
   const normalized = workspaceRelativePath.replace(/^\.\//, '');
+  const compiled = compileHookPatterns(patterns);
   let included = false;
-  for (const pattern of patterns) {
-    if (pattern.startsWith('!')) {
-      if (matchHookPattern(normalized, pattern.slice(1))) return false;
-    } else if (!included && matchHookPattern(normalized, pattern)) {
+  for (const entry of compiled) {
+    if (entry.negated) {
+      if (entry.matcher.match(normalized)) return false;
+    } else if (!included && entry.matcher.match(normalized)) {
       included = true;
     }
   }
