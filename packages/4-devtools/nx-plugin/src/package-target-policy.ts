@@ -3,6 +3,7 @@ import { join } from 'node:path';
 import { getProjects, readJson, type Tree, updateJson } from 'nx/src/devkit-exports.js';
 import { boundedTestScriptAlias } from './bounded-test-policy.js';
 import { writeJsonFile } from './managed-files/managed-format.js';
+import { NO_SERIAL_HEAVY_TARGET_CHAIN, validateSerialHeavyTargetChain } from './serial-heavy-chain-policy.js';
 import { isNonSourceDirectory } from './source-directories.js';
 import {
   BUILD_OUTPUT_DEPENDENCIES,
@@ -16,6 +17,7 @@ import { listWildcardWorkspacePackageJsonPaths } from './workspace-paths.js';
 
 export { BUILD_OUTPUT_DEPENDENCIES, PLATFORM_TARGET_GLOBS } from './workspace-config-policy.js';
 export type { NxPolicyIssue };
+export { NO_SERIAL_HEAVY_TARGET_CHAIN };
 
 export interface ResolvedProjectTargets {
   root?: string;
@@ -170,7 +172,7 @@ function resolvedProjectTargetScript(
 function isResolvedProjectTargets(
   value: ReadonlySet<string> | ResolvedProjectTargets | undefined,
 ): value is ResolvedProjectTargets {
-  return isRecord(value) && value.targets instanceof Set;
+  return value !== undefined && !(value instanceof Set);
 }
 
 function targetExistsInResolvedProject(
@@ -623,6 +625,7 @@ function validateExplicitNxTargets(
           'Nx CLI syntax already uses project:target:configuration; use a concrete tool-output target name and keep colon names only as package-script aliases.',
       });
     }
+    issues.push(...validateSerialHeavyTargetChain(rawTarget, packagePath, targetName));
     if (!isRecord(rawTarget)) {
       continue;
     }

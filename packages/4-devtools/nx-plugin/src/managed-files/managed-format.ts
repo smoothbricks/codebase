@@ -101,7 +101,7 @@ export function jsonFileText(path: string, value: unknown): string {
 }
 
 /** The one writer for JSON files `smoo monorepo update` rewrites in place. */
-export function writeJsonFile(path: string, value: unknown): void {
+export function writeJsonFile<T>(path: string, value: T): void {
   writeFileSync(path, jsonFileText(path, value));
 }
 

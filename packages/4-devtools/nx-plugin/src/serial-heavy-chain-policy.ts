@@ -1,0 +1,772 @@
+import typia from 'typia';
+import type { NxPolicyIssue } from './workspace-config-policy.js';
+
+export const NO_SERIAL_HEAVY_TARGET_CHAIN = 'NO_SERIAL_HEAVY_TARGET_CHAIN';
+
+const CHECKED_EXECUTORS = new Set(['nx:run-commands', '@smoothbricks/nx-plugin:bounded-exec']);
+const CARGO_HEAVY_SUBCOMMANDS = new Set(['build', 'test', 'nextest', 'clippy', 'check', 'rustc']);
+
+interface RunCommandEntry {
+  command: string;
+}
+
+interface RunCommandsOptions {
+  command?: string;
+  commands?: Array<string | RunCommandEntry>;
+  parallel?: boolean;
+}
+
+interface RunCommandsTarget {
+  executor?: string;
+  options?: RunCommandsOptions;
+  configurations?: Record<string, RunCommandsOptions>;
+}
+
+const isRunCommandsTarget = typia.createIs<RunCommandsTarget>();
+
+type TokenKind = 'word' | 'op';
+
+interface ShellToken {
+  kind: TokenKind;
+  value: string;
+}
+
+interface HeavyInvocation {
+  label: string;
+  outputs: string[];
+  inputs: string[];
+}
+
+interface BlockAnalysis {
+  heavy: HeavyInvocation[];
+  loopViolations: string[];
+  branchViolations: HeavyInvocation[][];
+}
+
+function stripQuotes(token: string): string {
+  let out = '';
+  let quote: "'" | '"' | null = null;
+  for (let i = 0; i < token.length; i++) {
+    const ch = token.charAt(i);
+    if (quote === "'") {
+      if (ch === "'") {
+        quote = null;
+      } else {
+        out += ch;
+      }
+      continue;
+    }
+    if (quote === '"') {
+      if (ch === '\\' && i + 1 < token.length) {
+        out += token.charAt(i + 1);
+        i++;
+      } else if (ch === '"') {
+        quote = null;
+      } else {
+        out += ch;
+      }
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+    } else if (ch === '\\' && i + 1 < token.length) {
+      out += token.charAt(i + 1);
+      i++;
+    } else {
+      out += ch;
+    }
+  }
+  return out;
+}
+
+function tokenizeShell(command: string): ShellToken[] {
+  const tokens: ShellToken[] = [];
+  let i = 0;
+  const len = command.length;
+
+  while (i < len) {
+    const ch = command.charAt(i);
+    if (ch === ' ' || ch === '\t' || ch === '\r') {
+      i++;
+      continue;
+    }
+    if (ch === '\n') {
+      tokens.push({ kind: 'op', value: ';' });
+      i++;
+      continue;
+    }
+    if (ch === '#') {
+      while (i < len && command.charAt(i) !== '\n') {
+        i++;
+      }
+      continue;
+    }
+    const two = command.slice(i, i + 2);
+    if (two === '&&' || two === '||' || two === ';;') {
+      tokens.push({ kind: 'op', value: two });
+      i += 2;
+      continue;
+    }
+    if (ch === ';' || ch === '|' || ch === '&' || ch === '(' || ch === ')') {
+      tokens.push({ kind: 'op', value: ch });
+      i++;
+      continue;
+    }
+
+    let word = '';
+    let quote: "'" | '"' | null = null;
+    let substDepth = 0;
+    while (i < len) {
+      const c = command.charAt(i);
+      if (quote === "'") {
+        word += c;
+        if (c === "'") {
+          quote = null;
+        }
+        i++;
+        continue;
+      }
+      if (quote === '"') {
+        word += c;
+        if (c === '\\' && i + 1 < len) {
+          word += command.charAt(i + 1);
+          i += 2;
+          continue;
+        }
+        if (c === '"') {
+          quote = null;
+        }
+        i++;
+        continue;
+      }
+      if (substDepth > 0) {
+        word += c;
+        if (c === '(') {
+          substDepth++;
+        } else if (c === ')') {
+          substDepth--;
+        } else if (c === "'" || c === '"') {
+          quote = c;
+        } else if (c === '\\' && i + 1 < len) {
+          word += command.charAt(i + 1);
+          i += 2;
+          continue;
+        }
+        i++;
+        continue;
+      }
+      if (
+        c === ' ' ||
+        c === '\t' ||
+        c === '\r' ||
+        c === '\n' ||
+        c === ';' ||
+        c === '|' ||
+        c === '&' ||
+        c === '(' ||
+        c === ')'
+      ) {
+        break;
+      }
+      if (c === '$' && command.charAt(i + 1) === '(') {
+        word += '$(';
+        substDepth = 1;
+        i += 2;
+        continue;
+      }
+      if (c === "'" || c === '"') {
+        quote = c;
+        word += c;
+        i++;
+        continue;
+      }
+      if (c === '\\' && i + 1 < len) {
+        word += c + command.charAt(i + 1);
+        i += 2;
+        continue;
+      }
+      word += c;
+      i++;
+    }
+    if (word.length > 0) {
+      tokens.push({ kind: 'word', value: word });
+    }
+  }
+  return tokens;
+}
+
+function basename(pathLike: string): string {
+  const normalized = pathLike.replaceAll('\\', '/');
+  const idx = normalized.lastIndexOf('/');
+  return idx === -1 ? normalized : normalized.slice(idx + 1);
+}
+
+function normalizePathToken(raw: string): string {
+  return stripQuotes(raw).replace(/^\.\//, '');
+}
+
+function isEnvAssignment(token: string): boolean {
+  return /^[A-Za-z_][A-Za-z0-9_]*=/.test(token);
+}
+
+function unwrapSubshellCommand(words: readonly string[]): string | null {
+  const first = words[0];
+  if (words.length < 3 || first === undefined) {
+    return null;
+  }
+  const cmd = basename(stripQuotes(first));
+  if (cmd !== 'sh' && cmd !== 'bash' && cmd !== 'dash' && cmd !== 'zsh') {
+    return null;
+  }
+  for (let i = 1; i < words.length - 1; i++) {
+    const rawFlag = words[i];
+    const nextArg = words[i + 1];
+    if (rawFlag === undefined || nextArg === undefined) {
+      continue;
+    }
+    const flag = stripQuotes(rawFlag);
+    if (flag === '-c' || /^-[a-zA-Z]*c[a-zA-Z]*$/.test(flag)) {
+      return stripQuotes(nextArg);
+    }
+  }
+  return null;
+}
+
+function extractOutputsAndInputs(
+  words: readonly string[],
+  startIndex: number,
+): { outputs: string[]; inputs: string[] } {
+  const outputs: string[] = [];
+  const inputs: string[] = [];
+  for (let i = startIndex; i < words.length; i++) {
+    const raw = words[i];
+    if (raw === undefined) {
+      continue;
+    }
+    const clean = stripQuotes(raw);
+    if (clean === '>' || clean === '1>') {
+      const next = words[i + 1];
+      if (next !== undefined) {
+        outputs.push(normalizePathToken(next));
+        i++;
+      }
+      continue;
+    }
+    if (clean.startsWith('>') && clean.length > 1 && !clean.startsWith('>>')) {
+      outputs.push(normalizePathToken(clean.slice(1)));
+      continue;
+    }
+    if (clean === '--out' || clean === '-o' || clean === '--sts-module') {
+      const next = words[i + 1];
+      if (next !== undefined) {
+        outputs.push(normalizePathToken(next));
+        i++;
+      }
+      continue;
+    }
+    if (clean.startsWith('--out=')) {
+      outputs.push(normalizePathToken(clean.slice('--out='.length)));
+      continue;
+    }
+    if (clean.startsWith('--sts-module=')) {
+      outputs.push(normalizePathToken(clean.slice('--sts-module='.length)));
+      continue;
+    }
+    if (clean.startsWith('-o') && clean.length > 2) {
+      outputs.push(normalizePathToken(clean.slice(2)));
+      continue;
+    }
+    if (!clean.startsWith('-')) {
+      inputs.push(normalizePathToken(raw));
+    } else if (clean.includes('=')) {
+      const eq = clean.indexOf('=');
+      const val = clean.slice(eq + 1);
+      if (val.length > 0) {
+        inputs.push(normalizePathToken(val));
+      }
+    }
+  }
+  return { outputs, inputs };
+}
+
+function classifySimpleCommand(words: readonly string[]): HeavyInvocation | null {
+  let idx = 0;
+  while (idx < words.length) {
+    const current = words[idx];
+    if (current === undefined) {
+      break;
+    }
+    const clean = stripQuotes(current);
+    if (isEnvAssignment(clean)) {
+      idx++;
+      continue;
+    }
+    if (clean === 'exec' || clean === 'time' || clean === 'nohup' || clean === 'command' || clean === 'builtin') {
+      idx++;
+      continue;
+    }
+    if (clean === 'nice') {
+      idx++;
+      const nextWord = words[idx];
+      if (nextWord !== undefined && stripQuotes(nextWord) === '-n') {
+        idx += 2;
+      }
+      continue;
+    }
+    if (clean === 'env') {
+      idx++;
+      while (idx < words.length) {
+        const envWord = words[idx];
+        if (envWord === undefined) {
+          break;
+        }
+        const arg = stripQuotes(envWord);
+        if (arg === '-u' || arg === '--unset') {
+          idx += 2;
+          continue;
+        }
+        if (arg.startsWith('-') || isEnvAssignment(arg)) {
+          idx++;
+          continue;
+        }
+        break;
+      }
+      continue;
+    }
+    break;
+  }
+
+  const headWord = words[idx];
+  if (headWord === undefined) {
+    return null;
+  }
+
+  let cmd = basename(stripQuotes(headWord));
+  let argStart = idx + 1;
+
+  if (cmd === 'bun' || cmd === 'node' || cmd === 'npx' || cmd === 'bunx') {
+    let probe = argStart;
+    while (probe < words.length) {
+      const probeWord = words[probe];
+      if (probeWord === undefined) {
+        break;
+      }
+      const arg = stripQuotes(probeWord);
+      if (arg === '--preload' || arg === '-r' || arg === '--cwd' || arg === '--config') {
+        probe += 2;
+        continue;
+      }
+      if (arg.startsWith('-')) {
+        probe++;
+        continue;
+      }
+      break;
+    }
+    const subWord = words[probe];
+    if (subWord !== undefined) {
+      const subRaw = stripQuotes(subWord);
+      if (cmd === 'bun' && subRaw === 'test') {
+        const { outputs, inputs } = extractOutputsAndInputs(words, probe + 1);
+        return { label: 'bun test', outputs, inputs };
+      }
+      const subBase = basename(subRaw);
+      if (
+        subBase === 'bend-emit' ||
+        subBase === 'tsc' ||
+        subBase === 'ttsc' ||
+        subBase === 'stsc' ||
+        subBase === 'scriptc'
+      ) {
+        cmd = subBase;
+        argStart = probe + 1;
+      } else {
+        return null;
+      }
+    } else {
+      return null;
+    }
+  }
+
+  if (cmd === 'stsc' || cmd === 'scriptc') {
+    const subWord = words[argStart];
+    const sub = subWord !== undefined ? stripQuotes(subWord) : null;
+    if (sub === 'build') {
+      const { outputs, inputs } = extractOutputsAndInputs(words, argStart + 1);
+      return { label: `${cmd} build`, outputs, inputs };
+    }
+    return null;
+  }
+
+  if (cmd === 'cargo') {
+    let probe = argStart;
+    while (probe < words.length) {
+      const w = words[probe];
+      if (w === undefined || !stripQuotes(w).startsWith('+')) {
+        break;
+      }
+      probe++;
+    }
+    const subWord = words[probe];
+    const sub = subWord !== undefined ? stripQuotes(subWord) : null;
+    if (sub !== null && CARGO_HEAVY_SUBCOMMANDS.has(sub)) {
+      const { outputs, inputs } = extractOutputsAndInputs(words, probe + 1);
+      return { label: `cargo ${sub}`, outputs, inputs };
+    }
+    return null;
+  }
+
+  if (cmd === 'tsc' || cmd === 'ttsc' || cmd === 'bend-emit') {
+    const { outputs, inputs } = extractOutputsAndInputs(words, argStart);
+    return { label: cmd, outputs, inputs };
+  }
+
+  if (cmd === 'zig') {
+    const subWord = words[argStart];
+    const sub = subWord !== undefined ? stripQuotes(subWord) : null;
+    if (sub === 'cc' || sub === 'c++') {
+      const { outputs, inputs } = extractOutputsAndInputs(words, argStart + 1);
+      return { label: `zig ${sub}`, outputs, inputs };
+    }
+    return null;
+  }
+
+  if (cmd === 'clang' || cmd === 'clang++' || cmd === 'stsc-clang') {
+    const { outputs, inputs } = extractOutputsAndInputs(words, argStart);
+    return { label: cmd, outputs, inputs };
+  }
+
+  if (cmd === 'go') {
+    const subWord = words[argStart];
+    const sub = subWord !== undefined ? stripQuotes(subWord) : null;
+    if (sub === 'build') {
+      const { outputs, inputs } = extractOutputsAndInputs(words, argStart + 1);
+      return { label: 'go build', outputs, inputs };
+    }
+    return null;
+  }
+
+  return null;
+}
+
+function findIndependentHeavyRoots(invocations: readonly HeavyInvocation[]): HeavyInvocation[] {
+  const producedOutputs = new Set<string>();
+  const independentRoots: HeavyInvocation[] = [];
+
+  for (const inv of invocations) {
+    const consumesPriorOutput = inv.inputs.some((input) => producedOutputs.has(input));
+    if (!consumesPriorOutput) {
+      independentRoots.push(inv);
+    }
+    for (const out of inv.outputs) {
+      producedOutputs.add(out);
+    }
+  }
+  return independentRoots;
+}
+
+const STOP_KEYWORDS = new Set(['then', 'elif', 'else', 'fi', 'do', 'done', 'esac', '}']);
+
+function parseBlock(
+  tokens: readonly ShellToken[],
+  startIndex: number,
+  stopKeywords: ReadonlySet<string>,
+): {
+  analysis: BlockAnalysis;
+  nextIndex: number;
+} {
+  const analysis: BlockAnalysis = {
+    heavy: [],
+    loopViolations: [],
+    branchViolations: [],
+  };
+  let i = startIndex;
+  let currentWords: string[] = [];
+
+  const flushSimpleCommand = () => {
+    if (currentWords.length === 0) {
+      return;
+    }
+    const words = currentWords;
+    currentWords = [];
+
+    const inner = unwrapSubshellCommand(words);
+    if (inner !== null) {
+      const innerAnalysis = analyzeShellCommand(inner);
+      analysis.loopViolations.push(...innerAnalysis.loopViolations);
+      analysis.branchViolations.push(...innerAnalysis.branchViolations);
+      const innerRoots = findIndependentHeavyRoots(innerAnalysis.heavy);
+      if (innerRoots.length >= 2) {
+        analysis.branchViolations.push(innerRoots);
+      } else {
+        analysis.heavy.push(...innerAnalysis.heavy);
+      }
+      return;
+    }
+
+    const heavy = classifySimpleCommand(words);
+    if (heavy) {
+      analysis.heavy.push(heavy);
+    }
+  };
+
+  while (i < tokens.length) {
+    const tok = tokens[i];
+    if (tok === undefined) {
+      break;
+    }
+    if (tok.kind === 'op') {
+      flushSimpleCommand();
+      if (tok.value === ')') {
+        i++;
+        break;
+      }
+      if (tok.value === '(') {
+        const sub = parseBlock(tokens, i + 1, new Set());
+        analysis.loopViolations.push(...sub.analysis.loopViolations);
+        analysis.branchViolations.push(...sub.analysis.branchViolations);
+        analysis.heavy.push(...sub.analysis.heavy);
+        i = sub.nextIndex;
+        continue;
+      }
+      if (tok.value === ';;' && stopKeywords.has(';;')) {
+        break;
+      }
+      i++;
+      continue;
+    }
+
+    if (currentWords.length === 0) {
+      const kw = tok.value;
+      if (stopKeywords.has(kw)) {
+        break;
+      }
+      if (kw === 'if') {
+        const res = parseIfBlock(tokens, i + 1);
+        analysis.loopViolations.push(...res.analysis.loopViolations);
+        analysis.branchViolations.push(...res.analysis.branchViolations);
+        analysis.heavy.push(...res.analysis.heavy);
+        i = res.nextIndex;
+        continue;
+      }
+      if (kw === 'for' || kw === 'while' || kw === 'until') {
+        const res = parseLoopBlock(tokens, i + 1);
+        analysis.loopViolations.push(...res.analysis.loopViolations);
+        analysis.branchViolations.push(...res.analysis.branchViolations);
+        i = res.nextIndex;
+        continue;
+      }
+      if (kw === '{') {
+        const res = parseBlock(tokens, i + 1, new Set(['}']));
+        analysis.loopViolations.push(...res.analysis.loopViolations);
+        analysis.branchViolations.push(...res.analysis.branchViolations);
+        analysis.heavy.push(...res.analysis.heavy);
+        i = res.nextIndex < tokens.length && tokens[res.nextIndex]?.value === '}' ? res.nextIndex + 1 : res.nextIndex;
+        continue;
+      }
+    }
+
+    currentWords.push(tok.value);
+    i++;
+  }
+
+  flushSimpleCommand();
+  return { analysis, nextIndex: i };
+}
+
+function parseIfBlock(
+  tokens: readonly ShellToken[],
+  startIndex: number,
+): {
+  analysis: BlockAnalysis;
+  nextIndex: number;
+} {
+  const result: BlockAnalysis = { heavy: [], loopViolations: [], branchViolations: [] };
+  let i = startIndex;
+  const branchHeavies: HeavyInvocation[][] = [];
+
+  while (i < tokens.length) {
+    const cond = parseBlock(tokens, i, new Set(['then', 'fi']));
+    result.loopViolations.push(...cond.analysis.loopViolations);
+    result.branchViolations.push(...cond.analysis.branchViolations);
+    i = cond.nextIndex;
+    if (i >= tokens.length || tokens[i]?.value !== 'then') {
+      break;
+    }
+    i++;
+
+    const body = parseBlock(tokens, i, new Set(['elif', 'else', 'fi']));
+    result.loopViolations.push(...body.analysis.loopViolations);
+    result.branchViolations.push(...body.analysis.branchViolations);
+    const bodyRoots = findIndependentHeavyRoots(body.analysis.heavy);
+    if (bodyRoots.length >= 2) {
+      result.branchViolations.push(bodyRoots);
+    } else if (body.analysis.heavy.length > 0) {
+      branchHeavies.push(body.analysis.heavy);
+    }
+    i = body.nextIndex;
+
+    const nextKw = tokens[i]?.value;
+    if (nextKw === 'elif') {
+      i++;
+      continue;
+    }
+    if (nextKw === 'else') {
+      i++;
+      const elseBody = parseBlock(tokens, i, new Set(['fi']));
+      result.loopViolations.push(...elseBody.analysis.loopViolations);
+      result.branchViolations.push(...elseBody.analysis.branchViolations);
+      const elseRoots = findIndependentHeavyRoots(elseBody.analysis.heavy);
+      if (elseRoots.length >= 2) {
+        result.branchViolations.push(elseRoots);
+      } else if (elseBody.analysis.heavy.length > 0) {
+        branchHeavies.push(elseBody.analysis.heavy);
+      }
+      i = elseBody.nextIndex;
+    }
+    if (i < tokens.length && tokens[i]?.value === 'fi') {
+      i++;
+    }
+    break;
+  }
+
+  const representativeBranch = branchHeavies[0];
+  if (representativeBranch !== undefined) {
+    result.heavy.push(...representativeBranch);
+  }
+  return { analysis: result, nextIndex: i };
+}
+
+function parseLoopBlock(
+  tokens: readonly ShellToken[],
+  startIndex: number,
+): {
+  analysis: BlockAnalysis;
+  nextIndex: number;
+} {
+  const result: BlockAnalysis = { heavy: [], loopViolations: [], branchViolations: [] };
+  let i = startIndex;
+
+  while (i < tokens.length && !(tokens[i]?.kind === 'word' && tokens[i]?.value === 'do')) {
+    i++;
+  }
+  if (i >= tokens.length) {
+    return { analysis: result, nextIndex: i };
+  }
+  i++;
+
+  const body = parseBlock(tokens, i, new Set(['done']));
+  result.loopViolations.push(...body.analysis.loopViolations);
+  result.branchViolations.push(...body.analysis.branchViolations);
+  for (const inv of body.analysis.heavy) {
+    result.loopViolations.push(inv.label);
+  }
+
+  i = body.nextIndex;
+  if (i < tokens.length && tokens[i]?.value === 'done') {
+    i++;
+  }
+  return { analysis: result, nextIndex: i };
+}
+
+function analyzeShellCommand(command: string): BlockAnalysis {
+  const tokens = tokenizeShell(command);
+  return parseBlock(tokens, 0, STOP_KEYWORDS).analysis;
+}
+
+function extractCommandStringsFromArray(rawCommands: readonly (string | RunCommandEntry)[] | undefined): string[] {
+  if (rawCommands === undefined) {
+    return [];
+  }
+  const commands: string[] = [];
+  for (const entry of rawCommands) {
+    if (typeof entry === 'string' && entry.trim().length > 0) {
+      commands.push(entry);
+    } else if (typeof entry !== 'string' && entry.command.trim().length > 0) {
+      commands.push(entry.command);
+    }
+  }
+  return commands;
+}
+
+function validateCommandSource(command: string, packagePath: string, targetLabel: string): NxPolicyIssue[] {
+  const analysis = analyzeShellCommand(command);
+  const issues: NxPolicyIssue[] = [];
+
+  if (analysis.loopViolations.length > 0) {
+    const uniqueLabels = [...new Set(analysis.loopViolations)];
+    issues.push({
+      path: packagePath,
+      message:
+        `[${NO_SERIAL_HEAVY_TARGET_CHAIN}] ${targetLabel} runs heavy invocation (${uniqueLabels.join(', ')}) inside a serial shell loop. ` +
+        'Split loop iterations into parallel Nx leaf targets aggregated via dependsOn + nx:noop (or a bounded parallel worker script).',
+    });
+  }
+
+  for (const branchRoots of analysis.branchViolations) {
+    issues.push({
+      path: packagePath,
+      message:
+        `[${NO_SERIAL_HEAVY_TARGET_CHAIN}] ${targetLabel} chains ${branchRoots.length} independent heavy invocations serially (${branchRoots.map((r) => r.label).join(', ')}). ` +
+        'Split them into parallel Nx leaf targets aggregated via dependsOn + nx:noop (or a bounded parallel worker script).',
+    });
+  }
+
+  const topRoots = findIndependentHeavyRoots(analysis.heavy);
+  if (topRoots.length >= 2) {
+    issues.push({
+      path: packagePath,
+      message:
+        `[${NO_SERIAL_HEAVY_TARGET_CHAIN}] ${targetLabel} chains ${topRoots.length} independent heavy invocations serially (${topRoots.map((r) => r.label).join(', ')}). ` +
+        'Split them into parallel Nx leaf targets aggregated via dependsOn + nx:noop (or a bounded parallel worker script).',
+    });
+  }
+
+  return issues;
+}
+
+function validateOptionsBlock(options: RunCommandsOptions, packagePath: string, targetLabel: string): NxPolicyIssue[] {
+  const issues: NxPolicyIssue[] = [];
+  if (typeof options.command === 'string' && options.command.length > 0) {
+    issues.push(...validateCommandSource(options.command, packagePath, targetLabel));
+  }
+
+  const commands = extractCommandStringsFromArray(options.commands);
+  if (commands.length > 0) {
+    if (options.parallel === false) {
+      issues.push(...validateCommandSource(commands.join(' && '), packagePath, targetLabel));
+    } else {
+      for (const entry of commands) {
+        issues.push(...validateCommandSource(entry, packagePath, targetLabel));
+      }
+    }
+  }
+  return issues;
+}
+
+export function validateSerialHeavyTargetChain(
+  rawTarget: unknown,
+  packagePath: string,
+  targetName: string,
+): NxPolicyIssue[] {
+  if (!isRunCommandsTarget(rawTarget)) {
+    return [];
+  }
+  if (rawTarget.executor === undefined || !CHECKED_EXECUTORS.has(rawTarget.executor)) {
+    return [];
+  }
+
+  const issues: NxPolicyIssue[] = [];
+  if (rawTarget.options !== undefined) {
+    issues.push(...validateOptionsBlock(rawTarget.options, packagePath, `nx.targets.${targetName}`));
+  }
+
+  if (rawTarget.configurations !== undefined) {
+    for (const [configName, configOptions] of Object.entries(rawTarget.configurations)) {
+      issues.push(
+        ...validateOptionsBlock(configOptions, packagePath, `nx.targets.${targetName}.configurations.${configName}`),
+      );
+    }
+  }
+
+  return issues;
+}

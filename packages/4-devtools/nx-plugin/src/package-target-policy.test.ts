@@ -11,6 +11,7 @@ import {
   checkPackageTargetPolicy,
   checkPackageTargetPolicyTree,
   checkPackageTargets,
+  NO_SERIAL_HEAVY_TARGET_CHAIN,
   nxRunAlias,
   packageNxProjectName,
   type ResolvedProjectTargets,
@@ -1028,6 +1029,173 @@ describe('applyPackageTargetPolicyTree', () => {
     addProject(tree, 'native', 'packages/native', { keepProjectJson: true });
     // No package.json written — should not throw
     expect(applyPackageTargetPolicyTree(tree)).toBe(false);
+  });
+});
+
+describe('NO_SERIAL_HEAVY_TARGET_CHAIN policy', () => {
+  it('rejects serial && and ; chains of independent heavy compiler/codegen/test invocations', () => {
+    const cases: Array<{ name: string; executor: string; command: string }> = [
+      {
+        name: 'stsc build &&',
+        executor: 'nx:run-commands',
+        command:
+          'mkdir -p dist && ../../3-compiler/stsc/.bin/stsc build src/a.ts --emit=obj --out dist/a.o && ../../3-compiler/stsc/.bin/stsc build src/b.ts --emit=obj --out dist/b.o',
+      },
+      {
+        name: 'stsc build ;',
+        executor: 'nx:run-commands',
+        command: 'set -eu; stsc build src/a.ts --out dist/a.o; stsc build src/b.ts --out dist/b.o',
+      },
+      {
+        name: 'bend-emit &&',
+        executor: 'nx:run-commands',
+        command:
+          'bun node_modules/.bin/bend-emit laws/a.bend --sts-module src/a.gen.ts && bun node_modules/.bin/bend-emit laws/b.bend --sts-module src/b.gen.ts',
+      },
+      {
+        name: 'tsc &&',
+        executor: 'nx:run-commands',
+        command: 'rm -rf dist && tsc -p tsconfig.a.json && tsc -p tsconfig.b.json',
+      },
+      {
+        name: 'bun test && on bounded-exec',
+        executor: '@smoothbricks/nx-plugin:bounded-exec',
+        command: 'bun test --timeout=0 && bun test --timeout=0 ./src/isolated.test.ts',
+      },
+      {
+        name: 'zig cc && go build',
+        executor: 'nx:run-commands',
+        command: 'zig cc -c src/a.c -o dist/a.o && go build ./cmd/app',
+      },
+    ];
+
+    for (const testCase of cases) {
+      const issues = checkPackageTargets(
+        {
+          name: '@scope/pkg',
+          nx: {
+            name: 'pkg',
+            targets: {
+              build: {
+                executor: testCase.executor,
+                options: { command: testCase.command, cwd: '{projectRoot}' },
+              },
+            },
+          },
+        },
+        'packages/pkg',
+      );
+      expect(issues, testCase.name).toHaveLength(1);
+      expect(issues[0]?.message, testCase.name).toContain(NO_SERIAL_HEAVY_TARGET_CHAIN);
+      expect(issues[0]?.message, testCase.name).toContain('nx:noop');
+    }
+  });
+
+  it('rejects serial shell loops wrapping heavy invocations', () => {
+    const issues = checkPackageTargets(
+      {
+        name: '@scope/pkg',
+        nx: {
+          name: 'pkg',
+          targets: {
+            build: {
+              executor: 'nx:run-commands',
+              options: {
+                command:
+                  'set -eu; for target in a b c; do stsc build src/$target.ts --emit=obj --out dist/$target.o; done',
+                cwd: '{projectRoot}',
+              },
+            },
+          },
+        },
+      },
+      'packages/pkg',
+    );
+    expect(issues).toHaveLength(1);
+    expect(issues[0]?.message).toContain(NO_SERIAL_HEAVY_TARGET_CHAIN);
+    expect(issues[0]?.message).toContain('serial shell loop');
+  });
+
+  it('rejects options.commands with parallel: false chaining heavy invocations', () => {
+    const issues = checkPackageTargets(
+      {
+        name: '@scope/pkg',
+        nx: {
+          name: 'pkg',
+          targets: {
+            build: {
+              executor: 'nx:run-commands',
+              options: {
+                parallel: false,
+                commands: ['cargo build -p crate-a', 'cargo build -p crate-b'],
+                cwd: '{projectRoot}',
+              },
+            },
+          },
+        },
+      },
+      'packages/pkg',
+    );
+    expect(issues).toHaveLength(1);
+    expect(issues[0]?.message).toContain(NO_SERIAL_HEAVY_TARGET_CHAIN);
+  });
+
+  it('allows valid single-command stage-and-mv wrappers, data-dependent pipelines, mutually exclusive if/else, and parallel commands', () => {
+    const issues = checkPackageTargets(
+      {
+        name: '@scope/pkg',
+        nx: {
+          name: 'pkg',
+          targets: {
+            stageAndMv: {
+              executor: 'nx:run-commands',
+              options: {
+                command:
+                  'set -eu; stage=$(mktemp -d); trap "rm -rf \\"$stage\\"" EXIT; mkdir -p dist; ../../3-compiler/stsc/.bin/stsc build src/a.ts --emit=obj --out "$stage/a.o" && stsc-llvm-ar rcs "$stage/liba.a" "$stage/a.o" && mv -f "$stage/liba.a" dist/liba.a',
+                cwd: '{projectRoot}',
+              },
+            },
+            dataDependent: {
+              executor: 'nx:run-commands',
+              options: {
+                command:
+                  'mkdir -p dist && ../../3-compiler/stsc/.bin/stsc build src/kernel.ts --emit=llvm --out dist/kernel.ll && stsc-clang -O3 -c dist/kernel.ll -o dist/kernel.o',
+                cwd: '{projectRoot}',
+              },
+            },
+            branching: {
+              executor: 'nx:run-commands',
+              options: {
+                command:
+                  'set -eu; if [ "$(uname -s)" = "Darwin" ]; then env -u SCRIPTC_TARGET stsc build src/native.ts --out dist/a.o; else SCRIPTC_CODEGEN_THREADS=1 stsc build src/native.ts --out dist/a.o; fi; stsc-llvm-ar rcs dist/liba.a dist/a.o',
+                cwd: '{projectRoot}',
+              },
+            },
+            lightweightCopyLoop: {
+              executor: 'nx:run-commands',
+              options: {
+                command: 'set -eu; cargo build -p a -p b; for bin in a b; do cp target/debug/$bin dist/$bin; done',
+                cwd: '{projectRoot}',
+              },
+            },
+            parallelCommands: {
+              executor: 'nx:run-commands',
+              options: {
+                parallel: true,
+                commands: ['tsc -p tsconfig.a.json', 'tsc -p tsconfig.b.json'],
+                cwd: '{projectRoot}',
+              },
+            },
+            aggregate: {
+              executor: 'nx:noop',
+              dependsOn: ['stageAndMv', 'dataDependent'],
+            },
+          },
+        },
+      },
+      'packages/pkg',
+    );
+    expect(issues).toEqual([]);
   });
 });
 
