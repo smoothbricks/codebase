@@ -307,6 +307,26 @@ export function nativeOutputPlatform(facts: NativeBuildFacts, host: string): str
   );
 }
 
+/**
+ * The workspace paths a command executes: each step's program when it names a path inside the workspace, resolved
+ * from `cwd` (workspace-relative). A command whose steps run no workspace path (a profile tool, a `sh scripts/x.sh`
+ * wrapper whose own steps are hidden) executes none.
+ */
+export function executedWorkspacePaths(command: string, cwd: string): string[] {
+  const executed: string[] = [];
+  for (const segment of command.split(/&&|\|\||;|\n/u)) {
+    const program = segment
+      .trim()
+      .split(/\s+/u)
+      .find((word) => !/^[A-Za-z_][A-Za-z0-9_]*=/u.test(word));
+    const path = (program ?? '').replace(/^['"]|['"]$/gu, '');
+    if (!path.includes('/') || path.startsWith('/') || path.includes('$')) continue;
+    const resolved = posixJoin(cwd, path);
+    if (!resolved.startsWith('../') && !executed.includes(resolved)) executed.push(resolved);
+  }
+  return executed;
+}
+
 export function sameHostPlatform(left: NapiPlatform, right: NapiPlatform | null): boolean {
   return left.architecture === right?.architecture && left.targetFamily === right.targetFamily;
 }
@@ -2420,8 +2440,26 @@ export function finalizeProjectInference(facts: FinalizeProjectInferenceFacts): 
             },
             host,
           ));
-    if (platform !== undefined) {
-      targets[name] = { ...target, metadata: { ...target?.metadata, platform } };
+    const command =
+      declared?.command ??
+      declared?.options?.command ??
+      (inferredOptions !== undefined && 'command' in inferredOptions ? inferredOptions.command : undefined);
+    const rawCwd =
+      declared?.options?.cwd ??
+      (inferredOptions !== undefined && 'cwd' in inferredOptions && typeof inferredOptions.cwd === 'string'
+        ? inferredOptions.cwd
+        : '');
+    const executes =
+      command === undefined ? [] : executedWorkspacePaths(command, rawCwd.replace('{projectRoot}', facts.projectRoot));
+    if (platform !== undefined || executes.length > 0) {
+      targets[name] = {
+        ...target,
+        metadata: {
+          ...target?.metadata,
+          ...(platform !== undefined ? { platform } : {}),
+          ...(executes.length > 0 ? { executes } : {}),
+        },
+      };
     }
   }
   applyInferredTaskKindMetadata(targets);

@@ -34,6 +34,7 @@ import {
   detectTtscPreloadedTestTargets,
   discoverGoModuleFromFs,
   discoverTtscHostPlanFromFs,
+  executedWorkspacePaths,
   finalizeProjectInference,
   inferBuildAggregateTarget,
   inferCargoFetchTarget,
@@ -2027,5 +2028,22 @@ describe('nativeOutputPlatform', () => {
     expect(() =>
       of('cargo zigbuild --target aarch64-unknown-linux-gnu && cargo zigbuild --target x86_64-unknown-linux-gnu'),
     ).toThrow('builds native outputs for linux-arm64 and linux-x64');
+  });
+});
+
+describe('executedWorkspacePaths', () => {
+  it('is each step program that names a workspace path, resolved from the cwd', () => {
+    expect(executedWorkspacePaths('../../3-compiler/stsc/.bin/stsc lint src', 'packages/4-devtools/kilnx')).toEqual([
+      'packages/3-compiler/stsc/.bin/stsc',
+    ]);
+    expect(executedWorkspacePaths('mkdir -p out && FOO=1 "./dist/bin/tool" check', 'packages/a')).toEqual([
+      'packages/a/dist/bin/tool',
+    ]);
+  });
+
+  it('is nothing for profile tools, variables, absolute paths and hidden script steps', () => {
+    expect(executedWorkspacePaths('sh scripts/build.sh', 'packages/stsc')).toEqual([]);
+    expect(executedWorkspacePaths('"${SMOO_TYPECHECK_TSC}" -p tsconfig.json', 'packages/a')).toEqual([]);
+    expect(executedWorkspacePaths('cargo build --release && /usr/bin/env true', 'packages/a')).toEqual([]);
   });
 });

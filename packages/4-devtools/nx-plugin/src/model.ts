@@ -404,6 +404,12 @@ export interface UngatedTargetMetadata {
 export interface InferredTargetMetadata {
   platform?: string;
   targetTriple?: string;
+  /**
+   * Workspace paths the target's command executes (`../../3-compiler/stsc/.bin/stsc lint` executes
+   * `packages/3-compiler/stsc/.bin/stsc`). A dependency that builds one of them is a tool of this target: it is built
+   * for whichever platform runs the target, and its native output does not bind this target's platform.
+   */
+  executes?: readonly string[];
   description?: string;
   cargoProducer?: boolean;
   smooTaskKind?: TaskKind;
