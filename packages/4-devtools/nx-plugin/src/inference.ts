@@ -9,6 +9,12 @@
  */
 
 import { runnerDemand } from '@smoothbricks/exec-schedule/runner-sizing';
+type CargoCrateArchiveSlice = {
+  readonly id: string;
+  readonly lib: boolean;
+  readonly bins: boolean;
+  readonly tests: readonly string[];
+};
 import {
   ALL_VERDICTS_EXECUTOR,
   type AllVerdictsOptions,
@@ -2584,4 +2590,42 @@ export function createCargoCrossTestTargets(
     dependsOn: leafRunnerNames,
   };
   return out;
+}
+const MAX_INTEGRATION_TESTS_PER_ARCHIVE = 3;
+const SPLIT_CRATE_INTEGRATION_TEST_THRESHOLD = 4;
+export function planCargoArchiveSlices(facts: {
+  readonly packageName: string;
+  readonly tests: readonly string[];
+  readonly hasLib: boolean;
+  readonly hasBins: boolean;
+}): CargoCrateArchiveSlice[] {
+  const { packageName, hasLib, hasBins } = facts;
+  const wholeCrate: CargoCrateArchiveSlice = {
+    id: packageName,
+    lib: false,
+    bins: false,
+    tests: [],
+  };
+  if (facts.tests.length <= SPLIT_CRATE_INTEGRATION_TEST_THRESHOLD) return [wholeCrate];
+  const sortedTests = [...facts.tests].sort();
+  const slices: CargoCrateArchiveSlice[] = [];
+  if (hasLib || hasBins) {
+    slices.push({
+      id: `${packageName}-lib`,
+      lib: hasLib,
+      bins: hasBins,
+      tests: [],
+    });
+  }
+  for (let index = 0; index < sortedTests.length; index += MAX_INTEGRATION_TESTS_PER_ARCHIVE) {
+    const chunk = sortedTests.slice(index, index + MAX_INTEGRATION_TESTS_PER_ARCHIVE);
+    const part = Math.floor(index / MAX_INTEGRATION_TESTS_PER_ARCHIVE) + 1;
+    slices.push({
+      id: `${packageName}-tests${part}`,
+      lib: false,
+      bins: false,
+      tests: chunk,
+    });
+  }
+  return slices.length > 0 ? slices : [wholeCrate];
 }

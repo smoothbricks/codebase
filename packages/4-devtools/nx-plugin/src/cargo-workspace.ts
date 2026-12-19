@@ -11,6 +11,7 @@ import {
   type CompiledCargoInput,
   compiledInFiles,
 } from './cargo-source-hash.js';
+import { planCargoArchiveSlices } from './inference.js';
 import {
   CARGO_TEST_BUILD_TARGET,
   CARGO_TEST_EXCEPTIONS_SUFFIX,
@@ -967,19 +968,7 @@ function readTestShards(cratePackage: unknown, crateTomlPath: string): number {
  */
 export { CARGO_TEST_BUILD_TARGET, CARGO_TEST_TARGET };
 
-/** One independently archived slice of a Cargo crate's cross-compiled test targets. */
-export interface CargoCrateArchiveSlice {
-  /** Unique slice identifier used in the Nx target name and `.tar.zst` filename. */
-  readonly id: string;
-  /** Arguments passed to `cargo-nextest nextest archive` selecting this slice's binaries. */
-  readonly selectionArgs: string;
-  readonly lib: boolean;
-  readonly bins: boolean;
-  readonly tests: readonly string[];
-}
-
-const MAX_INTEGRATION_TESTS_PER_ARCHIVE = 3;
-const SPLIT_CRATE_INTEGRATION_TEST_THRESHOLD = 4;
+export type CargoCrateArchiveSlice = ReturnType<typeof planCargoArchiveSlices>[number];
 
 interface CargoCrateArchiveManifest {
   readonly package?: {
@@ -1012,19 +1001,12 @@ export function cargoCrateArchiveSlices(
 ): CargoCrateArchiveSlice[] {
   const crateDir = join(absoluteWorkspaceRoot, memberDir);
   const manifestPath = join(crateDir, 'Cargo.toml');
-  const wholeCrate: CargoCrateArchiveSlice = {
-    id: packageName,
-    selectionArgs: `-p ${packageName}`,
-    lib: false,
-    bins: false,
-    tests: [],
-  };
   if (!existsSync(manifestPath)) {
-    return [wholeCrate];
+    return planCargoArchiveSlices({ packageName, tests: [], hasLib: false, hasBins: false });
   }
   const parsed: unknown = parseToml(readFileSync(manifestPath, 'utf-8'));
   if (!isCargoCrateArchiveManifest(parsed)) {
-    return [wholeCrate];
+    return planCargoArchiveSlices({ packageName, tests: [], hasLib: false, hasBins: false });
   }
   const autotests = parsed.package?.autotests !== false;
   const autobins = parsed.package?.autobins !== false;
@@ -1044,37 +1026,11 @@ export function cargoCrateArchiveSlices(
       }
     }
   }
-  const sortedTests = [...integrationTests].sort();
-  if (sortedTests.length <= SPLIT_CRATE_INTEGRATION_TEST_THRESHOLD) {
-    return [wholeCrate];
-  }
   const hasLib = parsed.lib !== undefined || existsSync(join(crateDir, 'src/lib.rs'));
   const hasBins =
     (parsed.bin?.length ?? 0) > 0 ||
     (autobins && (existsSync(join(crateDir, 'src/main.rs')) || existsSync(join(crateDir, 'src/bin'))));
-  const slices: CargoCrateArchiveSlice[] = [];
-  if (hasLib || hasBins) {
-    const flags = [...(hasLib ? ['--lib'] : []), ...(hasBins ? ['--bins'] : [])].join(' ');
-    slices.push({
-      id: `${packageName}-lib`,
-      selectionArgs: `-p ${packageName} ${flags}`,
-      lib: hasLib,
-      bins: hasBins,
-      tests: [],
-    });
-  }
-  for (let index = 0; index < sortedTests.length; index += MAX_INTEGRATION_TESTS_PER_ARCHIVE) {
-    const chunk = sortedTests.slice(index, index + MAX_INTEGRATION_TESTS_PER_ARCHIVE);
-    const part = Math.floor(index / MAX_INTEGRATION_TESTS_PER_ARCHIVE) + 1;
-    slices.push({
-      id: `${packageName}-tests${part}`,
-      selectionArgs: `-p ${packageName} ${chunk.map((name) => `--test ${name}`).join(' ')}`,
-      lib: false,
-      bins: false,
-      tests: chunk,
-    });
-  }
-  return slices.length > 0 ? slices : [wholeCrate];
+  return planCargoArchiveSlices({ packageName, tests: [...integrationTests], hasLib, hasBins });
 }
 
 /**
