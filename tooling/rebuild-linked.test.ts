@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { StaleBuild } from './direnv/developer-links.js';
-import { linkedRebuilds } from './rebuild-linked.js';
+import { batchLinkedRebuilds, linkedRebuilds } from './rebuild-linked.js';
 
 let root = '';
 afterEach(() => rmSync(root, { recursive: true, force: true }));
@@ -72,4 +72,21 @@ it('also discovers flat single-level packages/<pkg> checkouts alongside layered 
   });
   expect(asked.sort()).toEqual(['@smoothbricks/cli', '@smoothbricks/legacy']);
   expect(rebuilds).toEqual([]);
+});
+
+it('batches plain nx run rebuilds by target into one nx run-many invocation per target', () => {
+  expect(
+    batchLinkedRebuilds([
+      'nx run cargo-retain:build',
+      'nx run build-inputs:build',
+      'nx run cowshed:cli-arm64-macos',
+      'nx run cowshed:build:production',
+      'run custom-script',
+    ]),
+  ).toEqual([
+    ['nx', 'run-many', '-t', 'build', '-p', 'build-inputs,cargo-retain', '--outputStyle=static-failures-only'],
+    ['nx', 'run-many', '-t', 'cli-arm64-macos', '-p', 'cowshed', '--outputStyle=static-failures-only'],
+    ['nx', 'run', 'cowshed:build:production'],
+    ['bun', 'run', 'custom-script'],
+  ]);
 });

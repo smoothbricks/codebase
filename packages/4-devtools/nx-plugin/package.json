@@ -616,6 +616,10 @@
           "test-shard2",
           "test-shard3",
           "test-shard4",
+          "test-shard5",
+          "test-shard6",
+          "test-shard7",
+          "test-shard8",
           "test-host",
           "test-pool-silence",
           "test-nx-publish",
@@ -944,7 +948,7 @@
           "cargo-stream-archive"
         ],
         "options": {
-          "command": "bun test --timeout=0 --timings=test-timings.json --shard=1/4 --path-ignore-patterns='**/*-host.test.ts'",
+          "command": "bun test --timeout=0 --timings=test-timings.json --shard=1/8 --path-ignore-patterns='**/*-host.test.ts'",
           "cwd": "{projectRoot}",
           "idleTimeoutMs": 180000,
           "killAfterMs": 10000
@@ -975,7 +979,7 @@
           "cargo-stream-archive"
         ],
         "options": {
-          "command": "bun test --timeout=0 --timings=test-timings.json --shard=2/4 --path-ignore-patterns='**/*-host.test.ts'",
+          "command": "bun test --timeout=0 --timings=test-timings.json --shard=2/8 --path-ignore-patterns='**/*-host.test.ts'",
           "cwd": "{projectRoot}",
           "idleTimeoutMs": 180000,
           "killAfterMs": 10000
@@ -1006,7 +1010,7 @@
           "cargo-stream-archive"
         ],
         "options": {
-          "command": "bun test --timeout=0 --timings=test-timings.json --shard=3/4 --path-ignore-patterns='**/*-host.test.ts'",
+          "command": "bun test --timeout=0 --timings=test-timings.json --shard=3/8 --path-ignore-patterns='**/*-host.test.ts'",
           "cwd": "{projectRoot}",
           "idleTimeoutMs": 180000,
           "killAfterMs": 10000
@@ -1037,7 +1041,131 @@
           "cargo-stream-archive"
         ],
         "options": {
-          "command": "bun test --timeout=0 --timings=test-timings.json --shard=4/4 --path-ignore-patterns='**/*-host.test.ts'",
+          "command": "bun test --timeout=0 --timings=test-timings.json --shard=4/8 --path-ignore-patterns='**/*-host.test.ts'",
+          "cwd": "{projectRoot}",
+          "idleTimeoutMs": 180000,
+          "killAfterMs": 10000
+        }
+      },
+      "test-shard5": {
+        "executor": "@smoothbricks/nx-plugin:bounded-exec",
+        "cache": true,
+        "inputs": [
+          "...",
+          "default",
+          "^dependencyDefault",
+          "bunToolchain",
+          "{workspaceRoot}/packages/6-platform/cowshed/crates/cowshed-core/src/port_zero.cjs",
+          "{workspaceRoot}/packages/3-compiler/lmao-ttsc/plugin.cjs",
+          {
+            "dependentTasksOutputFiles": "**/test-stream/archive.tar.zst",
+            "transitive": false
+          },
+          {
+            "env": "SMOO_TYPECHECK_TSC"
+          }
+        ],
+        "dependsOn": [
+          "...",
+          "^build",
+          "build",
+          "cargo-stream-archive"
+        ],
+        "options": {
+          "command": "bun test --timeout=0 --timings=test-timings.json --shard=5/8 --path-ignore-patterns='**/*-host.test.ts'",
+          "cwd": "{projectRoot}",
+          "idleTimeoutMs": 180000,
+          "killAfterMs": 10000
+        }
+      },
+      "test-shard6": {
+        "executor": "@smoothbricks/nx-plugin:bounded-exec",
+        "cache": true,
+        "inputs": [
+          "...",
+          "default",
+          "^dependencyDefault",
+          "bunToolchain",
+          "{workspaceRoot}/packages/6-platform/cowshed/crates/cowshed-core/src/port_zero.cjs",
+          "{workspaceRoot}/packages/3-compiler/lmao-ttsc/plugin.cjs",
+          {
+            "dependentTasksOutputFiles": "**/test-stream/archive.tar.zst",
+            "transitive": false
+          },
+          {
+            "env": "SMOO_TYPECHECK_TSC"
+          }
+        ],
+        "dependsOn": [
+          "...",
+          "^build",
+          "build",
+          "cargo-stream-archive"
+        ],
+        "options": {
+          "command": "bun test --timeout=0 --timings=test-timings.json --shard=6/8 --path-ignore-patterns='**/*-host.test.ts'",
+          "cwd": "{projectRoot}",
+          "idleTimeoutMs": 180000,
+          "killAfterMs": 10000
+        }
+      },
+      "test-shard7": {
+        "executor": "@smoothbricks/nx-plugin:bounded-exec",
+        "cache": true,
+        "inputs": [
+          "...",
+          "default",
+          "^dependencyDefault",
+          "bunToolchain",
+          "{workspaceRoot}/packages/6-platform/cowshed/crates/cowshed-core/src/port_zero.cjs",
+          "{workspaceRoot}/packages/3-compiler/lmao-ttsc/plugin.cjs",
+          {
+            "dependentTasksOutputFiles": "**/test-stream/archive.tar.zst",
+            "transitive": false
+          },
+          {
+            "env": "SMOO_TYPECHECK_TSC"
+          }
+        ],
+        "dependsOn": [
+          "...",
+          "^build",
+          "build",
+          "cargo-stream-archive"
+        ],
+        "options": {
+          "command": "bun test --timeout=0 --timings=test-timings.json --shard=7/8 --path-ignore-patterns='**/*-host.test.ts'",
+          "cwd": "{projectRoot}",
+          "idleTimeoutMs": 180000,
+          "killAfterMs": 10000
+        }
+      },
+      "test-shard8": {
+        "executor": "@smoothbricks/nx-plugin:bounded-exec",
+        "cache": true,
+        "inputs": [
+          "...",
+          "default",
+          "^dependencyDefault",
+          "bunToolchain",
+          "{workspaceRoot}/packages/6-platform/cowshed/crates/cowshed-core/src/port_zero.cjs",
+          "{workspaceRoot}/packages/3-compiler/lmao-ttsc/plugin.cjs",
+          {
+            "dependentTasksOutputFiles": "**/test-stream/archive.tar.zst",
+            "transitive": false
+          },
+          {
+            "env": "SMOO_TYPECHECK_TSC"
+          }
+        ],
+        "dependsOn": [
+          "...",
+          "^build",
+          "build",
+          "cargo-stream-archive"
+        ],
+        "options": {
+          "command": "bun test --timeout=0 --timings=test-timings.json --shard=8/8 --path-ignore-patterns='**/*-host.test.ts'",
           "cwd": "{projectRoot}",
           "idleTimeoutMs": 180000,
           "killAfterMs": 10000
