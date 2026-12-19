@@ -2310,7 +2310,13 @@ function hasExecutableOnPath(binary: string): boolean {
   return false;
 }
 
-function runChecked(command: string, args: readonly string[], cwd: string, env: NodeJS.ProcessEnv, what: string): void {
+function runChecked(
+  command: string,
+  args: readonly string[],
+  cwd: string,
+  env: NodeJS.ProcessEnv,
+  what: string,
+): string {
   const result = spawnSync(command, args, {
     cwd,
     env,
@@ -2322,6 +2328,7 @@ function runChecked(command: string, args: readonly string[], cwd: string, env: 
     const detail = [result.error?.message, result.stderr?.trim(), result.stdout?.trim()].filter(Boolean).join('\n');
     throw new Error(`smoo.gitSources failed while ${what} (${command} ${args.join(' ')} in ${cwd}):\n${detail}`);
   }
+  return result.stdout;
 }
 
 function providerBuildEnvironment(
@@ -2361,21 +2368,57 @@ function providerBuildEnvironment(
     .split(path.delimiter)
     .filter((entry) => entry.length > 0 && !containsPath(consumerResolved, path.resolve(entry)));
   env.PATH = [path.join(worktree, 'node_modules', '.bin'), ...filteredPath].join(path.delimiter);
-  if (!env.TTSC_TSGO_BINARY || !existsSync(env.TTSC_TSGO_BINARY)) {
-    const candidateBin = path.join(consumerRoot, 'tooling', 'direnv', '.devenv', 'profile', 'bin', 'tsc');
-    const nativePkgBin = path.join(worktree, 'node_modules', '@typescript', 'native', 'bin', 'tsc');
-    if (existsSync(candidateBin)) env.TTSC_TSGO_BINARY = candidateBin;
-    else if (existsSync(nativePkgBin)) env.TTSC_TSGO_BINARY = nativePkgBin;
-  }
-  if (!env.TTSC_TSGO_SOURCE || !existsSync(env.TTSC_TSGO_SOURCE)) {
-    const candidateSrc = path.join(consumerRoot, 'tooling', 'direnv', '.devenv', 'profile', 'tsc');
-    if (existsSync(candidateSrc)) env.TTSC_TSGO_SOURCE = candidateSrc;
-  }
+  // The compiler is the provider's own (providerCompiler), named once its checkout is installed; a consumer's shell
+  // exports its own, which compiles the provider's ttsc plugin hosts against the wrong source.
+  delete env.TTSC_TSGO_BINARY;
+  delete env.TTSC_TSGO_SOURCE;
+  delete env.SMOO_TYPECHECK_TSC;
   mkdirSync(String(env.NX_CACHE_DIRECTORY), { recursive: true });
   mkdirSync(String(env.NX_WORKSPACE_DATA_DIRECTORY), { recursive: true });
   mkdirSync(String(env.TTSC_CACHE_DIR), { recursive: true });
   mkdirSync(String(env.TTSC_GO_CACHE_DIR), { recursive: true });
   return env;
+}
+
+/** The compiler variables a provider build runs with, and the PATH that puts its compiler first. */
+interface ProviderCompiler {
+  readonly TTSC_TSGO_BINARY?: string;
+  readonly TTSC_TSGO_SOURCE?: string;
+  readonly SMOO_TYPECHECK_TSC?: string;
+  readonly PATH?: string;
+}
+
+/**
+ * The provider's own pinned compiler: the native TypeScript compiler and Go module source its devenv realises as
+ * `outputs.compilerEnv`, or, for a provider whose shell pins none, the native compiler its lockfile installed. A
+ * linked slice holds the bytes the provider's own shell builds, so the consumer's compiler never takes part.
+ */
+function providerCompiler(worktree: string, env: NodeJS.ProcessEnv, label: string): ProviderCompiler {
+  const shellDir = path.join(worktree, 'tooling', 'direnv');
+  if (!existsSync(path.join(shellDir, 'devenv.smoo.nix'))) {
+    const nativeTsc = path.join(worktree, 'node_modules', '@typescript', 'native', 'bin', 'tsc');
+    return existsSync(nativeTsc) ? { TTSC_TSGO_BINARY: nativeTsc } : {};
+  }
+  const what = `realising the compiler ${label} pins`;
+  const built = asJsonObject(JSON.parse(runChecked('devenv', ['build', 'outputs.compilerEnv'], shellDir, env, what)));
+  const envFile = built?.['outputs.compilerEnv'] ?? built?.compilerEnv;
+  if (typeof envFile !== 'string')
+    throw new Error(`smoo.gitSources: devenv build outputs.compilerEnv named no file while ${what}`);
+  const declared = asJsonObject(JSON.parse(readFileSync(envFile, 'utf8')));
+  const binary = declared?.TTSC_TSGO_BINARY;
+  const source = declared?.TTSC_TSGO_SOURCE;
+  const typecheck = declared?.SMOO_TYPECHECK_TSC;
+  if (typeof binary !== 'string' || typeof source !== 'string' || typeof typecheck !== 'string') {
+    throw new Error(
+      `smoo.gitSources: ${envFile} names no TTSC_TSGO_BINARY, TTSC_TSGO_SOURCE and SMOO_TYPECHECK_TSC while ${what}`,
+    );
+  }
+  return {
+    TTSC_TSGO_BINARY: binary,
+    TTSC_TSGO_SOURCE: source,
+    SMOO_TYPECHECK_TSC: typecheck,
+    PATH: [path.dirname(binary), env.PATH ?? ''].join(path.delimiter),
+  };
 }
 
 function resolveConsumerBunCache(root: string): string | null {
@@ -2731,6 +2774,7 @@ function ensureGitSourceRepoSlice(
       );
       writeFileSync(installStamp, expectedInstallStamp);
     }
+    Object.assign(env, providerCompiler(worktree, env, `${alias}@${gitSource.rev.slice(0, 12)}`));
 
     // Discover the workspace package closure of the requested subpaths so we build only what is needed.
     const workspacePkgDirs = new Set<string>();

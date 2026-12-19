@@ -570,6 +570,18 @@ in {
     // config.smoo.testRuntime.env
   ));
 
+  # The compiler a consumer builds this repository with when it links a pinned
+  # git source of it (developer-links.ts, `smoo monorepo link-git-sources`
+  # runs `devenv build outputs.compilerEnv` in the fetched checkout): the native
+  # TypeScript compiler and Go module source this shell exports through
+  # ttsc-env.sh and SMOO_TYPECHECK_TSC, so a linked package is the bytes this
+  # repository's own shell builds, never the consumer's compiler.
+  outputs.compilerEnv = pkgs.writeText "smoo-compiler-env.json" (builtins.toJSON {
+    TTSC_TSGO_BINARY = "${typecheckTsc}/bin/tsc";
+    TTSC_TSGO_SOURCE = "${typecheckTscSource}/tsc";
+    SMOO_TYPECHECK_TSC = "${typecheckTsc}/bin/tsc";
+  });
+
   # devenv's Cachix integration adds one substituter, devenv.cachix.org, whose
   # signing key it fetches from the Cachix API whenever its per-user key file
   # (cachix_trusted_keys.json) lacks it. That cache holds nothing this shell

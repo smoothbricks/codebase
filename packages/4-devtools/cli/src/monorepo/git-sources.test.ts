@@ -52,14 +52,35 @@ interface ProviderRepository {
 /** The `.` export of `@provider/sched`: its built entry alone, or also a source condition. */
 type SchedRootExport = string | { readonly source: string; readonly default: string };
 
+/** The provider build that writes its answer. */
+const SCHED_ANSWER_BUILD = 'mkdir -p dist && printf "export const answer = 42;\\n" > dist/index.js';
+
+/** The provider build that writes the compiler its environment names, as ttsc reads it. */
+const SCHED_COMPILER_BUILD =
+  'mkdir -p dist && printf \'export const compiler = "%s|%s|%s";\\n\' "${TTSC_TSGO_SOURCE:-}" "${TTSC_TSGO_BINARY:-}" "${SMOO_TYPECHECK_TSC:-}" > dist/index.js';
+
+/** Runs `body` with `values` set in the process environment, restoring each variable after. */
+async function withEnv(values: Readonly<Record<string, string>>, body: () => Promise<void>): Promise<void> {
+  const prior: [string, string | undefined][] = Object.keys(values).map((key) => [key, process.env[key]]);
+  Object.assign(process.env, values);
+  try {
+    await body();
+  } finally {
+    for (const [key, value] of prior) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  }
+}
 /**
- * A provider checkout on main holding one workspace package, `@provider/sched`, whose build writes dist/index.js, with
- * a bare remote it has not pushed to.
+ * A provider checkout on main holding one workspace package, `@provider/sched`, whose `build` script writes
+ * dist/index.js, with a bare remote it has not pushed to.
  */
 function providerRepository(
   sandbox: string,
   files: readonly string[],
   rootExport: SchedRootExport,
+  build = SCHED_ANSWER_BUILD,
 ): ProviderRepository {
   const bareRemote = join(sandbox, 'provider-remote.git');
   const siblingDir = join(sandbox, 'workspace', 'provider');
@@ -80,7 +101,7 @@ function providerRepository(
       '.': rootExport,
     },
     scripts: {
-      build: 'mkdir -p dist && printf "export const answer = 42;\\n" > dist/index.js',
+      build,
     },
   });
   mkdirSync(join(siblingDir, 'packages/sched/src'), { recursive: true });
@@ -253,6 +274,42 @@ describe('smoo.gitSources policy, remote-verified pinning, and slice materializa
       else process.env.SMOO_GIT_SOURCES_CACHE = prevCache;
       if (prevGhActions === undefined) delete process.env.GITHUB_ACTIONS;
       else process.env.GITHUB_ACTIONS = prevGhActions;
+      rmSync(sandbox, { recursive: true, force: true });
+    }
+  });
+
+  it("builds a provider with its own compiler, never the consumer's", async () => {
+    const sandbox = mkdtempSync(join(tmpdir(), 'smoo-git-sources-compiler-'));
+    const consumerDir = join(sandbox, 'workspace', 'consumer');
+    // The consumer's shell names its own native compiler and Go source; this provider pins none.
+    const consumerTsgo = join(sandbox, 'consumer-tsgo');
+    mkdirSync(join(consumerTsgo, 'bin'), { recursive: true });
+    writeFileSync(join(consumerTsgo, 'bin', 'tsc'), '');
+    try {
+      const { bareRemote, siblingDir, head } = providerRepository(
+        sandbox,
+        ['dist', 'src'],
+        './dist/index.js',
+        SCHED_COMPILER_BUILD,
+      );
+      git(siblingDir, ['push', '-u', 'origin', 'main']);
+      consumerWorkspace(consumerDir, bareRemote, head);
+      rmSync(siblingDir, { recursive: true, force: true });
+
+      await withEnv(
+        {
+          SMOO_GIT_SOURCES_CACHE: join(sandbox, 'git-cache'),
+          GITHUB_ACTIONS: 'true',
+          TTSC_TSGO_SOURCE: consumerTsgo,
+          TTSC_TSGO_BINARY: join(consumerTsgo, 'bin', 'tsc'),
+          SMOO_TYPECHECK_TSC: join(consumerTsgo, 'bin', 'tsc'),
+        },
+        () => linkGitSources(consumerDir),
+      );
+
+      const linked = join(consumerDir, 'packages/app/node_modules/@provider/sched/dist/index.js');
+      expect(readFileSync(linked, 'utf8')).toBe('export const compiler = "||";\n');
+    } finally {
       rmSync(sandbox, { recursive: true, force: true });
     }
   });
