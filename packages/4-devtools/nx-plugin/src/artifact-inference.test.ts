@@ -5,7 +5,6 @@ import { join } from 'node:path';
 import type { CreateNodesResult } from 'nx/src/devkit-exports.js';
 import {
   applyWorkspaceArtifactInference,
-  ARTIFACT_ROLES,
   type ArtifactInferenceBackend,
   classifyProducerArtifactRoles,
   DEFAULT_JS_ARTIFACT_INFERENCE_BACKEND,
@@ -21,8 +20,6 @@ import {
 
 describe('artifact-inference', () => {
   it('classifies producers into the 5 generic public artifact roles', () => {
-    expect(ARTIFACT_ROLES).toEqual(['codegen', 'ts-types', 'native-lib', 'wasm', 'cli-bin']);
-
     expect(
       classifyProducerArtifactRoles({
         projectName: 'schema',

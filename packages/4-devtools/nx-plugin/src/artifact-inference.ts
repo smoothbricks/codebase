@@ -5,8 +5,6 @@ import typia from 'typia';
 
 export type ArtifactRole = 'codegen' | 'ts-types' | 'native-lib' | 'wasm' | 'cli-bin';
 
-export const ARTIFACT_ROLES: readonly ArtifactRole[] = ['codegen', 'ts-types', 'native-lib', 'wasm', 'cli-bin'];
-
 export interface ArtifactTargetFfi {
   readonly manifest?: string;
   readonly sources?: readonly string[];
