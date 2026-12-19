@@ -4,9 +4,9 @@ import { mkdir, readFile, stat, symlink, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { join } from 'node:path';
 import typia from 'typia';
+import { guardEvent } from './__tests__/counted-cargo.js';
 import { fixtureNxEnv, withNxFixture } from './__tests__/fixture-nx-env.js';
 import { whenChanged } from './path-change.js';
-import { daemonStoppedForWatcher } from './testing.js';
 
 const nodeModules = join(import.meta.dir, '../../../../node_modules');
 const patched = '@fixture/patched';
@@ -59,6 +59,17 @@ interface Measured {
 }
 // smoo-lint-ignore NO-TYPIA-ON-OPEN-BAG -- test probe reads opaque Nx graph edges JSON
 const parseMeasured = typia.json.createAssertParse<Measured>();
+
+/** A probe run: what it measured, and what its Nx printed on stderr. */
+interface Row extends Measured {
+  readonly stderr: string;
+}
+
+/**
+ * What the carried Nx patch's daemon tells a command it stops for, its watcher not proven current
+ * (`daemon/server/server.js`, "The Nx daemon stopped: <reason>. This command continues without it.").
+ */
+const DAEMON_STOPPED_FOR_COMMAND = 'This command continues without it.';
 
 //#region smoo/cowshed!n/patch-bytes-in-keys
 for (const replacement of [false, true]) {
@@ -148,7 +159,7 @@ for (const replacement of [false, true]) {
         await json('package.json', { ...manifest, ...patchMap });
         await json('bun.lock', { ...lock, ...patchMap });
       };
-      const measure = async (useDaemon = false): Promise<Measured> => {
+      const measure = async (useDaemon = false): Promise<Row> => {
         const child = Bun.spawn(['node', 'probe.cjs', ...Object.keys(targets)], {
           cwd: workspace,
           env: { ...env, NX_DAEMON: String(useDaemon), NX_DAEMON_START: 'never' },
@@ -162,7 +173,7 @@ for (const replacement of [false, true]) {
           new Response(child.stderr).text(),
         ]);
         expect(exit, `${stdout}\n${stderr}`).toBe(0);
-        return parseMeasured(stdout);
+        return { ...parseMeasured(stdout), stderr };
       };
 
       await registration();
@@ -178,8 +189,8 @@ for (const replacement of [false, true]) {
         stop.abort(new Error(`Nx daemon exited (${code}): ${await stderr}`));
         return code;
       });
-      let added: Measured;
-      let edited: Measured;
+      let added: Row;
+      let edited: Row;
       try {
         const socket = join(socketDirectory, 'd.sock');
         await whenChanged(
@@ -199,16 +210,25 @@ for (const replacement of [false, true]) {
         await file(patchFile, 'patch version B\n');
         edited = await measure(true);
         expect(await readFile(join(workspace, 'bun.lock'), 'utf8')).toBe(lockBytes);
-        // Under host load fseventsd can drop the daemon's watcher probe: it then stops and the command goes on without it
-        // (specs/cowshed/16_build_volumes.md, "A daemon answers from the files as they are"), and the keys below, taken by
-        // the command itself, must hold just the same.
-        const stopped = await daemonStoppedForWatcher(workspace);
+        // A daemon that cannot prove its watcher current stops at the command's first request and tells it so; the
+        // command goes on without it (specs/cowshed/16_build_volumes.md, "A daemon answers from the files as they are").
+        // Under host load fseventsd can drop the probe and end a healthy daemon this way, and the keys below, taken by
+        // the command itself, must hold just the same. This daemon is the test's own child, so its log is its stdout and
+        // no daemon.log is written: the notice the command printed is the evidence, and a later command finds no daemon.
+        let stopped = false;
         for (const row of [added, edited]) {
-          expect(
-            row.daemon || stopped !== undefined,
-            `the daemon answered, or its lost probe stopped it: ${stopped}`,
-          ).toBe(true);
-          expect(row.daemon ? row.pid : daemon.pid).toBe(daemon.pid);
+          stopped ||= row.stderr.includes(DAEMON_STOPPED_FOR_COMMAND);
+          expect(row.daemon || stopped, `the daemon answered, or it stopped for this command:\n${row.stderr}`).toBe(
+            true,
+          );
+          if (row.daemon) expect(row.pid).toBe(daemon.pid);
+        }
+        if (stopped) {
+          await guardEvent(
+            exited,
+            'the daemon that stopped for the command to exit',
+            () => `${added.stderr}${edited.stderr}`,
+          );
         }
       } finally {
         if (daemon.exitCode === null) daemon.kill();

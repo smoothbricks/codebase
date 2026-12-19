@@ -270,7 +270,9 @@ export async function nxDaemonProcesses(workspace: string): Promise<ProcessEntry
  * (specs/cowshed/16_build_volumes.md, "A daemon answers from the files as they
  * are"); under host load fseventsd drops events, a probe among them, so a test
  * that uses a real daemon checks that outcome where it would check the daemon's
- * answer. `workspaceData` is the daemon's workspace data directory.
+ * answer. `workspaceData` is the daemon's workspace data directory. Only a daemon an Nx client
+ * started logs there (the client points its stdout at daemon.log); one a test spawns itself logs to
+ * its own stdout, and a test reads that, or the notice its command printed, instead.
  */
 export async function daemonStoppedForWatcher(
   workspace: string,
