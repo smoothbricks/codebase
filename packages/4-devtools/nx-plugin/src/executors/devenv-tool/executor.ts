@@ -273,7 +273,7 @@ async function writeMergedScriptcManifest(
       existingPacks.push({ target: pack.target, path: absPath });
     }
   }
-  existingPacks.push({ target, path: runtimeDir });
+  existingPacks.push({ target, path: `./runtime-${target}` });
 
   const ts7 = rebaseRelativePath(baseDir, baseManifest.ts7);
   const tscTs = rebaseRelativePath(baseDir, baseManifest.tsc_ts);
@@ -297,7 +297,7 @@ async function writeMergedScriptcManifest(
 
   const overlayPath = join(outDir, 'scriptc.json');
   await writeFile(overlayPath, `${JSON.stringify(merged, null, 2)}\n`);
-  return overlayPath;
+  return './scriptc.json';
 }
 
 async function defaultNixBuild(installable: string, cwd: string): Promise<string | null> {
@@ -362,7 +362,12 @@ export async function runDevenvTool(
         existing.system === system &&
         (existing.storePath === undefined || existsSync(existing.storePath)) &&
         (options.mode !== 'scriptc-runtime' ||
-          (existing.toolchainManifest !== undefined && existsSync(existing.toolchainManifest)))
+          (existing.toolchainManifest !== undefined &&
+            existsSync(
+              isAbsolute(existing.toolchainManifest)
+                ? existing.toolchainManifest
+                : resolve(outDir, existing.toolchainManifest),
+            )))
       ) {
         return { success: true };
       }

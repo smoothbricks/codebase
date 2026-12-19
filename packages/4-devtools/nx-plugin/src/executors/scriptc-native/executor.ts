@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { copyFile, mkdir, rm, writeFile } from 'node:fs/promises';
-import { dirname, isAbsolute, join, relative } from 'node:path';
+import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import ts from 'typescript';
 import typia from 'typia';
 import { ffiPathProblem } from './ffi-paths.js';
@@ -369,12 +369,15 @@ function resolveToolchainFromReceipt(
   try {
     const parsed = parseToolchainReceipt(readFileSync(absReceipt, 'utf8'));
     if (parsed === null) return {};
-    const toolchainManifest =
-      parsed.toolchainManifest !== undefined &&
-      parsed.toolchainManifest.trim() !== '' &&
-      existsSync(parsed.toolchainManifest)
-        ? parsed.toolchainManifest
+    const rawManifest = parsed.toolchainManifest?.trim();
+    const resolvedManifest =
+      rawManifest !== undefined && rawManifest !== ''
+        ? isAbsolute(rawManifest)
+          ? rawManifest
+          : resolve(dirname(absReceipt), rawManifest)
         : undefined;
+    const toolchainManifest =
+      resolvedManifest !== undefined && existsSync(resolvedManifest) ? resolvedManifest : undefined;
     const runtimePackDir =
       parsed.storePath !== undefined &&
       parsed.storePath.trim() !== '' &&

@@ -183,14 +183,16 @@ describe('devenv-tool executor', () => {
       readFileSync(join(root, '.cache/devenv-tools/scriptc-runtime-darwin-arm64/receipt.json'), 'utf8'),
     );
     expect(receipt.storePath).toBe(fakeStore);
-    expect(receipt.toolchainManifest).toBe(join(root, '.cache/devenv-tools/scriptc-runtime-darwin-arm64/scriptc.json'));
-    expect(existsSync(receipt.toolchainManifest ?? '')).toBe(true);
+    expect(receipt.toolchainManifest).toBe('./scriptc.json');
+    const resolvedManifest = join(root, '.cache/devenv-tools/scriptc-runtime-darwin-arm64/scriptc.json');
+    expect(existsSync(resolvedManifest)).toBe(true);
     const merged: {
       ts7: string;
       runtime_packs: Array<{ target: string; path: string }>;
-    } = JSON.parse(readFileSync(receipt.toolchainManifest ?? '', 'utf8'));
+    } = JSON.parse(readFileSync(resolvedManifest, 'utf8'));
     expect(merged.ts7).toBe(join(baseDir, 'lib', 'typescript', 'lib', 'tsc'));
     expect(merged.runtime_packs.map((p) => p.target)).toEqual(['linux-x64-gnu', 'darwin-arm64']);
+    expect(merged.runtime_packs[1]?.path).toBe('./runtime-darwin-arm64');
   });
 
   it('discovers ambient scriptc.json from wrapper scripts on PATH', () => {
