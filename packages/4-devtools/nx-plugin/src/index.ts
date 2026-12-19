@@ -3196,7 +3196,7 @@ const SCRIPTC_CROSS_TEST_BUILD_NAMED_RE =
 const SCRIPTC_CROSS_TEST_BUILD_PLAIN_RE =
   /^scriptc-cross-test-build-((?:aarch64|x86_64)-(?:apple-darwin|unknown-linux-(?:gnu|musl)))$/;
 const CARGO_CROSS_TEST_CRATE_RUNNER_RE =
-  /^cargo-cross-test-crate-(.+)-((?:aarch64|x86_64)-(?:apple-darwin|unknown-linux-(?:gnu|musl)))$/;
+  /^cargo-cross-test-(?:run|crate)-(?!archive-)(.+)-((?:aarch64|x86_64)-(?:apple-darwin|unknown-linux-(?:gnu|musl)))$/;
 const CARGO_CROSS_TEST_AGG_RUNNER_RE =
   /^cargo-cross-test-((?:aarch64|x86_64)-(?:apple-darwin|unknown-linux-(?:gnu|musl)))$/;
 

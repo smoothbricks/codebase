@@ -2,7 +2,7 @@
  * Cross-platform test manifest planner and lightweight native executor.
  *
  * Exported as `@smoothbricks/nx-plugin/platform-test-runner` so both `smoo`-managed
- * CI/publish workflows and local or `nxrd`-dispatched remote macOS verification
+ * CI/publish workflows and local or remote native verification
  * execute the exact same planning and execution code:
  *
  *  1. Linux producer phase (`planPlatformTestManifest`):
