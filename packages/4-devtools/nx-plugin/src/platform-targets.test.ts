@@ -1,15 +1,29 @@
 import { describe, expect, it } from 'bun:test';
+import { applyPlatformTestInference } from './index.js';
+import {
+  inferHostNativeTargets,
+  inferHostPlatformTargetNames,
+  resolveHostPlatform,
+  scriptcTargetName,
+} from './inference.js';
 import {
   archiveRunnerPlatform,
   canonicalizeTargetCpu,
   clangMcpuFlags,
+  classifyDarwinArm64Isa,
+  classifyLinuxX64Isa,
   defaultPortableTargetCpu,
+  detectHostCanonicalPlatform,
   formatTargetPlatform,
   isPlatformCompatible,
+  parseTargetNamePlatform,
   parseTargetPlatform,
   platformBase,
+  platformBinDirectory,
+  platformTargetSuffix,
   RELEASE_CONFIGURATION,
   resolveEffectiveTargetCpu,
+  resolvePackagePlatforms,
   resolveTargetPlatform,
   rustTargetCpuFlags,
   scriptcTargetCpuFlags,
@@ -67,6 +81,13 @@ describe('platform-targets ISA equivalence classes', () => {
     expect(formatTargetPlatform('linux-arm64', 'neoverse-v2')).toBe('linux-arm64@neoverse-v2');
     expect(platformBase('darwin-arm64@apple-m5')).toBe('darwin-arm64');
     expect(platformBase('linux-x64')).toBe('linux-x64');
+    expect(platformBinDirectory('darwin-arm64')).toBe('darwin-arm64');
+    expect(platformBinDirectory('darwin-arm64@apple-m1')).toBe('darwin-arm64');
+    expect(platformBinDirectory('darwin-arm64@apple-m5')).toBe('darwin-arm64-m5');
+    expect(platformBinDirectory('linux-x64@x86-64-v3')).toBe('linux-x64-v3');
+    expect(platformTargetSuffix('darwin-arm64@apple-m1')).toBe('arm64-macos');
+    expect(platformTargetSuffix('darwin-arm64@apple-m5')).toBe('arm64-macos-m5');
+    expect(platformTargetSuffix('linux-x64@x86-64-v4')).toBe('x64-linux-v4');
     expect(() => parseTargetPlatform('host')).toThrow(/Invalid target platform/);
     expect(() => parseTargetPlatform('linux-x64@apple-m4')).toThrow(/only valid for darwin-arm64/);
     expect(() => parseTargetPlatform('darwin-arm64@x86-64-v3')).toThrow(/only valid for x64/);
@@ -90,15 +111,30 @@ describe('platform-targets ISA equivalence classes', () => {
     expect(isPlatformCompatible('linux-arm64@neoverse-n2', 'linux-arm64@neoverse-v1')).toBe(false);
   });
 
-  it('maps ISA classes to rustc, clang, and scriptc flags while forcing portable baselines in production', () => {
+  it('maps ISA classes to rustc, clang, and scriptc flags, keeping explicit @isa in production while ignoring ambient env overrides', () => {
     expect(defaultPortableTargetCpu('darwin-arm64')).toBe('apple-m1');
     expect(defaultPortableTargetCpu('linux-x64')).toBe('baseline');
 
-    // Production release builds always ignore ambient dev CPU overrides and explicit dev ISA suffixes.
+    // Explicit @<isa_class> targets preserve their ISA even in :production.
     const devEnv = { SMOO_TARGET_CPU: 'apple-m5', SCRIPTC_TARGET_CPU: 'apple-m4' };
     expect(
       resolveEffectiveTargetCpu('darwin-arm64@apple-m5', { configuration: RELEASE_CONFIGURATION, env: devEnv }),
-    ).toBe('apple-m1');
+    ).toBe('apple-m5');
+    expect(rustTargetCpuFlags('darwin-arm64@apple-m5', { configuration: RELEASE_CONFIGURATION })).toEqual([
+      '-C',
+      'target-cpu=apple-m5',
+    ]);
+    expect(scriptcTargetCpuFlags('darwin-arm64@apple-m5', { configuration: RELEASE_CONFIGURATION })).toEqual([
+      '--target-cpu=apple-m5',
+    ]);
+    expect(clangMcpuFlags('darwin-arm64@apple-m5', { configuration: RELEASE_CONFIGURATION })).toEqual([
+      '-mcpu=apple-m5',
+    ]);
+
+    // Unmarked platforms in :production always force portable baseline, ignoring ambient dev env overrides.
+    expect(resolveEffectiveTargetCpu('darwin-arm64', { configuration: RELEASE_CONFIGURATION, env: devEnv })).toBe(
+      'apple-m1',
+    );
     expect(rustTargetCpuFlags('darwin-arm64', { configuration: RELEASE_CONFIGURATION, env: devEnv })).toEqual([
       '-C',
       'target-cpu=apple-m1',
@@ -127,16 +163,110 @@ describe('platform-targets ISA equivalence classes', () => {
     expect(rustTargetCpuFlags('linux-arm64@neoverse-v2')).toEqual(['-C', 'target-cpu=neoverse-v2']);
   });
 
-  it('canonicalizes ISA suffixes in resolveTargetPlatform and archiveRunnerPlatform', () => {
+  it('resolves workspace-level and package-level smoo.platforms with explicit tiers only (zero unrequested m2/m3/m4)', () => {
+    const workspace = ['darwin-arm64@apple-m1', 'darwin-arm64@apple-m5', 'linux-x64', 'linux-arm64'];
+    expect(resolvePackagePlatforms(workspace)).toEqual(workspace);
+
+    // OS-restricted package narrows workspace list and inherits declared darwin-arm64@* tiers only.
+    expect(resolvePackagePlatforms(workspace, ['darwin-arm64'])).toEqual([
+      'darwin-arm64@apple-m1',
+      'darwin-arm64@apple-m5',
+    ]);
+
+    // Pinned tier in package overrides workspace tiers for that base.
+    expect(resolvePackagePlatforms(workspace, ['darwin-arm64@apple-m1'])).toEqual(['darwin-arm64@apple-m1']);
+    expect(resolvePackagePlatforms(workspace, ['linux-x64', 'darwin-arm64@apple-m5'])).toEqual([
+      'linux-x64',
+      'darwin-arm64@apple-m5',
+    ]);
+
+    expect(() => resolvePackagePlatforms(['host'])).toThrow(/must name concrete platforms/);
+    expect(() => resolvePackagePlatforms(workspace, ['host'])).toThrow(/must name concrete platforms/);
+  });
+
+  it('detects host canonical platform on Darwin arm64 and Linux x64', () => {
+    expect(classifyDarwinArm64Isa({ brandString: 'Apple M5 Max', featCssc: '1' })).toBe('apple-m5');
+    expect(classifyDarwinArm64Isa({ brandString: 'Apple M4 Pro', featCssc: '1' })).toBe('apple-m4');
+    expect(classifyDarwinArm64Isa({ brandString: 'Apple M3 Max', featCssc: '0' })).toBe('apple-m2');
+    expect(classifyDarwinArm64Isa({ brandString: 'Apple M2', featCssc: '0' })).toBe('apple-m2');
+    expect(classifyDarwinArm64Isa({ brandString: 'Apple M1', featCssc: '0' })).toBe('apple-m1');
+    expect(classifyDarwinArm64Isa({ featCssc: '1' })).toBe('apple-m4');
+
+    expect(classifyLinuxX64Isa('flags\t: fpu sse4_2 avx2 avx512f\n')).toBe('x86-64-v4');
+    expect(classifyLinuxX64Isa('flags\t: fpu sse4_2 avx2\n')).toBe('x86-64-v3');
+    expect(classifyLinuxX64Isa('flags\t: fpu sse4_2\n')).toBe('x86-64-v2');
+    expect(classifyLinuxX64Isa('flags\t: fpu sse2\n')).toBe('baseline');
+
+    expect(
+      detectHostCanonicalPlatform({
+        platform: 'darwin',
+        arch: 'arm64',
+        readSysctl: (key) => (key === 'machdep.cpu.brand_string' ? 'Apple M5 Max' : '1'),
+      }),
+    ).toBe('darwin-arm64@apple-m5');
+    expect(
+      detectHostCanonicalPlatform({
+        platform: 'linux',
+        arch: 'x64',
+        readCpuInfo: () => 'processor\t: 0\nflags\t\t: fpu sse4_2 avx2\n',
+      }),
+    ).toBe('linux-x64@x86-64-v3');
+  });
+
+  it('parses ISA-suffixed target names and resolves strict single-target host dev builds', () => {
+    expect(parseTargetNamePlatform('cli-arm64-macos-m5')).toEqual({
+      prefix: 'cli',
+      family: 'darwin',
+      targetFamily: 'macos',
+      arch: 'arm64',
+      isaClass: 'apple-m5',
+    });
+    expect(resolveTargetPlatform('cli-arm64-macos-m5')).toBe('darwin-arm64@apple-m5');
+    expect(resolveTargetPlatform('scriptc-x64-linux-v3')).toBe('linux-x64@x86-64-v3');
     expect(resolveTargetPlatform('build-arm64-macos', 'darwin-arm64@apple-m3')).toBe('darwin-arm64@apple-m2');
     expect(archiveRunnerPlatform('aarch64-apple-darwin')).toBe('darwin-arm64');
     expect(archiveRunnerPlatform('aarch64-apple-darwin', 'apple-m3')).toBe('darwin-arm64@apple-m2');
     expect(archiveRunnerPlatform('x86_64-unknown-linux-gnu')).toBe('linux-x64');
     expect(archiveRunnerPlatform('aarch64-unknown-linux-gnu', 'neoverse-v2')).toBe('linux-arm64@neoverse-v2');
+
+    const targets = [
+      'cli-arm64-macos',
+      'cli-arm64-macos-m5',
+      'cli-record-arm64-macos',
+      'cli-record-arm64-macos-m5',
+      'cli-x64-linux',
+    ];
+    // On M5 Max: resolves strictly to ONE concrete tier per prefix (m5 only, never both m1 and m5).
+    const m5Host = resolveHostPlatform('darwin', 'arm64', 'apple-m5');
+    expect(inferHostPlatformTargetNames(targets, m5Host)).toEqual(['cli-arm64-macos-m5', 'cli-record-arm64-macos-m5']);
+    expect(
+      inferHostNativeTargets({
+        declaredTargetNames: targets,
+        inferredTargetNames: [],
+        hostPlatform: m5Host,
+        hasCargoNapi: false,
+      })['cli-native']?.dependsOn,
+    ).toEqual(['cli-arm64-macos-m5', 'cli-record-arm64-macos-m5']);
+
+    // On M1 or M4 (no m4 target declared): resolves strictly to portable m1 target.
+    expect(inferHostPlatformTargetNames(targets, resolveHostPlatform('darwin', 'arm64', 'apple-m1'))).toEqual([
+      'cli-arm64-macos',
+      'cli-record-arm64-macos',
+    ]);
+    expect(inferHostPlatformTargetNames(targets, resolveHostPlatform('darwin', 'arm64', 'apple-m4'))).toEqual([
+      'cli-arm64-macos',
+      'cli-record-arm64-macos',
+    ]);
+
+    // On M5 Max when only portable target exists: falls back to portable target.
+    expect(inferHostPlatformTargetNames(['cli-arm64-macos', 'cli-x64-linux'], m5Host)).toEqual(['cli-arm64-macos']);
+
+    expect(scriptcTargetName({ architecture: 'arm64', targetFamily: 'macos' }, 'apple-m1')).toBe('scriptc-arm64-macos');
+    expect(scriptcTargetName({ architecture: 'arm64', targetFamily: 'macos' }, 'apple-m5')).toBe(
+      'scriptc-arm64-macos-m5',
+    );
   });
 });
-
-import { applyPlatformTestInference } from './index.js';
 
 describe('applyPlatformTestInference build-vs-platform-test-run split', () => {
   it('stamps runPlatform and needsPlatformRunner on cargo cross-test runners and infers thin go/scriptc/platformTests runners', () => {

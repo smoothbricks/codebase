@@ -112,25 +112,29 @@ describe('platform target table', () => {
     }
   });
 
-  it('builds one CLI binary per table row: the development build into .cache/bin, the shipped one into dist/bin', () => {
-    const development: Record<string, string> = {};
-    const production: Record<string, string> = {};
-    for (const target of Object.values(manifest.nx.targets)) {
+  it('builds one portable CLI binary per table row plus explicit ISA tier targets', () => {
+    const development: Record<string, string[]> = {};
+    const production: Record<string, string[]> = {};
+    for (const [name, target] of Object.entries(manifest.nx.targets)) {
       const dev = cliBuildOf(target, undefined);
       const shipped = cliBuildOf(target, 'production');
       if (dev !== null) {
-        development[dev.triple] = dev.tree;
+        (development[dev.triple] ??= []).push(dev.tree);
       }
       if (shipped !== null) {
-        production[shipped.triple] = shipped.tree;
+        (production[shipped.triple] ??= []).push(shipped.tree);
+      }
+      if (name === 'cli-arm64-macos-m5') {
+        expect(dev?.tree).toBe('.cache/bin/darwin-arm64-m5');
+        expect(shipped?.tree).toBe('dist/bin/darwin-arm64-m5');
       }
     }
 
     expect(Object.keys(development).sort()).toEqual(NATIVE_TARGETS.map((target) => target.cli.triple).sort());
     expect(Object.keys(production).sort()).toEqual(NATIVE_TARGETS.map((target) => target.cli.triple).sort());
     for (const target of NATIVE_TARGETS) {
-      expect(development[target.cli.triple]).toBe(`.cache/bin/${target.cli.directory}`);
-      expect(production[target.cli.triple]).toBe(`dist/bin/${target.cli.directory}`);
+      expect(development[target.cli.triple]).toContain(`.cache/bin/${target.cli.directory}`);
+      expect(production[target.cli.triple]).toContain(`dist/bin/${target.cli.directory}`);
     }
   });
 

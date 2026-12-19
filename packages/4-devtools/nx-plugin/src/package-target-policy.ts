@@ -3,14 +3,13 @@ import { join } from 'node:path';
 import { getProjects, readJson, type Tree, updateJson } from 'nx/src/devkit-exports.js';
 import { boundedTestScriptAlias } from './bounded-test-policy.js';
 import { writeJsonFile } from './managed-files/managed-format.js';
+import { parseTargetNamePlatform } from './platform-targets.js';
 import { NO_SERIAL_HEAVY_TARGET_CHAIN, validateSerialHeavyTargetChain } from './serial-heavy-chain-policy.js';
 import { isNonSourceDirectory } from './source-directories.js';
 import {
   BUILD_OUTPUT_DEPENDENCIES,
   isBuildOutputTargetName,
   isTestRunnerTargetName,
-  LINUX_PLATFORM_TARGET_GLOBS,
-  MACOS_PLATFORM_TARGET_GLOBS,
   type NxPolicyIssue,
 } from './workspace-config-policy.js';
 import { listWildcardWorkspacePackageJsonPaths } from './workspace-paths.js';
@@ -644,13 +643,7 @@ function validateExplicitNxTargets(
 type PlatformTargetFamily = 'macos' | 'linux';
 
 function platformTargetFamily(targetName: string): PlatformTargetFamily | null {
-  if (MACOS_PLATFORM_TARGET_GLOBS.some((glob) => targetName.endsWith(glob.slice(1)))) {
-    return 'macos';
-  }
-  if (LINUX_PLATFORM_TARGET_GLOBS.some((glob) => targetName.endsWith(glob.slice(1)))) {
-    return 'linux';
-  }
-  return null;
+  return parseTargetNamePlatform(targetName)?.targetFamily ?? null;
 }
 
 function matchingResolvedTargets(dependency: string, targets: ReadonlySet<string>): string[] {

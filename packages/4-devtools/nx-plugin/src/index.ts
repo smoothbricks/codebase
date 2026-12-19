@@ -112,6 +112,7 @@ import {
   BOUNDED_EXEC_EXECUTOR,
   BOUNDED_TEST_IDLE_TIMEOUT_MS,
   BOUNDED_TEST_KILL_AFTER_MS,
+  type CanonicalIsaClass,
   CARGO_INPUTS,
   CARGO_OUTPUT_INPUTS,
   CARGO_PRODUCER_METADATA,
@@ -132,6 +133,7 @@ import {
   type DeclaredTargetOptionFacts,
   DEPLOY_BUILD_TARGET,
   DEPLOY_TARGET,
+  detectHostCanonicalPlatform,
   ESLINT_CONFIG_FILES,
   ESLINT_TYPED_CONFIG_FILES,
   EXECUTABLE_PLATFORM_DIRECTORY,
@@ -148,10 +150,12 @@ import {
   NEXTEST_REPO_CONFIG_PATH,
   OXLINT_CONFIG_FILES,
   type PlannedLintCommands,
+  platformBinDirectory,
   PLUGIN_NEXTEST_CONFIG_PATH,
   PLUGIN_PACKAGE,
   RELEASE_CONFIGURATION,
   RELEASE_REWRITTEN_WORKSPACE_INPUTS,
+  resolvePackagePlatforms,
   ROOT_LOCKFILE_EXCLUSIONS,
   runtimeInput,
   SCRIPTC_PLATFORMS,
@@ -1309,11 +1313,13 @@ function createNodesHandler(hostPlatform: NapiPlatform | null): CreateNodesHandl
     let eslint: EslintWorkspace | null;
     let nativeTools: NativeTools | null;
     let lockfileNodes: Record<string, ProjectGraphExternalNode>;
+    let workspacePlatforms: string[] = [];
     try {
       const generatedBy = isRecord(options) ? options.cargoTestGeneratedBy : undefined;
       if (generatedBy !== undefined && typeof generatedBy !== 'string') {
         throw new Error('cargoTestGeneratedBy must name an existing project:target');
       }
+      workspacePlatforms = await readWorkspacePlatforms(context.workspaceRoot, options);
       cargoWorkspaces = await resolveCargoWorkspaces(
         projectConfigurationFiles,
         context.workspaceRoot,
@@ -1328,7 +1334,7 @@ function createNodesHandler(hostPlatform: NapiPlatform | null): CreateNodesHandl
               context.workspaceRoot,
               projectConfigurationFiles,
               EXECUTABLE_PLATFORM_DIRECTORY[hostPlatform.targetFamily][hostPlatform.architecture],
-              scriptcTargetName(hostPlatform),
+              scriptcTargetName({ architecture: hostPlatform.architecture, targetFamily: hostPlatform.targetFamily }),
             );
       lockfileNodes = builtOutputLockfileNodes(options, context);
     } catch (error) {
@@ -1367,6 +1373,7 @@ function createNodesHandler(hostPlatform: NapiPlatform | null): CreateNodesHandl
               hasBunToolchainNamedInput,
               parsedTsconfigs,
               nativeTestExpectations,
+              workspacePlatforms,
             ),
           ]);
         } catch (error) {
@@ -1412,13 +1419,23 @@ function createNodesHandler(hostPlatform: NapiPlatform | null): CreateNodesHandl
   };
 }
 
-export function createNodesV2ForPlatform(platform: NodeJS.Platform, architecture: string): CreateNodesV2 {
-  return ['**/package.json', createNodesHandler(resolveHostPlatform(platform, architecture))];
+export function createNodesV2ForPlatform(
+  platform: NodeJS.Platform,
+  architecture: string,
+  isaClass?: CanonicalIsaClass,
+): CreateNodesV2 {
+  return ['**/package.json', createNodesHandler(resolveHostPlatform(platform, architecture, isaClass))];
+}
+
+function detectHostPlatformForProcess(): NapiPlatform | null {
+  const detected = detectHostCanonicalPlatform();
+  const isaClass = detected === null ? undefined : parseTargetPlatform(detected).isaClass;
+  return resolveHostPlatform(process.platform, process.arch, isaClass);
 }
 
 export const createNodesV2: CreateNodesV2 = [
   '**/package.json',
-  (...args) => createNodesHandler(resolveHostPlatform(process.platform, process.arch))(...args),
+  (...args) => createNodesHandler(detectHostPlatformForProcess())(...args),
 ];
 
 /**
@@ -1547,6 +1564,9 @@ export interface PackagePlatformTestSpec {
 interface PackageJson {
   platforms?: string[];
   platformTests?: Record<string, PackagePlatformTestSpec>;
+  smoo?: {
+    platforms?: string[];
+  };
   bin?: unknown;
   dependencies?: Record<string, unknown>;
   devDependencies?: Record<string, unknown>;
@@ -1703,12 +1723,31 @@ function scriptcFfiInputs(ffi: ScriptcNativeFfi | undefined): string[] {
  * own joins `build` while the publish legs build the rest. The bins name JavaScript below `dist/` beside `bin/`
  * (`dist/ts`), so `tsc-js`'s output and the executables are disjoint.
  */
+async function readWorkspacePlatforms(workspaceRoot: string, options: unknown): Promise<string[]> {
+  if (isJsonObject(options) && options.platforms !== undefined) {
+    if (!isPlatforms(options.platforms)) {
+      throw new Error('@smoothbricks/nx-plugin: options.platforms must be an array of concrete platform strings');
+    }
+    return resolvePackagePlatforms(options.platforms);
+  }
+  const rootPackageJsonPath = join(workspaceRoot, 'package.json');
+  if (!existsSync(rootPackageJsonPath)) return [];
+  const rootPkg = await readPackageJson(rootPackageJsonPath);
+  const raw = rootPkg.smoo?.platforms;
+  if (raw === undefined) return [];
+  if (!isPlatforms(raw)) {
+    throw new Error('package.json: smoo.platforms must be an array of concrete platform strings');
+  }
+  return resolvePackagePlatforms(raw);
+}
+
 function scriptcPlatformTargets(
   packageJson: PackageJson,
   packageJsonPath: string,
   projectRoot: string,
   libTsconfigPath: string,
   toolchainInputs: readonly TaskInputSpec[],
+  effectivePlatforms: readonly string[] = [],
 ): Record<string, InferredTargetConfig> {
   if (packageJson.scriptc === undefined) {
     return {};
@@ -1731,9 +1770,37 @@ function scriptcPlatformTargets(
   const modules = scriptcBinModules(entries, packageJson.scriptc, packageJsonPath, javascriptRoot);
   const ffi = scriptcFfi(packageJson, packageJsonPath);
   const targets: Record<string, InferredTargetConfig> = {};
-  for (const platform of SCRIPTC_PLATFORMS) {
-    const outputDirectory = `dist/bin/${EXECUTABLE_PLATFORM_DIRECTORY[platform.targetFamily][platform.architecture]}`;
-    targets[scriptcTargetName(platform)] = {
+  const specs: Array<{
+    readonly base: (typeof SCRIPTC_PLATFORMS)[number];
+    readonly canonical: string;
+    readonly isaClass?: CanonicalIsaClass;
+  }> = [];
+
+  if (effectivePlatforms.length > 0) {
+    for (const rawPlatform of effectivePlatforms) {
+      const parsed = parseTargetPlatform(rawPlatform);
+      const targetFamily = parsed.os === 'darwin' ? 'macos' : parsed.os === 'linux' ? 'linux' : null;
+      const base = SCRIPTC_PLATFORMS.find(
+        (candidate) => candidate.targetFamily === targetFamily && candidate.architecture === parsed.arch,
+      );
+      if (base === undefined) continue;
+      specs.push({
+        base,
+        canonical: parsed.canonical,
+        ...(parsed.isaClass === undefined ? {} : { isaClass: parsed.isaClass }),
+      });
+    }
+  } else {
+    for (const base of SCRIPTC_PLATFORMS) {
+      const canonical = EXECUTABLE_PLATFORM_DIRECTORY[base.targetFamily][base.architecture];
+      specs.push({ base, canonical });
+    }
+  }
+
+  for (const spec of specs) {
+    const outputDirectory = `dist/bin/${platformBinDirectory(spec.canonical)}`;
+    const targetCpu = spec.isaClass !== undefined && spec.isaClass !== 'baseline' ? spec.isaClass : undefined;
+    targets[scriptcTargetName(spec.base, spec.isaClass)] = {
       executor: '@smoothbricks/nx-plugin:scriptc-native',
       cache: true,
       inputs: [
@@ -1751,9 +1818,10 @@ function scriptcPlatformTargets(
       options: {
         cwd: projectRoot,
         tsConfig: 'tsconfig.lib.json',
-        triple: platform.triple,
+        triple: spec.base.triple,
         outputDirectory,
         entries: modules,
+        ...(targetCpu === undefined ? {} : { targetCpu }),
         ...(ffi === undefined ? {} : { ffi }),
       },
     };
@@ -1773,10 +1841,13 @@ async function createProjectTargets(
   hasBunToolchainNamedInput: boolean,
   parsedTsconfigs: Map<string, unknown>,
   nativeTestExpectations: Map<string, InferredNativeTestExpectation>,
+  workspacePlatforms: readonly string[] = [],
 ) {
   const projectRoot = dirname(packageJsonPath);
   const absoluteProjectRoot = join(workspaceRoot, projectRoot);
   const packageJson = await readPackageJson(join(workspaceRoot, packageJsonPath));
+  const declaredPackagePlatforms = packageJson.smoo?.platforms ?? packageJson.platforms;
+  const effectivePlatforms = resolvePackagePlatforms(workspacePlatforms, declaredPackagePlatforms);
   const dependencyManifests = directDependencyManifests(join(workspaceRoot, packageJsonPath), [
     ...Object.keys(packageJson.dependencies ?? {}),
     ...Object.keys(packageJson.devDependencies ?? {}),
@@ -1968,11 +2039,14 @@ async function createProjectTargets(
   if (hasLibTsconfig) {
     Object.assign(
       targets,
-      scriptcPlatformTargets(packageJson, packageJsonPath, projectRoot, libTsconfigPath, [
-        ...toolchainInputs,
-        TYPECHECK_COMPILER_INPUT,
-        ...compileEnvInputs,
-      ]),
+      scriptcPlatformTargets(
+        packageJson,
+        packageJsonPath,
+        projectRoot,
+        libTsconfigPath,
+        [...toolchainInputs, TYPECHECK_COMPILER_INPUT, ...compileEnvInputs],
+        effectivePlatforms,
+      ),
     );
   }
 
@@ -2259,7 +2333,7 @@ async function createProjectTargets(
   }
   const sortedFrozenManifests = [...frozenCargoManifests].sort();
   const finalized = finalizeProjectInference({
-    ...(packageJson.platforms !== undefined ? { platforms: packageJson.platforms } : {}),
+    ...(effectivePlatforms.length > 0 ? { platforms: effectivePlatforms } : {}),
     projectName,
     projectRoot,
     packageName: packageJson.name,

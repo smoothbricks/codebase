@@ -29,6 +29,8 @@ export interface ScriptcNativeOptions {
   outputDirectory: string;
   /** Each executable's name and its entry module, relative to the emitted JavaScript's root. */
   entries: Record<string, string>;
+  /** Optional canonical LLVM target CPU (e.g. `apple-m5`, `x86-64-v3`) passed as `--target-cpu=<cpu>`. */
+  targetCpu?: string;
   /** Absent for a package that calls no C. */
   ffi?: ScriptcNativeFfi;
 }

@@ -26,6 +26,7 @@ import {
   BUILD_OUTPUT_SEGMENTS,
   type BuildAggregateFacts,
   BUN_LOCK_SCOPE_NAMED_INPUT,
+  type CanonicalIsaClass,
   CARGO_CLOSURE_INPUT,
   CARGO_CROSS_LINT_COMMAND,
   CARGO_CROSS_LINT_TARGET,
@@ -60,12 +61,14 @@ import {
   type DeclaredNativeTestOptions,
   type DeclaredTargetFacts,
   type DeclaredTargetOptionFacts,
+  defaultPortableTargetCpu,
   ESLINT_CONFIG_FILES,
   ESLINT_SOURCES_TOKEN,
   ESLINT_TYPED_CONFIG_FILES,
   fileHashInput,
   type FinalizedProjectInference,
   type FinalizeProjectInferenceFacts,
+  formatTargetPlatform,
   GO_SCAN_SKIP_DIRS,
   GO_TOOLCHAIN_NAMED_INPUT,
   goCrossTestBuildTargetName,
@@ -75,7 +78,10 @@ import {
   type HostNativeTargetFacts,
   type InferredTargetConfig,
   inferredTaskKind,
+  isaTierRank,
+  isaTierSuffix,
   isBuildOutputTargetName,
+  isPlatformCompatible,
   isTestNamespaceTargetName,
   isTestRunnerTargetName,
   LINT_BUN_ENV,
@@ -91,6 +97,7 @@ import {
   NEXTEST_REPO_CONFIG_PATH,
   OXLINT_CONFIG_FILES,
   type PackageExportsValue,
+  parseTargetNamePlatform,
   type PlannedLintCommands,
   PLUGIN_NEXTEST_CONFIG_PATH,
   PLUGIN_PACKAGE,
@@ -216,11 +223,19 @@ export function isBuildOutputPackageJson(packageJsonPath: string): boolean {
   return BUILD_OUTPUT_SEGMENTS.some((segment) => normalized.includes(segment));
 }
 
-export function resolveHostPlatform(platform: string, architecture: string): NapiPlatform | null {
+export function resolveHostPlatform(
+  platform: string,
+  architecture: string,
+  isaClass?: CanonicalIsaClass,
+): NapiPlatform | null {
   const targetFamily = platform === 'darwin' ? 'macos' : platform === 'linux' ? 'linux' : null;
   const targetArchitecture = architecture === 'arm64' ? 'arm64' : architecture === 'x64' ? 'x64' : null;
   return targetFamily !== null && targetArchitecture !== null
-    ? { architecture: targetArchitecture, targetFamily }
+    ? {
+        architecture: targetArchitecture,
+        targetFamily,
+        ...(isaClass === undefined ? {} : { isaClass }),
+      }
     : null;
 }
 
@@ -326,21 +341,66 @@ export function executedWorkspacePaths(command: string, cwd: string): string[] {
 }
 
 export function sameHostPlatform(left: NapiPlatform, right: NapiPlatform | null): boolean {
-  return left.architecture === right?.architecture && left.targetFamily === right.targetFamily;
+  return left.architecture === right?.architecture && left.targetFamily === right?.targetFamily;
 }
 
-/** The scriptc target writing `platform`'s executables; its suffix is the platform family the publish legs select. */
-export function scriptcTargetName(platform: NapiPlatform): string {
-  return `scriptc-${platform.architecture}-${platform.targetFamily}`;
+/** The scriptc target writing `platform`'s executables; explicit non-baseline ISA tiers append `-<tier>`. */
+export function scriptcTargetName(platform: NapiPlatform, isaClass?: CanonicalIsaClass): string {
+  const tier = isaTierSuffix(isaClass ?? platform.isaClass);
+  const base = `scriptc-${platform.architecture}-${platform.targetFamily}`;
+  return tier === '' ? base : `${base}-${tier}`;
 }
 
+/**
+ * Resolve host-native targets for local dev/CLI builds (`cli-native`, `scriptc-native`, `build`).
+ * Resolves `"host"` strictly to ONE concrete target per prefix (e.g. `cli-arm64-macos-m5` on M5 Max,
+ * falling back to portable `cli-arm64-macos` when no matching ISA tier exists — never compiling
+ * both `m1` and `m5` during local dev).
+ */
 export function inferHostPlatformTargetNames(
   targetNames: Iterable<string>,
   hostPlatform: NapiPlatform | null,
 ): string[] {
   if (hostPlatform === null) return [];
-  const suffix = `-${hostPlatform.architecture}-${hostPlatform.targetFamily}`;
-  return [...new Set(targetNames)].filter((name) => name.endsWith(suffix)).sort();
+  const hostOs = hostPlatform.targetFamily === 'macos' ? 'darwin' : 'linux';
+  const hostBase = `${hostOs}-${hostPlatform.architecture}`;
+  const hostIsa = hostPlatform.isaClass ?? defaultPortableTargetCpu(hostBase);
+  const hostCanonical = formatTargetPlatform(hostBase, hostIsa);
+
+  const byPrefix = new Map<string, Array<{ readonly name: string; readonly isa: CanonicalIsaClass }>>();
+  for (const name of new Set(targetNames)) {
+    const parsed = parseTargetNamePlatform(name);
+    if (
+      parsed === null ||
+      parsed.targetFamily !== hostPlatform.targetFamily ||
+      parsed.arch !== hostPlatform.architecture
+    ) {
+      continue;
+    }
+    const targetIsa = parsed.isaClass ?? defaultPortableTargetCpu(hostBase);
+    const targetCanonical = formatTargetPlatform(hostBase, targetIsa);
+    if (!isPlatformCompatible(hostCanonical, targetCanonical)) {
+      continue;
+    }
+    const group = byPrefix.get(parsed.prefix) ?? [];
+    group.push({ name, isa: targetIsa });
+    byPrefix.set(parsed.prefix, group);
+  }
+
+  const chosen: string[] = [];
+  for (const candidates of byPrefix.values()) {
+    candidates.sort((left, right) => {
+      const leftExact = left.isa === hostIsa ? 1 : 0;
+      const rightExact = right.isa === hostIsa ? 1 : 0;
+      if (leftExact !== rightExact) return rightExact - leftExact;
+      const rankDiff = isaTierRank(right.isa) - isaTierRank(left.isa);
+      if (rankDiff !== 0) return rankDiff;
+      return left.name.localeCompare(right.name);
+    });
+    const best = candidates[0];
+    if (best !== undefined) chosen.push(best.name);
+  }
+  return chosen.sort();
 }
 
 export function inferBuildOutputTargetNames(targetNames: Iterable<string>): string[] {

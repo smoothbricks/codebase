@@ -6,7 +6,12 @@ import {
   isCargoCrossTestCrateArchiveTargetForTriple,
 } from '../cross-check-policy.js';
 import { type DeploymentStage, PRODUCTION_PUSH_DEPLOY_TAG, stageDeploysProject } from '../deploy-policy.js';
-import { MACOS_PLATFORM_TARGET_GLOBS, PLATFORM_TARGET_GLOBS, platformBase } from '../platform-targets.js';
+import {
+  MACOS_PLATFORM_TARGET_GLOBS,
+  parseTargetNamePlatform,
+  PLATFORM_TARGET_GLOBS,
+  platformBase,
+} from '../platform-targets.js';
 import {
   ciPushBranches,
   type NxProjectJson,
@@ -275,7 +280,15 @@ export function platformTargetGlobsForTest(targetNames: Iterable<string>): strin
   const names = [...targetNames];
   return PLATFORM_TARGET_GLOBS.filter((glob) => {
     const suffix = glob.startsWith('*') ? glob.slice(1) : glob;
-    return names.some((name) => name.endsWith(suffix));
+    return names.some((name) => {
+      if (name.endsWith(suffix)) return true;
+      const parsed = parseTargetNamePlatform(name);
+      if (parsed === null) return false;
+      return (
+        (suffix === '-macos' && parsed.targetFamily === 'macos') ||
+        (suffix === '-linux' && parsed.targetFamily === 'linux')
+      );
+    });
   });
 }
 
@@ -291,6 +304,11 @@ export function macosPlatformArchitecturesForTest(targetNames: Iterable<string>)
   const families = MACOS_PLATFORM_TARGET_GLOBS.map((glob) => glob.slice(1));
   const architectures = new Set<string>();
   for (const name of targetNames) {
+    const parsed = parseTargetNamePlatform(name);
+    if (parsed !== null && parsed.targetFamily === 'macos' && parsed.arch !== undefined) {
+      architectures.add(parsed.arch);
+      continue;
+    }
     for (const family of families) {
       if (!name.endsWith(family)) {
         continue;

@@ -12,11 +12,13 @@
 # - a published package, or a checkout's launcher linked from outside that checkout, is a consumer:
 #   every other verb runs the host-stable install when it exists. Another build cannot read the
 #   install's daemon and records.
-# - otherwise source authority picks the build. A checkout holds the tracked
-#   crates/cowshed-cli/src/main.rs no published package ships and runs .cache/bin/<platform>/;
-#   a published package runs dist/bin/<platform>/, restoring an execute bit a publish lost.
-#   Neither substitutes the other build or a cargo target/release. Only presence is judged;
-#   development-build currentness is the shell-entry guard's question, never each exec's.
+# - otherwise source authority picks the build, probing compatible ISA tiers in descending order
+#   (e.g. `darwin-arm64-m5` -> `darwin-arm64-m4` -> `darwin-arm64-m2` -> `darwin-arm64` on Apple
+#   Silicon; `linux-x64-v4` -> `linux-x64-v3` -> `linux-x64` on Linux x86_64). A checkout holds
+#   the tracked crates/cowshed-cli/src/main.rs no published package ships and runs
+#   .cache/bin/<tier>/; a published package runs dist/bin/<tier>/, restoring an execute bit a
+#   publish lost. Neither substitutes the other build or a cargo target/release. Only presence is
+#   judged; development-build currentness is the shell-entry guard's question, never each exec's.
 set -eu
 
 # Package managers link `bin` entries, sometimes through a chain of links.
@@ -34,23 +36,44 @@ package=${launcher%/*}/..
 # Kept in step with the `cli` directories of NATIVE_TARGETS in src/platform.ts; launcher.test.ts checks this table.
 case $(uname -sm) in
 "Darwin arm64")
-  platform=darwin-arm64
+  cssc=$(sysctl -n hw.optional.arm.FEAT_CSSC 2>/dev/null || :)
+  brand=$(sysctl -n machdep.cpu.brand_string 2>/dev/null || :)
+  case "$brand" in
+  *"Apple M5"*) candidates="darwin-arm64-m5 darwin-arm64-m4 darwin-arm64-m2 darwin-arm64" ;;
+  *"Apple M4"*) candidates="darwin-arm64-m4 darwin-arm64-m2 darwin-arm64" ;;
+  *"Apple M3"* | *"Apple M2"*) candidates="darwin-arm64-m2 darwin-arm64" ;;
+  *"Apple M1"*) candidates="darwin-arm64" ;;
+  *)
+    if [ "$cssc" = "1" ]; then
+      candidates="darwin-arm64-m5 darwin-arm64-m4 darwin-arm64-m2 darwin-arm64"
+    else
+      candidates="darwin-arm64"
+    fi
+    ;;
+  esac
   stable=${HOME:-}/Library/Application\ Support/dev.cowshed/bin/cowshed
   ;;
 "Darwin x86_64")
-  platform=darwin-x64
+  candidates="darwin-x64"
   stable=${HOME:-}/Library/Application\ Support/dev.cowshed/bin/cowshed
   ;;
 "Linux aarch64" | "Linux arm64")
-  platform=linux-arm64
+  candidates="linux-arm64"
   stable=${HOME:-}/.local/share/cowshed/bin/cowshed
   ;;
 "Linux x86_64")
-  platform=linux-x64
+  cpuinfo=${SMOO_CPUINFO_PATH:-/proc/cpuinfo}
+  if [ -r "$cpuinfo" ] && grep -qE '^flags[[:space:]]*:.*[[:space:]]avx512f([[:space:]]|$)' "$cpuinfo" 2>/dev/null; then
+    candidates="linux-x64-v4 linux-x64-v3 linux-x64"
+  elif [ -r "$cpuinfo" ] && grep -qE '^flags[[:space:]]*:.*[[:space:]]avx2([[:space:]]|$)' "$cpuinfo" 2>/dev/null; then
+    candidates="linux-x64-v3 linux-x64"
+  else
+    candidates="linux-x64"
+  fi
   stable=${HOME:-}/.local/share/cowshed/bin/cowshed
   ;;
 *)
-  platform=
+  candidates=
   stable=
   ;;
 esac
@@ -77,19 +100,19 @@ for argument in "$@"; do
   break
 done
 
-if [ -z "$platform" ]; then
+if [ -z "$candidates" ]; then
   echo "cowshed: cowshed ships no CLI binary for $(uname -sm)" >&2
   exit 5
 fi
 
-development=
+is_checkout=false
 if [ -f "$package/crates/cowshed-cli/src/main.rs" ]; then
-  development=$package/.cache/bin/$platform/cowshed
+  is_checkout=true
 fi
 case $verb in
 setup | gateway) ;;
 *)
-  if [ -n "$development" ]; then
+  if [ "$is_checkout" = true ]; then
     # Where the link chain started: a directory outside this checkout is another repository's. Both are
     # judged physically: a developer link reaches this package through a directory link, and `..` read
     # lexically from there names the consumer's own node_modules, which holds its .bin. A bare name, which
@@ -109,23 +132,28 @@ setup | gateway) ;;
   ;;
 esac
 
-if [ -n "$development" ]; then
+if [ "$is_checkout" = true ]; then
   # Written by this checkout's own build, so unlike a published binary it keeps its execute bit.
-  if consider "$development"; then
-    exec "$development" "$@"
-  fi
+  for candidate in $candidates; do
+    development=$package/.cache/bin/$candidate/cowshed
+    if consider "$development"; then
+      exec "$development" "$@"
+    fi
+  done
   echo "cowshed: no development CLI build found; looked in $searched" >&2
   echo "next: build it with \`nx run cowshed:cli-native\`" >&2
   exit 5
 fi
 
-packaged=$package/dist/bin/$platform/cowshed
-if consider "$packaged"; then
-  # A publish can apply the binaries without their execute bit; restore it once. An
-  # unwritable copy stays as it is, and exec reports the permission it lacks.
-  [ -x "$packaged" ] || chmod +x "$packaged" 2>/dev/null || :
-  exec "$packaged" "$@"
-fi
+for candidate in $candidates; do
+  packaged=$package/dist/bin/$candidate/cowshed
+  if consider "$packaged"; then
+    # A publish can apply the binaries without their execute bit; restore it once. An
+    # unwritable copy stays as it is, and exec reports the permission it lacks.
+    [ -x "$packaged" ] || chmod +x "$packaged" 2>/dev/null || :
+    exec "$packaged" "$@"
+  fi
+done
 echo "cowshed: no cowshed CLI binary found; looked in $searched" >&2
 echo "next: install a published @smoothbricks/cowshed" >&2
 exit 5

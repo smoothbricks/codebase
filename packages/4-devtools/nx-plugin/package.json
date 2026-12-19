@@ -448,6 +448,19 @@
       "development": "./src/platform-test-runner.ts",
       "import": "./dist/platform-test-runner.js",
       "default": "./dist/platform-test-runner.js"
+    },
+    "./platform-targets": {
+      "scriptc": "./src/platform-targets.ts",
+      "types": "./dist/platform-targets.d.ts",
+      "development": "./src/platform-targets.ts",
+      "import": "./dist/platform-targets.js",
+      "default": "./dist/platform-targets.js"
+    },
+    "./native-bin-trampoline": {
+      "types": "./dist/native-bin-trampoline.d.ts",
+      "development": "./src/native-bin-trampoline.ts",
+      "import": "./dist/native-bin-trampoline.js",
+      "default": "./dist/native-bin-trampoline.js"
     }
   },
   "bin": {

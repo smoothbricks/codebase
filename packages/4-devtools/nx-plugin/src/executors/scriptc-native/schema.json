@@ -28,6 +28,10 @@
         "type": "string"
       }
     },
+    "targetCpu": {
+      "type": "string",
+      "description": "Optional canonical LLVM target CPU (e.g. apple-m5, x86-64-v3) passed to scriptc and zig cc"
+    },
     "ffi": {
       "type": "object",
       "description": "The package's foreign functions: its declarations are staged beside the emitted JavaScript, its C sources compiled for the triple into an archive, and scriptc is handed a staged copy of the manifest that links it",

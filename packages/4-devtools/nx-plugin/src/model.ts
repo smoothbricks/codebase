@@ -69,13 +69,28 @@ export {
   goToolchainRuntimeInput,
 } from './go-toolchain-policy.js';
 export {
+  archiveRunnerPlatform,
+  type CanonicalIsaClass,
+  canonicalizeTargetCpu,
+  defaultPortableTargetCpu,
+  detectHostCanonicalPlatform,
+  formatTargetPlatform,
+  isPlatformCompatible,
+  isaTierRank,
+  isaTierSuffix,
   LINUX_PLATFORM_TARGET_GLOBS,
   MACOS_PLATFORM_TARGET_GLOBS,
+  parseTargetNamePlatform,
+  parseTargetPlatform,
   PLATFORM_TARGET_GLOBS,
-  resolveTargetPlatform,
-  archiveRunnerPlatform,
+  platformBase,
+  platformBinDirectory,
+  platformTargetSuffix,
   RELEASE_CONFIGURATION,
+  resolvePackagePlatforms,
+  resolveTargetPlatform,
 } from './platform-targets.js';
+import type { CanonicalIsaClass } from './platform-targets.js';
 export { RUNTIME_INPUT_SCRIPT, runtimeInput, scriptcVersionInput, shellWord } from './runtime-input.js';
 import { runtimeInput as makeRuntimeInput, shellWord as makeShellWord } from './runtime-input.js';
 
@@ -291,6 +306,8 @@ export type NapiTargetFamily = 'linux' | 'macos';
 export interface NapiPlatform {
   readonly architecture: NapiArchitecture;
   readonly targetFamily: NapiTargetFamily;
+  /** Canonical host LLVM ISA equivalence class when detected or specified (e.g. `apple-m5`, `x86-64-v3`). */
+  readonly isaClass?: CanonicalIsaClass;
 }
 
 export interface NapiTargetConvention extends NapiPlatform {

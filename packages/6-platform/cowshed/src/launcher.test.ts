@@ -59,10 +59,16 @@ async function fixture() {
       process.platform === 'darwin'
         ? join(home, 'Library', 'Application Support', 'dev.cowshed', 'bin', 'cowshed')
         : join(home, '.local', 'share', 'cowshed', 'bin', 'cowshed'),
-    /** A `uname` on PATH that reports `answer` for `-sm`. */
-    async uname(answer: string): Promise<string> {
+    /** A `uname` (and optional `sysctl`) on PATH for host/ISA probe testing. */
+    async uname(answer: string, sysctlValues?: Readonly<Record<string, string>>): Promise<string> {
       const bin = join(root, 'fake-bin');
       await binary(join(bin, 'uname'), `echo '${answer}'`);
+      if (sysctlValues !== undefined) {
+        const cases = Object.entries(sysctlValues)
+          .map(([k, v]) => `  "${k}") printf '%s\\n' '${v.replaceAll("'", "'\"'\"'")}' ;;`)
+          .join('\n');
+        await binary(join(bin, 'sysctl'), `key=$2\ncase "$key" in\n${cases}\n  *) exit 1 ;;\nesac`);
+      }
       return bin;
     },
   };
@@ -84,9 +90,18 @@ async function named(path: string, name: string, mode = 0o755): Promise<void> {
  * given: the launcher reaches `uname`, `readlink` and `chmod` through it, and a host keeps those
  * where it keeps them. NixOS keeps nothing but `sh` and `env` in /bin and /usr/bin.
  */
-function launch(launcher: string, argv: readonly string[], env: { home: string; path?: string }, input?: string) {
+function launch(
+  launcher: string,
+  argv: readonly string[],
+  env: { home: string; path?: string; extra?: Readonly<Record<string, string>> },
+  input?: string,
+) {
   const path = [env.path, process.env.PATH].filter((entry) => entry !== undefined).join(':');
-  const result = spawnSync(launcher, [...argv], { encoding: 'utf8', env: { HOME: env.home, PATH: path }, input });
+  const result = spawnSync(launcher, [...argv], {
+    encoding: 'utf8',
+    env: { HOME: env.home, PATH: path, ...env.extra },
+    input,
+  });
   return { status: result.status, signal: result.signal, stdout: result.stdout, stderr: result.stderr };
 }
 
@@ -321,5 +336,81 @@ describe('cowshed launcher', () => {
     await binary(f.development(host), 'exit 23');
 
     expect(await runLauncher(f.packageRoot, ['ls'])).toBe(23);
+  });
+
+  describe('ISA tier selection and fallback', () => {
+    it('selects darwin-arm64-m5 on an M5 host when present, and falls back to darwin-arm64 when absent', async () => {
+      const f = await fixture();
+      await named(f.packaged('darwin-arm64'), 'packaged-m1');
+      await named(f.packaged('darwin-arm64-m5'), 'packaged-m5');
+      const m5Path = await f.uname('Darwin arm64', {
+        'hw.optional.arm.FEAT_CSSC': '1',
+        'machdep.cpu.brand_string': 'Apple M5 Max',
+      });
+
+      const onM5WithBoth = launch(f.launcher, ['setup'], { home: f.home, path: m5Path });
+      expect(onM5WithBoth.status).toBe(17);
+      expect(onM5WithBoth.stdout).toBe('packaged-m5 [setup]');
+
+      // When m5 binary is absent on M5 host, falls back cleanly to portable darwin-arm64 (m1).
+      await rm(f.packaged('darwin-arm64-m5'));
+      const onM5Fallback = launch(f.launcher, ['setup'], { home: f.home, path: m5Path });
+      expect(onM5Fallback.status).toBe(17);
+      expect(onM5Fallback.stdout).toBe('packaged-m1 [setup]');
+    });
+
+    it('skips darwin-arm64-m5 on an M1 host even when darwin-arm64-m5 is present', async () => {
+      const f = await fixture();
+      await named(f.packaged('darwin-arm64'), 'packaged-m1');
+      await named(f.packaged('darwin-arm64-m5'), 'packaged-m5');
+      const m1Path = await f.uname('Darwin arm64', {
+        'hw.optional.arm.FEAT_CSSC': '0',
+        'machdep.cpu.brand_string': 'Apple M1 Max',
+      });
+
+      const onM1 = launch(f.launcher, ['setup'], { home: f.home, path: m1Path });
+      expect(onM1.status).toBe(17);
+      expect(onM1.stdout).toBe('packaged-m1 [setup]');
+    });
+
+    it('selects darwin-arm64-m5 in a checkout on M5 when built by cli-native', async () => {
+      const f = await fixture();
+      await f.checkout();
+      await named(f.development('darwin-arm64-m5'), 'dev-m5');
+      const m5Path = await f.uname('Darwin arm64', {
+        'hw.optional.arm.FEAT_CSSC': '1',
+        'machdep.cpu.brand_string': 'Apple M5 Max',
+      });
+
+      const run = launch(f.launcher, ['ls'], { home: f.home, path: m5Path });
+      expect(run.status).toBe(17);
+      expect(run.stdout).toBe('dev-m5 [ls]');
+    });
+
+    it('selects linux-x64-v4/v3 on capable Linux x86_64 hosts and falls back to baseline linux-x64', async () => {
+      const f = await fixture();
+      await named(f.packaged('linux-x64'), 'linux-baseline');
+      await named(f.packaged('linux-x64-v3'), 'linux-v3');
+      await named(f.packaged('linux-x64-v4'), 'linux-v4');
+      const linuxPath = await f.uname('Linux x86_64');
+
+      const cpuV4 = join(f.root, 'cpuinfo-v4');
+      await writeFile(cpuV4, 'processor\t: 0\nflags\t\t: fpu sse4_2 avx2 avx512f\n');
+      expect(
+        launch(f.launcher, ['ls'], { home: f.home, path: linuxPath, extra: { SMOO_CPUINFO_PATH: cpuV4 } }).stdout,
+      ).toBe('linux-v4 [ls]');
+
+      const cpuV3 = join(f.root, 'cpuinfo-v3');
+      await writeFile(cpuV3, 'processor\t: 0\nflags\t\t: fpu sse4_2 avx2\n');
+      expect(
+        launch(f.launcher, ['ls'], { home: f.home, path: linuxPath, extra: { SMOO_CPUINFO_PATH: cpuV3 } }).stdout,
+      ).toBe('linux-v3 [ls]');
+
+      const cpuBase = join(f.root, 'cpuinfo-base');
+      await writeFile(cpuBase, 'processor\t: 0\nflags\t\t: fpu sse2\n');
+      expect(
+        launch(f.launcher, ['ls'], { home: f.home, path: linuxPath, extra: { SMOO_CPUINFO_PATH: cpuBase } }).stdout,
+      ).toBe('linux-baseline [ls]');
+    });
   });
 });

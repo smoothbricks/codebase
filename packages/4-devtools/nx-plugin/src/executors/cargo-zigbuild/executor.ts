@@ -135,14 +135,22 @@ async function rustLibdir(target: string): Promise<{ readonly path: string; read
  * otherwise compile the artifact's C against the build host's glibc headers,
  * which is exactly the build-host leak the zig toolchain exists to remove.
  */
-export function zigbuildEnv(env: NodeJS.ProcessEnv, target: string): NodeJS.ProcessEnv {
+export function zigbuildEnv(env: NodeJS.ProcessEnv, target: string, targetCpu?: string): NodeJS.ProcessEnv {
   const triple = cargoTriple(target);
   const underscored = triple.replaceAll('-', '_');
   const owned = new Set([
     ...['CC', 'CXX', 'AR', 'RANLIB'].flatMap((tool) => [`${tool}_${triple}`, `${tool}_${underscored}`]),
     `CARGO_TARGET_${underscored.toUpperCase()}_LINKER`,
   ]);
-  return Object.fromEntries(Object.entries(env).filter(([name]) => !owned.has(name)));
+  const filtered = Object.fromEntries(Object.entries(env).filter(([name]) => !owned.has(name)));
+  const cpu = targetCpu?.trim();
+  if (cpu !== undefined && cpu.length > 0 && cpu !== 'baseline') {
+    const rustflagsKey = `CARGO_TARGET_${underscored.toUpperCase()}_RUSTFLAGS`;
+    const existing = filtered[rustflagsKey]?.trim();
+    const flag = `-C target-cpu=${cpu}`;
+    filtered[rustflagsKey] = existing !== undefined && existing.length > 0 ? `${existing} ${flag}` : flag;
+  }
+  return filtered;
 }
 
 export interface ZigbuildCpuLease {
@@ -350,7 +358,7 @@ export default async function cargoZigbuildExecutor(
     producer === undefined
       ? undefined
       : `${producer.project}:${producer.target}:${producer.configuration ?? profileDir}`;
-  const buildEnv = zigbuildEnv(process.env, options.target);
+  const buildEnv = zigbuildEnv(process.env, options.target, options.targetCpu);
   const inherited = readInheritedCpuPool(buildEnv);
   const crateDir = path.dirname(manifestPath);
   const dirs = resolveCargoDirectories(crateDir, context.root, buildEnv, { manifestPath });

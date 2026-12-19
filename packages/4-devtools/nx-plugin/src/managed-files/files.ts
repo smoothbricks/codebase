@@ -1,6 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { managedAssetsRoot } from '../managed-assets.js';
+import { type ManagedNativeBinTrampolineSpec, renderManagedNativeBinTrampolines } from '../native-bin-trampoline.js';
 import type {
   NonEmptyArray,
   PackageCargoCredentialsConfig,
@@ -87,6 +88,8 @@ export interface ManagedFileContext {
   crossTestArchives: CiCrossTestArchive[];
   /** Cross-built Go test manifests discovered from `go-cross-test-build-<triple>` targets. */
   goCrossTestManifests?: readonly CiGoCrossTestManifest[];
+  /** Optional managed POSIX `sh` ISA-probing trampolines for native-CLI packages. */
+  nativeBinTrampolines?: readonly ManagedNativeBinTrampolineSpec[];
 }
 
 /** Maintained Nx 24.1.1 repairs, applied as an ordinary Bun patchedDependency over the registry release. */
@@ -377,16 +380,22 @@ function managedFileApplies(file: ManagedFileDescriptor, context: ManagedFileCon
 
 /** Test seam: the managed targets a repository of this shape gets, in file order. */
 export function managedFileTargetsForContext(context: ManagedFileContext): string[] {
-  return managedFiles.filter((file) => managedFileApplies(file, context)).map((file) => file.target);
+  return [
+    ...managedFiles.filter((file) => managedFileApplies(file, context)).map((file) => file.target),
+    ...(context.nativeBinTrampolines ?? []).map((spec) => spec.target),
+  ];
 }
 
 /** Render all packaged templates before staging any workspace changes. */
 export function renderManagedFiles(context: ManagedFileContext): ManagedFile[] {
-  return managedFiles.map((file) => ({
-    target: file.target,
-    content: managedFileApplies(file, context) ? getManagedContent(file, context) : null,
-    executable: file.executable,
-  }));
+  return [
+    ...managedFiles.map((file) => ({
+      target: file.target,
+      content: managedFileApplies(file, context) ? getManagedContent(file, context) : null,
+      executable: file.executable,
+    })),
+    ...renderManagedNativeBinTrampolines(context.nativeBinTrampolines ?? []),
+  ];
 }
 
 /** Renders a generated workflow through its real managed-file descriptor, so the context wiring is covered. */

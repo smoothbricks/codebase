@@ -30,6 +30,8 @@ export interface ScriptcInvocation {
   readonly output: string;
   readonly cwd: string;
   readonly triple: string;
+  /** Optional canonical LLVM target CPU (e.g. `apple-m5`, `x86-64-v3`). */
+  readonly targetCpu?: string;
   /** The staged FFI manifest, when the package calls C. */
   readonly ffi?: string;
 }
@@ -40,6 +42,7 @@ export interface ArchiveInvocation {
   readonly archive: string;
   readonly cwd: string;
   readonly triple: string;
+  readonly targetCpu?: string;
 }
 export interface ScriptcRunner {
   emit(invocation: EmitInvocation): Promise<boolean>;
@@ -128,7 +131,16 @@ export async function runScriptcNative(
     await writeFile(join(staging, 'package.json'), `${JSON.stringify({ type: 'module' })}\n`);
     let ffi: string | undefined;
     if (options.ffi !== undefined) {
-      ffi = await stageFfi(options.ffi, { cwd, staging, triple: options.triple }, runner);
+      ffi = await stageFfi(
+        options.ffi,
+        {
+          cwd,
+          staging,
+          triple: options.triple,
+          ...(options.targetCpu === undefined ? {} : { targetCpu: options.targetCpu }),
+        },
+        runner,
+      );
       if (ffi === undefined) return { success: false };
     }
     const binaries = join(cwd, options.outputDirectory);
@@ -140,6 +152,7 @@ export async function runScriptcNative(
         output: join(binaries, name),
         cwd,
         triple: options.triple,
+        ...(options.targetCpu === undefined ? {} : { targetCpu: options.targetCpu }),
         ...(ffi === undefined ? {} : { ffi }),
       };
       if (!(await runner.build(invocation))) {
@@ -274,7 +287,7 @@ function readFfiManifest(path: string): FfiManifest {
  */
 async function stageFfi(
   ffi: ScriptcNativeFfi,
-  where: { readonly cwd: string; readonly staging: string; readonly triple: string },
+  where: { readonly cwd: string; readonly staging: string; readonly triple: string; readonly targetCpu?: string },
   runner: ScriptcRunner,
 ): Promise<string | undefined> {
   const manifestPath = join(where.cwd, ffi.manifest);
@@ -288,7 +301,16 @@ async function stageFfi(
     const archive = join(where.staging, 'native', 'ffi.a');
     await mkdir(dirname(archive), { recursive: true });
     const sources = ffi.sources.map((source) => join(where.cwd, source));
-    if (!(await runner.archive({ sources, archive, cwd: where.cwd, triple: where.triple }))) return undefined;
+    if (
+      !(await runner.archive({
+        sources,
+        archive,
+        cwd: where.cwd,
+        triple: where.triple,
+        ...(where.targetCpu === undefined ? {} : { targetCpu: where.targetCpu }),
+      }))
+    )
+      return undefined;
     libraries.push(archive);
   }
   const staged = join(where.staging, 'ffi.json');
@@ -305,6 +327,7 @@ async function runTtsc(invocation: EmitInvocation): Promise<boolean> {
 
 /** The arguments of one `scriptc build`: the staged FFI manifest, when the package has one, rides as `--ffi`. */
 export function scriptcBuildArguments(invocation: ScriptcInvocation): string[] {
+  const cpu = invocation.targetCpu?.trim();
   return [
     'build',
     invocation.entry,
@@ -312,6 +335,7 @@ export function scriptcBuildArguments(invocation: ScriptcInvocation): string[] {
     invocation.output,
     '--strip',
     '--no-keep-llvm',
+    ...(cpu !== undefined && cpu.length > 0 && cpu !== 'baseline' ? [`--target-cpu=${cpu}`] : []),
     ...(invocation.ffi === undefined ? [] : ['--ffi', invocation.ffi]),
   ];
 }
@@ -340,11 +364,17 @@ export function scriptcBuildEnv(
  */
 export function zigArchiveCommands(invocation: ArchiveInvocation): string[][] {
   const compiled = invocation.sources.map((source, index) => ({ source, object: `${invocation.archive}.${index}.o` }));
+  const cpu = invocation.targetCpu?.trim();
+  const cpuFlag =
+    cpu !== undefined && cpu.length > 0 && cpu !== 'baseline'
+      ? [cpu.startsWith('x86-64-') ? `-march=${cpu}` : `-mcpu=${cpu}`]
+      : [];
   return [
     ...compiled.map(({ source, object }) => [
       'cc',
       '-target',
       invocation.triple,
+      ...cpuFlag,
       '-O2',
       '-fno-sanitize=undefined',
       '-c',

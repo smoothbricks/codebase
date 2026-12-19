@@ -28,6 +28,10 @@
     "release": {
       "type": "boolean",
       "description": "Compile cargo's release profile instead of dev."
+    },
+    "targetCpu": {
+      "type": "string",
+      "description": "Optional canonical LLVM target CPU (e.g. x86-64-v3, neoverse-v2) passed as -C target-cpu=<cpu>."
     }
   },
   "required": ["target", "manifestPath", "package", "output"],

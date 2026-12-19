@@ -1,4 +1,4 @@
-/** Shared artifact target naming conventions and ISA-aware TargetPlatform helpers; no graph construction or filesystem access. */
+/** Shared artifact target naming conventions and ISA-aware TargetPlatform helpers; no graph construction or filesystem imports. */
 export const MACOS_PLATFORM_TARGET_GLOBS = ['*-macos', '*-ios'] as const;
 export const LINUX_PLATFORM_TARGET_GLOBS = ['*-linux'] as const;
 export const PLATFORM_TARGET_GLOBS = [...MACOS_PLATFORM_TARGET_GLOBS, ...LINUX_PLATFORM_TARGET_GLOBS] as const;
@@ -50,10 +50,30 @@ export interface ParsedTargetPlatform {
 }
 
 export interface TargetCpuFlagOptions {
-  /** Nx configuration name; `production` always forces the portable baseline ISA. */
+  /**
+   * Nx configuration name. In `production`, targets without an explicit `@<isa_class>` always use
+   * the portable baseline (`apple-m1` / `baseline`) and ignore ambient env overrides, whereas
+   * targets that explicitly declare `@<isa_class>` (e.g. `darwin-arm64@apple-m5`) emit that ISA.
+   */
   readonly configuration?: string;
   /** Optional environment to read `SMOO_TARGET_CPU` / `SCRIPTC_TARGET_CPU` for dev/fleet native builds. */
   readonly env?: Readonly<NodeJS.ProcessEnv>;
+}
+
+export interface ParsedTargetNamePlatform {
+  /** Target prefix before `-<arch>-<targetFamily>[-<tier>]` or `-<targetFamily>[-<tier>]`. */
+  readonly prefix: string;
+  readonly family: 'darwin' | 'linux';
+  readonly targetFamily: 'macos' | 'linux';
+  readonly arch?: 'arm64' | 'x64';
+  readonly isaClass?: CanonicalIsaClass;
+}
+
+export interface HostCanonicalPlatformProbes {
+  readonly platform?: string;
+  readonly arch?: string;
+  readonly readSysctl?: (key: string) => string | null;
+  readonly readCpuInfo?: () => string | null;
 }
 
 const CPU_ALIASES: Readonly<Record<string, CanonicalIsaClass>> = {
@@ -115,6 +135,62 @@ const NEOVERSE_SATISFIES: Readonly<Record<string, ReadonlySet<CanonicalIsaClass>
   'neoverse-n2': new Set<CanonicalIsaClass>(['baseline', 'neoverse-n1', 'neoverse-n2']),
   'neoverse-v2': new Set<CanonicalIsaClass>(['baseline', 'neoverse-n1', 'neoverse-v1', 'neoverse-n2', 'neoverse-v2']),
 };
+
+const ISA_TIER_SUFFIXES: readonly (readonly [suffix: string, isaClass: CanonicalIsaClass])[] = [
+  ['neoverse-v2', 'neoverse-v2'],
+  ['neoverse-v1', 'neoverse-v1'],
+  ['neoverse-n2', 'neoverse-n2'],
+  ['neoverse-n1', 'neoverse-n1'],
+  ['m5', 'apple-m5'],
+  ['m4', 'apple-m4'],
+  ['m2', 'apple-m2'],
+  ['v4', 'x86-64-v4'],
+  ['v3', 'x86-64-v3'],
+  ['v2', 'x86-64-v2'],
+];
+
+const ISA_CLASS_TO_SUFFIX: Readonly<Partial<Record<CanonicalIsaClass, string>>> = {
+  'apple-m2': 'm2',
+  'apple-m4': 'm4',
+  'apple-m5': 'm5',
+  'x86-64-v2': 'v2',
+  'x86-64-v3': 'v3',
+  'x86-64-v4': 'v4',
+  'neoverse-n1': 'neoverse-n1',
+  'neoverse-n2': 'neoverse-n2',
+  'neoverse-v1': 'neoverse-v1',
+  'neoverse-v2': 'neoverse-v2',
+};
+
+/**
+ * Short directory/target suffix for a non-baseline ISA tier (e.g. `apple-m5` -> `m5`, `x86-64-v3` -> `v3`).
+ * Portable baseline tiers (`apple-m1`, `baseline`, or omitted) return `''`.
+ */
+export function isaTierSuffix(isaClass?: CanonicalIsaClass): string {
+  if (isaClass === undefined) return '';
+  return ISA_CLASS_TO_SUFFIX[isaClass] ?? '';
+}
+
+/** Inverse of `isaTierSuffix`: maps `m5` -> `apple-m5`, `v3` -> `x86-64-v3`, etc. */
+export function parseIsaTierSuffix(suffix: string): CanonicalIsaClass | undefined {
+  const normalized = suffix.trim().toLowerCase();
+  for (const [candidate, isaClass] of ISA_TIER_SUFFIXES) {
+    if (candidate === normalized) return isaClass;
+  }
+  return undefined;
+}
+
+/** Numeric rank within a platform's ISA family for selecting the highest compatible tier. */
+export function isaTierRank(isaClass?: CanonicalIsaClass): number {
+  if (isaClass === undefined || isaClass === 'baseline') return 0;
+  const apple = APPLE_SILICON_RANK[isaClass];
+  if (apple !== undefined) return apple;
+  const x86 = X86_64_RANK[isaClass];
+  if (x86 !== undefined) return x86;
+  const neoverse = NEOVERSE_SATISFIES[isaClass];
+  if (neoverse !== undefined) return neoverse.size;
+  return 0;
+}
 
 /**
  * Collapse a physical CPU name or alias to its canonical LLVM ISA equivalence class.
@@ -199,13 +275,94 @@ export function platformBase(platform: string): string {
   return parseTargetPlatform(platform).base;
 }
 
-/** Portable baseline ISA class used for `production` release builds and unmarked workers. */
+/**
+ * Directory name under `dist/bin/` or `.cache/bin/` for a concrete platform.
+ * Portable baselines keep `<os>-<arch>` (`darwin-arm64`, `linux-x64`); explicit ISA tiers
+ * append `-<tier>` (`darwin-arm64-m5`, `linux-x64-v3`).
+ */
+export function platformBinDirectory(platform: string): string {
+  const parsed = parseTargetPlatform(platform);
+  const suffix = isaTierSuffix(parsed.isaClass);
+  return suffix === '' ? parsed.base : `${parsed.base}-${suffix}`;
+}
+
+/**
+ * Nx target suffix for a concrete platform (`arm64-macos`, `arm64-macos-m5`, `x64-linux-v3`).
+ */
+export function platformTargetSuffix(platform: string): string {
+  const parsed = parseTargetPlatform(platform);
+  const targetFamily = parsed.os === 'darwin' ? 'macos' : parsed.os === 'linux' ? 'linux' : null;
+  if (targetFamily === null) {
+    throw new Error(`Unsupported platform family for target suffix: ${platform}`);
+  }
+  const suffix = isaTierSuffix(parsed.isaClass);
+  return suffix === '' ? `${parsed.arch}-${targetFamily}` : `${parsed.arch}-${targetFamily}-${suffix}`;
+}
+
+/** Portable baseline ISA class used for unmarked release builds and unmarked workers. */
 export function defaultPortableTargetCpu(platform: string): CanonicalIsaClass {
   const parsed = parseTargetPlatform(platform);
   if (parsed.os === 'darwin' && parsed.arch === 'arm64') {
     return 'apple-m1';
   }
   return 'baseline';
+}
+
+/**
+ * Resolve the effective concrete platform list for a package given optional workspace-level
+ * `smoo.platforms` and package-level `smoo.platforms`.
+ *
+ * Rules:
+ * - Explicit tiers only: never infers unlisted tiers (such as `apple-m2`, `apple-m3`, or `apple-m4`).
+ * - Package-level `smoo.platforms` narrows (never explodes) the workspace list:
+ *   - An untiered package entry like `darwin-arm64` inherits the workspace's declared `darwin-arm64@*`
+ *     tiers (e.g. `darwin-arm64@apple-m1` + `darwin-arm64@apple-m5`).
+ *   - A tiered package entry like `darwin-arm64@apple-m1` pins that exact tier.
+ */
+export function resolvePackagePlatforms(
+  workspacePlatforms?: readonly string[],
+  packagePlatforms?: readonly string[],
+): string[] {
+  const canonicalizeList = (entries: readonly string[] | undefined, source: string): ParsedTargetPlatform[] => {
+    if (entries === undefined) return [];
+    const out: ParsedTargetPlatform[] = [];
+    for (const entry of entries) {
+      if (entry.trim() === 'host') {
+        throw new Error(`${source}: smoo.platforms must name concrete platforms`);
+      }
+      out.push(parseTargetPlatform(entry));
+    }
+    return out;
+  };
+
+  const ws = canonicalizeList(workspacePlatforms, 'workspace');
+  const pkg = canonicalizeList(packagePlatforms, 'package');
+
+  const dedupe = (items: readonly string[]): string[] => [...new Set(items)];
+
+  if (pkg.length === 0) {
+    return dedupe(ws.map((item) => item.canonical));
+  }
+  if (ws.length === 0) {
+    return dedupe(pkg.map((item) => item.canonical));
+  }
+
+  const resolved: string[] = [];
+  for (const entry of pkg) {
+    if (entry.isaClass !== undefined) {
+      resolved.push(entry.canonical);
+      continue;
+    }
+    const inherited = ws.filter((candidate) =>
+      entry.arch === 'any' ? candidate.os === entry.os : candidate.base === entry.base,
+    );
+    if (inherited.length > 0) {
+      for (const item of inherited) resolved.push(item.canonical);
+    } else {
+      resolved.push(entry.canonical);
+    }
+  }
+  return dedupe(resolved);
 }
 
 /**
@@ -246,16 +403,18 @@ export function isPlatformCompatible(workerPlatform: string, requiredPlatform: s
 
 /**
  * Resolve the effective canonical LLVM target CPU for a build.
- * `production` release builds ALWAYS default to the portable baseline (`apple-m1` / `baseline`),
- * ignoring ambient dev/fleet `SMOO_TARGET_CPU` / `SCRIPTC_TARGET_CPU` overrides.
+ * - An explicit `@<isa_class>` (e.g. `darwin-arm64@apple-m5`) ALWAYS resolves to that ISA class,
+ *   even in `production` release builds.
+ * - Unmarked platforms in `production` always fall back to the portable baseline (`apple-m1` / `baseline`),
+ *   ignoring ambient dev/fleet `SMOO_TARGET_CPU` / `SCRIPTC_TARGET_CPU` overrides.
  */
 export function resolveEffectiveTargetCpu(platform: string, options: TargetCpuFlagOptions = {}): CanonicalIsaClass {
   const parsed = parseTargetPlatform(platform);
-  if (options.configuration === RELEASE_CONFIGURATION) {
-    return defaultPortableTargetCpu(parsed.base);
-  }
   if (parsed.isaClass !== undefined) {
     return parsed.isaClass;
+  }
+  if (options.configuration === RELEASE_CONFIGURATION) {
+    return defaultPortableTargetCpu(parsed.base);
   }
   const envCpu = options.env?.SMOO_TARGET_CPU?.trim() || options.env?.SCRIPTC_TARGET_CPU?.trim();
   if (envCpu !== undefined && envCpu.length > 0) {
@@ -284,17 +443,178 @@ export function scriptcTargetCpuFlags(platform: string, options: TargetCpuFlagOp
   return cpu === 'baseline' ? [] : [`--target-cpu=${cpu}`];
 }
 
+/**
+ * Classify an Apple Silicon host's canonical LLVM ISA equivalence class from macOS `sysctl` probes.
+ * `machdep.cpu.brand_string` distinguishes M5 / M4 / M2-or-M3 (collapsed to `apple-m2`) / M1;
+ * `hw.optional.arm.FEAT_CSSC` (`= 1`) serves as a hardware feature fallback when the brand string is absent.
+ */
+export function classifyDarwinArm64Isa(probes: {
+  readonly brandString?: string | null;
+  readonly featCssc?: string | number | null;
+}): CanonicalIsaClass {
+  const brand = probes.brandString?.trim() ?? '';
+  if (/\bapple\s+m5\b/i.test(brand)) return 'apple-m5';
+  if (/\bapple\s+m4\b/i.test(brand)) return 'apple-m4';
+  if (/\bapple\s+m[23]\b/i.test(brand)) return 'apple-m2';
+  if (/\bapple\s+m1\b/i.test(brand)) return 'apple-m1';
+  if (String(probes.featCssc ?? '').trim() === '1') return 'apple-m4';
+  return 'apple-m1';
+}
+
+/**
+ * Classify a Linux x86-64 host's canonical microarchitecture level from `/proc/cpuinfo` `flags`.
+ */
+export function classifyLinuxX64Isa(cpuinfo: string): CanonicalIsaClass {
+  const flags = new Set<string>();
+  for (const line of cpuinfo.split(/\r?\n/)) {
+    const match = /^flags\s*:\s*(.+)$/i.exec(line);
+    if (match?.[1] === undefined) continue;
+    for (const token of match[1].toLowerCase().split(/\s+/)) {
+      if (token.length > 0) flags.add(token);
+    }
+  }
+  if (flags.has('avx512f')) return 'x86-64-v4';
+  if (flags.has('avx2')) return 'x86-64-v3';
+  if (flags.has('sse4_2')) return 'x86-64-v2';
+  return 'baseline';
+}
+
+function defaultReadSysctl(key: string): string | null {
+  try {
+    if (typeof process === 'undefined' || typeof process.getBuiltinModule !== 'function') return null;
+    const cp = process.getBuiltinModule('node:child_process');
+    const res = cp.spawnSync('sysctl', ['-n', key], { encoding: 'utf8', timeout: 2000 });
+    if (res.status !== 0 || typeof res.stdout !== 'string') return null;
+    const trimmed = res.stdout.trim();
+    return trimmed.length > 0 ? trimmed : null;
+  } catch {
+    return null;
+  }
+}
+
+function defaultReadCpuInfo(): string | null {
+  try {
+    if (typeof process === 'undefined' || typeof process.getBuiltinModule !== 'function') return null;
+    const fs = process.getBuiltinModule('node:fs');
+    return fs.readFileSync('/proc/cpuinfo', 'utf8');
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Detect the running host's single canonical `<os>-<arch>[@<isa_class>]` platform.
+ * - Darwin arm64: probes `machdep.cpu.brand_string` / `hw.optional.arm.FEAT_CSSC`
+ *   (`darwin-arm64@apple-m5` on M5, `@apple-m4` on M4, `@apple-m2` on M2/M3, `@apple-m1` on M1).
+ * - Linux x64: probes `/proc/cpuinfo` (`linux-x64@x86-64-v4|v3|v2|baseline`).
+ * - Darwin x64 / Linux arm64: returns `darwin-x64` / `linux-arm64`.
+ */
+export function detectHostCanonicalPlatform(probes: HostCanonicalPlatformProbes = {}): string | null {
+  const platform = probes.platform ?? (typeof process !== 'undefined' ? process.platform : '');
+  const arch = probes.arch ?? (typeof process !== 'undefined' ? process.arch : '');
+  if (platform === 'darwin') {
+    if (arch === 'arm64') {
+      const readSysctl = probes.readSysctl ?? defaultReadSysctl;
+      const isa = classifyDarwinArm64Isa({
+        brandString: readSysctl('machdep.cpu.brand_string'),
+        featCssc: readSysctl('hw.optional.arm.FEAT_CSSC'),
+      });
+      return formatTargetPlatform('darwin-arm64', isa);
+    }
+    if (arch === 'x64') return 'darwin-x64';
+    return null;
+  }
+  if (platform === 'linux') {
+    if (arch === 'x64') {
+      const readCpuInfo = probes.readCpuInfo ?? defaultReadCpuInfo;
+      const cpuinfo = readCpuInfo();
+      const isa = cpuinfo === null ? 'baseline' : classifyLinuxX64Isa(cpuinfo);
+      return formatTargetPlatform('linux-x64', isa);
+    }
+    if (arch === 'arm64') return 'linux-arm64';
+    return null;
+  }
+  return null;
+}
+
+/**
+ * Parse a platform-suffixed Nx target name (e.g. `cli-arm64-macos`, `cli-arm64-macos-m5`,
+ * `scriptc-x64-linux-v3`, `bundle-macos`). Returns `null` for non-platform targets.
+ */
+export function parseTargetNamePlatform(name: string): ParsedTargetNamePlatform | null {
+  let baseName = name;
+  let isaClass: CanonicalIsaClass | undefined;
+  for (const [suffix, candidateIsa] of ISA_TIER_SUFFIXES) {
+    if (name.endsWith(`-${suffix}`)) {
+      baseName = name.slice(0, -(suffix.length + 1));
+      isaClass = candidateIsa;
+      break;
+    }
+  }
+
+  let family: 'darwin' | 'linux' | undefined;
+  let targetFamily: 'macos' | 'linux' | undefined;
+  let familySuffixLength = 0;
+  for (const glob of MACOS_PLATFORM_TARGET_GLOBS) {
+    const suffix = glob.slice(1);
+    if (baseName.endsWith(suffix)) {
+      family = 'darwin';
+      targetFamily = 'macos';
+      familySuffixLength = suffix.length;
+      break;
+    }
+  }
+  if (family === undefined) {
+    for (const glob of LINUX_PLATFORM_TARGET_GLOBS) {
+      const suffix = glob.slice(1);
+      if (baseName.endsWith(suffix)) {
+        family = 'linux';
+        targetFamily = 'linux';
+        familySuffixLength = suffix.length;
+        break;
+      }
+    }
+  }
+  if (family === undefined || targetFamily === undefined) return null;
+
+  const beforeFamily = baseName.slice(0, baseName.length - familySuffixLength);
+  let arch: 'arm64' | 'x64' | undefined;
+  let prefix = beforeFamily;
+  if (beforeFamily.endsWith('-arm64')) {
+    arch = 'arm64';
+    prefix = beforeFamily.slice(0, -'-arm64'.length);
+  } else if (beforeFamily.endsWith('-x64')) {
+    arch = 'x64';
+    prefix = beforeFamily.slice(0, -'-x64'.length);
+  }
+
+  if (isaClass !== undefined) {
+    if (isaClass.startsWith('apple-m') && (family !== 'darwin' || (arch !== undefined && arch !== 'arm64'))) {
+      return null;
+    }
+    if (isaClass.startsWith('x86-64-') && arch !== undefined && arch !== 'x64') {
+      return null;
+    }
+    if (isaClass.startsWith('neoverse-') && arch !== undefined && arch !== 'arm64') {
+      return null;
+    }
+  }
+
+  return {
+    prefix,
+    family,
+    targetFamily,
+    ...(arch === undefined ? {} : { arch }),
+    ...(isaClass === undefined ? {} : { isaClass }),
+  };
+}
+
 /** An execution constraint, not the machine on which the graph happened to be read. */
 export function resolveTargetPlatform(
   name: string,
   explicit?: string,
   platforms?: readonly string[],
 ): string | undefined {
-  const family = MACOS_PLATFORM_TARGET_GLOBS.some((glob) => name.endsWith(glob.slice(1)))
-    ? 'darwin'
-    : LINUX_PLATFORM_TARGET_GLOBS.some((glob) => name.endsWith(glob.slice(1)))
-      ? 'linux'
-      : undefined;
   if (explicit === 'host')
     throw new Error(`${name}: host is not a target platform; omit it or declare a concrete platform`);
   if (platforms?.includes('host')) throw new Error(`${name}: smoo.platforms must name concrete platforms`);
@@ -303,23 +623,25 @@ export function resolveTargetPlatform(
   const canonicalPlatforms = platforms?.map((entry) =>
     entry.includes('@') ? parseTargetPlatform(entry).canonical : entry,
   );
-  if (family === undefined)
+  const parsedName = parseTargetNamePlatform(name);
+  if (parsedName === null)
     return (
       canonicalExplicit ??
       (canonicalPlatforms !== undefined && canonicalPlatforms.length > 0 ? canonicalPlatforms[0] : undefined)
     );
-  const stem = name.slice(0, name.lastIndexOf('-'));
-  const arch = stem.endsWith('-arm64') ? 'arm64' : stem.endsWith('-x64') ? 'x64' : undefined;
-  const required = `${family}-${arch ?? 'any'}`;
+  const requiredBase = `${parsedName.family}-${parsedName.arch ?? 'any'}`;
+  const required =
+    parsedName.isaClass === undefined ? requiredBase : formatTargetPlatform(requiredBase, parsedName.isaClass);
   const explicitBase = canonicalExplicit === undefined ? undefined : platformBase(canonicalExplicit);
   if (
     explicitBase !== undefined &&
-    (!explicitBase.startsWith(`${family}-`) || (arch !== undefined && explicitBase !== required))
+    (!explicitBase.startsWith(`${parsedName.family}-`) ||
+      (parsedName.arch !== undefined && explicitBase !== requiredBase))
   ) {
-    throw new Error(`${name}: platform ${explicit} conflicts with ${required}`);
+    throw new Error(`${name}: platform ${explicit} conflicts with ${requiredBase}`);
   }
-  if (arch !== undefined || canonicalExplicit !== undefined) return canonicalExplicit ?? required;
-  const matching = canonicalPlatforms?.filter((platform) => platformBase(platform).startsWith(`${family}-`));
+  if (parsedName.arch !== undefined || canonicalExplicit !== undefined) return canonicalExplicit ?? required;
+  const matching = canonicalPlatforms?.filter((platform) => platformBase(platform).startsWith(`${parsedName.family}-`));
   return matching?.length === 1 ? matching[0] : required;
 }
 

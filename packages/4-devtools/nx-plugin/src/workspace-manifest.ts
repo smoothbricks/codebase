@@ -366,6 +366,8 @@ export interface PackageGitSourceConfig {
 }
 
 export interface PackageSmooConfig {
+  /** Explicit concrete target platforms / ISA tiers for workspace or package builds (e.g. `darwin-arm64@apple-m1`, `darwin-arm64@apple-m5`, `linux-x64`, `linux-arm64`). */
+  platforms?: string[];
   github?: PackageSmooGithub;
   privateNpm?: PackagePrivateNpmConfig;
   /** Declared self-hosted Nx remote cache; absent means local caching only. */

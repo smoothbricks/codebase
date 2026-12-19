@@ -11,4 +11,6 @@ export interface CargoZigbuildOptions {
   output: string;
   /** Compile cargo's `release` profile instead of `dev`. */
   release?: boolean;
+  /** Optional canonical LLVM target CPU (e.g. `x86-64-v3`, `neoverse-v2`) passed via `-C target-cpu=<cpu>`. */
+  targetCpu?: string;
 }

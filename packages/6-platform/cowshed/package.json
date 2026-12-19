@@ -401,6 +401,63 @@
           }
         }
       },
+      "cli-arm64-macos-m5": {
+        "executor": "@smoothbricks/nx-plugin:bounded-exec",
+        "cache": true,
+        "inputs": [
+          "{workspaceRoot}/packages/4-devtools/build-inputs/src/**/*.ts",
+          "!{workspaceRoot}/packages/4-devtools/build-inputs/src/**/*.test.ts",
+          "{projectRoot}/**/*.rs",
+          "!{projectRoot}/crates/cowshed-cli/tests/**/*.rs",
+          "{projectRoot}/skills/cowshed/SKILL.md",
+          "{projectRoot}/crates/**/*.js",
+          "{projectRoot}/**/Cargo.toml",
+          "{workspaceRoot}/Cargo.toml",
+          {
+            "externalDependencies": [
+              "cargo-lock:packages/6-platform/cowshed"
+            ]
+          },
+          "{workspaceRoot}/.cargo/config.toml",
+          "{projectRoot}/.cargo/config.toml",
+          "{projectRoot}/scripts/*.sh",
+          "!{projectRoot}/**/target/**",
+          {
+            "json": "{projectRoot}/package.json"
+          },
+          {
+            "externalDependencies": [
+              "@napi-rs/cli",
+              "bun-lock-runtime:packages/4-devtools/build-inputs"
+            ]
+          },
+          "cargoToolchain"
+        ],
+        "//": "Explicit apple-m5 ISA tier build of cowshed for Darwin arm64 (.cache/bin/darwin-arm64-m5 in dev, dist/bin/darwin-arm64-m5 in production). Passes -C target-cpu=apple-m5 even in :production because this target explicitly opts into the apple-m5 tier.",
+        "outputs": [
+          "{projectRoot}/{options.outputDir}/cowshed",
+          "{projectRoot}/{options.outputDir}/.build-inputs.json"
+        ],
+        "options": {
+          "cwd": "packages/6-platform/cowshed",
+          "outputDir": ".cache/bin/darwin-arm64-m5",
+          "timeoutMs": 1200000,
+          "killAfterMs": 10000,
+          "command": "./node_modules/.bin/napi build --bin cowshed --target aarch64-apple-darwin --manifest-path crates/cowshed-cli/Cargo.toml --package cowshed-cli --output-dir {args.outputDir} && node \"$(realpath ../../../node_modules/@smoothbricks/nx-plugin)/../build-inputs/dist/ts/bin/smoo-nx-build-inputs.js\" --manifest-path crates/cowshed-cli/Cargo.toml --dep-info aarch64-apple-darwin/debug/cowshed.d --output {args.outputDir}",
+          "env": {
+            "CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS": "-C target-cpu=apple-m5"
+          }
+        },
+        "configurations": {
+          "production": {
+            "outputDir": "dist/bin/darwin-arm64-m5",
+            "command": "./node_modules/.bin/napi build --release --bin cowshed --target aarch64-apple-darwin --manifest-path crates/cowshed-cli/Cargo.toml --package cowshed-cli --output-dir {args.outputDir} && node \"$(realpath ../../../node_modules/@smoothbricks/nx-plugin)/../build-inputs/dist/ts/bin/smoo-nx-build-inputs.js\" --manifest-path crates/cowshed-cli/Cargo.toml --dep-info aarch64-apple-darwin/release/cowshed.d --output {args.outputDir}",
+            "env": {
+              "CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS": "-C target-cpu=apple-m5"
+            }
+          }
+        }
+      },
       "cli-x64-macos": {
         "executor": "@smoothbricks/nx-plugin:bounded-exec",
         "cache": true,
@@ -748,6 +805,41 @@
           }
         }
       },
+      "helper-arm64-macos-m5": {
+        "executor": "nx:run-commands",
+        "cache": true,
+        "metadata": {
+          "ownedBy": "cowshed:cli-native"
+        },
+        "//": "cowshed-helper beside cli-arm64-macos-m5 binary (<outputDir>/cowshed-helper), copied from helper-bin-arm64-macos so the apple-m5 distribution carries its helper.",
+        "dependsOn": [
+          "helper-bin-arm64-macos"
+        ],
+        "inputs": [
+          {
+            "dependentTasksOutputFiles": "**/cowshed-helper",
+            "transitive": false
+          },
+          {
+            "externalDependencies": []
+          }
+        ],
+        "outputs": [
+          "{projectRoot}/{options.outputDir}/cowshed-helper"
+        ],
+        "options": {
+          "cwd": "packages/6-platform/cowshed",
+          "outputDir": ".cache/bin/darwin-arm64-m5",
+          "built": ".cache/helper/darwin-arm64/debug",
+          "command": "mkdir -p {args.outputDir} && cp {args.built}/cowshed-helper {args.outputDir}/cowshed-helper.partial && chmod 0755 {args.outputDir}/cowshed-helper.partial && mv {args.outputDir}/cowshed-helper.partial {args.outputDir}/cowshed-helper"
+        },
+        "configurations": {
+          "production": {
+            "outputDir": "dist/bin/darwin-arm64-m5",
+            "built": ".cache/helper/darwin-arm64/release"
+          }
+        }
+      },
       "helper-x64-macos": {
         "executor": "nx:run-commands",
         "cache": true,
@@ -886,6 +978,42 @@
         "configurations": {
           "production": {
             "outputDir": "dist/bin/darwin-arm64"
+          }
+        }
+      },
+      "cli-record-arm64-macos-m5": {
+        "executor": "nx:run-commands",
+        "cache": true,
+        "metadata": {
+          "ownedBy": "cowshed:cli-native"
+        },
+        "//": "Release record beside cli-arm64-macos-m5 binary (<outputDir>/cowshed.build).",
+        "dependsOn": [
+          "cli-arm64-macos-m5",
+          "helper-arm64-macos-m5"
+        ],
+        "inputs": [
+          "{projectRoot}/scripts/release-record.ts",
+          "bunToolchain",
+          {
+            "runtime": "sh node_modules/@smoothbricks/nx-plugin/runtime-input.sh env GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 git rev-parse HEAD"
+          },
+          {
+            "dependentTasksOutputFiles": "**/cowshed",
+            "transitive": false
+          }
+        ],
+        "outputs": [
+          "{projectRoot}/{options.outputDir}/cowshed.build"
+        ],
+        "options": {
+          "cwd": "packages/6-platform/cowshed",
+          "outputDir": ".cache/bin/darwin-arm64-m5",
+          "command": "bun scripts/release-record.ts {args.outputDir}/cowshed"
+        },
+        "configurations": {
+          "production": {
+            "outputDir": "dist/bin/darwin-arm64-m5"
           }
         }
       },

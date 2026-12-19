@@ -20,6 +20,7 @@ use cowshed_core::{CowshedError, Result, ValidatedHostStorage};
 use cowshed_os::deadline::{Deadline, RunError};
 use cowshed_os::namespace::{HostNamespace, TestNamespace};
 
+use cowshed_os::test_backstop::CommandBackstop as _;
 #[cfg(target_os = "macos")]
 use std::collections::VecDeque;
 use std::ffi::OsString;
@@ -688,6 +689,7 @@ fn a_debug_build_is_never_installed_as_the_supervised_binary() {
     let mut cli_targets = vec![RELEASE_CLI_TARGET];
     for candidate in [
         "cli-arm64-macos",
+        "cli-arm64-macos-m5",
         "cli-x64-macos",
         "cli-x64-linux",
         "cli-arm64-linux",
@@ -869,4 +871,95 @@ fn removing_the_installed_cowshed_takes_the_stable_name_every_copy_and_every_rec
         RemovalOutcome::AlreadyAbsent
     );
     fs::remove_dir_all(&home).unwrap();
+}
+
+#[test]
+fn launcher_selects_and_falls_back_across_isa_tiers() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let manifest_dir = PathBuf::from(
+        std::env::var_os("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR set at runtime"),
+    );
+    let package_root = manifest_dir
+        .parent()
+        .and_then(Path::parent)
+        .expect("cowshed package root");
+    let source_launcher = package_root.join("bin").join("cowshed");
+
+    // Verify cli-arm64-macos-m5 carries explicit -C target-cpu=apple-m5 even in production.
+    let package: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(package_root.join("package.json")).expect("cowshed package.json"),
+    )
+    .expect("package.json is JSON");
+    let m5 = &package["nx"]["targets"]["cli-arm64-macos-m5"];
+    assert_eq!(
+        m5["configurations"]["production"]["outputDir"].as_str(),
+        Some("dist/bin/darwin-arm64-m5")
+    );
+    assert_eq!(
+        m5["configurations"]["production"]["env"]["CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS"]
+            .as_str(),
+        Some("-C target-cpu=apple-m5")
+    );
+
+    let root = scratch_home("isa-tier-launcher");
+    let pkg = root.join("pkg");
+    let bin_dir = pkg.join("bin");
+    fs::create_dir_all(&bin_dir).expect("bin dir");
+    let launcher = bin_dir.join("cowshed");
+    fs::copy(&source_launcher, &launcher).expect("copy launcher");
+    fs::set_permissions(&launcher, fs::Permissions::from_mode(0o755)).expect("chmod launcher");
+
+    let write_stub = |path: &Path, body: &str| {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).expect("parent dir");
+        }
+        fs::write(path, format!("#!/bin/sh\n{body}\n")).expect("write stub");
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).expect("chmod stub");
+    };
+
+    let m1_bin = pkg.join("dist/bin/darwin-arm64/cowshed");
+    let m5_bin = pkg.join("dist/bin/darwin-arm64-m5/cowshed");
+    write_stub(&m1_bin, "printf 'm1'");
+    write_stub(&m5_bin, "printf 'm5'");
+
+    let make_fake_host = |name: &str, cssc: &str, brand: &str| {
+        let fake_bin = root.join(format!("fake-{name}"));
+        write_stub(&fake_bin.join("uname"), "echo 'Darwin arm64'");
+        write_stub(
+            &fake_bin.join("sysctl"),
+            &format!(
+                "key=$2\ncase \"$key\" in\n  hw.optional.arm.FEAT_CSSC) echo '{cssc}' ;;\n  machdep.cpu.brand_string) echo '{brand}' ;;\n  *) exit 1 ;;\nesac"
+            ),
+        );
+        fake_bin
+    };
+
+    let base_path = std::env::var("PATH").unwrap_or_default();
+    let run_with_host = |fake_bin: &Path| {
+        let out = std::process::Command::new(&launcher)
+            .arg("setup")
+            .env_clear()
+            .env("HOME", root.join("home"))
+            .env("PATH", format!("{}:{base_path}", fake_bin.display()))
+            .output_bounded()
+            .expect("run launcher");
+        assert!(
+            out.status.success(),
+            "launcher failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).expect("utf8 stdout")
+    };
+
+    let m5_host = make_fake_host("m5", "1", "Apple M5 Max");
+    let m1_host = make_fake_host("m1", "0", "Apple M1");
+
+    // 1. M5 host with m5 present -> runs m5.
+    assert_eq!(run_with_host(&m5_host), "m5");
+    // 2. M1 host with m5 present -> skips m5 and runs m1.
+    assert_eq!(run_with_host(&m1_host), "m1");
+    // 3. M5 host with m5 absent -> falls back to m1.
+    fs::remove_file(&m5_bin).expect("remove m5 binary");
+    assert_eq!(run_with_host(&m5_host), "m1");
 }
