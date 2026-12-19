@@ -353,17 +353,30 @@ export function attributeCargoWorkspacePackages(
   packages: readonly CargoWorkspacePackage[],
   projects: readonly CargoWorkspaceProject[],
 ): AttributedCargoWorkspacePackage[] {
-  const bySpecificity = [...projects].sort((left, right) => {
-    const leftDepth = left.root === '.' ? 0 : left.root.split('/').length;
-    const rightDepth = right.root === '.' ? 0 : right.root.split('/').length;
-    return rightDepth - leftDepth || left.name.localeCompare(right.name);
-  });
+  const byRoot = new Map<string, CargoWorkspaceProject>();
+  for (const project of projects) {
+    const existing = byRoot.get(project.root);
+    if (existing === undefined || project.name.localeCompare(existing.name) < 0) {
+      byRoot.set(project.root, project);
+    }
+  }
+  const rootProject = byRoot.get('.');
   const attributed: AttributedCargoWorkspacePackage[] = [];
   for (const pkg of packages) {
-    const owner = bySpecificity.find(
-      (project) => project.root === '.' || pkg.dir === project.root || pkg.dir.startsWith(`${project.root}/`),
-    );
-    if (owner) {
+    let owner: CargoWorkspaceProject | undefined;
+    let cur = pkg.dir;
+    while (cur !== '' && cur !== '.') {
+      const hit = byRoot.get(cur);
+      if (hit !== undefined) {
+        owner = hit;
+        break;
+      }
+      const slash = cur.lastIndexOf('/');
+      if (slash === -1) break;
+      cur = cur.slice(0, slash);
+    }
+    if (owner === undefined) owner = rootProject;
+    if (owner !== undefined) {
       attributed.push({ ...pkg, projectName: owner.name, projectRoot: owner.root });
     }
   }

@@ -1458,8 +1458,44 @@ function includeSpellingsOf(root: string, source: string, hash: string): readonl
 
 const SCAN_SKIPPED: ReadonlySet<string> = new Set(HASH_SKIPPED_DIRECTORIES);
 
+const rustSourcesByPackageCache = new WeakMap<
+  CargoSourceIndex,
+  ReadonlyMap<string, readonly (readonly [string, string])[]>
+>();
+
+function getRustSourcesByPackage(index: CargoSourceIndex): ReadonlyMap<string, readonly (readonly [string, string])[]> {
+  const cached = rustSourcesByPackageCache.get(index);
+  if (cached !== undefined) return cached;
+  const byPackage = new Map<string, (readonly [string, string])[]>();
+  for (const [source, hash] of index.rustSources) {
+    let directory = dirname(source);
+    for (;;) {
+      if (index.packageDirectories.has(directory)) {
+        let list = byPackage.get(directory);
+        if (list === undefined) {
+          list = [];
+          byPackage.set(directory, list);
+        }
+        list.push([source, hash]);
+        break;
+      }
+      if (SCAN_SKIPPED.has(basename(directory))) break;
+      const parent = dirname(directory);
+      if (parent === directory) break;
+      directory = parent;
+    }
+  }
+  rustSourcesByPackageCache.set(index, byPackage);
+  return byPackage;
+}
+
 /** The indexed Rust sources of the package at `root`, with their hashes: none beneath a nested package or a skipped directory. */
 function* packageRustSources(root: string, index: CargoSourceIndex): Generator<readonly [string, string]> {
+  if (index.packageDirectories.has(root)) {
+    const entries = getRustSourcesByPackage(index).get(root);
+    if (entries !== undefined) yield* entries;
+    return;
+  }
   const prefix = `${root}${sep}`;
   sources: for (const [source, hash] of index.rustSources) {
     if (!source.startsWith(prefix)) continue;
