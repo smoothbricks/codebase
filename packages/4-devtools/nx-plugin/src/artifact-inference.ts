@@ -780,7 +780,9 @@ export function classifyProducerArtifactRoles(input: ClassifyProducerInput): rea
  * Strip `//` and `/* ... * /` comments while preserving string literals and `/// <reference path=... />` directives.
  */
 function stripCommentsPreservingLiterals(text: string): string {
+  if (!text.includes('//') && !text.includes('/*')) return text;
   const out: string[] = [];
+  let segStart = 0;
   let i = 0;
   const len = text.length;
   while (i < len) {
@@ -788,25 +790,31 @@ function stripCommentsPreservingLiterals(text: string): string {
     if (ch === '/' && text[i + 1] === '/') {
       if (text[i + 2] === '/' && text.slice(i, i + 40).includes('<reference')) {
         const nl = text.indexOf('\n', i);
-        if (nl === -1) {
-          out.push(text.slice(i));
-          break;
-        }
-        out.push(text.slice(i, nl + 1));
+        if (nl === -1) break;
         i = nl + 1;
         continue;
       }
+      if (i > segStart) out.push(text.slice(segStart, i));
       const nl = text.indexOf('\n', i + 2);
-      if (nl === -1) break;
+      if (nl === -1) {
+        segStart = len;
+        break;
+      }
       out.push('\n');
       i = nl + 1;
+      segStart = i;
       continue;
     }
     if (ch === '/' && text[i + 1] === '*') {
+      if (i > segStart) out.push(text.slice(segStart, i));
       const end = text.indexOf('*/', i + 2);
-      if (end === -1) break;
+      if (end === -1) {
+        segStart = len;
+        break;
+      }
       out.push(' ');
       i = end + 2;
+      segStart = i;
       continue;
     }
     if (ch === '"' || ch === "'" || ch === '`') {
@@ -823,13 +831,13 @@ function stripCommentsPreservingLiterals(text: string): string {
         }
         j += 1;
       }
-      out.push(text.slice(i, j));
       i = j;
       continue;
     }
-    if (ch !== undefined) out.push(ch);
     i += 1;
   }
+  if (segStart === 0) return text;
+  if (segStart < len) out.push(text.slice(segStart));
   return out.join('');
 }
 
@@ -844,17 +852,27 @@ const RUST_PATH_ATTR_RE = /#\[\s*path\s*=\s*"([^"]+)"\s*\]/gu;
 const RUST_CARGO_DIRECTIVE_RE = /cargo::?(?:rerun-if-changed|rustc-link-search)=(?:native=)?([^\s"\\)]+)/gu;
 
 export function extractTypeScriptSpecifiers(text: string, includeDistLiterals: boolean): string[] {
+  const hasImportLike =
+    text.includes('import') || text.includes('export') || text.includes('require') || text.includes('URL');
+  const hasTripleSlash = text.includes('<reference');
+  const hasDist = includeDistLiterals && text.includes('dist');
+  if (!hasImportLike && !hasTripleSlash && !hasDist) return [];
+
   const cleaned = stripCommentsPreservingLiterals(text);
   const found = new Set<string>();
-  for (const match of cleaned.matchAll(TS_IMPORT_RE)) {
-    const spec = match[1];
-    if (spec !== undefined && spec !== '') found.add(spec);
+  if (hasImportLike) {
+    for (const match of cleaned.matchAll(TS_IMPORT_RE)) {
+      const spec = match[1];
+      if (spec !== undefined && spec !== '') found.add(spec);
+    }
   }
-  for (const match of cleaned.matchAll(TRIPLE_SLASH_RE)) {
-    const spec = match[1];
-    if (spec !== undefined && spec !== '') found.add(spec);
+  if (hasTripleSlash) {
+    for (const match of cleaned.matchAll(TRIPLE_SLASH_RE)) {
+      const spec = match[1];
+      if (spec !== undefined && spec !== '') found.add(spec);
+    }
   }
-  if (includeDistLiterals) {
+  if (hasDist) {
     for (const match of cleaned.matchAll(DIST_LITERAL_RE)) {
       const spec = match[1];
       if (spec !== undefined && spec !== '') found.add(spec);
@@ -864,24 +882,37 @@ export function extractTypeScriptSpecifiers(text: string, includeDistLiterals: b
 }
 
 export function extractRustIncludePaths(text: string): string[] {
+  const hasInclude = text.includes('include');
+  const hasPathAttr = text.includes('path');
+  const hasCargo = text.includes('cargo:');
+  if (!hasInclude && !hasPathAttr && !hasCargo) return [];
+
   const cleaned = stripCommentsPreservingLiterals(text);
   const found = new Set<string>();
-  for (const match of cleaned.matchAll(RUST_INCLUDE_RE)) {
-    const rel = match[1];
-    if (rel !== undefined && rel !== '') found.add(rel);
+  if (hasInclude) {
+    for (const match of cleaned.matchAll(RUST_INCLUDE_RE)) {
+      const rel = match[1];
+      if (rel !== undefined && rel !== '') found.add(rel);
+    }
+    if (cleaned.includes('CARGO_MANIFEST_DIR')) {
+      for (const match of cleaned.matchAll(RUST_MANIFEST_INCLUDE_RE)) {
+        const rel = match[1];
+        if (rel !== undefined && rel !== '') found.add(rel.replace(/^\/+/u, ''));
+      }
+    }
   }
-  for (const match of cleaned.matchAll(RUST_MANIFEST_INCLUDE_RE)) {
-    const rel = match[1];
-    if (rel !== undefined && rel !== '') found.add(rel.replace(/^\/+/u, ''));
+  if (hasPathAttr) {
+    for (const match of cleaned.matchAll(RUST_PATH_ATTR_RE)) {
+      const rel = match[1];
+      if (rel !== undefined && rel !== '') found.add(rel);
+    }
   }
-  for (const match of cleaned.matchAll(RUST_PATH_ATTR_RE)) {
-    const rel = match[1];
-    if (rel !== undefined && rel !== '') found.add(rel);
-  }
-  for (const match of cleaned.matchAll(RUST_CARGO_DIRECTIVE_RE)) {
-    const rel = match[1];
-    if (rel !== undefined && rel !== '' && !rel.includes('{') && !rel.includes('$')) {
-      found.add(rel);
+  if (hasCargo) {
+    for (const match of cleaned.matchAll(RUST_CARGO_DIRECTIVE_RE)) {
+      const rel = match[1];
+      if (rel !== undefined && rel !== '' && !rel.includes('{') && !rel.includes('$')) {
+        found.add(rel);
+      }
     }
   }
   return [...found];
@@ -1622,17 +1653,26 @@ function applyWorkspaceArtifactInferenceCore(
     return incs;
   };
 
+  const tsProducersMemo = new WeakMap<readonly IndexedWorkspaceFile[], Map<string, readonly OutputProducerEntry[]>>();
+  const rustProducersMemo = new Map<string, readonly OutputProducerEntry[]>();
+
   const scanTsMatchedProducers = (
     ownerProj: WorkspaceProjectSummary,
     files: readonly IndexedWorkspaceFile[],
     conditions: readonly string[],
     includeDistLiterals: boolean,
     codegenOnly: boolean,
-  ): OutputProducerEntry[] => {
-    if (!outputMatcher.hasProducers || (codegenOnly && !hasCodegenOutputProducer)) return [];
+  ): readonly OutputProducerEntry[] => {
+    if (!outputMatcher.hasProducers || (codegenOnly && !hasCodegenOutputProducer) || files.length === 0) return [];
+    let byKey = tsProducersMemo.get(files);
+    const memoKey = `${ownerProj.projectName}|${conditions.join(',')}${includeDistLiterals ? '|1' : '|0'}`;
+    const cached = byKey?.get(memoKey);
+    if (cached !== undefined) return cached;
+
     const found = new Map<string, OutputProducerEntry>();
     for (const fileEntry of files) {
       const specs = getTsSpecifiersForFile(fileEntry, includeDistLiterals);
+      if (specs.length === 0) continue;
       const dir = posixDirname(fileEntry.file);
       for (const spec of specs) {
         if (spec.startsWith('./') || spec.startsWith('../')) {
@@ -1671,26 +1711,46 @@ function applyWorkspaceArtifactInferenceCore(
         }
       }
     }
-    return [...found.values()];
+    const result = [...found.values()];
+    if (byKey === undefined) {
+      byKey = new Map();
+      tsProducersMemo.set(files, byKey);
+    }
+    byKey.set(memoKey, result);
+    return result;
   };
 
-  const scanRustMatchedProducers = (ownerProj: WorkspaceProjectSummary): OutputProducerEntry[] => {
+  const scanRustMatchedProducers = (ownerProj: WorkspaceProjectSummary): readonly OutputProducerEntry[] => {
     if (!outputMatcher.hasProducers || (!hasCodegenOutputProducer && !hasNativeLibOutputProducer)) return [];
+    const cached = rustProducersMemo.get(ownerProj.projectName);
+    if (cached !== undefined) return cached;
     const rsFiles = getProjectRsFiles(ownerProj);
-    if (rsFiles.length === 0) return [];
+    if (rsFiles.length === 0) {
+      rustProducersMemo.set(ownerProj.projectName, []);
+      return [];
+    }
     const found = new Map<string, OutputProducerEntry>();
     const manifestRoot = ownerProj.projectRoot === '.' ? '' : ownerProj.projectRoot;
     for (const rsEntry of rsFiles) {
+      const incs = getRustIncludesForFile(rsEntry);
+      if (incs.length === 0) continue;
       const dir = posixDirname(rsEntry.file);
-      for (const inc of getRustIncludesForFile(rsEntry)) {
-        for (const candidate of new Set([joinPosix(dir, inc), joinPosix(manifestRoot, inc)])) {
-          for (const hit of outputMatcher.findProducersForPath(candidate)) {
+      for (const inc of incs) {
+        const relCand = joinPosix(dir, inc);
+        for (const hit of outputMatcher.findProducersForPath(relCand)) {
+          found.set(hit.key, hit);
+        }
+        const manifestCand = joinPosix(manifestRoot, inc);
+        if (manifestCand !== relCand) {
+          for (const hit of outputMatcher.findProducersForPath(manifestCand)) {
             found.set(hit.key, hit);
           }
         }
       }
     }
-    return [...found.values()];
+    const result = [...found.values()];
+    rustProducersMemo.set(ownerProj.projectName, result);
+    return result;
   };
 
   const runtimeDepsLookup = (projName: string): readonly string[] =>
