@@ -1223,7 +1223,6 @@ mod tests {
             )
             .expect("record");
         link::point(checkout, &volume).expect("build link");
-        link::stand_parents(checkout, paths);
         link::link_paths(checkout, &volume, paths).expect("links");
         BuildVolumeState {
             paths: paths.to_vec(),

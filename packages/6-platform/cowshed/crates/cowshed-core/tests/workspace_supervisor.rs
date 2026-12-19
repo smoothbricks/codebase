@@ -9831,8 +9831,6 @@ async fn nx_daemon_restart_follows_a_build_volume_swap_without_an_exec() {
         BuildStatePath::new(".nx/cache", "nx/cache").unwrap(),
         BuildStatePath::new(".nx/workspace-data", "nx/workspace-data").unwrap(),
     ];
-    // Nx made its directory before any link: a link hangs only where its parent stands.
-    std::fs::create_dir_all(checkout.join(".nx")).unwrap();
     link::link_paths(&checkout, &before, &paths).unwrap();
     supervisor_config.sandbox.build_volume_mount = Some(before.clone());
     supervisor_config.build_volume_layout = Some(layout.clone());

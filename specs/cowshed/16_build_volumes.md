@@ -170,27 +170,23 @@ are fixed relative symlinks through it, created by cowshed and never retargeted 
 <checkout>/.codegraph        -> .cowshed/build/codegraph
 ```
 
-**A link hangs only under a directory the checkout already has; a refresh never makes a directory in the checkout.**
-Build state is a cache of what the repository builds, so the dependency runs one way, from the repository to the build
-volume: the repository says which paths exist, and the volume only holds what was built at them. A build-state path is
-linked when its parent directory stands, whoever made it: Git, a tool, an install or the user. Where the parent is
-missing, a refresh makes nothing, neither the link, the volume directory nor a parent, and links the path at the first
-refresh after something made it. The one place cowshed makes directories is its own `.cowshed/`, which holds the module
-compile cache's link. **Why**: a refresh that made a link's parents wrote the build volume's contents back into the
-tree. After a downstream repository moved its packages one level down, every `cowshed exec` remade 176 directories of
-the old layout, each holding only a link to a trace store, and the workspace lint refused every `package.json` commit in
-every shed, since a `packages/*` glob reads such a directory as a package without a manifest (2026-12-19; the same
-defect, for one removed package, on 2026-11-21). **Cost**: a path whose parent nothing has made yet is linked one
-refresh late. In a brand-new checkout whose `.nx` Nx has not made, or for a package whose `.cache` no tool has made, the
-tool's first run writes a real directory, and the next refresh discards it as a cache and links the path ("What a
-refresh does at each path"); a kept declared path is moved aside instead. A fork clones its source's directories with
-its links, so it pays this for nothing its source already has.
+**A link hangs only at a path the repository's current declaration names.** Build state is a cache of what the
+repository builds, so the dependency runs one way, from the repository to the build volume: the declaration, expanded
+against what the repository tracks now ("Declared build state"), says which paths exist, and the volume only holds what
+was built at them. A refresh makes the missing parent directories of every such path and marks each one it makes with
+the extended attribute `user.cowshed.made-for-link`, so a fresh checkout's `.nx/cache` and `.nx/workspace-data` are
+linked before Nx first writes there and a land leaves main warm. The one exception is a kept declared path nothing
+occupies: it gets no parent, no link and no volume directory until something makes room for it (below). **Why**: a
+refresh used to link from the volume's own per-path record, which kept paths the repository had dropped. After a
+downstream repository moved its packages one level down, every `cowshed exec` remade 176 directories of the old layout,
+each holding only a link to a trace store, and the workspace lint refused every `package.json` commit in every shed,
+since a `packages/*` glob reads such a directory as a package without a manifest (2026-12-19; the same defect, for one
+removed package, on 2026-11-21). With the state recording only the declaration, a dropped or moved path is simply no
+longer named, and a refresh never makes a directory for it.
 
-A directory cowshed made for a link before this rule carries the extended attribute `user.cowshed.made-for-link`. It
-counts as standing like any other, so a checkout made before the rule keeps its links. Such a directory is removed only
-above a path the repository no longer names ("Declared build state"), while it is empty: never one that Git, a tool or
-the user made, though empty, nor any above that one. The mark is the directory's own, so a clone carries it and a
-directory made again in its place lacks it. Nothing sets the mark any more.
+A marked directory is removed only above a path the repository no longer names, while it is empty: never one that Git, a
+tool or the user made, though empty, nor any above that one. The mark is the directory's own, so a clone carries it and
+a directory made again in its place lacks it.
 
 In a project with the mbx capability, `target` is not a build-volume link. mbx creates and owns it at the checkout's
 first Cargo build, `target -> <build-cache>/mbx/targets/v1/<checkout digest>`, and adds its exact path to the
@@ -297,8 +293,7 @@ changes any, and performs. A refusal therefore changes no build-state path.
 
 | Found at the path                          | A capability's path or a declared cache           | A kept declared path (`[build] keep`)                                                                       |
 | ------------------------------------------ | ------------------------------------------------- | ----------------------------------------------------------------------------------------------------------- |
-| nothing, and its parent directory missing  | leave it absent: no link, no directory            | the same                                                                                                    |
-| nothing, under a parent that stands        | make the link                                     | make the link when the volume holds its directory with entries, else leave it absent (Declared build state) |
+| nothing                                    | make the link                                     | make the link when the volume holds its directory with entries, else leave it absent (Declared build state) |
 | its fixed link, dangling or not            | keep it, and make its volume directory if missing | the same                                                                                                    |
 | an empty real directory                    | discard it, then link                             | remove it with `rmdir(2)`, then link                                                                        |
 | a real directory with entries              | discard it, then link                             | move it aside intact, then link                                                                             |
@@ -434,8 +429,7 @@ holds exactly its fixed link, the refresh removes that link, then each directory
 the mark of one cowshed once made for a link, and says so on stderr. Anything else at the path, a real directory, a file
 or a link aimed elsewhere, it leaves as it is and refuses nothing. The paths it looks at are the ones the old and the
 new entries name among the volume's own directories, so no row is needed to find them. The expansion, not only the
-spelling, is a fingerprint input, so a package that becomes tracked or stops being tracked is a discovery; a path whose
-parent directory appears later needs none.
+spelling, is a fingerprint input, so a package that becomes tracked or stops being tracked is a discovery.
 
 What a seed, a clone or a fork does to the volume's own directories (retaining, discarding, dropping process files)
 reads a pattern against the directories the volume has, never against a checkout.
@@ -464,7 +458,7 @@ kept directory, re-runs the checkout's reconstruct script once, and deletes the 
 lives on the volume, every fork inherits it warm, and main adopts it at a land.
 
 **A kept declared path is linked when it appears or when the volume already holds it with entries, never before.** A
-capability's path and a declared cache are linked as soon as their parent directory stands, and the tool finds an empty
+capability's path and a declared cache are linked at once, their missing parents made, and the tool finds an empty
 directory it fills. A kept declared path's existence carries meaning to tools cowshed does not know: a build script that
 builds the upstream checkout when it is there, and takes a prebuilt artifact when it is not, would find an empty
 directory and try to build nothing. So a refresh makes nothing for a kept declared path that nothing occupies and whose
@@ -475,22 +469,21 @@ pattern: a package whose tool never made the directory gets no link.
 
 A directory with entries that the volume already holds behind a kept declared path is a tool's own, written through the
 path's link in this checkout or in one whose volume this checkout cloned or adopted, so a refresh links it wherever
-nothing occupies the path and its parent directory stands; `exec`'s resident judgement (06_cli.md) counts such a path as
-one the refresh would change. An empty one is left unlinked: a refresh makes the volume directory with every link it
-makes, so emptiness says nothing a tool made. Removing only a kept declared path's link (`rm -rf <path>`,
-`git clean -fdx`) therefore does not make the path absent while its volume directory holds entries and the declaration
-names it: the next refresh links it again. A tool that wants the path absent empties it through the link and then
-removes the link. **Why**: a land hands main the gate's build volume while the gate's links stay in its retired source
-image, and Git carries no link. Main, and every fork of it, then held `declared/<path>` with nothing at the path. A
-traced run made a real directory there (a trace sink's opener makes its directory on every open), and the next refresh
-moved it aside into `.cowshed/kept`, which refuses the land: measured 2026-10-31, one fork of a lane base kept 27 trace
-stores in one refresh. Those were caches, which a refresh now links or discards; a kept path a land or a fork inherits
-meets the same hazard when a tool makes its directory. A link to what the volume holds is the warm state a land and a
-fork exist to carry, not an empty directory a tool would misread.
+nothing occupies the path, checking and making the link's parents as a capability's; `exec`'s resident judgement
+(06_cli.md) counts such a path as one the refresh would change. An empty one is left unlinked: a refresh makes the
+volume directory with every link it makes, so emptiness says nothing a tool made. Removing only a kept declared path's
+link (`rm -rf <path>`, `git clean -fdx`) therefore does not make the path absent while its volume directory holds
+entries and the declaration names it: the next refresh links it again. A tool that wants the path absent empties it
+through the link and then removes the link. **Why**: a land hands main the gate's build volume while the gate's links
+stay in its retired source image, and Git carries no link. Main, and every fork of it, then held `declared/<path>` with
+nothing at the path. A traced run made a real directory there (a trace sink's opener makes its directory on every open),
+and the next refresh moved it aside into `.cowshed/kept`, which refuses the land: measured 2026-10-31, one fork of a
+lane base kept 27 trace stores in one refresh. Those were caches, which a refresh now links or discards; a kept path a
+land or a fork inherits meets the same hazard when a tool makes its directory. A link to what the volume holds is the
+warm state a land and a fork exist to carry, not an empty directory a tool would misread.
 
 A resident `exec` and `cowshed doctor` judge the paths the entries name in the checkout now, exactly as a refresh would
-link them: a path whose parent directory is missing needs no link, and a link at a path the repository no longer names
-is the next discovery's to take off.
+link them: a link at a path the repository no longer names is the next discovery's to take off.
 
 A tool whose own state records absolute paths sees the volume's: the declared path is a link, and a process that
 resolves its working directory (`getcwd`, `pwd -P`) gets `<mount-root>/.build/<owner>/<repo>/<id>/declared/<path>`. That
@@ -517,22 +510,19 @@ instead. The swap would therefore be an unmount and a mount, which must skip ado
   kept declared path the volume holds no entries for absent until a tool makes it, and linking one the volume holds so
   that a tool's run writes through the link and the next refresh keeps nothing aside, leaving an empty held directory
   unlinked, and refusing a path under a symlinked parent before any other path changes; a migration test in which a
-  declared cache is linked by the first refresh that finds its parent directory and nothing is made before; the decision
-  table's test, in which a missing parent leaves every tool's path absent; a state test in which `[build] keep` survives
-  the volume's state record, follows its declaration at the next discovery, and is refused on a capability's path; a
-  state test in which a pattern is one recorded entry and the volume's own directories say which paths it holds;
-  `link.rs`'s settled-links tests counting an unlinked kept declared path the volume holds, and an unlinked declared
-  cache whose parent stands, as ones the refresh changes, and one without a parent as settled; a discovery test
-  recording a pattern as declared, expanding it over tracked packages only and moving the fingerprint when one is added,
-  and one expanding a kept pattern to kept paths, merging a literal with a pattern's match kept when either is;
-  configuration parse tests, `[build] keep` marking the entries it names and refusing one that names no `[build] state`
-  entry; `link.rs`'s test taking only the exact links of paths no longer named and the emptied directories cowshed
-  marked as made for them, never one that stood before its link, a foreign link or a real directory, and making no
-  directory for a link outside `.cowshed/`; and a refresh test in which a record of a row per path becomes the
-  declaration's one pattern at a discovery, the links and marked directories of moved packages and of a path no
-  capability names go while the volume keeps their bytes, a tracked package is linked where its parent stands and found
-  on the volume by name, a package without the parent gets nothing until a tool makes it, and the resident judgement
-  agrees at each step.
+  declared cache is linked by its first refresh, its parents made; the decision table's test; a state test in which
+  `[build] keep` survives the volume's state record, follows its declaration at the next discovery, and is refused on a
+  capability's path; a state test in which a pattern is one recorded entry and the volume's own directories say which
+  paths it holds; `link.rs`'s settled-links tests counting an unlinked kept declared path the volume holds, and an
+  unlinked declared cache, as ones the refresh changes; a discovery test recording a pattern as declared, expanding it
+  over tracked packages only and moving the fingerprint when one is added, and one expanding a kept pattern to kept
+  paths, merging a literal with a pattern's match kept when either is; configuration parse tests, `[build] keep` marking
+  the entries it names and refusing one that names no `[build] state` entry; `link.rs`'s test taking only the exact
+  links of paths no longer named and the emptied directories cowshed marked as made for them, never one that stood
+  before its link, a foreign link or a real directory, and marking each parent it makes for a named path; and a refresh
+  test in which a record of a row per path becomes the declaration's one pattern at a discovery, the links and marked
+  directories of moved packages and of a path no capability names go while the volume keeps their bytes, every tracked
+  package is linked, its parents made, and found on the volume by name, and the resident judgement agrees at each step.
 
 ### Targets and seeds
 

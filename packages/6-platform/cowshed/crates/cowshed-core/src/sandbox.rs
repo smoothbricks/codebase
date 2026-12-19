@@ -1384,7 +1384,6 @@ pub(crate) mod tests {
             crate::capabilities::BuildStatePath::new(".nx/cache", "nx/cache").unwrap(),
         ];
         crate::build_volume::link::point(&sandbox.workspace_mount, &first).unwrap();
-        crate::build_volume::link::stand_parents(&sandbox.workspace_mount, &paths);
         crate::build_volume::link::link_paths(&sandbox.workspace_mount, &first, &paths).unwrap();
         crate::build_volume::link::link_paths(&sandbox.workspace_mount, &second, &paths).unwrap();
         sandbox.build_volume_mount = Some(first.clone());
@@ -2120,7 +2119,6 @@ assert.throws(() => fs.writeFileSync(linked, 'changed'), {{code: 'EPERM'}});
         fs::write(&secret, b"host credential").unwrap();
         std::os::unix::fs::symlink(&secret, physical_store.join("secret")).unwrap();
         crate::build_volume::link::point(&main, &volume).unwrap();
-        fs::create_dir_all(main.join(".cache")).unwrap();
         crate::build_volume::link::link_paths(
             &main,
             &volume,

@@ -6029,7 +6029,6 @@ mod tests {
                 held.fingerprint = Some("source-side-cutover".into());
             }
             held.write(&mount).unwrap();
-            link::stand_parents(&checkout, &state.paths);
             link::link_paths(&checkout, &mount, &state.paths).unwrap();
             for path in &state.paths {
                 fs::write(
@@ -6144,7 +6143,6 @@ mod tests {
                 mbx_targets: None,
             };
             state.write(&mount).unwrap();
-            link::stand_parents(&checkout, &state.paths);
             link::link_paths(&checkout, &mount, &state.paths).unwrap();
             let before = state
                 .paths
@@ -6222,10 +6220,8 @@ mod tests {
     /// `packages/layer/app`) and a capability stops naming a path, the next discovery takes the
     /// links the repository no longer names off the checkout, with the directories cowshed once
     /// made for them, and never makes them again: the volume keeps their bytes, unlinked. A path
-    /// the repository names is linked where its parent directory stands, whoever made it, and is
-    /// found on the volume by its name. Where nothing made the parent, nothing is linked and no
-    /// directory is made; once a tool makes it, the next refresh links the path, with no
-    /// discovery and no change to the state.
+    /// the repository names is linked, its missing parents made and marked as cowshed's, and is
+    /// found on the volume by its name.
     #[tokio::test]
     async fn directory_the_state_holds_patterns_and_a_refresh_links_what_the_repository_names() {
         let scratch = Scratch::directory("relayer");
@@ -6342,10 +6338,7 @@ mod tests {
                 "found on the volume by its name"
             );
             exact(&marked);
-            assert!(
-                !checkout.join("packages/layer/fresh/.cache").exists(),
-                "a refresh makes no directory for a link"
-            );
+            exact(&fresh);
             for path in rows.iter().chain([&app]) {
                 assert_eq!(
                     fs::read(mount.join(path.volume.as_path()).join("warm")).unwrap(),
@@ -6362,15 +6355,6 @@ mod tests {
                 Some(live.clone())
             );
         }
-        // A tool makes the directory, here a trace sink's opener: the next refresh links it.
-        fs::create_dir(checkout.join("packages/layer/fresh/.cache")).unwrap();
-        assert_eq!(
-            crate::resident::build_state_current(&checkout, Some(&mount)),
-            Err(crate::resident::AsIsDecline::LinkDisplaced)
-        );
-        refresh(Discovered::Unchanged).await;
-        exact(&fresh);
-        assert_eq!(BuildVolumeState::read(&mount).unwrap(), declared);
         scratch.release_all();
     }
 
@@ -6389,7 +6373,6 @@ mod tests {
             mbx_targets: None,
         };
         state.write(&mount).unwrap();
-        link::stand_parents(&checkout, &state.paths);
         link::link_paths(&checkout, &mount, &state.paths).unwrap();
         let at = checkout.join(".codegraph");
         let before = fs::symlink_metadata(&at).unwrap();
@@ -6466,7 +6449,6 @@ mod tests {
             mbx_targets: None,
         };
         state.write(&mount).unwrap();
-        link::stand_parents(&checkout, &state.paths);
         link::link_paths(&checkout, &mount, &state.paths).unwrap();
         fs::create_dir_all(mount.join("target/debug")).unwrap();
         fs::write(mount.join("target/debug/.cargo-lock"), b"").unwrap();

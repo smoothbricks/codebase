@@ -28,8 +28,7 @@ impl Scratch {
             "cowshed-build-migrate-{}",
             uuid::Uuid::new_v4().simple()
         ));
-        // Nx made its directory before any link: a link hangs only where its parent stands.
-        fs::create_dir_all(root.join("checkout/.nx")).unwrap();
+        fs::create_dir_all(root.join("checkout")).unwrap();
         fs::create_dir_all(root.join("volume")).unwrap();
         Self(fs::canonicalize(root).unwrap())
     }
@@ -337,7 +336,6 @@ fn overlapping_paths_and_symlinked_parents_refuse_without_deletion() {
         fs::read_to_string(scratch.checkout().join("target/nested/old")).unwrap(),
         "still here"
     );
-    fs::remove_dir(scratch.checkout().join(".nx")).unwrap();
     std::os::unix::fs::symlink(scratch.volume(), scratch.checkout().join(".nx")).unwrap();
     assert!(
         adopt_paths(
@@ -949,7 +947,6 @@ fn an_unreadable_volume_directory_behind_a_declared_path_is_an_error_naming_it()
     let scratch = Scratch::new();
     let checkout = scratch.checkout();
     link::point(&checkout, &scratch.volume()).unwrap();
-    fs::create_dir(checkout.join("vendor")).unwrap();
     let held = scratch.volume().join("declared/vendor/upstream");
     fs::create_dir_all(&held).unwrap();
     fs::write(held.join("build.ninja"), "made by a tool").unwrap();
@@ -977,10 +974,7 @@ fn an_unreadable_volume_directory_behind_a_declared_path_is_an_error_naming_it()
         error.message.contains("declared/vendor/upstream"),
         "{error}"
     );
-    assert!(
-        fs::symlink_metadata(checkout.join("vendor/upstream")).is_err(),
-        "nothing was made"
-    );
+    assert!(!checkout.join("vendor").exists(), "nothing was made");
 }
 
 /// A land hands main the gate's build volume, kept declared state included, while the gate's
@@ -995,7 +989,6 @@ fn a_declared_path_the_volume_holds_is_linked_before_a_tool_writes_it() {
     let checkout = scratch.checkout();
     git(&checkout, &["init", "--quiet"]);
     link::point(&checkout, &scratch.volume()).unwrap();
-    fs::create_dir_all(checkout.join("packages/a")).unwrap();
     let held = scratch.volume().join("declared/packages/a/.pin");
     fs::create_dir_all(&held).unwrap();
     fs::write(held.join("build.ninja"), "warm").unwrap();
@@ -1093,12 +1086,11 @@ fn a_declared_directory_survives_its_relink_at_a_location_the_refresh_names() {
 }
 
 /// A declared path `[build] keep` does not name is a cache, like a capability's
-/// (16_build_volumes.md, "Declared build state"): the first refresh that finds its parent
-/// directory links it with the volume holding nothing, its volume directory made, so the trace
-/// store a tool opens next writes onto the volume and no later refresh finds a real directory
-/// there. Until something makes the parent, a refresh links nothing and makes no directory.
+/// (16_build_volumes.md, "Declared build state"): its first refresh links it with the volume
+/// holding nothing, its parents and volume directory made, so the trace store a tool opens next
+/// writes onto the volume and no later refresh finds a real directory there.
 #[test]
-fn a_declared_cache_is_linked_at_the_first_refresh_that_finds_its_parent() {
+fn a_declared_cache_is_linked_at_its_first_refresh() {
     let scratch = Scratch::new();
     let checkout = scratch.checkout();
     git(&checkout, &["init", "--quiet"]);
@@ -1115,12 +1107,6 @@ fn a_declared_cache_is_linked_at_the_first_refresh_that_finds_its_parent() {
         .unwrap()
         .unwrap()
     };
-    assert_eq!(refresh(), Adopted::default(), "nothing stood there");
-    assert!(
-        !checkout.join("packages").exists(),
-        "a refresh makes no directory for a link"
-    );
-    link::stand_parents(&checkout, &paths);
     assert_eq!(refresh(), Adopted::default(), "nothing stood there");
     assert!(
         link::is_fixed_link(&checkout, &paths[0]),
@@ -1304,8 +1290,7 @@ fn every_tool_and_occupant() -> Vec<(BuildStateTool, Occupant)> {
     let listed = |tool: BuildStateTool, occupant: Occupant| {
         let (BuildStateTool::Cargo | Nx | Declared | DeclaredCache | JavaScript) = tool;
         match occupant {
-            Occupant::NoParent
-            | Occupant::Absent(
+            Occupant::Absent(
                 link::VolumeHolds::Directory
                 | link::VolumeHolds::EmptyDirectory
                 | link::VolumeHolds::Nothing,
@@ -1321,7 +1306,6 @@ fn every_tool_and_occupant() -> Vec<(BuildStateTool, Occupant)> {
         .into_iter()
         .flat_map(|tool| {
             [
-                Occupant::NoParent,
                 Occupant::Absent(link::VolumeHolds::Directory),
                 Occupant::Absent(link::VolumeHolds::Nothing),
                 Occupant::Absent(link::VolumeHolds::EmptyDirectory),
@@ -1340,8 +1324,8 @@ fn every_tool_and_occupant() -> Vec<(BuildStateTool, Occupant)> {
 /// cowshed did not make are never removed or linked over, only a tool's own directory or a
 /// declared cache is discarded (empty or not), a kept declared directory holding anything is
 /// moved aside intact, a kept declared empty directory is the only thing removed outright, and
-/// every path ends at its fixed link but one whose parent directory the checkout does not have
-/// and a kept declared one nothing occupies whose volume directory holds no entry.
+/// every path ends at its fixed link but a kept declared one nothing occupies whose volume
+/// directory holds no entry.
 #[test]
 fn the_decision_deletes_nothing_cowshed_cannot_rebuild() {
     for (tool, occupant) in every_tool_and_occupant() {
@@ -1369,14 +1353,10 @@ fn the_decision_deletes_nothing_cowshed_cannot_rebuild() {
         );
         assert_eq!(
             action == Action::LeaveAbsent,
-            occupant == Occupant::NoParent
-                || (kept
-                    && matches!(
-                        occupant,
-                        Occupant::Absent(
-                            link::VolumeHolds::Nothing | link::VolumeHolds::EmptyDirectory
-                        )
-                    )),
+            kept && matches!(
+                occupant,
+                Occupant::Absent(link::VolumeHolds::Nothing | link::VolumeHolds::EmptyDirectory)
+            ),
             "{case}"
         );
         assert_eq!(
@@ -1532,8 +1512,12 @@ mod property {
     fn plant(checkout: &Path, volume: &Path, state: &BuildStatePath, planted: &Planted) {
         let path = state.checkout.as_path();
         let at = checkout.join(path);
-        // The parent stands, made by Git, an install or a tool: a link hangs nowhere else.
-        fs::create_dir_all(at.parent().unwrap()).unwrap();
+        if !matches!(
+            planted,
+            Planted::Absent | Planted::Held | Planted::HeldEmpty
+        ) {
+            fs::create_dir_all(at.parent().unwrap()).unwrap();
+        }
         match planted {
             Planted::Absent => {}
             Planted::Held => {
@@ -1679,6 +1663,11 @@ mod property {
                     prop_assert!(
                         fs::symlink_metadata(checkout.join(path)).is_err(),
                         "{} stays absent",
+                        path.display()
+                    );
+                    prop_assert!(
+                        fs::symlink_metadata(checkout.join(path.parent().unwrap())).is_err(),
+                        "{} made no parent",
                         path.display()
                     );
                     continue;

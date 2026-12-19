@@ -75,9 +75,9 @@ pub(crate) struct Touched {
 }
 
 /// The checkout's first build volume (or the one an interrupted first touch already linked),
-/// with every path `paths` (the discovered entries) name in the checkout linked into it where its
-/// parent directory stands (a kept declared one once it exists, or at the next refresh once its
-/// volume holds it with entries) ([`Touched`]).
+/// with every path `paths` (the discovered entries) name in the checkout linked into it (a kept
+/// declared one once it exists, or at the next refresh once its volume holds it with entries)
+/// ([`Touched`]).
 pub(crate) fn first_touch<H: RuntimeStorageHost>(
     host: &H,
     layout: &BuildVolumeLayout,
@@ -331,9 +331,6 @@ fn discard_origin(
 /// What a refresh finds at one build-state path, observed before it changes any.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Occupant {
-    /// The path's parent directory is missing: the checkout has no directory for a link to hang
-    /// under, and a refresh makes none ([`link::parent_stands`]).
-    NoParent,
     /// Nothing, with what the volume holds behind the path: a declared path is linked only over
     /// a volume directory holding entries.
     Absent(link::VolumeHolds),
@@ -352,9 +349,8 @@ pub enum Occupant {
 /// What a refresh does at one build-state path ([`decide`]).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Action {
-    /// Nothing is linked and nothing is made, neither the link, the volume directory nor a
-    /// parent: a path whose parent directory the checkout does not have, and a kept declared path
-    /// nothing occupies whose volume directory holds no entry.
+    /// A kept declared path nothing occupies, whose volume directory holds no entry, stays so: no
+    /// link, no volume directory, no parent.
     LeaveAbsent,
     /// The fixed link stays; its volume directory is made if it is missing.
     Keep,
@@ -389,7 +385,6 @@ pub const fn decide(
     occupant: Occupant,
 ) -> std::result::Result<Action, Refuse> {
     match occupant {
-        Occupant::NoParent => Ok(Action::LeaveAbsent),
         Occupant::Absent(holds) => Ok(match (tool, holds) {
             (
                 BuildStateTool::Declared,
@@ -485,17 +480,14 @@ fn preflight<'a>(
 
 /// What is at `state`'s path in `checkout`, and behind an absent one, what the volume at
 /// `volume_root` holds ([`behind`]). A kept declared path is looked at before
-/// [`link::contained_parent`], which checks its parents: a kept declared path the refresh leaves
-/// absent needs none, and one it links over the volume's directory has its parents checked like a
-/// capability's.
+/// [`link::contained_parent`], which checks and makes missing parents: a kept declared path the
+/// refresh leaves absent makes nothing, its parents included, and one it links over the
+/// volume's directory has its parents checked and made like a capability's.
 fn observe(
     checkout: &Path,
     volume_root: Option<&Path>,
     state: &BuildStatePath,
 ) -> Result<Occupant> {
-    if !link::parent_stands(checkout, state.checkout.as_path()) {
-        return Ok(Occupant::NoParent);
-    }
     // What observe saw behind a kept declared path it found absent and the refresh will link: the
     // parent check below runs for it, and the observation is not taken twice.
     let mut linked_over = None;
