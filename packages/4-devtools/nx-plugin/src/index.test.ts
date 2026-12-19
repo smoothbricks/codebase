@@ -3809,9 +3809,13 @@ describe('@smoothbricks/nx-plugin inferred targets', () => {
         configurations: { production: {} },
         metadata: { smooTaskKind: 'build' },
       });
+      // It runs the build-inputs binary its native dependency builds for this host: a tool, not an embedded output.
       expect(unservedHostTargets['cargo-napi']?.metadata).toEqual({
         ...CARGO_PRODUCER_METADATA,
         smooTaskKind: 'build',
+        executes: [
+          expect.stringMatching(/^node_modules\/@smoothbricks\/build-inputs\/dist\/bin\/[^/]+\/smoo-nx-build-inputs$/),
+        ],
       });
       //#region smoo/nx-plugin!n/debug-addon-staging
       expect(unservedHostTargets['napi-debug']).toMatchObject({
