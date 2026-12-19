@@ -1612,8 +1612,9 @@ function crossTestArchiveDirectory(options: CiWorkflowDefinitionOptions): string
 function hasCiLinuxCrossMacosVerify(options: CiWorkflowDefinitionOptions): boolean {
   return (
     options.platformProducer?.kind === 'linux-cross' &&
-    MACOS_PLATFORM_TARGET_GLOBS.some((glob) => options.platformTargetGlobs?.includes(glob) === true) &&
-    options.platformProducer.macosVerify !== false
+    options.platformProducer.macosVerify !== false &&
+    (MACOS_PLATFORM_TARGET_GLOBS.some((glob) => options.platformTargetGlobs?.includes(glob) === true) ||
+      darwinGoCrossTestManifests(options).length > 0)
   );
 }
 

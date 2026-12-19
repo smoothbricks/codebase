@@ -190,6 +190,7 @@
     "src/inference.test.ts": 100,
     "src/ttsc-host-prepare.test.ts": 100,
     "src/nx-daemon-watcher-proof-admission.test.ts": 5,
-    "src/nx-daemon-ignore-filter-verdict.test.ts": 4
+    "src/nx-daemon-ignore-filter-verdict.test.ts": 4,
+    "src/platform-targets.test.ts": 50
   }
 }

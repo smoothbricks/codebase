@@ -675,4 +675,123 @@ test('gets NAPI_RS_NATIVE_LIBRARY_PATH', () => {
       rmSync(root, { recursive: true, force: true });
     }
   });
+
+  test('excludes platform-agnostic test targets and mismatched OS targets when explicit platform runners exist', () => {
+    const root = mkdtempSync(path.join(tmpdir(), 'smoo-ptr-split-'));
+    try {
+      mkdirSync(path.join(root, 'packages/demo/src'), { recursive: true });
+      const manifest = planPlatformTestManifest({
+        workspaceRoot: root,
+        targetTriple: 'aarch64-apple-darwin',
+        projects: {
+          demo: {
+            root: 'packages/demo',
+            targets: {
+              test: {
+                executor: '@smoothbricks/nx-plugin:bounded-exec',
+                options: { command: 'bun test src/pure.test.ts', cwd: 'packages/demo' },
+                metadata: { smooTaskKind: 'test' },
+              },
+              'apfs-darwin': {
+                executor: '@smoothbricks/nx-plugin:bounded-exec',
+                options: { command: './dist/test-bin/darwin-arm64/apfs-test', cwd: 'packages/demo' },
+                metadata: { platform: 'darwin-arm64', runPlatform: 'darwin-arm64', needsPlatformRunner: true },
+              },
+              'cgroups-linux': {
+                executor: '@smoothbricks/nx-plugin:bounded-exec',
+                options: { command: './dist/test-bin/linux-x64/cgroups-test', cwd: 'packages/demo' },
+                metadata: { platform: 'linux-x64', runPlatform: 'linux-x64', needsPlatformRunner: true },
+              },
+            },
+          },
+        },
+      });
+      expect(manifest.targetPlatform).toBe('darwin-arm64');
+      expect(manifest.tsTests.map((t) => t.target)).toEqual(['apfs-darwin']);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test('supports symmetrical linux-x64 and linux-arm64 split execution with ISA compatibility gating', async () => {
+    const root = mkdtempSync(path.join(tmpdir(), 'smoo-ptr-linux-'));
+    try {
+      mkdirSync(path.join(root, 'packages/demo/dist/bin/linux-arm64'), { recursive: true });
+      mkdirSync(path.join(root, 'packages/demo/.cache/nextest/archive-aarch64-unknown-linux-gnu'), { recursive: true });
+      writeFileSync(
+        path.join(root, 'packages/demo/.cache/nextest/archive-aarch64-unknown-linux-gnu/core.tar.zst'),
+        'fake-archive',
+      );
+      const linuxArmManifest = planPlatformTestManifest({
+        workspaceRoot: root,
+        targetTriple: 'aarch64-unknown-linux-gnu@neoverse-n2',
+        projects: {
+          demo: {
+            root: 'packages/demo',
+            targets: {
+              'linux-suite': {
+                executor: '@smoothbricks/nx-plugin:bounded-exec',
+                options: { command: 'node -e "process.exit(0)"', cwd: 'packages/demo' },
+                metadata: { platform: 'linux-arm64', runPlatform: 'linux-arm64', needsPlatformRunner: true },
+              },
+            },
+          },
+        },
+      });
+      expect(linuxArmManifest.targetPlatform).toBe('linux-arm64@neoverse-n2');
+      expect(linuxArmManifest.targetArch).toBe('arm64');
+      expect(linuxArmManifest.targetFormat).toBe('elf');
+      expect(linuxArmManifest.nextestArchives.map((a) => a.target)).toEqual([
+        'cargo-cross-test-crate-core-aarch64-unknown-linux-gnu',
+      ]);
+      expect(linuxArmManifest.tsTests.map((t) => t.target)).toEqual(['linux-suite']);
+
+      const linuxX64Manifest = planPlatformTestManifest({
+        workspaceRoot: root,
+        targetTriple: 'linux-x64@x86-64-v3',
+        projects: {
+          demo: {
+            root: 'packages/demo',
+            targets: {
+              'linux-x64-suite': {
+                executor: '@smoothbricks/nx-plugin:bounded-exec',
+                options: { command: 'node -e "process.exit(0)"', cwd: 'packages/demo' },
+                metadata: { platform: 'linux-x64', runPlatform: 'linux-x64', needsPlatformRunner: true },
+              },
+            },
+          },
+        },
+      });
+      expect(linuxX64Manifest.targetPlatform).toBe('linux-x64@x86-64-v3');
+      expect(linuxX64Manifest.targetArch).toBe('x64');
+      expect(linuxX64Manifest.targetFormat).toBe('elf');
+
+      // Incompatible ISA (x86-64-v2 worker cannot run x86-64-v3 manifest): skips gracefully.
+      const skippedVerdict = await runPlatformTestManifest(linuxX64Manifest, {
+        workspaceRoot: root,
+        hostPlatform: 'linux',
+        hostArch: 'x64',
+        hostCpu: 'x86-64-v2',
+        quiet: true,
+        remoteCache: false,
+      });
+      expect(skippedVerdict.ok).toBe(true);
+      expect(skippedVerdict.items[0]?.skipped).toBe(true);
+
+      // Compatible ISA (x86-64-v4 worker executes x86-64-v3 manifest natively).
+      const runVerdict = await runPlatformTestManifest(linuxX64Manifest, {
+        workspaceRoot: root,
+        hostPlatform: 'linux',
+        hostArch: 'x64',
+        hostCpu: 'x86-64-v4',
+        quiet: true,
+        remoteCache: false,
+      });
+      expect(runVerdict.ok).toBe(true);
+      expect(runVerdict.items[0]?.skipped).toBeUndefined();
+      expect(runVerdict.items[0]?.ok).toBe(true);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
 });

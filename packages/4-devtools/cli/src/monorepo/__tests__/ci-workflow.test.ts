@@ -14,6 +14,10 @@ import {
   defineCiWorkflow,
   renderCiWorkflowYaml,
 } from '@smoothbricks/nx-plugin/managed-files/ci-workflow';
+import {
+  platformRunnerTargetsForTest,
+  platformTargetGlobsForProjects,
+} from '@smoothbricks/nx-plugin/managed-files/context';
 import { formatManagedContent } from '@smoothbricks/nx-plugin/managed-files/managed-format';
 import typia from 'typia';
 import type { PackageCargoGitOrigin } from '../../lib/json.js';
@@ -1526,6 +1530,66 @@ describe('renderCiWorkflowYaml with cross-built test archives', () => {
     expect(archiveIndexOf(CiWorkflowStepKind.UploadCrossTestArchives)).toBeLessThan(
       archiveIndexOf(CiWorkflowStepKind.SaveNxCache),
     );
+  });
+
+  it('enables cache-gated test-runtime-only macos-verify for Darwin Go/scriptc/platform-runner targets without release *-macos globs', () => {
+    const globs = platformTargetGlobsForProjects({
+      runtime: {
+        root: 'packages/runtime',
+        targets: {
+          'scriptc-cross-test-build-apfs-aarch64-apple-darwin': {},
+          'apfs-darwin': {
+            metadata: { runPlatform: 'darwin-arm64@apple-m2', needsPlatformRunner: true },
+          },
+          'cgroups-linux': {
+            metadata: { runPlatform: 'linux-x64', needsPlatformRunner: true },
+          },
+        },
+      },
+    });
+    expect(globs).toEqual(['*-macos', '*-linux']);
+
+    const runners = platformRunnerTargetsForTest({
+      runtime: {
+        root: 'packages/runtime',
+        targets: {
+          test: {},
+          'apfs-darwin': {
+            metadata: { runPlatform: 'darwin-arm64@apple-m2', needsPlatformRunner: true },
+          },
+          'cgroups-linux': {
+            metadata: { runPlatform: 'linux-x64', needsPlatformRunner: true },
+          },
+        },
+      },
+    });
+    expect(runners).toEqual([
+      { project: 'runtime', target: 'apfs-darwin', runPlatform: 'darwin-arm64' },
+      { project: 'runtime', target: 'cgroups-linux', runPlatform: 'linux-x64' },
+    ]);
+
+    const goOnlyRendered = renderCiWorkflowYaml(
+      options({
+        platformProducer: {
+          kind: 'linux-cross',
+          preflight: 'test "$(uname -s)" = Linux',
+        },
+        goCrossTestManifests: [
+          {
+            project: 'scriptc',
+            triple: 'aarch64-apple-darwin',
+            target: 'go-cross-test-build-aarch64-apple-darwin',
+            path: 'packages/scriptc/.cache/go-tests-aarch64-apple-darwin/go-tests.json',
+          },
+        ],
+      }),
+    );
+    expect(goOnlyRendered).toContain('macos-verify:');
+    expect(goOnlyRendered).toContain(
+      "macos-verify-needed: ${{ steps.macos-verify-check.outputs.needed == 'true' && steps.macos-verify-plan.outputs.has-uncached != 'false' }}",
+    );
+    expect(goOnlyRendered).toContain('--go-tests "go-cross-test-build-aarch64-apple-darwin"');
+    expect(goOnlyRendered).toContain('test-runtime-only: true');
   });
 });
 

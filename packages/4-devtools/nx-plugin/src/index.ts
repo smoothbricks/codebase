@@ -69,6 +69,7 @@ import {
   serialTestGroups,
 } from './cargo-workspace.js';
 import { compileEnvironment } from './compile-environment.js';
+import { goCrossTestTripleFromBuildTarget } from './cross-check-policy.js';
 import { type DependencyManifest, directDependencyManifests } from './dependency-manifests.js';
 import { eslintConfigClosure } from './eslint-config-closure.js';
 import {
@@ -182,6 +183,7 @@ import {
   readNextestTimings,
   renderCargoTestPiece,
 } from './nextest-timings.js';
+import { archiveRunnerPlatform, parseTargetPlatform, platformBase } from './platform-targets.js';
 import {
   postTasksExecution as postProducerReceipts,
   preTasksExecution as preProducerReceipts,
@@ -1532,8 +1534,19 @@ export const createMetadata: CreateMetadata = (graph, _options, context) => {
 
 export default { createNodesV2, createDependencies, createMetadata, postTasksExecution, preTasksExecution };
 
+export interface PackagePlatformTestSpec {
+  readonly platform?: string;
+  readonly platforms?: readonly string[];
+  readonly buildTarget?: string;
+  readonly buildCommand?: string;
+  readonly buildOutputs?: readonly string[];
+  readonly command?: string;
+  readonly kind?: 'rust' | 'go' | 'scriptc' | 'ts';
+}
+
 interface PackageJson {
   platforms?: string[];
+  platformTests?: Record<string, PackagePlatformTestSpec>;
   bin?: unknown;
   dependencies?: Record<string, unknown>;
   devDependencies?: Record<string, unknown>;
@@ -2283,13 +2296,20 @@ async function createProjectTargets(
     ...(Object.keys(crateClosureNamedInputs).length > 0 ? { crateClosureNamedInputs } : {}),
   });
 
+  const targetsWithPlatformSplit = applyPlatformTestInference({
+    targets: finalized.targets,
+    projectRoot,
+    platforms: packageJson.platforms,
+    platformTests: packageJson.platformTests,
+    pluginInstalled: pluginInstalledIn(workspaceRoot),
+  });
   const externalNodes = await lockScopeNodes(projectRoot, finalized.referencedCargoLockDirectories, cargoWorkspaces);
   return {
     ...(Object.keys(externalNodes).length === 0 ? {} : { externalNodes }),
     projects: {
       [projectRoot]: {
         name: projectName,
-        targets: finalized.targets,
+        targets: targetsWithPlatformSplit,
         ...(Object.keys(finalized.namedInputs).length === 0 ? {} : { namedInputs: finalized.namedInputs }),
       },
     },
@@ -2721,8 +2741,11 @@ async function readPackageJson(packageJsonPath: string): Promise<PackageJson> {
   if (platforms !== undefined && !isPlatforms(platforms)) {
     throw new Error(`${packageJsonPath}: smoo.platforms must be a list of platform names`);
   }
+  const rawPlatformTests = isJsonObject(parsed.smoo) ? parsed.smoo.platformTests : undefined;
+  const platformTests = parsePackagePlatformTests(rawPlatformTests, packageJsonPath);
   return {
     ...(platforms !== undefined ? { platforms } : {}),
+    ...(platformTests !== undefined ? { platformTests } : {}),
     ...('bin' in parsed ? { bin: parsed.bin } : {}),
     ...(isRecord(parsed.dependencies) ? { dependencies: parsed.dependencies } : {}),
     ...(isRecord(parsed.devDependencies) ? { devDependencies: parsed.devDependencies } : {}),
@@ -3085,4 +3108,342 @@ async function cargoTestRunnerInputs(
     },
   ];
   return { inputs, ...(generated.dependsOn.length === 0 ? {} : { dependsOn: generated.dependsOn }) };
+}
+
+type PlatformAwareTargetConfig = InferredTargetConfig & {
+  metadata?: InferredTargetConfig['metadata'] & {
+    runPlatform?: string;
+    needsPlatformRunner?: boolean;
+  };
+};
+
+const SCRIPTC_CROSS_TEST_BUILD_NAMED_RE =
+  /^scriptc-cross-test-build-(.+)-((?:aarch64|x86_64)-(?:apple-darwin|unknown-linux-(?:gnu|musl)))$/;
+const SCRIPTC_CROSS_TEST_BUILD_PLAIN_RE =
+  /^scriptc-cross-test-build-((?:aarch64|x86_64)-(?:apple-darwin|unknown-linux-(?:gnu|musl)))$/;
+const CARGO_CROSS_TEST_CRATE_RUNNER_RE =
+  /^cargo-cross-test-crate-(.+)-((?:aarch64|x86_64)-(?:apple-darwin|unknown-linux-(?:gnu|musl)))$/;
+const CARGO_CROSS_TEST_AGG_RUNNER_RE =
+  /^cargo-cross-test-((?:aarch64|x86_64)-(?:apple-darwin|unknown-linux-(?:gnu|musl)))$/;
+
+function parsePackagePlatformTests(
+  raw: unknown,
+  packageJsonPath: string,
+): Record<string, PackagePlatformTestSpec> | undefined {
+  if (raw === undefined) return undefined;
+  if (!isJsonObject(raw)) {
+    throw new Error(`${packageJsonPath}: smoo.platformTests must be a JSON object`);
+  }
+  const result: Record<string, PackagePlatformTestSpec> = {};
+  for (const [suiteName, value] of Object.entries(raw)) {
+    if (!isJsonObject(value)) {
+      throw new Error(`${packageJsonPath}: smoo.platformTests.${suiteName} must be an object`);
+    }
+    const platform = value.platform;
+    if (platform !== undefined && typeof platform !== 'string') {
+      throw new Error(`${packageJsonPath}: smoo.platformTests.${suiteName}.platform must be a string`);
+    }
+    const platforms = value.platforms;
+    if (platforms !== undefined && !isPlatforms(platforms)) {
+      throw new Error(`${packageJsonPath}: smoo.platformTests.${suiteName}.platforms must be a list of platform names`);
+    }
+    const buildTarget = value.buildTarget;
+    if (buildTarget !== undefined && typeof buildTarget !== 'string') {
+      throw new Error(`${packageJsonPath}: smoo.platformTests.${suiteName}.buildTarget must be a string`);
+    }
+    const buildCommand = value.buildCommand;
+    if (buildCommand !== undefined && typeof buildCommand !== 'string') {
+      throw new Error(`${packageJsonPath}: smoo.platformTests.${suiteName}.buildCommand must be a string`);
+    }
+    let buildOutputs: string[] | undefined;
+    if (value.buildOutputs !== undefined) {
+      if (!Array.isArray(value.buildOutputs)) {
+        throw new Error(`${packageJsonPath}: smoo.platformTests.${suiteName}.buildOutputs must be a list of strings`);
+      }
+      buildOutputs = [];
+      for (const entry of value.buildOutputs) {
+        if (typeof entry !== 'string') {
+          throw new Error(`${packageJsonPath}: smoo.platformTests.${suiteName}.buildOutputs must be a list of strings`);
+        }
+        buildOutputs.push(entry);
+      }
+    }
+    const command = value.command;
+    if (command !== undefined && typeof command !== 'string') {
+      throw new Error(`${packageJsonPath}: smoo.platformTests.${suiteName}.command must be a string`);
+    }
+    const kind = value.kind;
+    if (kind !== undefined && kind !== 'rust' && kind !== 'go' && kind !== 'scriptc' && kind !== 'ts') {
+      throw new Error(`${packageJsonPath}: smoo.platformTests.${suiteName}.kind must be rust, go, scriptc, or ts`);
+    }
+    result[suiteName] = {
+      ...(platform === undefined ? {} : { platform }),
+      ...(platforms === undefined ? {} : { platforms }),
+      ...(buildTarget === undefined ? {} : { buildTarget }),
+      ...(buildCommand === undefined ? {} : { buildCommand }),
+      ...(buildOutputs === undefined ? {} : { buildOutputs }),
+      ...(command === undefined ? {} : { command }),
+      ...(kind === undefined ? {} : { kind }),
+    };
+  }
+  return Object.keys(result).length > 0 ? result : undefined;
+}
+
+function stripProjectRootPrefix(outputPath: string): string {
+  return outputPath.replace(/^\{projectRoot\}\//, '');
+}
+
+function isOsSpecificTestTargetName(targetName: string): boolean {
+  if (targetName === 'test-native' || targetName === 'native-test' || targetName === 'napi-test') return true;
+  if (targetName.endsWith('-macos-test') || targetName.endsWith('-linux-test')) return true;
+  if (
+    (targetName.startsWith('test-') || targetName.includes('-test-')) &&
+    (targetName.endsWith('-macos') || targetName.endsWith('-ios') || targetName.endsWith('-linux'))
+  ) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Fine-grained build-vs-platform-test-run inference hook:
+ * - Stamps `metadata.runPlatform` and `metadata.needsPlatformRunner = true` on Cargo cross-test
+ *   crate/aggregate runners and OS-specific native test targets while keeping platform-agnostic
+ *   `test` targets on Linux.
+ * - Infers thin `test-runtime-only` runner leaves for `go-cross-test-build-<triple>`,
+ *   `scriptc-cross-test-build-[<suite>-]<triple>`, and declared `smoo.platformTests` entries with
+ *   `dependsOn: [<exact-cross-build-leaf>]` and zero compiler inputs.
+ */
+export function applyPlatformTestInference(input: {
+  readonly targets: Record<string, InferredTargetConfig>;
+  readonly projectRoot: string;
+  readonly platforms?: readonly string[];
+  readonly platformTests?: Readonly<Record<string, PackagePlatformTestSpec>>;
+  readonly pluginInstalled: boolean;
+}): Record<string, PlatformAwareTargetConfig> {
+  const out: Record<string, PlatformAwareTargetConfig> = {};
+  for (const [name, target] of Object.entries(input.targets)) {
+    out[name] = { ...target, ...(target.metadata === undefined ? {} : { metadata: { ...target.metadata } }) };
+  }
+
+  const goRunHelperRel = input.pluginInstalled
+    ? 'node_modules/@smoothbricks/nx-plugin/dist/bin/smoo-nx-go-test-run.js'
+    : 'packages/4-devtools/nx-plugin/dist/bin/smoo-nx-go-test-run.js';
+
+  for (const [name, target] of Object.entries(input.targets)) {
+    // 1. Cargo cross-test crate & aggregate runners.
+    const crateMatch = CARGO_CROSS_TEST_CRATE_RUNNER_RE.exec(name);
+    const cargoTriple = crateMatch?.[2] ?? CARGO_CROSS_TEST_AGG_RUNNER_RE.exec(name)?.[1] ?? null;
+    if (cargoTriple !== null) {
+      const runPlatform = platformBase(archiveRunnerPlatform(cargoTriple));
+      out[name] = {
+        ...out[name],
+        metadata: {
+          ...out[name]?.metadata,
+          platform: out[name]?.metadata?.platform ?? runPlatform,
+          runPlatform,
+          needsPlatformRunner: true,
+        },
+      };
+      continue;
+    }
+
+    // 2. Go cross-test build leaves -> thin platform-runner leaf with zero Go compiler inputs.
+    const goTriple = goCrossTestTripleFromBuildTarget(name);
+    if (goTriple !== null) {
+      const runnerName = `go-cross-test-${goTriple}`;
+      const runPlatform = platformBase(archiveRunnerPlatform(goTriple));
+      const manifestRel = `.cache/go-tests-${goTriple}/go-tests.json`;
+      if (out[runnerName] === undefined) {
+        out[runnerName] = {
+          executor: BOUNDED_EXEC_EXECUTOR,
+          cache: true,
+          dependsOn: [name],
+          inputs: [{ dependentTasksOutputFiles: `.cache/go-tests-${goTriple}/**`, transitive: false }],
+          outputs: [],
+          metadata: {
+            platform: runPlatform,
+            runPlatform,
+            needsPlatformRunner: true,
+            smooTaskKind: 'test',
+          },
+          options: {
+            command: `node ${goRunHelperRel} --manifest ${manifestRel}`,
+            cwd: input.projectRoot,
+            idleTimeoutMs: BOUNDED_TEST_IDLE_TIMEOUT_MS,
+            killAfterMs: BOUNDED_TEST_KILL_AFTER_MS,
+          },
+        };
+      } else {
+        out[runnerName] = {
+          ...out[runnerName],
+          metadata: {
+            ...out[runnerName].metadata,
+            platform: out[runnerName].metadata?.platform ?? runPlatform,
+            runPlatform,
+            needsPlatformRunner: true,
+          },
+        };
+      }
+      continue;
+    }
+
+    // 3. scriptc cross-test build leaves -> thin platform-runner leaf with zero scriptc compiler inputs.
+    const namedScriptc = SCRIPTC_CROSS_TEST_BUILD_NAMED_RE.exec(name);
+    const plainScriptc = namedScriptc === null ? SCRIPTC_CROSS_TEST_BUILD_PLAIN_RE.exec(name) : null;
+    const scriptcTriple = namedScriptc?.[2] ?? plainScriptc?.[1] ?? null;
+    if (scriptcTriple !== null) {
+      const suite = namedScriptc?.[1];
+      const runnerName =
+        suite === undefined ? `scriptc-cross-test-${scriptcTriple}` : `scriptc-cross-test-${suite}-${scriptcTriple}`;
+      const runPlatform = platformBase(archiveRunnerPlatform(scriptcTriple));
+      const buildOutputs = target.outputs ?? [];
+      const runtimeInputs =
+        buildOutputs.length > 0
+          ? buildOutputs.map((entry) => ({
+              dependentTasksOutputFiles: stripProjectRootPrefix(entry),
+              transitive: false,
+            }))
+          : [{ dependentTasksOutputFiles: `.cache/scriptc-tests-${scriptcTriple}/**`, transitive: false }];
+      const firstBinary =
+        buildOutputs.length > 0
+          ? `./${stripProjectRootPrefix(buildOutputs[0] ?? '')}`
+          : `./.cache/scriptc-tests-${scriptcTriple}/${suite ?? 'test'}`;
+      if (out[runnerName] === undefined) {
+        out[runnerName] = {
+          executor: BOUNDED_EXEC_EXECUTOR,
+          cache: true,
+          dependsOn: [name],
+          inputs: runtimeInputs,
+          outputs: [],
+          metadata: {
+            platform: runPlatform,
+            runPlatform,
+            needsPlatformRunner: true,
+            smooTaskKind: 'test',
+          },
+          options: {
+            command: firstBinary,
+            cwd: input.projectRoot,
+            idleTimeoutMs: BOUNDED_TEST_IDLE_TIMEOUT_MS,
+            killAfterMs: BOUNDED_TEST_KILL_AFTER_MS,
+          },
+        };
+      } else {
+        out[runnerName] = {
+          ...out[runnerName],
+          metadata: {
+            ...out[runnerName].metadata,
+            platform: out[runnerName].metadata?.platform ?? runPlatform,
+            runPlatform,
+            needsPlatformRunner: true,
+          },
+        };
+      }
+      continue;
+    }
+
+    // 4. Existing OS-specific native/platform test targets (never platform-agnostic `test`).
+    if (isOsSpecificTestTargetName(name)) {
+      const resolvedPlatform = target.metadata?.platform ?? input.platforms?.[0];
+      if (resolvedPlatform !== undefined) {
+        const runPlatform = platformBase(resolvedPlatform);
+        out[name] = {
+          ...out[name],
+          metadata: {
+            ...out[name]?.metadata,
+            platform: resolvedPlatform,
+            runPlatform,
+            needsPlatformRunner: true,
+          },
+        };
+      }
+    }
+  }
+
+  // 5. Declared `smoo.platformTests` suites -> optional cross-build leaf + thin platform-runner leaf.
+  if (input.platformTests !== undefined) {
+    for (const [suiteName, spec] of Object.entries(input.platformTests)) {
+      const rawPlatforms =
+        spec.platforms !== undefined && spec.platforms.length > 0
+          ? spec.platforms
+          : spec.platform !== undefined
+            ? [spec.platform]
+            : (input.platforms ?? []);
+      const canonicalPlatforms = rawPlatforms.map((entry) => parseTargetPlatform(entry).canonical);
+      for (const canonicalPlatform of canonicalPlatforms) {
+        const base = platformBase(canonicalPlatform);
+        const runnerName = canonicalPlatforms.length === 1 ? suiteName : `${suiteName}-${base}`;
+        let buildLeafName = spec.buildTarget;
+        if (buildLeafName === undefined && spec.buildCommand !== undefined) {
+          buildLeafName = `${runnerName}-build`;
+          if (out[buildLeafName] === undefined) {
+            out[buildLeafName] = {
+              executor: BOUNDED_EXEC_EXECUTOR,
+              cache: true,
+              inputs: ['production', '^production'],
+              outputs: (spec.buildOutputs ?? []).map((entry) =>
+                entry.startsWith('{projectRoot}/') ? entry : `{projectRoot}/${entry}`,
+              ),
+              metadata: {
+                platform: canonicalPlatform,
+                smooTaskKind: 'build',
+              },
+              options: {
+                command: spec.buildCommand,
+                cwd: input.projectRoot,
+                idleTimeoutMs: BOUNDED_TEST_IDLE_TIMEOUT_MS,
+                killAfterMs: BOUNDED_TEST_KILL_AFTER_MS,
+              },
+            };
+          }
+        }
+        const buildOutputs =
+          spec.buildOutputs ?? (buildLeafName !== undefined ? (out[buildLeafName]?.outputs ?? []) : []);
+        const runtimeInputs =
+          buildOutputs.length > 0
+            ? buildOutputs.map((entry) => ({
+                dependentTasksOutputFiles: stripProjectRootPrefix(entry),
+                transitive: false,
+              }))
+            : [{ dependentTasksOutputFiles: '**/dist/**', transitive: false }];
+        if (out[runnerName] === undefined) {
+          out[runnerName] = {
+            executor: BOUNDED_EXEC_EXECUTOR,
+            cache: true,
+            dependsOn: buildLeafName === undefined ? [] : [buildLeafName],
+            inputs: runtimeInputs,
+            outputs: [],
+            metadata: {
+              platform: canonicalPlatform,
+              runPlatform: base,
+              needsPlatformRunner: true,
+              smooTaskKind: 'test',
+            },
+            options: {
+              ...(spec.command === undefined ? {} : { command: spec.command }),
+              cwd: input.projectRoot,
+              idleTimeoutMs: BOUNDED_TEST_IDLE_TIMEOUT_MS,
+              killAfterMs: BOUNDED_TEST_KILL_AFTER_MS,
+            },
+          };
+        } else {
+          out[runnerName] = {
+            ...out[runnerName],
+            ...(buildLeafName !== undefined && (out[runnerName].dependsOn?.length ?? 0) === 0
+              ? { dependsOn: [buildLeafName] }
+              : {}),
+            metadata: {
+              ...out[runnerName].metadata,
+              platform: canonicalPlatform,
+              runPlatform: base,
+              needsPlatformRunner: true,
+            },
+          };
+        }
+      }
+    }
+  }
+
+  return out;
 }

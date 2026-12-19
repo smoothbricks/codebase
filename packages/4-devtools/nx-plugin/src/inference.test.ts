@@ -22,7 +22,7 @@ import { prepareCargoFixture } from './__tests__/cargo-fixture.js';
 import { cargoClosureInputs, cargoCrateClosureInputs, indexedCargoSources } from './cargo-closure-input.js';
 import { readCargoResolve, resolutionIndexOf } from './cargo-source-hash.js';
 import { cargoPackagesTestInputs, cargoProducerOutputInputs } from './cargo-workspace.js';
-import { createMetadata, createNodesV2ForPlatform } from './index.js';
+import { applyPlatformTestInference, createMetadata, createNodesV2ForPlatform } from './index.js';
 import {
   boundedTestDefaults,
   boundedTimeoutDefaults,
@@ -1060,8 +1060,14 @@ describe('@smoothbricks/nx-plugin/model and /inference contracts', () => {
         crateClosureNamedInputs: { coreClosure: coreCrateClosure },
       });
 
+      const finalizedTargets = applyPlatformTestInference({
+        targets: finalized.targets,
+        projectRoot: 'packages/demo',
+        pluginInstalled: false,
+      });
+
       // COMPLETE targets map AND COMPLETE namedInputs map must match createNodesV2 identically!
-      expect(demoProject?.targets).toEqual(finalized.targets);
+      expect(demoProject?.targets).toEqual(finalizedTargets);
       expect(demoProject?.namedInputs).toEqual(finalized.namedInputs);
       expect(finalized.namedInputs[BUN_LOCK_SCOPE_NAMED_INPUT]).toEqual([demoBunLock]);
       expect(finalized.namedInputs[GO_TOOLCHAIN_NAMED_INPUT]).toEqual(goToolchainInputs());

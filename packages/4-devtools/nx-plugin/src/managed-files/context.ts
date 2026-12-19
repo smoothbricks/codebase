@@ -6,7 +6,7 @@ import {
   isCargoCrossTestCrateArchiveTargetForTriple,
 } from '../cross-check-policy.js';
 import { type DeploymentStage, PRODUCTION_PUSH_DEPLOY_TAG, stageDeploysProject } from '../deploy-policy.js';
-import { MACOS_PLATFORM_TARGET_GLOBS, PLATFORM_TARGET_GLOBS } from '../platform-targets.js';
+import { MACOS_PLATFORM_TARGET_GLOBS, PLATFORM_TARGET_GLOBS, platformBase } from '../platform-targets.js';
 import {
   ciPushBranches,
   type NxProjectJson,
@@ -43,7 +43,7 @@ export function deriveManagedFileContext(
   const stagingDeploy = deployTargetInfoFromProjects(nxProjects, 'staging');
   const productionDeploy = deployTargetInfoFromProjects(nxProjects, 'production');
   const targetNames = Object.values(nxProjects).flatMap((project) => Object.keys(project.targets ?? {}));
-  const platformTargetGlobs = platformTargetGlobsForTest(targetNames);
+  const platformTargetGlobs = platformTargetGlobsForProjects(nxProjects);
   // The release workflow produces every platform family the graph carries
   // EXCEPT the ones the repository excludes. An excluded family renders no job
   // at all rather than a job whose failure blocks every release; the workflow
@@ -195,6 +195,80 @@ export function releasePlatformTargetGlobsFor(
   if (!excluded || excluded.length === 0) return [...platformTargetGlobs];
   const drop = new Set(excluded);
   return platformTargetGlobs.filter((glob) => !drop.has(glob));
+}
+
+export interface DiscoveredPlatformRunnerTarget {
+  readonly project: string;
+  readonly target: string;
+  readonly runPlatform: string;
+}
+
+/**
+ * Discover thin platform-runner test targets (`metadata.needsPlatformRunner === true`)
+ * across the resolved Nx project graph, sorted deterministically.
+ */
+export interface PlatformRunnerTargetMetadata {
+  needsPlatformRunner?: boolean;
+  runPlatform?: string;
+  platform?: string;
+}
+
+export interface PlatformRunnerTargetEntry {
+  executor?: string;
+  metadata?: PlatformRunnerTargetMetadata;
+}
+
+export type PlatformRunnerProjects = Record<
+  string,
+  {
+    root?: string;
+    targets?: Record<string, PlatformRunnerTargetEntry>;
+  }
+>;
+
+export function platformRunnerTargetsForTest(projects: PlatformRunnerProjects): DiscoveredPlatformRunnerTarget[] {
+  const discovered: DiscoveredPlatformRunnerTarget[] = [];
+  for (const [projectName, project] of Object.entries(projects)) {
+    for (const [targetName, target] of Object.entries(project.targets ?? {})) {
+      const meta = target.metadata;
+      if (meta?.needsPlatformRunner !== true) continue;
+      const rawPlatform = meta.runPlatform ?? meta.platform;
+      if (rawPlatform === undefined) continue;
+      discovered.push({
+        project: projectName,
+        target: targetName,
+        runPlatform: platformBase(rawPlatform),
+      });
+    }
+  }
+  return discovered.sort((left, right) =>
+    left.runPlatform !== right.runPlatform
+      ? left.runPlatform.localeCompare(right.runPlatform)
+      : left.project !== right.project
+        ? left.project.localeCompare(right.project)
+        : left.target.localeCompare(right.target),
+  );
+}
+
+/**
+ * Platform target globs derived from both target names (`*-macos`, `*-ios`, `*-linux`)
+ * and inferred platform-runner / cross-test build targets (`metadata.needsPlatformRunner`,
+ * `scriptc-cross-test-build-*`, `go-cross-test-build-*`).
+ */
+export function platformTargetGlobsForProjects(projects: PlatformRunnerProjects): string[] {
+  const targetNames = Object.values(projects).flatMap((project) => Object.keys(project.targets ?? {}));
+  const globs = new Set(platformTargetGlobsForTest(targetNames));
+  for (const runner of platformRunnerTargetsForTest(projects)) {
+    if (runner.runPlatform.startsWith('darwin-')) globs.add('*-macos');
+    else if (runner.runPlatform.startsWith('linux-')) globs.add('*-linux');
+  }
+  for (const name of targetNames) {
+    if (name.startsWith('scriptc-cross-test-build-') || name.startsWith('go-cross-test-build-')) {
+      if (name.endsWith('-apple-darwin')) globs.add('*-macos');
+      else if (name.includes('-linux-')) globs.add('*-linux');
+    }
+  }
+  return PLATFORM_TARGET_GLOBS.filter((glob) => globs.has(glob));
 }
 
 export function platformTargetGlobsForTest(targetNames: Iterable<string>): string[] {

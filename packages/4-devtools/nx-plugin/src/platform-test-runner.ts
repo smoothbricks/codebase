@@ -2,7 +2,7 @@
  * Cross-platform test manifest planner and lightweight native executor.
  *
  * Exported as `@smoothbricks/nx-plugin/platform-test-runner` so both `smoo`-managed
- * CI/publish workflows and `kilnx` (local or `nxrd`-dispatched remote macOS verification)
+ * CI/publish workflows and local or `nxrd`-dispatched remote macOS verification
  * execute the exact same planning and execution code:
  *
  *  1. Linux producer phase (`planPlatformTestManifest`):
@@ -36,6 +36,7 @@ import {
 } from 'node:fs';
 import path from 'node:path';
 import typia from 'typia';
+import { archiveRunnerPlatform, isPlatformCompatible, parseTargetPlatform, platformBase } from './platform-targets.js';
 
 export const PLATFORM_TEST_MANIFEST_FILENAME = 'platform-test-manifest.json';
 export const PLATFORM_TEST_CACHE_KEY_PREFIX = 'ptr-v1-';
@@ -100,6 +101,8 @@ export interface PlatformBinaryCheckEntry {
 export interface PlatformTestManifest {
   readonly version: 1;
   readonly targetTriple: string;
+  /** Canonical `<os>-<arch>[@<isa_class>]` platform required by this manifest. */
+  readonly targetPlatform?: string;
   readonly targetArch: TargetArch;
   readonly targetFormat: TargetBinaryFormat;
   readonly sourceSha?: string;
@@ -123,9 +126,17 @@ export interface MinimalProjectTargetOptions {
   readonly killAfterMs?: number;
 }
 
+export interface MinimalProjectTargetMetadata {
+  readonly platform?: string;
+  readonly runPlatform?: string;
+  readonly needsPlatformRunner?: boolean;
+  readonly smooTaskKind?: string;
+}
+
 export interface MinimalProjectTarget {
   readonly executor?: string;
   readonly options?: MinimalProjectTargetOptions;
+  readonly metadata?: MinimalProjectTargetMetadata;
 }
 
 export interface MinimalProjectNode {
@@ -202,9 +213,10 @@ export interface PrunePlatformTestManifestResult {
 export interface RunPlatformTestManifestOptions {
   readonly workspaceRoot: string;
   readonly env?: NodeJS.ProcessEnv;
-  /** Override host platform/arch detection (used in unit tests). */
+  /** Override host platform/arch/ISA detection (used in unit tests or fleet runners). */
   readonly hostPlatform?: NodeJS.Platform;
   readonly hostArch?: string;
+  readonly hostCpu?: string;
   /** Stop immediately on first failing item (default false: run all checks and report full verdict). */
   readonly failFast?: boolean;
   /** Optional path to write JSON verdict report. */
@@ -237,12 +249,47 @@ export function parseTargetTripleMeta(triple: string): {
   arch: TargetArch;
   format: TargetBinaryFormat;
   dirName: string;
+  os: 'darwin' | 'linux';
+  platform: string;
+  isaClass?: string;
 } {
-  const arch: TargetArch = triple.startsWith('aarch64-') || triple.startsWith('arm64-') ? 'arm64' : 'x64';
-  const isDarwin = triple.includes('apple-darwin') || triple.endsWith('-macos');
+  const trimmed = triple.trim();
+  if (trimmed.startsWith('darwin-') || trimmed.startsWith('linux-')) {
+    const parsed = parseTargetPlatform(trimmed);
+    const os: 'darwin' | 'linux' = parsed.os === 'darwin' ? 'darwin' : 'linux';
+    const arch: TargetArch = parsed.arch === 'arm64' ? 'arm64' : 'x64';
+    const format: TargetBinaryFormat = os === 'darwin' ? 'macho' : 'elf';
+    const dirName = os === 'darwin' ? `darwin-${arch}` : `linux-${arch}-gnu`;
+    return {
+      arch,
+      format,
+      dirName,
+      os,
+      platform: parsed.canonical,
+      ...(parsed.isaClass === undefined ? {} : { isaClass: parsed.isaClass }),
+    };
+  }
+  const atIdx = trimmed.indexOf('@');
+  const rawTriple = atIdx === -1 ? trimmed : trimmed.slice(0, atIdx);
+  const rawIsa = atIdx === -1 ? undefined : trimmed.slice(atIdx + 1);
+  const arch: TargetArch = rawTriple.startsWith('aarch64-') || rawTriple.startsWith('arm64-') ? 'arm64' : 'x64';
+  const isDarwin = rawTriple.includes('apple-darwin') || rawTriple.endsWith('-macos');
+  const os: 'darwin' | 'linux' = isDarwin ? 'darwin' : 'linux';
   const format: TargetBinaryFormat = isDarwin ? 'macho' : 'elf';
   const dirName = isDarwin ? `darwin-${arch}` : `linux-${arch}-gnu`;
-  return { arch, format, dirName };
+  const basePlatform = archiveRunnerPlatform(rawTriple);
+  const resolved =
+    basePlatform === rawTriple
+      ? parseTargetPlatform(`${os}-${arch}${rawIsa === undefined ? '' : `@${rawIsa}`}`)
+      : parseTargetPlatform(rawIsa === undefined ? basePlatform : `${basePlatform}@${rawIsa}`);
+  return {
+    arch,
+    format,
+    dirName,
+    os,
+    platform: resolved.canonical,
+    ...(resolved.isaClass === undefined ? {} : { isaClass: resolved.isaClass }),
+  };
 }
 
 function resolveInterpolatedCwd(rawCwd: string | undefined, projectRoot: string): string {
@@ -342,12 +389,43 @@ function usesCompilerPreload(workspaceRoot: string, cwd: string, command: string
   }
 }
 
-function shouldIncludeTsTestTarget(targetName: string, target: MinimalProjectTarget): boolean {
+function shouldIncludeTsTestTarget(
+  targetName: string,
+  target: MinimalProjectTarget,
+  targetPlatformBase: string,
+  projectHasExplicitPlatformRunners: boolean,
+): boolean {
   if (EXCLUDED_TS_TEST_PREFIXES.some((prefix) => targetName.startsWith(prefix))) {
     return false;
   }
+  if (target.metadata?.needsPlatformRunner === false) {
+    return false;
+  }
+  const requiredPlatform = target.metadata?.runPlatform ?? target.metadata?.platform;
+  if (requiredPlatform !== undefined) {
+    try {
+      if (!isPlatformCompatible(targetPlatformBase, platformBase(requiredPlatform))) {
+        return false;
+      }
+    } catch {
+      // Ignore non-standard platform labels when checking compatibility.
+    }
+  }
   const command = target.options?.['command'];
-  if (typeof command !== 'string' || !isRunnableTsTestCommand(command)) {
+  if (typeof command !== 'string' || !/\S/.test(command)) {
+    return false;
+  }
+  if (target.metadata?.needsPlatformRunner === true) {
+    // Skip Go cross-test runners here; they are planned via goTestManifests.
+    if (targetName.startsWith('go-cross-test-')) return false;
+    return true;
+  }
+  // When a project declares explicit platform-runner targets, keep platform-agnostic `test`
+  // on Linux rather than re-running it on a foreign platform runner.
+  if (projectHasExplicitPlatformRunners && targetName === 'test') {
+    return false;
+  }
+  if (!isRunnableTsTestCommand(command)) {
     return false;
   }
   if (PLATFORM_TS_TEST_TARGETS.has(targetName)) {
@@ -800,7 +878,9 @@ export async function prunePlatformTestManifestWithRemoteCache(
 }
 
 export function planPlatformTestManifest(input: PlanPlatformTestManifestInput): PlatformTestManifest {
-  const { arch, format, dirName } = parseTargetTripleMeta(input.targetTriple);
+  const { arch, format, dirName, os, platform: targetPlatform } = parseTargetTripleMeta(input.targetTriple);
+  const targetPlatformBase = platformBase(targetPlatform);
+  const baseTriple = input.targetTriple.split('@')[0] ?? input.targetTriple;
   const selectedSet = input.selectedProjects !== undefined ? new Set(input.selectedProjects) : null;
 
   const projectNames = Object.keys(input.projects)
@@ -836,7 +916,7 @@ export function planPlatformTestManifest(input: PlanPlatformTestManifestInput): 
         const crateName = file.slice(0, -'.tar.zst'.length);
         nextestArchives.push({
           project,
-          target: targetOverride ?? `cargo-cross-test-crate-${crateName}-${input.targetTriple}`,
+          target: targetOverride ?? `cargo-cross-test-crate-${crateName}-${baseTriple}`,
           archivePath: entryRel,
           cwd,
           ...(toolConfigPath === undefined ? {} : { toolConfigPath }),
@@ -849,7 +929,7 @@ export function planPlatformTestManifest(input: PlanPlatformTestManifestInput): 
     seenArchives.add(rel);
     nextestArchives.push({
       project,
-      target: targetOverride ?? `cargo-cross-test-${input.targetTriple}`,
+      target: targetOverride ?? `cargo-cross-test-${baseTriple}`,
       archivePath: rel,
       cwd,
       ...(toolConfigPath === undefined ? {} : { toolConfigPath }),
@@ -869,8 +949,8 @@ export function planPlatformTestManifest(input: PlanPlatformTestManifestInput): 
       );
     }
   } else {
-    const defaultArchiveDir = `.cache/nextest/archive-${input.targetTriple}`;
-    const defaultArchive = `.cache/nextest/archive-${input.targetTriple}.tar.zst`;
+    const defaultArchiveDir = `.cache/nextest/archive-${baseTriple}`;
+    const defaultArchive = `.cache/nextest/archive-${baseTriple}.tar.zst`;
     if (existsSync(path.resolve(input.workspaceRoot, defaultArchiveDir))) {
       pushArchiveOrDirectory('@workspace', defaultArchiveDir, '.', undefined, undefined, undefined);
     } else if (existsSync(path.resolve(input.workspaceRoot, defaultArchive))) {
@@ -898,12 +978,12 @@ export function planPlatformTestManifest(input: PlanPlatformTestManifestInput): 
       seenGoManifests.add(rel);
       goTestManifests.push({
         project: item.project,
-        target: item.target ?? `go-cross-test-${input.targetTriple}`,
+        target: item.target ?? `go-cross-test-${baseTriple}`,
         manifestPath: rel,
       });
     }
   } else {
-    const defaultGoManifest = `.cache/go-tests-${input.targetTriple}/go-tests.json`;
+    const defaultGoManifest = `.cache/go-tests-${baseTriple}/go-tests.json`;
     for (const projectName of Object.keys(input.projects).sort()) {
       const node = input.projects[projectName];
       if (node === undefined) continue;
@@ -912,7 +992,7 @@ export function planPlatformTestManifest(input: PlanPlatformTestManifestInput): 
         seenGoManifests.add(rel);
         goTestManifests.push({
           project: projectName,
-          target: `go-cross-test-${input.targetTriple}`,
+          target: `go-cross-test-${baseTriple}`,
           manifestPath: rel,
         });
       }
@@ -930,10 +1010,24 @@ export function planPlatformTestManifest(input: PlanPlatformTestManifestInput): 
       path.posix.join(projectRoot, 'dist/bin', dirName),
       path.posix.join(projectRoot, 'dist/native', dirName),
     );
+    if (os === 'linux') {
+      autoBinaryRoots.push(
+        path.posix.join(projectRoot, 'dist/bin', `linux-${arch}`),
+        path.posix.join(projectRoot, 'dist/native', `linux-${arch}`),
+      );
+    }
     const targets = node.targets ?? {};
+    const projectHasExplicitPlatformRunners = Object.values(targets).some(
+      (candidate) => candidate.metadata?.needsPlatformRunner === true,
+    );
     for (const targetName of Object.keys(targets).sort()) {
       const target = targets[targetName];
-      if (target === undefined || !shouldIncludeTsTestTarget(targetName, target)) continue;
+      if (
+        target === undefined ||
+        !shouldIncludeTsTestTarget(targetName, target, targetPlatformBase, projectHasExplicitPlatformRunners)
+      ) {
+        continue;
+      }
       let command = String(target.options?.['command'] ?? '').trim();
       const cwd = resolveInterpolatedCwd(target.options?.['cwd'], projectRoot);
       if (usesCompilerPreload(input.workspaceRoot, cwd, command)) continue;
@@ -1075,6 +1169,7 @@ export function planPlatformTestManifest(input: PlanPlatformTestManifestInput): 
   return {
     version: 1,
     targetTriple: input.targetTriple,
+    targetPlatform,
     targetArch: arch,
     targetFormat: format,
     ...(input.sourceSha === undefined ? {} : { sourceSha: input.sourceSha }),
@@ -1122,7 +1217,7 @@ async function execCommand(
   },
 ): Promise<ExecResult> {
   const start = Date.now();
-  // eslint-disable-next-line deadline/no-unbounded-wait -- WHY unbounded: child execution is bounded by options.timeoutMs when set and by the enclosing workflow/kilnx job timeout otherwise
+  // eslint-disable-next-line deadline/no-unbounded-wait -- WHY unbounded: child execution is bounded by options.timeoutMs when set and by the enclosing workflow or remote runner job timeout otherwise
   return new Promise<ExecResult>((resolve) => {
     const child = spawn(command, [...args], {
       cwd: options.cwd,
@@ -1352,11 +1447,16 @@ export async function runPlatformTestManifest(
   let remoteCacheWarned = false;
   let remoteCacheStoredCount = 0;
 
-  const canExecuteNative =
-    ((manifest.targetFormat === 'macho' && hostPlatform === 'darwin') ||
-      (manifest.targetFormat === 'elf' && hostPlatform === 'linux')) &&
-    ((manifest.targetArch === 'arm64' && hostArch === 'arm64') ||
-      (manifest.targetArch === 'x64' && hostArch === 'x64'));
+  const hostOs = hostPlatform === 'darwin' ? 'darwin' : hostPlatform === 'linux' ? 'linux' : undefined;
+  const normalizedHostArch = hostArch === 'arm64' ? 'arm64' : hostArch === 'x64' ? 'x64' : undefined;
+  const requiredPlatform = manifest.targetPlatform ?? parseTargetTripleMeta(manifest.targetTriple).platform;
+  const workerPlatform =
+    hostOs !== undefined && normalizedHostArch !== undefined
+      ? options.hostCpu !== undefined && options.hostCpu.trim().length > 0
+        ? `${hostOs}-${normalizedHostArch}@${options.hostCpu}`
+        : `${hostOs}-${normalizedHostArch}`
+      : null;
+  const canExecuteNative = workerPlatform !== null && isPlatformCompatible(workerPlatform, requiredPlatform);
 
   const recordRemoteCachePass = async (
     cacheKey: string | undefined,
@@ -1635,7 +1735,7 @@ export function applyCollectedOutputsZeroNx(
   directories: readonly string[],
   expectedSourceSha: string,
 ): number {
-  if (directories.length === 0) {
+  if (directories[0] === undefined) {
     throw new Error('At least one collected output directory is required.');
   }
   if (!/^[0-9a-f]{40}$/i.test(expectedSourceSha)) {

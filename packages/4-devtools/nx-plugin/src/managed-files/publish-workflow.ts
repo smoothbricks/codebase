@@ -3,6 +3,7 @@
 import { isMap, isScalar, parseDocument } from 'yaml';
 import { cargoCrossTestArchiveTargetName } from '../cross-check-policy.js';
 import {
+  canonicalizeTargetCpu,
   LINUX_PLATFORM_TARGET_GLOBS,
   MACOS_PLATFORM_TARGET_GLOBS,
   RELEASE_CONFIGURATION,
@@ -1954,8 +1955,21 @@ const RENDERED_STEP_ENV_HEADER = '        env:';
  * `        env:` with entries nested deeper. Only that block is parsed, and only
  * for its keys; every existing line and comment is kept as written.
  */
+function assertPortableReleaseProducerCpu(entries: readonly ProducerEnvEntry[]): void {
+  for (const [name, value] of entries) {
+    if (name !== 'SMOO_TARGET_CPU' && name !== 'SCRIPTC_TARGET_CPU') continue;
+    const canonical = canonicalizeTargetCpu(value);
+    if (canonical !== 'apple-m1' && canonical !== 'baseline') {
+      throw new Error(
+        `publish workflow platformProducer.env.${name}=${JSON.stringify(value)} resolves to non-portable ISA ${canonical}; release builds must target portable baseline (apple-m1 or baseline)`,
+      );
+    }
+  }
+}
+
 function mergeProducerStepEnvironment(lines: string[], producer: PlatformProducer | undefined): string[] {
   const entries = platformProducerEnvEntries(producer);
+  assertPortableReleaseProducerCpu(entries);
   if (entries.length === 0) {
     return lines;
   }

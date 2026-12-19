@@ -2558,3 +2558,41 @@ it('linux-cross collapses into linux-release-candidate and auto-enables test-run
   expect(Object.keys(optedOut.jobs)).toEqual(['linux-release-candidate', 'publish-on-linux']);
   expect(optedOut.jobs['publish-on-linux']?.needs).toEqual(['linux-release-candidate']);
 });
+
+it('publish workflow refuses non-portable SMOO_TARGET_CPU / SCRIPTC_TARGET_CPU in platformProducer.env', () => {
+  expect(() =>
+    renderPublishWorkflowYaml({
+      repoName: 'demo',
+      platformTargetGlobs: ['*-macos', '*-linux'],
+      platformProducer: {
+        kind: 'linux-cross',
+        preflight: 'test -d "$SMOO_DARWIN_SDK"',
+        env: { SMOO_TARGET_CPU: 'apple-m5' },
+      },
+    }),
+  ).toThrow(/non-portable ISA apple-m5/);
+
+  expect(() =>
+    renderPublishWorkflowYaml({
+      repoName: 'demo',
+      platformTargetGlobs: ['*-macos', '*-linux'],
+      platformProducer: {
+        kind: 'linux-cross',
+        preflight: 'test -d "$SMOO_DARWIN_SDK"',
+        env: { SCRIPTC_TARGET_CPU: 'x86-64-v4' },
+      },
+    }),
+  ).toThrow(/non-portable ISA x86-64-v4/);
+
+  expect(() =>
+    renderPublishWorkflowYaml({
+      repoName: 'demo',
+      platformTargetGlobs: ['*-macos', '*-linux'],
+      platformProducer: {
+        kind: 'linux-cross',
+        preflight: 'test -d "$SMOO_DARWIN_SDK"',
+        env: { SMOO_TARGET_CPU: 'apple-m1' },
+      },
+    }),
+  ).not.toThrow();
+});
