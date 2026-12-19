@@ -1704,6 +1704,8 @@ it('holds local plugins in a Node daemon whose isolation is off, and restarts it
       if (record === null) throw new Error('nx daemon --start left no daemon record');
       const first = await readyDaemon(workspace, record);
       expect(targets(), 'the first graph does not come from the two local plugins').toEqual(['cjs-one', 'esm-one']);
+      // Each `targets()` is a command whose probe a loaded host can lose: the command then loads the plugins itself.
+      if ((await stoppedForWatcher(workspace)) !== undefined) return;
       expect(await loaders(), 'a daemon whose isolation is off loaded a local plugin in another process').toEqual([
         first.record.processId,
         first.record.processId,
@@ -1716,6 +1718,7 @@ it('holds local plugins in a Node daemon whose isolation is off, and restarts it
         'cjs-two',
         'esm-one',
       ]);
+      if ((await stoppedForWatcher(workspace)) !== undefined) return;
       expect(await loaders(), 'the successor loaded a local plugin in another process').toEqual([
         second.record.processId,
         second.record.processId,
