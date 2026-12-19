@@ -25,12 +25,14 @@ import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import {
   chmodSync,
-  copyFileSync,
+  closeSync,
   existsSync,
   lstatSync,
   mkdirSync,
+  openSync,
   readdirSync,
   readFileSync,
+  readSync,
   statSync,
   writeFileSync,
 } from 'node:fs';
@@ -1315,7 +1317,13 @@ async function runBinaryCheck(
       };
     }
   } else {
-    const magic = readFileSync(absPath).subarray(0, 4);
+    const magic = Buffer.alloc(4);
+    const fd = openSync(absPath, 'r');
+    try {
+      readSync(fd, magic, 0, 4, 0);
+    } finally {
+      closeSync(fd);
+    }
     const isMacho =
       (magic[0] === 0xcf && magic[1] === 0xfa && magic[2] === 0xed && magic[3] === 0xfe) ||
       (magic[0] === 0xfe && magic[1] === 0xed && magic[2] === 0xfa && magic[3] === 0xcf);
@@ -1483,11 +1491,17 @@ export async function runPlatformTestManifest(
     }
   };
 
+  const pendingCacheWrites: Promise<void>[] = [];
+  const queueRemoteCachePass = (cacheKey: string | undefined, verdict: PlatformTestItemVerdict): void => {
+    if (remoteCache === null || cacheKey === undefined || !verdict.ok || verdict.skipped === true) return;
+    pendingCacheWrites.push(recordRemoteCachePass(cacheKey, verdict));
+  };
+
   for (const check of manifest.binaryChecks) {
     log(`[platform-test-runner] binary-check ${check.path} (${check.expectedFormat}/${check.expectedArch})`);
     const verdict = await runBinaryCheck(check, options.workspaceRoot, baseEnv, hostPlatform, hostArch, quiet);
     items.push(verdict);
-    await recordRemoteCachePass(check.cacheKey, verdict);
+    queueRemoteCachePass(check.cacheKey, verdict);
     if (!verdict.ok && failFast) break;
   }
 
@@ -1496,17 +1510,21 @@ export async function runPlatformTestManifest(
   if (shouldContinue()) {
     if (canExecuteNative && hostPlatform === 'darwin' && manifest.nextestArchives.length > 0) {
       const sweepSearchSet = new Set<string>();
+      const scannedParentDirs = new Set<string>();
       for (const archive of manifest.nextestArchives) {
         const absPath = path.resolve(options.workspaceRoot, archive.archivePath);
         if (existsSync(absPath)) sweepSearchSet.add(absPath);
         const parentDir = path.dirname(absPath);
-        if (existsSync(parentDir)) {
-          try {
-            for (const entry of readdirSync(parentDir)) {
-              if (entry.endsWith('.tar.zst')) sweepSearchSet.add(path.join(parentDir, entry));
+        if (!scannedParentDirs.has(parentDir)) {
+          scannedParentDirs.add(parentDir);
+          if (existsSync(parentDir)) {
+            try {
+              for (const entry of readdirSync(parentDir)) {
+                if (entry.endsWith('.tar.zst')) sweepSearchSet.add(path.join(parentDir, entry));
+              }
+            } catch {
+              // ignore unreadable parent dir
             }
-          } catch {
-            // ignore unreadable parent dir
           }
         }
       }
@@ -1522,6 +1540,7 @@ export async function runPlatformTestManifest(
         );
       }
     }
+    const runtimeOnlyByCwd = new Map<string, boolean>();
     for (const archive of manifest.nextestArchives) {
       const id = `${archive.project}:${archive.target}`;
       if (!canExecuteNative) {
@@ -1550,9 +1569,13 @@ export async function runPlatformTestManifest(
         continue;
       }
       const cwd = path.resolve(options.workspaceRoot, archive.cwd);
-      const nextestConfigPath = path.join(cwd, '.config/nextest.toml');
-      const hasRuntimeOnlyProfile =
-        existsSync(nextestConfigPath) && readFileSync(nextestConfigPath, 'utf8').includes('[profile.runtime-only]');
+      let hasRuntimeOnlyProfile = runtimeOnlyByCwd.get(cwd);
+      if (hasRuntimeOnlyProfile === undefined) {
+        const nextestConfigPath = path.join(cwd, '.config/nextest.toml');
+        hasRuntimeOnlyProfile =
+          existsSync(nextestConfigPath) && readFileSync(nextestConfigPath, 'utf8').includes('[profile.runtime-only]');
+        runtimeOnlyByCwd.set(cwd, hasRuntimeOnlyProfile);
+      }
       // Prebuilt archives run via `cargo-nextest --archive-file` without Cargo driving them (CARGO is unset
       // even when Homebrew puts a `cargo` shim on ambient PATH), so select `runtime-only` whenever declared.
       const useRuntimeOnlyProfile = hasRuntimeOnlyProfile && !(archive.extraArgs ?? []).includes('--profile');
@@ -1589,7 +1612,7 @@ export async function runPlatformTestManifest(
         ...(res.exitCode === 0 ? {} : { detail: `cargo-nextest exited with ${String(res.exitCode)}` }),
       };
       items.push(nextestVerdict);
-      await recordRemoteCachePass(archive.cacheKey, nextestVerdict);
+      queueRemoteCachePass(archive.cacheKey, nextestVerdict);
       if (res.exitCode !== 0 && failFast) break;
     }
   }
@@ -1611,7 +1634,7 @@ export async function runPlatformTestManifest(
       }
       const verdict = await runGoTestManifestEntry(goEntry, options.workspaceRoot, baseEnv, quiet, log);
       items.push(verdict);
-      await recordRemoteCachePass(goEntry.cacheKey, verdict);
+      queueRemoteCachePass(goEntry.cacheKey, verdict);
       if (!verdict.ok && failFast) break;
     }
   }
@@ -1663,7 +1686,7 @@ export async function runPlatformTestManifest(
         ...(res.exitCode === 0 ? {} : { detail: `command exited with ${String(res.exitCode)}` }),
       };
       items.push(tsVerdict);
-      await recordRemoteCachePass(tsTest.cacheKey, tsVerdict);
+      queueRemoteCachePass(tsTest.cacheKey, tsVerdict);
       if (res.exitCode !== 0 && failFast) break;
     }
   }
@@ -1698,6 +1721,10 @@ export async function runPlatformTestManifest(
     durationMs: Date.now() - runStart,
     items,
   };
+
+  if (pendingCacheWrites.length > 0) {
+    await Promise.all(pendingCacheWrites);
+  }
 
   if (remoteCacheStoredCount > 0) {
     log(`[platform-test-runner] stored ${String(remoteCacheStoredCount)} verified pass verdict(s) in remote cache`);
@@ -1745,6 +1772,7 @@ export function applyCollectedOutputsZeroNx(
   }
   const resolvedRoot = path.resolve(workspaceRoot);
   const seenDestinations = new Map<string, string>();
+  const createdDirs = new Set<string>();
   let applied = 0;
 
   for (const dir of directories) {
@@ -1795,8 +1823,12 @@ export function applyCollectedOutputsZeroNx(
       if (!destPath.startsWith(`${resolvedRoot}${path.sep}`)) {
         throw new Error(`Destination path escapes workspace root: ${destPath}`);
       }
-      mkdirSync(path.dirname(destPath), { recursive: true });
-      copyFileSync(srcPath, destPath);
+      const destDir = path.dirname(destPath);
+      if (!createdDirs.has(destDir)) {
+        mkdirSync(destDir, { recursive: true });
+        createdDirs.add(destDir);
+      }
+      writeFileSync(destPath, bytes);
       chmodSync(destPath, file.mode & 0o7777);
       seenDestinations.set(normalizedRel, file.sha256);
       applied += 1;
