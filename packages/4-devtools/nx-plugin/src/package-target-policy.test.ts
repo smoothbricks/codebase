@@ -1198,7 +1198,7 @@ describe('NO_SERIAL_HEAVY_TARGET_CHAIN policy', () => {
     expect(issues).toEqual([]);
   });
 
-  test('rejects serial heavy invocations hidden behind shell variable aliases', () => {
+  it('rejects serial heavy invocations hidden behind shell variable aliases', () => {
     const issues = checkPackageTargets(
       {
         name: '@scope/pkg',
@@ -1222,7 +1222,7 @@ describe('NO_SERIAL_HEAVY_TARGET_CHAIN policy', () => {
     expect(issues[0]?.message).toContain('scriptc build, scriptc build');
   });
 
-  test('allows a single variable-aliased heavy invocation with archive and emit', () => {
+  it('allows a single variable-aliased heavy invocation with archive and emit', () => {
     const issues = checkPackageTargets(
       {
         name: '@scope/pkg',
