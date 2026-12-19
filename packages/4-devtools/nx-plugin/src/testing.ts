@@ -264,6 +264,14 @@ export async function nxDaemonProcesses(workspace: string): Promise<ProcessEntry
 }
 
 /**
+ * What the carried Nx patch's daemon tells a command it stops for, its watcher not proven current
+ * (`daemon/server/server.js`: "The Nx daemon stopped: <reason>. This command continues without it."). A probe
+ * fseventsd drops under host load ends a healthy daemon this way (specs/cowshed/16_build_volumes.md, "A daemon answers
+ * from the files as they are"), and a test that uses a real daemon accepts it where a command printed it.
+ */
+export const DAEMON_STOPPED_FOR_COMMAND = 'This command continues without it.';
+
+/**
  * Why the Nx daemon of `workspace` stopped for its file watcher, the line its log
  * gives, or `undefined` when its log says no such stop. A probe that did not come
  * back stops the daemon and its client continues without it

@@ -7,6 +7,7 @@ import typia from 'typia';
 import { guardEvent } from './__tests__/counted-cargo.js';
 import { fixtureNxEnv, withNxFixture } from './__tests__/fixture-nx-env.js';
 import { whenChanged } from './path-change.js';
+import { DAEMON_STOPPED_FOR_COMMAND } from './testing.js';
 
 const nodeModules = join(import.meta.dir, '../../../../node_modules');
 const patched = '@fixture/patched';
@@ -64,12 +65,6 @@ const parseMeasured = typia.json.createAssertParse<Measured>();
 interface Row extends Measured {
   readonly stderr: string;
 }
-
-/**
- * What the carried Nx patch's daemon tells a command it stops for, its watcher not proven current
- * (`daemon/server/server.js`, "The Nx daemon stopped: <reason>. This command continues without it.").
- */
-const DAEMON_STOPPED_FOR_COMMAND = 'This command continues without it.';
 
 //#region smoo/cowshed!n/patch-bytes-in-keys
 for (const replacement of [false, true]) {

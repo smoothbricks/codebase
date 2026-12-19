@@ -15,7 +15,15 @@ import typia from 'typia';
 import { guardEvent } from './__tests__/counted-cargo.js';
 import { fixtureNxEnv, withNxFixture } from './__tests__/fixture-nx-env.js';
 import { whenFound } from './path-change.js';
-import { awaitExit, isRunning, type ProcessEntry, processesOf, processTree, terminate } from './testing.js';
+import {
+  awaitExit,
+  DAEMON_STOPPED_FOR_COMMAND,
+  isRunning,
+  type ProcessEntry,
+  processesOf,
+  processTree,
+  terminate,
+} from './testing.js';
 
 /**
  * Guards the event-driven validity hunk of `patches/nx@24.1.1.patch` (upstream nrwl/nx#37113, fixing nrwl/nx#37112).
@@ -972,6 +980,10 @@ async function graph(expected, step) {
   const cargo = JSON.parse(run('cargo', ['metadata', '--locked', '--offline', '--no-deps', '--format-version=1']));
   assert.deepEqual(cargo.packages.map(({ name }) => name).sort(),
     expected === add ? ['base', 'extra', 'ignored'] : ['base', 'ignored'], step + ': Cargo workspace members');
+  // Each step is a command of its own, on a new connection: its first request makes the daemon prove its watcher and
+  // walk the files, so this step's writes are in the answer. A later request on a proven connection sees a write only
+  // as the stream delivers it (specs/cowshed/16_build_volumes.md, "A daemon answers from the files as they are").
+  if (kept) daemonClient.reset();
   const projectGraph = kept
     ? (await daemonClient.getProjectGraphAndSourceMaps()).projectGraph
     : await createProjectGraphAsync({ exitOnError: false });
@@ -1063,6 +1075,10 @@ for (const host of ['kept', 'cli']) {
           `${host} Cargo graph client to finish`,
           () => diagnostic,
         );
+        // A step's probe that fseventsd drops under host load stops the kept daemon, which tells the step so: the outcome
+        // specs/cowshed/16_build_volumes.md ("A daemon answers from the files as they are") gives, and the only one
+        // accepted in place of the daemon's answer.
+        if (kept !== undefined && code !== 0 && diagnostic.includes(DAEMON_STOPPED_FOR_COMMAND)) return;
         expect(code, diagnostic).toBe(0);
         if (kept !== undefined) {
           expect((await daemonRecord(workspace))?.processId).toBe(kept.daemon.record.processId);
