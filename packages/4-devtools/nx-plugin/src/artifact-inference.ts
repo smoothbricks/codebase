@@ -1431,10 +1431,15 @@ function applyWorkspaceArtifactInferenceCore(
   const indexedTsByProject = new Map<string, IndexedWorkspaceFile[]>();
   const indexedRsByProject = new Map<string, IndexedWorkspaceFile[]>();
   if (indexedFiles !== null) {
-    const nonRootSummaries = [...projectsByName.values()]
-      .filter((p) => p.projectRoot !== '.' && p.projectRoot !== '')
-      .sort((a, b) => b.projectRoot.length - a.projectRoot.length);
-    const rootSummary = [...projectsByName.values()].find((p) => p.projectRoot === '.' || p.projectRoot === '');
+    const summaryByRoot = new Map<string, WorkspaceProjectSummary>();
+    let rootSummary: WorkspaceProjectSummary | undefined;
+    for (const p of projectsByName.values()) {
+      if (p.projectRoot === '.' || p.projectRoot === '') {
+        rootSummary = p;
+      } else {
+        summaryByRoot.set(p.projectRoot, p);
+      }
+    }
 
     for (const entry of indexedFiles) {
       const norm = normalizePosixRelPath(entry.file);
@@ -1443,11 +1448,14 @@ function applyWorkspaceArtifactInferenceCore(
       if (!isTs && !isRs) continue;
 
       let owner: WorkspaceProjectSummary | undefined;
-      for (const candidate of nonRootSummaries) {
-        if (norm.startsWith(`${candidate.projectRoot}/`)) {
-          owner = candidate;
+      let slash = norm.lastIndexOf('/');
+      while (slash > 0) {
+        const hit = summaryByRoot.get(norm.slice(0, slash));
+        if (hit !== undefined) {
+          owner = hit;
           break;
         }
+        slash = norm.lastIndexOf('/', slash - 1);
       }
       if (owner === undefined) owner = rootSummary;
       if (owner === undefined) continue;

@@ -634,7 +634,9 @@ export function discoverGoModuleFromFs(fs: WorkspaceFs, projectRoot: string): Go
   let hasGoTests = false;
   let usesCgo = false;
   const walkGo = (dir: string): void => {
+    if (hasGoTests && usesCgo) return;
     for (const entry of fs.readdir(dir)) {
+      if (hasGoTests && usesCgo) return;
       if (entry.isDirectory) {
         if (GO_SCAN_SKIP_DIRS.has(entry.name)) continue;
         walkGo(posixJoin(dir, entry.name));
@@ -642,7 +644,7 @@ export function discoverGoModuleFromFs(fs: WorkspaceFs, projectRoot: string): Go
         if (entry.name.endsWith('_test.go')) hasGoTests = true;
         if (!usesCgo) {
           const src = fs.readText(posixJoin(dir, entry.name));
-          if (/^\s*import\s+"C"/m.test(src) || /import\s*\([^)]*"C"/s.test(src)) {
+          if (src.includes('"C"') && (/^\s*import\s+"C"/m.test(src) || /import\s*\([^)]*"C"/s.test(src))) {
             usesCgo = true;
           }
         }
