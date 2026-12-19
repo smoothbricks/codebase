@@ -664,7 +664,14 @@ export function classifyProducerArtifactRoles(input: ClassifyProducerInput): rea
     targetName === 'wrangler-types' ||
     targetName === 'rustabi' ||
     targetName.startsWith('rustabi-') ||
-    (!hasNativeArchive && normOutputs.some((o) => isGeneratedSourceOutput(o, projectRoot)))
+    (!hasNativeArchive &&
+      normOutputs.some(
+        (o) =>
+          isGeneratedSourceOutput(o, projectRoot) ||
+          o.endsWith('/ffi-profile.json') ||
+          o === 'ffi-profile.json' ||
+          o.endsWith('-ffi.json'),
+      ))
   ) {
     add('codegen');
   }
@@ -1139,7 +1146,7 @@ function isScriptcNativeTarget(targetName: string, target: ClosedTargetConfigura
   if (target.executor === 'nx:noop') return false;
   if (target.executor === '@smoothbricks/nx-plugin:scriptc-native') return true;
   if (targetName === 'scriptc-native' || targetName.startsWith('scriptc-')) return true;
-  return /\bscriptc\b/u.test(cmd);
+  return /\b(?:scriptc|stsc)\b/u.test(cmd);
 }
 
 function extractExplicitFfiPaths(target: ClosedTargetConfiguration, cmd: string): string[] {

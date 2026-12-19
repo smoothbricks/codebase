@@ -1,6 +1,7 @@
 #!/usr/bin/env node
-import { spawnSync, type SpawnSyncReturns } from 'node:child_process';
+import { spawn, spawnSync, type SpawnSyncReturns } from 'node:child_process';
 import { lstatSync, mkdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { availableParallelism } from 'node:os';
 import { join, relative, resolve } from 'node:path';
 import { GO_TESTS_MANIFEST, type GoTestBinary, type GoTestsManifest } from '../go-tests.js';
 
@@ -11,6 +12,8 @@ import { GO_TESTS_MANIFEST, type GoTestBinary, type GoTestsManifest } from '../g
 // that holds no such manifest is never replaced. Exit 2 on a usage error or such a directory; go's own status when go
 // fails, its diagnostics already on stderr.
 const usage = 'usage: smoo-nx-go-test-build <out-dir> <package pattern>...\n';
+const COUNT = /^[1-9]\d*$/;
+const MAX_CONCURRENT_BUILDS = 8;
 const words = process.argv.slice(2);
 const [outWord, ...patterns] = words;
 if (outWord === undefined || patterns.length === 0 || words.some((word) => word.startsWith('-'))) {
@@ -38,7 +41,7 @@ function exists(path: string): boolean {
 }
 
 /** `go args`; when it fails, this build ends with go's status after `cleanup`. */
-function go(args: readonly string[], capture: boolean, cleanup: () => void): SpawnSyncReturns<string> {
+function goSync(args: readonly string[], capture: boolean, cleanup: () => void): SpawnSyncReturns<string> {
   // eslint-disable-next-line deadline/no-unbounded-wait -- WHY unbounded: go list resolves and go test -c compiles for as long as the module takes; the target that runs this build bounds it, or the operator's interrupt ends it
   const ran = spawnSync('go', args, { stdio: ['ignore', capture ? 'pipe' : 'inherit', 'inherit'], encoding: 'utf8' });
   if (ran.error !== undefined || ran.status !== 0) {
@@ -50,10 +53,32 @@ function go(args: readonly string[], capture: boolean, cleanup: () => void): Spa
   return ran;
 }
 
+interface BuildFailure {
+  readonly args: readonly string[];
+  readonly ended: string;
+  readonly exitCode: number;
+}
+
+function goBuildAsync(args: readonly string[]): Promise<BuildFailure | null> {
+  // eslint-disable-next-line deadline/no-unbounded-wait -- WHY unbounded: go test -c compiles for as long as the package takes; the bounded-exec target around this bin bounds it
+  return new Promise((resolveDone) => {
+    const child = spawn('go', args, { stdio: ['ignore', 'inherit', 'inherit'] });
+    child.on('error', (error) => resolveDone({ args, ended: error.message, exitCode: 2 }));
+    child.on('close', (code, signal) => {
+      if (code === 0) {
+        resolveDone(null);
+      } else {
+        const ended = signal === null ? `exit ${code}` : `killed by ${signal}`;
+        resolveDone({ args, ended, exitCode: code === null || code === 0 ? 2 : code });
+      }
+    });
+  });
+}
+
 if (exists(out) && !exists(join(out, GO_TESTS_MANIFEST))) {
   refuse(`${out} exists and holds no ${GO_TESTS_MANIFEST}; only a directory this tool built is replaced`);
 }
-const packages = go(['list', '-f', LISTED, ...patterns], true, () => {})
+const packages = goSync(['list', '-f', LISTED, ...patterns], true, () => {})
   .stdout.split('\0\n')
   .filter((record) => record !== '')
   .map((record) => {
@@ -69,13 +94,41 @@ const staging = `${out}.building-${process.pid}`;
 const dropStaging = () => rmSync(staging, { recursive: true, force: true });
 dropStaging();
 mkdirSync(staging, { recursive: true });
-const tests: GoTestBinary[] = [];
-for (const { importPath, dir } of packages) {
+
+const inherited = process.env.GOMAXPROCS;
+const cpuBudget = inherited !== undefined && COUNT.test(inherited) ? Number(inherited) : availableParallelism();
+const concurrency = Math.min(packages.length, Math.max(1, Math.min(cpuBudget, MAX_CONCURRENT_BUILDS)));
+
+const tests: GoTestBinary[] = packages.map(({ importPath, dir }) => ({
   // Injective, so no two packages share a binary, and readable enough to name the package.
-  const binary = `${encodeURIComponent(importPath)}.test`;
-  go(['test', '-c', '-o', join(staging, binary), importPath], false, dropStaging);
-  tests.push({ binary, dir: relative(out, dir) || '.', importPath });
+  binary: `${encodeURIComponent(importPath)}.test`,
+  dir: relative(out, dir) || '.',
+  importPath,
+}));
+
+let nextIndex = 0;
+let firstFailure: BuildFailure | null = null;
+const worker = async (): Promise<void> => {
+  while (firstFailure === null) {
+    const idx = nextIndex;
+    if (idx >= tests.length) return;
+    nextIndex += 1;
+    const entry = tests[idx];
+    if (entry === undefined) return;
+    const failure = await goBuildAsync(['test', '-c', '-o', join(staging, entry.binary), entry.importPath]);
+    if (failure !== null && firstFailure === null) {
+      firstFailure = failure;
+    }
+  }
+};
+await Promise.all(Array.from({ length: concurrency }, worker));
+if (firstFailure !== null) {
+  dropStaging();
+  const fail: BuildFailure = firstFailure;
+  process.stderr.write(`smoo-nx-go-test-build: go ${fail.args.join(' ')} failed: ${fail.ended}\n`);
+  process.exit(fail.exitCode);
 }
+
 const manifest: GoTestsManifest = { version: 1, tests };
 writeFileSync(join(staging, GO_TESTS_MANIFEST), `${JSON.stringify(manifest, null, 2)}\n`);
 rmSync(out, { recursive: true, force: true });

@@ -653,4 +653,79 @@ describe('artifact-inference', () => {
       rmSync(workspaceRoot, { recursive: true, force: true });
     }
   });
+
+  it('recognizes stsc commands in isScriptcNativeTarget to narrow ^build and wire --ffi producers', () => {
+    const workspaceRoot = mkdtempSync(join(tmpdir(), 'artifact-inference-stsc-'));
+    try {
+      mkdirSync(join(workspaceRoot, 'packages/ffi-lib/dist'), { recursive: true });
+      mkdirSync(join(workspaceRoot, 'packages/app/src'), { recursive: true });
+      writeFileSync(
+        join(workspaceRoot, 'packages/ffi-lib/package.json'),
+        JSON.stringify({ name: '@repo/ffi-lib', nx: { name: 'ffi-lib' } }),
+      );
+      writeFileSync(
+        join(workspaceRoot, 'packages/app/package.json'),
+        JSON.stringify({
+          name: '@repo/app',
+          nx: { name: 'app' },
+          dependencies: { '@repo/ffi-lib': 'workspace:*' },
+        }),
+      );
+      writeFileSync(join(workspaceRoot, 'packages/app/src/main.ts'), 'export const x = 1;\n');
+
+      const rawTuples: readonly (readonly [string, CreateNodesResult])[] = [
+        [
+          'packages/ffi-lib/package.json',
+          {
+            projects: {
+              'packages/ffi-lib': {
+                name: 'ffi-lib',
+                root: 'packages/ffi-lib',
+                targets: {
+                  'emit-ffi': {
+                    executor: 'nx:run-commands',
+                    outputs: ['{projectRoot}/dist/ffi-profile.json'],
+                    options: { command: 'bun emit-ffi.ts' },
+                  },
+                  'heavy-native': {
+                    executor: 'nx:run-commands',
+                    outputs: ['{projectRoot}/dist/libheavy.a'],
+                    options: { command: 'cargo build --release' },
+                  },
+                },
+              },
+            },
+          },
+        ],
+        [
+          'packages/app/package.json',
+          {
+            projects: {
+              'packages/app': {
+                name: 'app',
+                root: 'packages/app',
+                targets: {
+                  'build-stsc': {
+                    executor: 'nx:run-commands',
+                    dependsOn: ['^build'],
+                    options: {
+                      command:
+                        'stsc build --ffi ../ffi-lib/dist/ffi-profile.json src/main.ts --emit=obj --out dist/app.o',
+                    },
+                  },
+                },
+              },
+            },
+          },
+        ],
+      ];
+
+      const inferred = applyWorkspaceArtifactInference(workspaceRoot, rawTuples);
+      expect(inferred[1]?.[1].projects?.['packages/app']?.targets?.['build-stsc']?.dependsOn).toEqual([
+        'ffi-lib:emit-ffi',
+      ]);
+    } finally {
+      rmSync(workspaceRoot, { recursive: true, force: true });
+    }
+  });
 });
