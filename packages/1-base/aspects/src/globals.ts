@@ -61,12 +61,37 @@ declare global {
     round(x: Aspect<number, 'Int32'>): Aspect<number, 'Int32' | 'Finite'>;
   }
 
+  /** @establish Finite, SafeInt */
   interface NumberConstructor {
-    /** Narrows unknown/number values to `Aspect<number, 'Finite'>`. */
+    /**
+     * Narrows number values to `Aspect<number, 'Finite'>`.
+     * @establish Finite
+     */
+    isFinite(number: number): number is Aspect<number, 'Finite'>;
+    /**
+     * Narrows unknown values to `Aspect<number, 'Finite'>`.
+     * @establish Finite
+     */
     isFinite(number: unknown): number is Aspect<number, 'Finite'>;
-    /** Narrows unknown/number values to `Aspect<number, 'Finite'>`. */
+    /**
+     * Narrows number values to `Aspect<number, 'Finite'>`.
+     * @establish Finite
+     */
+    isInteger(number: number): number is Aspect<number, 'Finite'>;
+    /**
+     * Narrows unknown values to `Aspect<number, 'Finite'>`.
+     * @establish Finite
+     */
     isInteger(number: unknown): number is Aspect<number, 'Finite'>;
-    /** Narrows unknown/number values to `Aspect<number, 'SafeInt' | 'Finite'>`. */
+    /**
+     * Narrows number values to `Aspect<number, 'SafeInt' | 'Finite'>`.
+     * @establish SafeInt, Finite
+     */
+    isSafeInteger(number: number): number is Aspect<number, 'SafeInt' | 'Finite'>;
+    /**
+     * Narrows unknown values to `Aspect<number, 'SafeInt' | 'Finite'>`.
+     * @establish SafeInt, Finite
+     */
     isSafeInteger(number: unknown): number is Aspect<number, 'SafeInt' | 'Finite'>;
   }
 
