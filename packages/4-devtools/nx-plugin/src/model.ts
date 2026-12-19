@@ -92,7 +92,13 @@ export {
   resolveTargetPlatform,
 } from './platform-targets.js';
 import type { CanonicalIsaClass } from './platform-targets.js';
-export { RUNTIME_INPUT_SCRIPT, runtimeInput, scriptcVersionInput, shellWord } from './runtime-input.js';
+export {
+  hostPlatformInput,
+  RUNTIME_INPUT_SCRIPT,
+  runtimeInput,
+  scriptcVersionInput,
+  shellWord,
+} from './runtime-input.js';
 import { runtimeInput as makeRuntimeInput, shellWord as makeShellWord } from './runtime-input.js';
 
 /** A runtime input that changes when the file's bytes do: the runtime hashes the file itself. */

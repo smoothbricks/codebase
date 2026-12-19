@@ -20,3 +20,8 @@ export function shellWord(word: string): string {
 export function scriptcVersionInput(): { runtime: string } {
   return runtimeInput('scriptc --version');
 }
+
+/** The runtime input of the host OS/architecture, keyed beside `devenv.lock` for on-demand Nix tool realization. */
+export function hostPlatformInput(): { runtime: string } {
+  return runtimeInput('uname -sm');
+}

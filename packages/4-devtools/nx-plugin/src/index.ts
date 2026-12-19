@@ -166,6 +166,7 @@ import {
   EXECUTABLE_PLATFORM_DIRECTORY,
   EXTERNAL_RUST_CRATES_INPUT,
   fileHashInput,
+  hostPlatformInput,
   type InferredTargetConfig,
   isBuildOutputTargetName,
   type LintSubConfigFacts,
@@ -1841,7 +1842,7 @@ function devenvScriptcRuntimeTargets(
       ? {
           executor: '@smoothbricks/nx-plugin:devenv-tool',
           cache: true,
-          inputs: [`{workspaceRoot}/${devenvScriptc.lockFileRel}`, runtimeInput('uname -sm')],
+          inputs: [`{workspaceRoot}/${devenvScriptc.lockFileRel}`, hostPlatformInput()],
           outputs: [`{workspaceRoot}/.cache/devenv-tools/scriptc-runtime-${runtimeTarget}`],
           options: {
             input: 'scriptc',

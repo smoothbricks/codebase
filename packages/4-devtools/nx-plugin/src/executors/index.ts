@@ -10,6 +10,8 @@ import boundedExecExecutor, {
 import type { BoundedExecOptions } from './bounded-exec/schema.js';
 import cargoZigbuildExecutor from './cargo-zigbuild/executor.js';
 import type { CargoZigbuildOptions } from './cargo-zigbuild/schema.js';
+import devenvToolExecutor, { runDevenvTool } from './devenv-tool/executor.js';
+import type { DevenvToolOptions } from './devenv-tool/schema.js';
 import scriptcNativeExecutor, { runScriptcNative } from './scriptc-native/executor.js';
 import type { ScriptcNativeOptions } from './scriptc-native/schema.js';
 import shardTimingsExecutor from './shard-timings/executor.js';
@@ -23,9 +25,11 @@ export {
   allVerdictsExecutor,
   boundedExecExecutor,
   cargoZigbuildExecutor,
+  devenvToolExecutor,
   recordContext,
   runBoundedExec,
   runDefaultBoundedExec,
+  runDevenvTool,
   runScriptcNative,
   runTypeScriptEmit,
   scriptcNativeExecutor,
@@ -38,6 +42,7 @@ export type {
   AllVerdictsOptions,
   BoundedExecOptions,
   CargoZigbuildOptions,
+  DevenvToolOptions,
   NxTaskContext,
   ScriptcNativeOptions,
   ShardTimingsOptions,
@@ -49,6 +54,7 @@ export const SMOO_EXECUTOR_NAMES = [
   'all-verdicts',
   'bounded-exec',
   'cargo-zigbuild',
+  'devenv-tool',
   'scriptc-native',
   'shard-timings',
   'typescript-emit',
@@ -77,6 +83,7 @@ const EXECUTOR_NAME_SET: ReadonlySet<string> = new Set(SMOO_EXECUTOR_NAMES);
 const validateAllVerdictsOptions = typia.createValidate<AllVerdictsOptions>();
 const validateBoundedExecOptions = typia.createValidate<BoundedExecOptions>();
 const validateCargoZigbuildOptions = typia.createValidate<CargoZigbuildOptions>();
+const validateDevenvToolOptions = typia.createValidate<DevenvToolOptions>();
 const validateScriptcNativeOptions = typia.createValidate<ScriptcNativeOptions>();
 const validateShardTimingsOptions = typia.createValidate<ShardTimingsOptions>();
 const validateTypeScriptEmitOptions = typia.createValidate<TypeScriptEmitOptions>();
@@ -140,6 +147,11 @@ export function runSmooExecutor(
       const checked = validateCargoZigbuildOptions(options);
       if (!checked.success) return failInvalidOptions(name, checked.errors);
       return cargoZigbuildExecutor(checked.data, { root: context.root });
+    }
+    case 'devenv-tool': {
+      const checked = validateDevenvToolOptions(options);
+      if (!checked.success) return failInvalidOptions(name, checked.errors);
+      return devenvToolExecutor(checked.data, { root: context.root });
     }
     case 'scriptc-native': {
       const checked = validateScriptcNativeOptions(options);
