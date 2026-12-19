@@ -78,7 +78,7 @@ import {
   CARGO_TEST_GROUP_PREFIX,
   CARGO_TEST_TARGET,
   CARGO_TOOLCHAIN_NAMED_INPUT,
-  cargoCrossTestBuildTargetName,
+  cargoCrossTestCrateArchiveTargetName,
   cargoFetchedInput,
   type CargoWorkspaceReadPlan,
   ESLINT_SOURCES_TOKEN,
@@ -1956,7 +1956,7 @@ describe('@smoothbricks/nx-plugin/model and /inference contracts', () => {
       const rootTargets = results.find(([file]) => file === 'package.json')?.[1].projects?.['.']?.targets;
       expect(rootTargets).toBeDefined();
 
-      const crossBuild = rootTargets?.[cargoCrossTestBuildTargetName('aarch64-unknown-linux-gnu')];
+      const crossBuild = rootTargets?.[cargoCrossTestCrateArchiveTargetName('reader', 'aarch64-unknown-linux-gnu')];
       const workspaceCompileTargets = [
         crossBuild,
         rootTargets?.['cargo-lint'],
@@ -1973,6 +1973,9 @@ describe('@smoothbricks/nx-plugin/model and /inference contracts', () => {
       // Unrelated crate leaf stays unaffected by reader's generated input!
       expect(rootTargets?.['cargo-test-other']?.dependsOn).not.toContain('tools:codec');
       expect(rootTargets?.['cargo-test-other']?.inputs).not.toContain('{workspaceRoot}/shared/wire.js');
+      expect(
+        rootTargets?.[cargoCrossTestCrateArchiveTargetName('other', 'aarch64-unknown-linux-gnu')]?.dependsOn,
+      ).not.toContain('tools:codec');
     } finally {
       rmSync(workspaceRoot, { recursive: true, force: true });
     }

@@ -1205,11 +1205,13 @@ describe('renderCiWorkflowYaml with cross-built test archives', () => {
     expect(JSON.stringify(validate?.steps)).toContain('cross-test-archives-${{ github.run_id }}');
     // ...and the macOS job only RUNS them: every step is checkout, the shell,
     // the download, the archive run, or the cache save. Nothing invokes cargo,
-    // a toolchain install, or an SDK.
+    // a toolchain install, or an SDK. Each slice runner depends on its archive,
+    // so the job selects the runners and excludes those dependencies: the
+    // archives already arrived.
     const executeSteps = execute?.steps ?? [];
     expect(executeSteps).toContainEqual({
       name: '🧪 Cross-Target Unit Tests',
-      run: 'smoo github-ci nx-run-many --targets "cargo-cross-test-aarch64-apple-darwin"',
+      run: 'smoo github-ci nx-run-arrived --targets "cargo-cross-test-aarch64-apple-darwin,cargo-cross-test-run-*-aarch64-apple-darwin"',
     });
     const executeText = JSON.stringify(executeSteps);
     expect(executeText).toContain('cross-test-archives-${{ github.run_id }}');

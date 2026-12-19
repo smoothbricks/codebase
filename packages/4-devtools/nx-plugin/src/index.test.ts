@@ -3306,9 +3306,8 @@ describe('@smoothbricks/nx-plugin inferred targets', () => {
       // shows up here rather than silently leaving the sweep below empty.
       expect(cached.map(([name]) => name).sort()).toEqual([
         'bench',
-        'cargo-cross-test-build-aarch64-apple-darwin',
         'cargo-cross-test-crate-archive-ferris-core-aarch64-apple-darwin',
-        'cargo-cross-test-crate-ferris-core-aarch64-apple-darwin',
+        'cargo-cross-test-run-ferris-core-aarch64-apple-darwin',
         'cargo-fetch',
         'cargo-lint',
         'cargo-lint-cross',
@@ -3572,9 +3571,8 @@ describe('@smoothbricks/nx-plugin inferred targets', () => {
           expect([name, config]).toEqual([name, pluginNextestConfig]);
         }
         expect(configured.sort()).toEqual([
-          'cargo-cross-test-build-aarch64-apple-darwin',
           'cargo-cross-test-crate-archive-ferris-core-aarch64-apple-darwin',
-          'cargo-cross-test-crate-ferris-core-aarch64-apple-darwin',
+          'cargo-cross-test-run-ferris-core-aarch64-apple-darwin',
         ]);
         inferred.push(JSON.stringify(project, null, 2));
       }
@@ -4999,7 +4997,7 @@ describe('@smoothbricks/nx-plugin inferred targets', () => {
       const archiveAgg = targets['cargo-cross-test-archive-aarch64-apple-darwin'];
       const runAgg = targets['cargo-cross-test-aarch64-apple-darwin'];
       const archive = targets['cargo-cross-test-crate-archive-ferris-core-aarch64-apple-darwin'];
-      const run = targets['cargo-cross-test-crate-ferris-core-aarch64-apple-darwin'];
+      const run = targets['cargo-cross-test-run-ferris-core-aarch64-apple-darwin'];
       expect(run?.metadata).toMatchObject({ platform: 'darwin-arm64' });
       expect(archive?.metadata).toMatchObject({ cargoProducer: true, targetTriple: 'aarch64-apple-darwin' });
 
@@ -5017,7 +5015,7 @@ describe('@smoothbricks/nx-plugin inferred targets', () => {
         cache: true,
         inputs: [{ externalDependencies: [] }],
         outputs: [],
-        dependsOn: ['cargo-cross-test-crate-ferris-core-aarch64-apple-darwin'],
+        dependsOn: ['cargo-cross-test-run-ferris-core-aarch64-apple-darwin'],
       });
 
       // A distinct per-crate archive file, declared as this leaf target's output: the host
@@ -5035,30 +5033,32 @@ describe('@smoothbricks/nx-plugin inferred targets', () => {
       expect(archive?.options?.env).toEqual({ CARGO: 'scripts/cargo-for-nextest.sh' });
       // The runner needs no driver: it never invokes cargo at all.
       expect(run?.options?.env).toBeUndefined();
-      // Keyed on the archive's own bytes, the bytes it runs, and the nextest configuration it runs them under.
+      // Keyed on the archive's own bytes, the bytes it runs, and the nextest configuration it runs them under: as its
+      // dependency's output, which Nx hashes only once the archive is built, and as the file that arrived when CI
+      // excludes that dependency.
       expect(run?.cache).toBe(true);
       expect(run?.outputs).toEqual([]);
+      expect(run?.inputs).toContainEqual({
+        dependentTasksOutputFiles: 'packages/ferris/.cache/nextest/archive-aarch64-apple-darwin/ferris-core.tar.zst',
+        transitive: false,
+      });
       expect(run?.inputs).toContainEqual(
         arrivedFileHashInput('packages/ferris/.cache/nextest/archive-aarch64-apple-darwin/ferris-core.tar.zst'),
       );
       expect(run?.inputs).toContain('{projectRoot}/.config/nextest.toml');
       expect(archive?.options?.commands).toBeUndefined();
-      const crossBuild = targets['cargo-cross-test-build-aarch64-apple-darwin'];
-      expect(crossBuild?.outputs).toEqual(['{projectRoot}/.cache/nextest/cross-build-aarch64-apple-darwin.key']);
-      expect(crossBuild?.dependsOn).toEqual(['cargo-fetch']);
-      expect(crossBuild?.options?.env).toEqual({ CARGO: 'scripts/cargo-for-nextest.sh' });
-      expect(String(crossBuild?.options?.command)).toMatch(
-        /^node .*smoo-nx-cross-test-archive\.js build --triple aarch64-apple-darwin --key-file \.cache\/nextest\/cross-build-aarch64-apple-darwin\.key --tool-config-file "smoo:\$PWD\/.*nextest\.toml"$/,
-      );
-      // Leaf pack runs in parallel with zero Cargo lock contention after the shared multicore build.
+      // One plugin-owned nextest archive per slice: its tarball is the declared output, cached and shipped alone.
       expect(String(archive?.options?.command)).toMatch(
-        /^node .*smoo-nx-cross-test-archive\.js pack --triple aarch64-apple-darwin --package ferris-core --key-file \.cache\/nextest\/cross-build-aarch64-apple-darwin\.key --archive-file \.cache\/nextest\/archive-aarch64-apple-darwin\/ferris-core\.tar\.zst --tool-config-file "smoo:\$PWD\/.*nextest\.toml"$/,
+        /^mkdir -p \.cache\/nextest\/archive-aarch64-apple-darwin && cargo-nextest nextest archive --package ferris-core --target aarch64-apple-darwin --frozen --archive-file \.cache\/nextest\/archive-aarch64-apple-darwin\/ferris-core\.tar\.zst --user-config-file none --tool-config-file "smoo:\$PWD\/.*nextest\.toml"$/,
       );
       expect(archive?.configurations?.[RELEASE_CONFIGURATION]).toBeUndefined();
       expect(run?.configurations?.[RELEASE_CONFIGURATION]).toBeUndefined();
-      // The leaf depends on cargo-fetch and the shared multicore cross build; the runner depends on nothing.
-      expect(archive?.dependsOn).toEqual(['cargo-fetch', 'cargo-cross-test-build-aarch64-apple-darwin']);
-      expect(run?.dependsOn).toEqual([]);
+      // It reads the nextest configuration (archive.include) and is for darwin-arm64, built wherever darwinCross is.
+      expect(archive?.inputs).toContain('{projectRoot}/.config/nextest.toml');
+      expect(archive?.metadata).toMatchObject({ platform: 'darwin-arm64' });
+      expect(archive?.executor).toBe('nx:run-commands');
+      expect(archive?.dependsOn).toEqual(['cargo-fetch']);
+      expect(run?.dependsOn).toEqual(['cargo-cross-test-crate-archive-ferris-core-aarch64-apple-darwin']);
       expect(String(run?.options?.command)).toMatch(
         /^cargo-nextest nextest run --archive-file \.cache\/nextest\/archive-aarch64-apple-darwin\/ferris-core\.tar\.zst --workspace-remap \. --no-tests=pass --user-config-file none --tool-config-file "smoo:\$PWD\/.*nextest\.toml"$/,
       );
@@ -5070,7 +5070,7 @@ describe('@smoothbricks/nx-plugin inferred targets', () => {
       expect(
         packageNameFromCargoTestTarget('cargo-cross-test-crate-archive-ferris-core-aarch64-apple-darwin'),
       ).toBeNull();
-      expect(packageNameFromCargoTestTarget('cargo-cross-test-crate-ferris-core-aarch64-apple-darwin')).toBeNull();
+      expect(packageNameFromCargoTestTarget('cargo-cross-test-run-ferris-core-aarch64-apple-darwin')).toBeNull();
       expect(targets['cargo-test']?.dependsOn).toEqual(['cargo-test-ferris-core']);
       expect(targets.build?.dependsOn ?? []).not.toContain('cargo-cross-test-archive-aarch64-apple-darwin');
       expect(targets.build?.dependsOn ?? []).not.toContain(
@@ -5109,17 +5109,17 @@ describe('@smoothbricks/nx-plugin inferred targets', () => {
       expect(
         String(targets['cargo-cross-test-crate-archive-ferris-core-lib-aarch64-apple-darwin']?.options?.command),
       ).toContain(
-        '--package ferris-core --key-file .cache/nextest/cross-build-aarch64-apple-darwin.key --archive-file .cache/nextest/archive-aarch64-apple-darwin/ferris-core-lib.tar.zst --lib',
+        '--package ferris-core --lib --target aarch64-apple-darwin --frozen --archive-file .cache/nextest/archive-aarch64-apple-darwin/ferris-core-lib.tar.zst',
       );
       expect(
         String(targets['cargo-cross-test-crate-archive-ferris-core-tests1-aarch64-apple-darwin']?.options?.command),
       ).toContain(
-        '--archive-file .cache/nextest/archive-aarch64-apple-darwin/ferris-core-tests1.tar.zst --test a --test b --test c',
+        '--package ferris-core --test a --test b --test c --target aarch64-apple-darwin --frozen --archive-file .cache/nextest/archive-aarch64-apple-darwin/ferris-core-tests1.tar.zst',
       );
       expect(
         String(targets['cargo-cross-test-crate-archive-ferris-core-tests2-aarch64-apple-darwin']?.options?.command),
       ).toContain(
-        '--archive-file .cache/nextest/archive-aarch64-apple-darwin/ferris-core-tests2.tar.zst --test d --test e',
+        '--package ferris-core --test d --test e --target aarch64-apple-darwin --frozen --archive-file .cache/nextest/archive-aarch64-apple-darwin/ferris-core-tests2.tar.zst',
       );
     } finally {
       await workspace.cleanup();
@@ -5420,10 +5420,7 @@ function cachedCargoTargets(targets: Record<string, TargetConfiguration>): [stri
       typeof command === 'string' ? command : '',
       ...(Array.isArray(commands) ? commands.filter((entry) => typeof entry === 'string') : []),
     ].join('\n');
-    return (
-      target.cache === true &&
-      (target.options?.nativeTest !== undefined || /\bcargo|smoo-nx-cross-test-archive/.test(text))
-    );
+    return target.cache === true && (target.options?.nativeTest !== undefined || /\bcargo/.test(text));
   });
 }
 

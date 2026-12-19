@@ -12,6 +12,7 @@ import {
   githubCiCollectMacosVerify,
   githubCiMacosVerifyNeeded,
   githubCiNxDeploy,
+  githubCiNxRunArrived,
   githubCiNxRunMany,
   type GithubCiNxRunManyDependencies,
   githubCiPushManagedFiles,
@@ -329,6 +330,18 @@ describe('collected Nx outputs', () => {
       // `lib` has a test but no platform target, and the platform target that selected `app` does not run.
       expect(expanded.runs.map((run) => run.projects.map((project) => project.project))).toEqual([['app']]);
       expect(runs).toEqual([['run-many', '-t', 'test', '--projects=app', '--parallel=100%']]);
+    });
+  });
+
+  it('runs arrived-artifact consumers alone, excluding the dependencies that built their artifacts', async () => {
+    await withNxRunManyFixture(async ({ root, nx, runs }) => {
+      // Selected by glob, as CI selects the slice runners of a cross-built test archive.
+      const expanded = await githubCiNxRunArrived(root, { targets: 'build-*' }, nx);
+
+      expect(expanded.runs.map((run) => run.target)).toEqual(['build-macos']);
+      expect(runs).toEqual([
+        ['run-many', '-t', 'build-macos', '--projects=app', '--parallel=100%', '--exclude-task-dependencies'],
+      ]);
     });
   });
 

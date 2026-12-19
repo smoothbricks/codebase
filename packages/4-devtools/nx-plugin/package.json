@@ -475,7 +475,6 @@
     "smoo-nx-runtime-inputs": "./dist/bin/smoo-nx-runtime-inputs.js",
     "smoo-nx-tidy-patterns": "./dist/bin/smoo-nx-tidy-patterns.js",
     "smoo-nx-tsconfig-inputs": "./dist/bin/smoo-nx-tsconfig-inputs.js",
-    "smoo-nx-cross-test-archive": "./dist/bin/smoo-nx-cross-test-archive.js",
     "smoo-nx-platform-test-runner": "./dist/bin/smoo-nx-platform-test-runner.js",
     "smoo-nx-ttsc-go-work": "./dist/bin/smoo-nx-ttsc-go-work.js",
     "smoo-nx-prepare-ttsc-hosts": "./dist/bin/smoo-nx-prepare-ttsc-hosts.js"

@@ -35,15 +35,12 @@ export {
   CARGO_LINUX_TRIPLE,
   cargoCrossTestArchiveFile,
   cargoCrossTestArchiveTargetName,
-  cargoCrossTestBuildKeyFile,
-  cargoCrossTestBuildTargetName,
   cargoCrossTestCrateArchiveTargetName,
   cargoCrossTestCrateTargetName,
   cargoCrossTestTargetName,
   cargoFrozen,
   goCrossTestBuildTargetName,
   isCargoCrossTestArchiveTarget,
-  isCargoCrossTestBuildTarget,
   runsFrozenCargo,
 } from './cross-check-policy.js';
 export {

@@ -6,7 +6,7 @@ import {
   listCargoWorkspacePackages,
   packageNameFromCargoTestTarget,
 } from './cargo-workspace.js';
-import { isCargoCrossTestArchiveTarget, isCargoCrossTestBuildTarget } from './cross-check-policy.js';
+import { isCargoCrossTestArchiveTarget } from './cross-check-policy.js';
 import { writeJsonFile } from './managed-files/managed-format.js';
 import type { PackageTargetPolicyOptions, ResolvedProjectTargets } from './package-target-policy.js';
 import { BOUNDED_TEST_IDLE_TIMEOUT_MS, BOUNDED_TEST_KILL_AFTER_MS } from './test-backstop.js';
@@ -461,12 +461,7 @@ function bunTestHasNoDeadline(command: string): boolean {
 }
 
 function isTestLegTargetName(name: string): boolean {
-  return (
-    name !== CARGO_TEST_BUILD_TARGET &&
-    !isCargoCrossTestArchiveTarget(name) &&
-    !isCargoCrossTestBuildTarget(name) &&
-    isTestRunnerTargetName(name)
-  );
+  return name !== CARGO_TEST_BUILD_TARGET && !isCargoCrossTestArchiveTarget(name) && isTestRunnerTargetName(name);
 }
 
 function resolvedAggregateTestIsBounded(project: ResolvedProjectTargets | undefined): boolean {

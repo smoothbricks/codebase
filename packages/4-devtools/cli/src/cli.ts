@@ -703,6 +703,15 @@ function buildProgram(): Command {
       },
     );
   githubCi
+    .command('nx-run-arrived')
+    .description("run the selected targets only, on their dependencies' outputs that arrived as artifacts")
+    .requiredOption('--targets <targets>')
+    .option('--projects <projects>')
+    .action(async (options: { targets: string; projects?: string }) => {
+      const { githubCiNxRunArrived } = await import('./github-ci/index.js');
+      await githubCiNxRunArrived(await findRepoRoot(), options);
+    });
+  githubCi
     .command('apply-outputs <directories...>')
     .requiredOption('--source-sha <sha>', 'expected source commit SHA')
     .action(async (directories: string[], options: { sourceSha: string }) => {

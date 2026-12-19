@@ -5,6 +5,7 @@ import {
   cargoCrossTestArchiveDir,
   cargoCrossTestArchiveFile,
   cargoCrossTestArchiveTargetName,
+  cargoCrossTestCrateTargetName,
   cargoCrossTestTargetName,
 } from '../cross-check-policy.js';
 import { PRODUCTION_PUSH_DEPLOY_TAG } from '../deploy-policy.js';
@@ -608,13 +609,14 @@ function yamlLinesForStep(step: CiWorkflowStep, options: CiWorkflowDefinitionOpt
         `path: ${crossTestArchiveDirectory(options)}`,
       ]);
     case CiWorkflowStepKind.CrossTests:
-      // EXECUTES, and that is all it can do: every one of these targets is
-      // `nextest run --archive-file`, which extracts prebuilt binaries into its
-      // own temporary directory. nextest never invokes cargo on this path
-      // (measured), so nothing here can compile even if a toolchain is present.
+      // EXECUTES, and that is all it can do: every slice runner is `nextest run
+      // --archive-file`, which extracts prebuilt binaries into its own temporary
+      // directory and never invokes cargo (measured). The archives arrived from the
+      // Linux job, so the runners run with their archive dependencies excluded; each
+      // runner keys on its archive file's bytes.
       return [
         `      - name: ${step.name}`,
-        `        run: smoo github-ci nx-run-many --targets "${darwinCrossTestTargetNames(options).join(',')}"`,
+        `        run: smoo github-ci nx-run-arrived --targets "${darwinCrossTestRunnerGlobs(options).join(',')}"`,
       ];
     case CiWorkflowStepKind.MacosVerifyBuild: {
       const darwinArchives = darwinCrossTestArchives(options);
@@ -1566,8 +1568,15 @@ function darwinGoCrossTestManifests(options: CiWorkflowDefinitionOptions): CiGoC
   return (options.goCrossTestManifests ?? []).filter((manifest) => manifest.triple.endsWith(DARWIN_TRIPLE_SUFFIX));
 }
 
-function darwinCrossTestTargetNames(options: CiWorkflowDefinitionOptions): string[] {
-  return darwinCrossTestArchives(options).map((archive) => cargoCrossTestTargetName(archive.triple));
+/**
+ * The runners of each darwin triple's archives: the workspace runner `cargo-cross-test-<triple>` (an aggregate when the
+ * workspace has packages) and every slice runner `cargo-cross-test-run-<slice>-<triple>`.
+ */
+function darwinCrossTestRunnerGlobs(options: CiWorkflowDefinitionOptions): string[] {
+  return darwinCrossTestArchives(options).flatMap((archive) => [
+    cargoCrossTestTargetName(archive.triple),
+    cargoCrossTestCrateTargetName('*', archive.triple),
+  ]);
 }
 
 /**
