@@ -644,6 +644,8 @@ export interface TtscHostDiscoveryPlan {
   readonly ownConfigs: readonly TtscHostConfigEntry[];
   readonly depConfigs: readonly TtscHostConfigEntry[];
   readonly liveDepPackageJsons: readonly string[];
+  /** Every workspace package directory the walk reached, in walk order: the package roots a ttsc compile of this project lists. */
+  readonly dependencyDirs: readonly string[];
 }
 
 export interface TtscPreloadedTestBinding {
@@ -743,6 +745,8 @@ export interface FinalizeProjectInferenceFacts {
   readonly cargo: CargoTargetFinalizationFacts;
   readonly ttscPreloadedTests: readonly TtscPreloadedTestBinding[];
   readonly ttscHostTarget: InferredTargetConfig | null;
+  /** The Nx projects of {@link TtscHostDiscoveryPlan.dependencyDirs}, empty when the project has no preloaded test. */
+  readonly ttscDependencyProjects: readonly string[];
   readonly hasGoModule: boolean;
   readonly projectBunLockInput: TaskInputSpec;
   readonly versionlessProjectInputs: readonly TaskInputSpec[] | null;

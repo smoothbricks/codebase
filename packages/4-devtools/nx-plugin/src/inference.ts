@@ -1143,13 +1143,14 @@ export function discoverTtscHostPlanFromFs(
 
   const depConfigs: TtscHostConfigEntry[] = [];
   const liveDepPackageJsons: string[] = [];
+  const dependencyDirs: string[] = [];
   const rootManifestPath = posixJoin(normalizedProjectRoot, 'package.json');
   if (!fs.exists(rootManifestPath)) {
-    return { ownConfigs, depConfigs, liveDepPackageJsons };
+    return { ownConfigs, depConfigs, liveDepPackageJsons, dependencyDirs };
   }
   const rootManifest = parsePackageManifestForTtsc(fs.readText(rootManifestPath));
   if (rootManifest === null) {
-    return { ownConfigs, depConfigs, liveDepPackageJsons };
+    return { ownConfigs, depConfigs, liveDepPackageJsons, dependencyDirs };
   }
 
   const queue: { fromDir: string; depName: string }[] = [];
@@ -1176,6 +1177,7 @@ export function discoverTtscHostPlanFromFs(
     if (!fs.exists(depManifestPath)) continue;
     const depManifest = parsePackageManifestForTtsc(fs.readText(depManifestPath));
     if (depManifest === null) continue;
+    dependencyDirs.push(depDir);
     enqueue(depDir, depManifest.dependencies);
     if (!packageExportsLiveTypeScript(depManifest.exports)) continue;
 
@@ -1201,7 +1203,7 @@ export function discoverTtscHostPlanFromFs(
             : 0,
   );
   liveDepPackageJsons.sort((left, right) => (left < right ? -1 : left > right ? 1 : 0));
-  return { ownConfigs, depConfigs, liveDepPackageJsons };
+  return { ownConfigs, depConfigs, liveDepPackageJsons, dependencyDirs };
 }
 
 /**
@@ -2211,6 +2213,11 @@ export function finalizeTypecheckTestsDependencies(
 
 /**
  * Pure wiring of `ttsc-plugin-hosts` and each preloaded Bun test target's dependency and `TTSC_CACHE_DIR`.
+ *
+ * A preloaded test depends on its own project's hosts, which it loads, and on the hosts of every workspace package its
+ * compile reaches (`dependencyProjects`, transitively): its ttsc compile lists the root of each, where that package's hosts
+ * task writes `.cache/ttsc-plugin-hosts`, and ttsc refuses a generation whose listings moved while it compiled
+ * (`TtscUnstableGenerationError`, "graph/accessible-entries-changed").
  */
 export function wireTtscPreloadedTestTargets(
   targets: Record<string, InferredTargetConfig>,
@@ -2218,6 +2225,7 @@ export function wireTtscPreloadedTestTargets(
   projectRoot: string,
   preloadedTests: readonly TtscPreloadedTestBinding[],
   hostTarget: InferredTargetConfig | null,
+  dependencyProjects: readonly string[],
 ): void {
   if (preloadedTests.length === 0) return;
   const declaredHostTarget = declaredTargets['ttsc-plugin-hosts'];
@@ -2236,6 +2244,12 @@ export function wireTtscPreloadedTestTargets(
     const namedDeps = [...(target.dependsOn ?? []), ...(declaredSummary?.dependsOn ?? [])];
     if (!namedDeps.includes('ttsc-plugin-hosts')) {
       target.dependsOn = [...(target.dependsOn ?? []), 'ttsc-plugin-hosts'];
+    }
+    if (dependencyProjects.length > 0) {
+      target.dependsOn = [
+        ...(target.dependsOn ?? []),
+        { projects: [...dependencyProjects], target: 'ttsc-plugin-hosts' },
+      ];
     }
     const relCacheDir = ttscPluginHostsCacheDirForCwd(projectRoot, effectiveCwd);
     const rawOptions = target.options;
@@ -2377,6 +2391,7 @@ export function finalizeProjectInference(facts: FinalizeProjectInferenceFacts): 
     facts.projectRoot,
     facts.ttscPreloadedTests,
     facts.ttscHostTarget,
+    facts.ttscDependencyProjects,
   );
 
   const host = facts.hostPlatform === null ? undefined : hostPlatformTag(facts.hostPlatform);

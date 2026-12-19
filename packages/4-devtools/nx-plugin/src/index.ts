@@ -2187,9 +2187,15 @@ async function createProjectTargets(
     declaredTargetFacts,
     resolveTaskCwd,
   );
+  const hostPlan = ttscPreloadedTests.length > 0 ? discoverTtscHostPlanNode(workspaceRoot, projectRoot) : null;
+  const ttscDependencyProjects: string[] = [];
+  for (const dir of hostPlan?.dependencyDirs ?? []) {
+    const manifest = await readPackageJson(join(workspaceRoot, dir, 'package.json'));
+    const name = manifest.nx?.name ?? manifest.name;
+    if (name !== undefined) ttscDependencyProjects.push(name);
+  }
   let ttscHostTarget: InferredTargetConfig | null = null;
-  if (ttscPreloadedTests.length > 0 && declaredTargetFacts['ttsc-plugin-hosts']?.executor !== 'nx:noop') {
-    const hostPlan = discoverTtscHostPlanNode(workspaceRoot, projectRoot);
+  if (hostPlan !== null && declaredTargetFacts['ttsc-plugin-hosts']?.executor !== 'nx:noop') {
     const hostChain: TypescriptConfigChainParts = { inputs: new Set(), extendsLoads: [], transformLoads: [] };
     const hostWalked = new Set<string>();
     for (const pkgPath of hostPlan.liveDepPackageJsons) {
@@ -2272,6 +2278,7 @@ async function createProjectTargets(
     },
     ttscPreloadedTests,
     ttscHostTarget,
+    ttscDependencyProjects,
     hasGoModule: goModule !== null,
     projectBunLockInput: bunLockInput(projectRoot),
     versionlessProjectInputs: versionless === null ? null : versionlessProjectInputs,

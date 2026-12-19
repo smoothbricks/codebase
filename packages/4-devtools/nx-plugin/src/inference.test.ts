@@ -404,6 +404,7 @@ describe('@smoothbricks/nx-plugin/model and /inference contracts', () => {
       },
       ttscPreloadedTests: [],
       ttscHostTarget: null,
+      ttscDependencyProjects: [],
       hasGoModule: false,
       projectBunLockInput: { externalDependencies: ['bun-lock:.'] },
       versionlessProjectInputs: null,
@@ -774,6 +775,12 @@ describe('@smoothbricks/nx-plugin/model and /inference contracts', () => {
       );
       // Workspace-owned plugin & procinfo edges and per-crate namedInputs are wired!
       expect(demoProject?.targets?.test?.dependsOn).toContainEqual({ projects: ['procinfo'], target: 'napi-native' });
+      // The test's ttsc compile lists the root of each package it reaches, where that package's ttsc-plugin-hosts writes
+      // `.cache/ttsc-plugin-hosts`: a listing that moves mid-compile fails it (TtscUnstableGenerationError).
+      expect(demoProject?.targets?.test?.dependsOn).toContainEqual({
+        projects: ['@parity/live-dep'],
+        target: 'ttsc-plugin-hosts',
+      });
       expect(demoProject?.targets?.test?.dependsOn).toContainEqual({ projects: ['nx-plugin'], target: 'build' });
       expect(demoProject?.targets?.['cargo-test-core']?.dependsOn).toContainEqual({
         projects: ['procinfo'],
@@ -809,6 +816,7 @@ describe('@smoothbricks/nx-plugin/model and /inference contracts', () => {
         fromDir === 'packages/demo' && depName === '@parity/live-dep' ? 'packages/live-dep' : null,
       );
       expect(hostPlan.liveDepPackageJsons).toEqual(['packages/live-dep/package.json']);
+      expect(hostPlan.dependencyDirs).toEqual(['packages/live-dep']);
       expect(hostPlan.depConfigs).toEqual([
         {
           cwd: 'packages/live-dep',
@@ -1043,6 +1051,7 @@ describe('@smoothbricks/nx-plugin/model and /inference contracts', () => {
         },
         ttscPreloadedTests: preloadedTests,
         ttscHostTarget,
+        ttscDependencyProjects: ['@parity/live-dep'],
         hasGoModule: true,
         projectBunLockInput: demoBunLock,
         versionlessProjectInputs: versionlessPackageInputs,
