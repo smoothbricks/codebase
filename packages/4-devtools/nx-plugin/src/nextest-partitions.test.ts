@@ -19,6 +19,7 @@ import {
   writeRecord,
 } from './executors/bounded-exec/verdict.js';
 import { createNodesV2 } from './index.js';
+import { boundedTestDefaults } from './inference.js';
 import {
   descendantsDiagnostic,
   fixtureSocketDirectory,
@@ -286,22 +287,50 @@ function groupDirectory(root: string): string {
 
 /**
  * The group's options as the plan infers them, run from the fixture root: the inferred cwd is the cargo root, which
- * is the fixture root.
+ * is the fixture root. The group runs its archive one test at a time.
  */
-function groupOptions(targets: Readonly<Record<string, TargetConfiguration>>, root: string): NativeBoundedExecOptions {
-  const options = nativeOptions(targets, GROUP_TARGET);
-  expect(options.parallelism).toBe(1);
-  return {
-    ...options,
-    cwd: root,
-  };
+function groupOptions(targets: Readonly<Record<string, TargetConfiguration>>, root: string): BoundedExecOptions {
+  const options = targets[GROUP_TARGET]?.options;
+  const command: unknown = options?.command;
+  if (typeof command !== 'string') throw new Error(`${GROUP_TARGET} inferred no archive run`);
+  expect(options?.parallelism).toBe(1);
+  return { ...options, command, cwd: root };
+}
+
+/** Each archive the fixture's runners name, built once by its archive target's own command: what the plan builds. */
+const builtArchives = new Map<string, Promise<string>>();
+
+/** Builds the archive `runner` runs, by the command of the archive target that writes it, and returns its path. */
+function archiveOf(
+  root: string,
+  targets: Readonly<Record<string, TargetConfiguration>>,
+  runner: string,
+): Promise<string> {
+  const file = /--archive-file (\S+)/.exec(String(targets[runner]?.options?.command))?.[1];
+  const writer = Object.entries(targets).find(([, target]) => {
+    const command = String(target.options?.command);
+    return command.includes('nextest archive ') && command.includes(`--archive-file ${file} `);
+  });
+  if (file === undefined || writer === undefined) throw new Error(`${runner} runs no archive a target here builds`);
+  const [archiveTarget, { options }] = writer;
+  expect(targets[runner]?.dependsOn).toContain(archiveTarget);
+  let built = builtArchives.get(archiveTarget);
+  if (built === undefined) {
+    built = run(root, ['sh', '-c', String(options?.command)]).then(() => join(root, file));
+    builtArchives.set(archiveTarget, built);
+  }
+  return built;
+}
+
+/** The sha256 of a file's bytes. */
+async function digest(path: string): Promise<string> {
+  return new Bun.CryptoHasher('sha256').update(await readFile(path)).digest('hex');
 }
 
 /**
- * Real nextest evaluation smoke: ask `cargo nextest list` to evaluate each inferred piece's rendered
- * `-E` filterset and `--partition` flag against the compiled fixture in parallel, and assert the lists
- * are pairwise disjoint and cover the fixture's runnable tests exactly once in the expected class.
- * Exact cover across all input shapes is proven by `specs/cowshed/laws/nextest_pieces.bend` and bound
+ * Real nextest smoke: run each inferred piece's own command against the archive the plan builds, in parallel, and
+ * assert the tests each run executes are pairwise disjoint and cover the fixture's runnable tests exactly once in the
+ * expected class. Exact cover across all input shapes is proven by `specs/cowshed/laws/nextest_pieces.bend` and bound
  * in `nextest-pieces-laws.test.ts`.
  */
 async function listsEveryTestOnce(): Promise<void> {
@@ -309,55 +338,42 @@ async function listsEveryTestOnce(): Promise<void> {
   // macOS gives the serial probes their own runner; off macOS the ordinary pieces own them.
   // Deterministic per-platform inference is covered separately in index.test.ts.
   const hasGroup = targets[GROUP_TARGET] !== undefined;
-  const listTarget = async (targetName: string): Promise<string[]> => {
-    const { cargoArgs, selectionArgs = [] } = nativeOptions(targets, targetName).nativeTest;
-    const result = await runTracked(root, [
-      'cargo',
-      '--frozen',
-      'nextest',
-      'list',
-      ...cargoArgs,
-      ...selectionArgs,
-      '-T',
-      'oneline',
-      '--user-config-file',
-      'none',
-      '--color',
-      'never',
-    ]);
+  /** What a piece's run executed, by the names its tests record, and what it printed. */
+  const runTarget = async (targetName: string): Promise<{ executed: string[]; output: string }> => {
+    const command = String(targets[targetName]?.options?.command);
+    expect(command, targetName).toContain('nextest run --archive-file');
+    await archiveOf(root, targets, targetName);
+    const log = join(root, `${targetName}.executions.log`);
+    await rm(log, { force: true });
+    const result = await runTracked(root, ['sh', '-c', command], { overlay: { PARTITION_EXECUTIONS: log } });
     expect(result.code, `${targetName}\n${result.output}`).toBe(0);
-    return result.stdout
-      .split('\n')
-      .map((line) => line.trim())
-      .filter((line) => line.startsWith('partition-probe'));
+    const executed = await readFile(log, 'utf8').then(
+      (text) => text.trim().split('\n'),
+      () => [],
+    );
+    return { executed, output: result.output };
   };
 
   const ordinaryNames = [1, 2, 3].map((index) => `cargo-test-partition-probe-shard${index}`);
   const exceptionalNames = [1, 2, 3].map((index) => `cargo-test-partition-probe-exceptions-shard${index}`);
-  const [ordinaryLists, exceptionalLists, groupList] = await Promise.all([
-    Promise.all(ordinaryNames.map(listTarget)),
-    Promise.all(exceptionalNames.map(listTarget)),
-    hasGroup ? listTarget(GROUP_TARGET) : Promise.resolve<string[]>([]),
+  const [ordinaryRuns, exceptionalRuns, groupRun] = await Promise.all([
+    Promise.all(ordinaryNames.map(runTarget)),
+    Promise.all(exceptionalNames.map(runTarget)),
+    hasGroup ? runTarget(GROUP_TARGET) : Promise.resolve({ executed: [], output: '' }),
   ]);
 
-  const toLibTest = (name: string): string => `partition-probe tests::${name}`;
-  const expectedOrdinary = [
-    ...(hasGroup ? ordinary : [...ordinary, ...serial]).map(toLibTest),
-    'partition-probe::fixture_bin fixture_binary_is_available',
-  ].sort();
-  const expectedExceptional = exceptional.map(toLibTest).sort();
-  const expectedSerial = hasGroup ? serial.map(toLibTest).sort() : [];
-
-  const observedOrdinary = ordinaryLists.flat();
-  const observedExceptional = exceptionalLists.flat();
-  expect([...observedOrdinary].sort()).toEqual(expectedOrdinary);
-  expect([...observedExceptional].sort()).toEqual(expectedExceptional);
+  const observedOrdinary = ordinaryRuns.flatMap(({ executed }) => executed);
+  const observedExceptional = exceptionalRuns.flatMap(({ executed }) => executed);
+  expect([...observedOrdinary].sort()).toEqual((hasGroup ? ordinary : [...ordinary, ...serial]).sort());
+  expect([...observedExceptional].sort()).toEqual([...exceptional].sort());
+  // The integration test runs the package's binary from the extracted archive, in exactly one ordinary piece.
+  expect(ordinaryRuns.filter(({ output }) => output.includes('fixture_binary_is_available')).length).toBe(1);
   if (hasGroup) {
-    expect([...groupList].sort()).toEqual(expectedSerial);
-    expect(groupOptions(targets, root).nativeTest.selectionArgs).not.toContain('--partition');
+    expect([...groupRun.executed].sort()).toEqual([...serial].sort());
+    expect(groupOptions(targets, root).command).not.toContain('--partition');
   }
-  const allListed = [...observedOrdinary, ...observedExceptional, ...groupList];
-  expect(new Set(allListed).size).toBe(allListed.length);
+  const allRun = [...observedOrdinary, ...observedExceptional, ...groupRun.executed];
+  expect(new Set(allRun).size).toBe(allRun.length);
 }
 
 /**
@@ -366,7 +382,9 @@ async function listsEveryTestOnce(): Promise<void> {
  */
 async function groupSucceeds(source: Pick<SharedFixture, 'root' | 'targets'> = fixture()): Promise<BoundedExecRecord> {
   const { root, targets } = source;
-  expect(groupOptions(targets, root).nativeTest.runArgs).toContain('--no-fail-fast');
+  expect(groupOptions(targets, root).command).toContain('--no-fail-fast');
+  const archive = await archiveOf(root, targets, GROUP_TARGET);
+  const archived = await digest(archive);
   const directory = groupDirectory(root);
   // The probes read PARTITION_EXECUTIONS and PARTITION_FAIL_SERIAL from the environment. Each run sets them on the
   // driver's spawn; the runner inherits them, since bounded-exec merges process.env into every runner. The command
@@ -385,7 +403,8 @@ async function groupSucceeds(source: Pick<SharedFixture, 'root' | 'targets'> = f
     expect(passed.cpu).toMatchObject({ tokens: 1, want: 1 });
   }
   expect((await readFile(successLog, 'utf8')).trim().split('\n').sort()).toEqual([...serial].sort());
-  await expect(readdir(join(root, '.cache/nextest'))).rejects.toMatchObject({ code: 'ENOENT' });
+  // The run builds nothing: the archive it ran is the archive its archive target built.
+  expect(await digest(archive)).toBe(archived);
   expect(await readdir(join(root, 'target'))).not.toContain('nextest-extracted');
   return passed;
 }
@@ -398,6 +417,7 @@ async function groupSucceeds(source: Pick<SharedFixture, 'root' | 'targets'> = f
  */
 async function continuesPastFailuresAndReplacesVerdict(): Promise<void> {
   const { root, targets } = fixture();
+  await archiveOf(root, targets, GROUP_TARGET);
   const directory = groupDirectory(root);
   await mkdir(directory, { recursive: true });
   await writeRecord(directory, { task: GROUP_ID, hash: GROUP_HASH, verdict: { outcome: 'passed' }, peakBytes: null });
@@ -433,7 +453,7 @@ it(
   'keeps metadata private to concurrent invocations of the same suite',
   caseBody(async () => {
     const { root, targets } = fixture();
-    const options = nativeOptions(targets, 'cargo-test-partition-probe-shard1');
+    const options = declaredNativeTest(1);
     const runs = await Promise.all(
       [1, 2].map(() =>
         runGroupExecutor(
@@ -462,7 +482,7 @@ it(
   'a prepared fixture still executes its own binary after a concurrent Cargo build selects different bytes',
   caseBody(async () => {
     const { root, targets } = fixture();
-    const options = nativeOptions(targets, 'cargo-test-partition-probe-shard1');
+    const options = declaredNativeTest(1);
     const binary = (file: 'binaries-metadata.json' | 'alternate.json') =>
       `node -e 'const m=require(process.env.BOUNDED_EXEC_FIXTURE_DIR+"/${file}")["rust-build-meta"]; process.stdout.write(require("node:path").join(m["target-directory"],Object.values(m["non-test-binaries"]).flat().find(x=>x.name==="partition-probe").path))'`;
     // Prepare the second selection while the first consumer is still alive. Cargo itself reports both executable paths.
@@ -487,8 +507,8 @@ it(
     try {
       const overlay = { PATH: `${cargo.bin}${delimiter}${process.env.PATH ?? ''}` };
       const checkMetadata = 'test -s "$BOUNDED_EXEC_FIXTURE_DIR/cargo-metadata.json"';
-      const shard1 = { ...nativeOptions(targets, 'cargo-test-partition-probe-shard1'), command: checkMetadata };
-      const shard2 = { ...nativeOptions(targets, 'cargo-test-partition-probe-shard2'), command: checkMetadata };
+      const shard1 = { ...declaredNativeTest(1), command: checkMetadata };
+      const shard2 = { ...declaredNativeTest(2), command: checkMetadata };
 
       // One real cold flight populates bounded-exec's shared fixture store; sibling tasks reuse it
       // (key purity and input invalidation are proven by cache_key.bend `key_is_pure` and
@@ -523,22 +543,18 @@ if (process.platform === 'darwin') {
   );
 }
 
-function nativeOptions(targets: Readonly<Record<string, TargetConfiguration>>, name: string): NativeBoundedExecOptions {
-  const options = targets[name]?.options;
-  const recipe: unknown = options?.nativeTest;
-  if (typeof recipe !== 'object' || recipe === null || !('cargoArgs' in recipe) || !Array.isArray(recipe.cargoArgs)) {
-    throw new Error(`${name} inferred no native test recipe`);
-  }
+/**
+ * A native test target the package declares itself, partition `shard` of three: the recipe whose fixture the
+ * native-test verdict cases run their own launcher under. Inferred pieces run their archive instead.
+ */
+function declaredNativeTest(shard: number): NativeBoundedExecOptions {
   return {
-    ...options,
+    cwd: '.',
+    ...boundedTestDefaults(),
     nativeTest: {
-      cargoArgs: recipe.cargoArgs.filter((word): word is string => typeof word === 'string'),
-      ...('selectionArgs' in recipe && Array.isArray(recipe.selectionArgs)
-        ? { selectionArgs: recipe.selectionArgs.filter((word): word is string => typeof word === 'string') }
-        : {}),
-      ...('runArgs' in recipe && Array.isArray(recipe.runArgs)
-        ? { runArgs: recipe.runArgs.filter((word): word is string => typeof word === 'string') }
-        : {}),
+      cargoArgs: ['-p', 'partition-probe'],
+      selectionArgs: ['-E', 'package(partition-probe)', '--partition', `hash:${shard}/3`],
+      runArgs: ['--no-fail-fast', '--no-tests=pass'],
     },
   };
 }

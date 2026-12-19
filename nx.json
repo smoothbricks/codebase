@@ -142,8 +142,8 @@
       "dependsOn": ["...", { "projects": ["cowshed"], "target": "apfs-test-root" }],
       "inputs": ["...", { "externalDependencies": ["nx@24.1.1"] }, "{workspaceRoot}/patches/nx@*.patch"]
     },
-    "cargo-test-cowshed-napi": {
-      "dependsOn": ["...", "wire-fixtures"]
+    "cargo-cross-test-crate-archive-cowshed-napi-*": {
+      "dependsOn": ["...", { "projects": ["cowshed"], "target": "wire-fixtures" }]
     },
     "cargo-test-group-real-apfs": {
       "dependsOn": [

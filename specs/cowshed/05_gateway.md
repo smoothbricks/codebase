@@ -2708,19 +2708,21 @@ cores is not held idle for the piece's whole run. Units count tests, not nextest
 reserved. A leaf with no units command, such as a cross-target archive run, asks for its runner's own count `g`, after
 its fixture all the same.
 
-<a id="smoo/cowshed!n/native-test-verdicts"></a>**Cache native test verdicts, not test binaries.** The native test leaf
-owns the build and run phases. A result hit starts neither phase. On a miss the fixture materializes the selected
-packages, Cargo targets and features through mbx in the shared Cargo target directory. Its reuse-build metadata is
-private to the invocation and never an Nx output. The nextest phase consumes that metadata and runs the selected cases,
-without building or changing the test idle bound. A cross archive remains a separate artifact for another platform. The
-boundary of an unheld job is the actual leaf runner (`bounded-exec` and equivalent direct runners), not an enclosing
-orchestration command; a held job's boundary is the job itself ("Held jobs"). An Nx run mixing Cargo and non-Cargo
-leaves outside a hold holds no reservation of its own: Cargo leaves use mbx, non-Cargo leaves reserve, and local fan-out
-consumes only the admitted leaf's grant. A reservation does not discover Cargo children. Reserving around an
-orchestrator and then letting its Cargo children acquire again would double-charge and can deadlock, so that path is not
-used. Nested non-Cargo work shares its enclosing grant instead of reserving twice. The seven unscheduled Cargo
-test-runner cases are an explicit exception with job-local bounds, not another hidden pool (11_shell.md, "Cargo
-test-runner boundaries" and "Open questions"). The external-work interface belongs to mbx:
+<a id="smoo/cowshed!n/native-test-verdicts"></a>**Cache native test verdicts and the archives they run.** Cargo tests
+split into an archive build and a run on the target OS (maintainer ruling 2026-12-19). The archive build is a Cargo
+leaf: one `cargo-nextest nextest archive` per package and per serial test group, for each triple tested, the host's own
+included, whose tarball is the declared Nx output, cached and shipped alone, built wherever its triple compiles. The run
+is a non-Cargo leaf: `nextest run --archive-file` extracts that archive's binaries and runs the selected cases without
+building or changing the test idle bound, keyed on the archive's bytes, so a run whose archive arrived with that
+dependency excluded keys the same bytes. A result hit starts neither the archive nor the run. The boundary of an unheld
+job is the actual leaf runner (`bounded-exec` and equivalent direct runners), not an enclosing orchestration command; a
+held job's boundary is the job itself ("Held jobs"). An Nx run mixing Cargo and non-Cargo leaves outside a hold holds no
+reservation of its own: Cargo leaves use mbx, non-Cargo leaves reserve, and local fan-out consumes only the admitted
+leaf's grant. A reservation does not discover Cargo children. Reserving around an orchestrator and then letting its
+Cargo children acquire again would double-charge and can deadlock, so that path is not used. Nested non-Cargo work
+shares its enclosing grant instead of reserving twice. The seven unscheduled Cargo test-runner cases are an explicit
+exception with job-local bounds, not another hidden pool (11_shell.md, "Cargo test-runner boundaries" and "Open
+questions"). The external-work interface belongs to mbx:
 [mbx reserve](https://mr-boxington.jdx.dev/scheduling#reserve-capacity-for-external-work) for one command,
 [mbx reservations](https://mr-boxington.jdx.dev/scheduling#serve-reservations-to-many-commands) for many.
 

@@ -281,12 +281,25 @@ export function cargoCrossTestTargetName(triple: string): string {
 }
 
 /**
- * The bounded runner that executes one slice's test archive. `run-`, not `crate-`, so a glob selects the runners
- * apart from their archives (`cargo-cross-test-crate-archive-…`): CI runs exactly these with their archives arrived.
+ * The bounded runner that executes one test piece from its package's archive (or a serial group from its group's).
+ * `run-`, not `crate-`, so a glob selects the runners apart from their archives (`cargo-cross-test-crate-archive-…`):
+ * CI runs exactly these with their archives arrived.
  */
 export function cargoCrossTestCrateTargetName(packageName: string, triple: string): string {
   return `cargo-cross-test-run-${packageName}-${triple}`;
 }
+
+/** The runner of a host test target (`cargo-test-<package>[-<piece>]`, `cargo-test-group-<group>`) for `triple`. */
+export function cargoTestRunnerTargetName(testTargetName: string, triple: string): string {
+  return cargoCrossTestCrateTargetName(testTargetName.slice(CARGO_TEST_TARGET_PREFIX.length), triple);
+}
+
+/** The archive a serial test group's runner executes, for `triple`. */
+export function cargoTestGroupArchiveTargetName(group: string, triple: string): string {
+  return cargoCrossTestCrateArchiveTargetName(`group-${group}`, triple);
+}
+
+const CARGO_TEST_TARGET_PREFIX = 'cargo-test-';
 
 /** Directory holding per-crate cross-compiled test archives for `triple`, relative to the cargo workspace root. */
 export function cargoCrossTestArchiveDir(triple: string): string {

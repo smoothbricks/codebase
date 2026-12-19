@@ -1,4 +1,4 @@
-import { existsSync, realpathSync } from 'node:fs';
+import { existsSync, readFileSync, realpathSync } from 'node:fs';
 import { readdir, readFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { dirname, isAbsolute, join, posix, relative, resolve, sep } from 'node:path';
@@ -55,10 +55,10 @@ import { readCargoTestGeneratedInputs } from './cargo-test-generated-inputs.js';
 import {
   attributeCargoWorkspacePackages,
   type AttributedCargoWorkspacePackage,
-  cargoCrateArchiveSlices,
   type CargoInputsCache,
   cargoPackagesTestInputs,
   cargoProducerOutputInputs,
+  cargoTestPackageTargetName,
   createCargoInputsCache,
   exceptionalTestFilter,
   listCargoCrossTestTargets,
@@ -82,10 +82,11 @@ import { closeRunCpuPool, serveRunCpuPool } from './executors/bounded-exec/run-c
 import { ffiPathProblem } from './executors/scriptc-native/ffi-paths.js';
 import {
   cargoCommandNpmPackages,
-  createCargoCrossTestTargets,
+  createCargoTestArchiveTargets,
   detectTtscPreloadedTestTargets,
   discoverGoModuleFromFs,
   finalizeProjectInference,
+  hostRustTriple,
   inferCargoWorkspaceTargets,
   inferGoTargets,
   inferLintTarget,
@@ -93,8 +94,10 @@ import {
   inferTtscPluginHostsTarget,
   inferTypescriptTargets,
   isBuildOutputPackageJson,
+  isInferredCargoTestPiece,
   isManagedPackageJsonSource,
   isOutsideProjectRoot,
+  nativeTestOnInferredPieceError,
   planProjectLintCommands,
   replacesDeclaredTargetCommand,
   resolveHostPlatform,
@@ -102,13 +105,11 @@ import {
   scriptcTargetName,
   typecheckCommand,
   typedConfigDirectories,
-  validateInferredNativeTestOverride,
   watchCommandFromTestCommand,
 } from './inference.js';
 import { extractOxlintJsonJsPlugins } from './managed-files/oxlint-config.js';
 import { hashVersionlessCrateManifests } from './manifest-hash.js';
 import {
-  BOUNDED_EXEC_EXECUTOR,
   BOUNDED_TEST_IDLE_TIMEOUT_MS,
   BOUNDED_TEST_KILL_AFTER_MS,
   CARGO_INPUTS,
@@ -123,6 +124,7 @@ import {
   type CargoPackageReadPlan,
   type CargoProfile,
   type CargoSerialGroupReadPlan,
+  type CargoTestDeclaration,
   type CargoTestReadSpec,
   cargoToolchainInputs,
   type CargoWorkspaceReadPlan,
@@ -1336,7 +1338,7 @@ function createNodesHandler(hostPlatform: NapiPlatform | null): CreateNodesHandl
     const tidyMode = resolveTidyLintMode(context.workspaceRoot);
     const hasBunToolchainNamedInput = context.nxJsonConfiguration.namedInputs?.bunToolchain !== undefined;
     const parsedTsconfigs = new Map<string, unknown>();
-    const nativeTestExpectations = new Map<string, InferredNativeTestExpectation>();
+    const cargoTestPieces = new Map<string, Set<string>>();
 
     await Promise.all(
       projectConfigurationFiles.map(async (packageJsonPath) => {
@@ -1364,7 +1366,7 @@ function createNodesHandler(hostPlatform: NapiPlatform | null): CreateNodesHandl
               tidyMode,
               hasBunToolchainNamedInput,
               parsedTsconfigs,
-              nativeTestExpectations,
+              cargoTestPieces,
             ),
           ]);
         } catch (error) {
@@ -1393,7 +1395,7 @@ function createNodesHandler(hostPlatform: NapiPlatform | null): CreateNodesHandl
     if (errors.length > 0) {
       throw new AggregateCreateNodesError(errors, results);
     }
-    inferredNativeTestExpectations.set(realpathSync(context.workspaceRoot), nativeTestExpectations);
+    inferredCargoTestPieces.set(realpathSync(context.workspaceRoot), cargoTestPieces);
 
     return results;
   };
@@ -1457,61 +1459,33 @@ export const createDependencies: CreateDependencies = (options, context) => [
   ...bunVersionAliasDependencies(context.externalNodes ?? {}),
 ];
 
-interface InferredNativeTestExpectation {
-  readonly cargoArgs: readonly string[];
-  readonly cwd: string | undefined;
-}
-
-const inferredNativeTestExpectations = new Map<string, Map<string, InferredNativeTestExpectation>>();
+/** Each workspace's inferred cargo test pieces, by project root: they run their archives and declare no nativeTest. */
+const inferredCargoTestPieces = new Map<string, Map<string, Set<string>>>();
 
 /**
- * Post-merge guard enforcing that `project.json` or `targetDefaults` overrides on inferred
- * Cargo `bounded-exec` runners cannot silently diverge from the inferred package selection or
- * Cargo workspace `cwd`.
+ * An inferred cargo test piece (`cargo-test`, `cargo-test-<package>[-<shard>]`, `cargo-test-group-<group>`) runs its
+ * package's archive (cargo tests split into an archive build and a run on the target OS). A `nativeTest` declared on
+ * it, in options or any configuration, from package.json, project.json or targetDefaults, would build and run in
+ * place instead: it is refused by name. What a package says about its test goes in the piece's
+ * `metadata.cargoTest { features, selection, run }`.
  */
-function refuseDivergentNativeTestOverrides(graph: ProjectGraph, workspaceRoot: string): void {
-  const expectations = inferredNativeTestExpectations.get(realpathSync(workspaceRoot));
-  if (expectations === undefined || expectations.size === 0) return;
+function refuseNativeTestOnInferredPieces(graph: ProjectGraph, workspaceRoot: string): void {
+  const pieces = inferredCargoTestPieces.get(realpathSync(workspaceRoot));
+  if (pieces === undefined) return;
   for (const node of Object.values(graph.nodes)) {
-    const projectRoot = node.data.root;
-    const projectName = node.name;
-    for (const [targetName, target] of Object.entries(node.data.targets ?? {})) {
-      const expected = expectations.get(`${projectRoot}:${targetName}`);
-      if (expected === undefined || target.executor !== BOUNDED_EXEC_EXECUTOR) continue;
-      const resolveCwd = (rawCwd: string, name: string): string =>
-        resolveNxTokensInOptions({ cwd: rawCwd }, { root: projectRoot, name: projectName }, name).cwd || '.';
-      const rawOptions = isRawTargetOptionsField(target) ? target.options : undefined;
-      const optionFacts = rawOptions === undefined ? undefined : extractDeclaredOptionFacts(rawOptions);
-      validateInferredNativeTestOverride({
-        projectRoot,
-        targetName,
-        location: 'options',
-        inferredCargoArgs: expected.cargoArgs,
-        inferredCwd: expected.cwd,
-        overrideNativeTest: optionFacts?.nativeTest,
-        overrideCwd: optionFacts?.cwd,
-        malformedNativeTest: optionFacts?.malformedNativeTest,
-        malformedCwd: optionFacts?.malformedCwd,
-        resolveCwd,
-      });
-      if (isRawTargetConfigurationsField(target)) {
-        for (const [cfgName, cfgRaw] of Object.entries(target.configurations)) {
-          if (!isJsonObject(cfgRaw)) continue;
-          const cfgFacts = extractDeclaredOptionFacts(cfgRaw);
-          validateInferredNativeTestOverride({
-            projectRoot,
-            targetName,
-            location: `configurations.${cfgName}`,
-            inferredCargoArgs: expected.cargoArgs,
-            inferredCwd: expected.cwd,
-            overrideNativeTest: cfgFacts.nativeTest,
-            overrideCwd: cfgFacts.cwd,
-            malformedNativeTest: cfgFacts.malformedNativeTest,
-            malformedCwd: cfgFacts.malformedCwd,
-            resolveCwd,
-          });
-        }
-      }
+    const names = pieces.get(node.data.root);
+    if (names === undefined) continue;
+    for (const name of names) {
+      const target = node.data.targets?.[name];
+      if (target === undefined) continue;
+      const declaresNativeTest = (raw: unknown) => isJsonObject(raw) && raw['nativeTest'] !== undefined;
+      const locations = [
+        ...(declaresNativeTest(target.options) ? ['options'] : []),
+        ...Object.entries(target.configurations ?? {}).flatMap(([cfg, raw]) =>
+          declaresNativeTest(raw) ? [`configurations.${cfg}`] : [],
+        ),
+      ];
+      if (locations.length > 0) throw nativeTestOnInferredPieceError(node.data.root, name, locations);
     }
   }
 }
@@ -1526,7 +1500,7 @@ export const createMetadata: CreateMetadata = (graph, _options, context) => {
   refuseOverlappingOutputs(graph, context.workspaceRoot);
   refuseBuildTestDependencies(graph, context.workspaceRoot);
   refuseUndeclaredImports(graph);
-  refuseDivergentNativeTestOverrides(graph, context.workspaceRoot);
+  refuseNativeTestOnInferredPieces(graph, context.workspaceRoot);
   return {};
 };
 
@@ -1759,7 +1733,7 @@ async function createProjectTargets(
   tidyMode: TidyLintMode,
   hasBunToolchainNamedInput: boolean,
   parsedTsconfigs: Map<string, unknown>,
-  nativeTestExpectations: Map<string, InferredNativeTestExpectation>,
+  cargoTestPieces: Map<string, Set<string>>,
 ) {
   const projectRoot = dirname(packageJsonPath);
   const absoluteProjectRoot = join(workspaceRoot, projectRoot);
@@ -2054,17 +2028,29 @@ async function createProjectTargets(
   // replaced inferred cargo-test rather than merging.
   if (cargoWorkspace) {
     const cargoReadPlan = await buildCargoWorkspaceReadPlan(workspaceRoot, cargoWorkspace);
+    if (hostPlatform === null) {
+      throw new Error(`${projectRoot}: cargo tests run on a host whose platform this plugin names; this one has none`);
+    }
+    const hostTriple = hostRustTriple(hostPlatform);
     if (isCargoWorkspaceRoot) {
-      for (const crossTarget of listCargoCrossTestTargets(join(workspaceRoot, cargoWorkspace.projectRoot))) {
+      // Each declared triple and the host's own, once: a declared triple equal to the host's keeps its cargo driver.
+      const declared = listCargoCrossTestTargets(join(workspaceRoot, cargoWorkspace.projectRoot));
+      const testTriples = declared.some((triple) => triple.target === hostTriple)
+        ? declared
+        : [...declared, { target: hostTriple }];
+      for (const testTriple of testTriples) {
         Object.assign(
           targets,
-          createCargoCrossTestTargets(
-            (dir, name) => cargoCrateArchiveSlices(join(workspaceRoot, cargoWorkspace.projectRoot), dir, name),
-            arrivedFileHashInput,
+          createCargoTestArchiveTargets(
             cargoReadPlan,
-            nextestToolConfigArg(cargoWorkspace.projectRoot),
-            crossTarget,
-            pluginInstalledIn(workspaceRoot),
+            {
+              triple: testTriple.target,
+              toolConfig: nextestToolConfigArg(cargoWorkspace.projectRoot),
+              pluginInstalled: pluginInstalledIn(workspaceRoot),
+              arrivedFileHashInput,
+            },
+            testTriple.cargo,
+            hostTriple,
           ),
         );
       }
@@ -2077,20 +2063,19 @@ async function createProjectTargets(
       hasDeclaredTestTarget: 'test' in declaredTargets,
       hasTestScript: typeof packageJson.scripts?.test === 'string',
       hasExistingTestTarget: targets.test !== undefined,
+      hostTests: {
+        triple: hostTriple,
+        toolConfig: nextestToolConfigArg(cargoWorkspace.projectRoot),
+        pluginInstalled: pluginInstalledIn(workspaceRoot),
+        arrivedFileHashInput,
+      },
     });
-    for (const [name, target] of Object.entries(cargoInference.targets)) {
-      if (
-        target.executor === BOUNDED_EXEC_EXECUTOR &&
-        target.options !== undefined &&
-        'nativeTest' in target.options &&
-        target.options.nativeTest !== undefined
-      ) {
-        nativeTestExpectations.set(`${projectRoot}:${name}`, {
-          cargoArgs: [...target.options.nativeTest.cargoArgs],
-          cwd: 'cwd' in target.options && typeof target.options.cwd === 'string' ? target.options.cwd : undefined,
-        });
-      }
+    // Every inferred cargo test piece runs an archive: a nativeTest declared on one is refused after the merge.
+    const pieces = cargoTestPieces.get(projectRoot) ?? new Set<string>();
+    for (const name of Object.keys(cargoInference.targets)) {
+      if (isInferredCargoTestPiece(name)) pieces.add(name);
     }
+    cargoTestPieces.set(projectRoot, pieces);
     Object.assign(targets, cargoInference.targets);
     validationTargets.push(...cargoInference.validationTargets);
   }
@@ -2879,6 +2864,36 @@ async function resolveCargoWorkspaces(
   );
 }
 
+interface CargoTestDeclaringTargets {
+  readonly targets?: Readonly<Record<string, { readonly metadata?: { readonly cargoTest?: CargoTestDeclaration } }>>;
+  readonly nx?: CargoTestDeclaringTargets;
+}
+const isCargoTestDeclaringTargets = typia.createIs<CargoTestDeclaringTargets>();
+
+/**
+ * `metadata.cargoTest` a package declares on its inferred `cargo-test-<package>` in its project's package.json
+ * (`nx.targets`) or project.json (`targets`). Every host infers the same archives from it.
+ */
+function readCargoTestDeclaration(
+  workspaceRoot: string,
+  projectRoot: string,
+  packageName: string,
+): CargoTestDeclaration | undefined {
+  const targetName = cargoTestPackageTargetName(packageName);
+  for (const file of ['project.json', 'package.json']) {
+    const path = join(workspaceRoot, projectRoot, file);
+    if (!existsSync(path)) continue;
+    const parsed: unknown = JSON.parse(readFileSync(path, 'utf8'));
+    if (!isCargoTestDeclaringTargets(parsed)) {
+      throw new Error(
+        `${path}: ${targetName}.metadata.cargoTest must be { features?, selection?, run? } string arrays`,
+      );
+    }
+    const declared = (parsed.targets ?? parsed.nx?.targets)?.[targetName]?.metadata?.cargoTest;
+    if (declared !== undefined) return declared;
+  }
+  return undefined;
+}
 function buildCargoWorkspaceReadPlan(
   workspaceRoot: string,
   workspace: CargoWorkspace,
@@ -2955,6 +2970,7 @@ function buildCargoWorkspaceReadPlan(
         projectName: plan.package.projectName,
         projectRoot: plan.package.projectRoot,
         pieces: plan.pieces,
+        declaration: readCargoTestDeclaration(workspaceRoot, plan.package.projectRoot, plan.package.name),
         reads: await cargoTestRunnerInputs(workspaceRoot, workspace, [plan.package.dir]),
       })),
     );

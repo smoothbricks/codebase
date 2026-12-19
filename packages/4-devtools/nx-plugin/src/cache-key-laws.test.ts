@@ -64,7 +64,8 @@ const CARGO_ZIGBUILD = '@smoothbricks/nx-plugin:cargo-zigbuild';
 /**
  * A producer a Rust runner reads and whose bytes reach its verdict (the model's `reads`): the target
  * that writes it, the files read, the crates or suite targets that read them, and the evidence of the read.
- * The native test binaries and their invocation-local metadata are not outputs of another task.
+ * A test binary compiles some reads in: such a read is `compiled`, and the nextest archive that builds the binary owns
+ * it. The run reads the archive and what its tests open at run time. Invocation-local metadata is no task's output.
  */
 interface RuntimeRead {
   readonly crates: readonly string[];
@@ -72,6 +73,8 @@ interface RuntimeRead {
   readonly producer: { readonly project: string; readonly target: string };
   readonly glob: string;
   readonly evidence: string;
+  /** Compiled into the test binary: the archive that builds it reads the file, and the run reads the archive. */
+  readonly compiled?: true;
 }
 
 const RUNTIME_READS: readonly RuntimeRead[] = [
@@ -117,6 +120,7 @@ const RUNTIME_READS: readonly RuntimeRead[] = [
     producer: { project: 'cowshed', target: 'wire-fixtures' },
     glob: 'packages/6-platform/cowshed/crates/cowshed-core/wire-fixtures.json',
     evidence: 'cowshed-napi/src/wire_contract.rs compiles the generated corpus into its test',
+    compiled: true,
   },
 ];
 
@@ -219,6 +223,8 @@ interface Runner {
   readonly id: string;
   /** The Cargo package its tests run, when its name gives it. */
   readonly crate: string | null;
+  /** A nextest archive build, whose reads are what its test binaries compile in; otherwise a run. */
+  readonly archive: boolean;
 }
 
 /** A runner's key as the model judges it, with the names the model's numbers stand for. */
@@ -242,13 +248,36 @@ interface Judged {
 
 function rustRunners(graph: ProjectGraph): Runner[] {
   return Object.values(graph.nodes).flatMap((node) =>
-    Object.entries(node.data.targets ?? {}).flatMap(([target, configuration]) =>
-      configuration.executor === BOUNDED_EXEC &&
-      (/^cargo\b/.test(commandOf(configuration)) ||
-        (isRecord(configuration.options?.nativeTest) && configuration.options?.command === undefined))
-        ? [{ project: node.name, target, id: `${node.name}:${target}`, crate: packageNameFromCargoTestTarget(target) }]
-        : [],
-    ),
+    Object.entries(node.data.targets ?? {}).flatMap(([target, configuration]): Runner[] => {
+      const id = `${node.name}:${target}`;
+      const command = commandOf(configuration);
+      if (configuration.executor === 'nx:run-commands' && /\bnextest archive\b/.test(command)) {
+        // An archive of one package builds that crate's test binaries; a serial group's archive builds several.
+        const packages = [...command.matchAll(/--package (\S+)/g)].map((match) => match[1] ?? '');
+        return [
+          {
+            project: node.name,
+            target,
+            id,
+            crate: packages.length === 1 ? (packages[0] ?? null) : null,
+            archive: true,
+          },
+        ];
+      }
+      return configuration.executor === BOUNDED_EXEC &&
+        (/^cargo\b/.test(command) ||
+          (isRecord(configuration.options?.nativeTest) && configuration.options?.command === undefined))
+        ? [{ project: node.name, target, id, crate: packageNameFromCargoTestTarget(target), archive: false }]
+        : [];
+    }),
+  );
+}
+
+/** Whether `runner` reads `read`: an archive what its binaries compile in, a run what its tests open. */
+function owns(read: RuntimeRead, runner: Runner): boolean {
+  return (
+    (read.compiled === true) === runner.archive &&
+    (read.targets?.includes(runner.target) === true || (runner.crate !== null && read.crates.includes(runner.crate)))
   );
 }
 
@@ -302,6 +331,17 @@ function judge(graph: ProjectGraph, runner: Runner, named: NamedInputs, reads: r
     for (const number of read) evidence[names[number] ?? ''] = file;
     return read;
   });
+  // A run of a nextest archive reads that archive: its command names it (`nextest run --archive-file`).
+  const runnerConfiguration = configurationOf(taskOf(runner.id));
+  const archive = /\bnextest run --archive-file (\S+)/.exec(commandOf(runnerConfiguration))?.[1];
+  if (archive !== undefined) {
+    const cwd = runnerConfiguration.options?.cwd;
+    const file = posix.join(typeof cwd === 'string' ? cwd : (taskOf(runner.id).projectRoot ?? ''), archive);
+    const read = matching(file, waitsFor.get(runner.id) ?? []);
+    if (read.length === 0) throw new Error(`${runner.id} runs ${file}, which no task it waits for writes`);
+    for (const number of read) evidence[names[number] ?? ''] = `nextest run --archive-file ${archive}`;
+    readNumbers.push(...read);
+  }
   const targets: model.Tgt[] = names.map((id, index) => ({
     $: 'Tgt',
     id: index,
@@ -404,8 +444,10 @@ const runnerPairs = Object.values(graph.nodes)
         typeof options.nativeTest === 'object' &&
         options.nativeTest !== null &&
         options.command === undefined;
-      return configuration?.executor === '@smoothbricks/nx-plugin:bounded-exec' &&
-        (/^cargo\\b/.test(commandOf(configuration)) || hasNativeTest)
+      const archive = configuration?.executor === 'nx:run-commands' && /\\bnextest archive\\b/.test(commandOf(configuration));
+      return archive ||
+        (configuration?.executor === '@smoothbricks/nx-plugin:bounded-exec' &&
+          (/^cargo\\b/.test(commandOf(configuration)) || hasNativeTest))
         ? [[node.name, target]]
         : [];
     }),
@@ -988,10 +1030,7 @@ function assertProducerFamiliesExpanded(run: ColdHashRun, judged: readonly Judge
   expect(run.runners).toEqual(expectedRunners);
   for (const read of RUNTIME_READS) {
     const producerLabel = `${read.producer.project}:${read.producer.target}`;
-    const owners = judged.filter(
-      ({ runner }) =>
-        read.targets?.includes(runner.target) === true || (runner.crate !== null && read.crates.includes(runner.crate)),
-    );
+    const owners = judged.filter(({ runner }) => owns(read, runner));
     expect(owners.length, `no Rust runners own runtime read ${producerLabel} (${read.glob})`).toBeGreaterThan(0);
     const readMatcher = new Bun.Glob(read.glob);
     let requiredPairs = 0;
@@ -1067,10 +1106,7 @@ function judgedRunners(): Promise<readonly Judged[]> {
         graph,
         runner,
         named,
-        RUNTIME_READS.filter(
-          ({ crates, targets }) =>
-            targets?.includes(runner.target) === true || (runner.crate !== null && crates.includes(runner.crate)),
-        ),
+        RUNTIME_READS.filter((read) => owns(read, runner)),
       ),
     );
   })();
@@ -1089,7 +1125,9 @@ describe('the cache keys of the Rust runners of this repository, judged by specs
     const judged = await judgedRunners();
     expect(judged.length).toBeGreaterThan(40);
     // The runners whose tests run Node on the built package read a producer's output, so the judge has one to look for.
-    const readers = judged.filter(({ runner }) => runner.crate === 'cowshed-core' || runner.crate === 'cowshed-cli');
+    const readers = judged.filter(
+      ({ runner }) => !runner.archive && (runner.crate === 'cowshed-core' || runner.crate === 'cowshed-cli'),
+    );
     expect(readers.length).toBeGreaterThan(0);
     expect(readers.every(({ evidence, selectors }) => selectors.length > 0 && Object.keys(evidence).length > 0)).toBe(
       true,
@@ -1112,13 +1150,20 @@ describe('the cache keys of the Rust runners of this repository, judged by specs
 
   it('(b) keys every output the tests of a crate read: some shard of the crate runs the test that reads it', async () => {
     const judged = await judgedRunners();
-    const crates = [...new Set(judged.flatMap(({ runner }) => (runner.crate === null ? [] : [runner.crate])))];
-    const missing = crates.flatMap((crate) => {
-      const shards = judged.filter(({ runner }) => runner.crate === crate);
+    // An archive and the runs of a crate read different things: each kind is judged among its own.
+    const kinds = [
+      ...new Set(
+        judged.flatMap(({ runner }) =>
+          runner.crate === null ? [] : [`${runner.archive ? 'archive' : 'run'} ${runner.crate}`],
+        ),
+      ),
+    ];
+    const missing = kinds.flatMap((kind) => {
+      const shards = judged.filter(({ runner }) => `${runner.archive ? 'archive' : 'run'} ${runner.crate}` === kind);
       const unkeyed = shards[0]?.unkeyed.filter((p) => shards.every((shard) => shard.unkeyed.includes(p))) ?? [];
       return unkeyed.map(
         (p) =>
-          `${crate}: a test reads ${p} (${shards[0]?.evidence[p]}) and none of its ${shards.length} runners keys it`,
+          `${kind}: a test reads ${p} (${shards[0]?.evidence[p]}) and none of its ${shards.length} runners keys it`,
       );
     });
     expect(missing).toEqual([]);
@@ -1138,8 +1183,8 @@ describe('the cache keys of the Rust runners of this repository, judged by specs
   it('(c1) modifying only the pinned diagnostics.json in the owned view changes all 16 cowshed-core hashes while leaving cowshed-cli hashes identical', async () => {
     const judged = await judgedRunners();
     const runners = judged.map(({ runner }) => runner);
-    const coreIds = runners.filter(({ crate }) => crate === 'cowshed-core').map(({ id }) => id);
-    const cliIds = runners.filter(({ crate }) => crate === 'cowshed-cli').map(({ id }) => id);
+    const coreIds = runners.filter(({ crate, archive }) => crate === 'cowshed-core' && !archive).map(({ id }) => id);
+    const cliIds = runners.filter(({ crate, archive }) => crate === 'cowshed-cli' && !archive).map(({ id }) => id);
     expect(coreIds).toHaveLength(16);
     expect(cliIds.length).toBeGreaterThan(0);
     const { workspace } = await ownedWorkspaceView(judged);
@@ -1484,7 +1529,13 @@ describe('the judge, on a graph that plants each violation', () => {
     },
     dependencies: { owner: [] },
   });
-  const runner: Runner = { project: 'owner', target: 'cargo-test-owner', id: 'owner:cargo-test-owner', crate: 'owner' };
+  const runner: Runner = {
+    project: 'owner',
+    target: 'cargo-test-owner',
+    id: 'owner:cargo-test-owner',
+    crate: 'owner',
+    archive: false,
+  };
   const readsAddon: RuntimeRead = {
     crates: ['owner'],
     producer: { project: 'owner', target: 'napi-native' },

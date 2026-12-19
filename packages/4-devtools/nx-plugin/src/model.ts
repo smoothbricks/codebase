@@ -38,6 +38,8 @@ export {
   cargoCrossTestCrateArchiveTargetName,
   cargoCrossTestCrateTargetName,
   cargoCrossTestTargetName,
+  cargoTestGroupArchiveTargetName,
+  cargoTestRunnerTargetName,
   cargoFrozen,
   goCrossTestBuildTargetName,
   isCargoCrossTestArchiveTarget,
@@ -494,6 +496,19 @@ export interface CargoSerialGroupSpec {
   readonly memberNames: readonly string[];
   readonly memberDirs: readonly string[];
 }
+/**
+ * What a package declares about its cargo test, on its inferred `cargo-test-<package>` as `metadata.cargoTest`.
+ * Cargo tests split into an archive build and a run: features build into the package's archive, selection and run
+ * shape each piece's run of it.
+ */
+export interface CargoTestDeclaration {
+  /** Cargo feature flags its archive builds with (`--all-features`, `--features`, `a,b`). */
+  readonly features?: readonly string[];
+  /** nextest selection replacing the piece's inferred filter (`-E`, `<filterset>`, `--profile`, `<name>`). */
+  readonly selection?: readonly string[];
+  /** nextest run flags replacing `--no-fail-fast --no-tests=pass`. */
+  readonly run?: readonly string[];
+}
 
 export interface CargoTestReadSpec {
   readonly inputs: readonly TaskInputSpec[];
@@ -506,6 +521,8 @@ export interface CargoPackageReadPlan {
   readonly projectName: string;
   readonly projectRoot: string;
   readonly pieces: readonly CargoPieceSpec[];
+  /** What the package declares about its test on `cargo-test-<package>` (`metadata.cargoTest`). */
+  readonly declaration?: CargoTestDeclaration;
   /** Per-crate test inputs & generator edges computed once for the workspace read-plan. */
   readonly reads: CargoTestReadSpec;
 }
@@ -538,6 +555,20 @@ export interface CargoMemberTargetInferenceInput {
   readonly hasDeclaredTestTarget: boolean;
   readonly hasTestScript: boolean;
   readonly hasExistingTestTarget: boolean;
+  /**
+   * How this host runs its own archived tests: it archives them for its own triple and runs them here, as every
+   * declared cross triple's are archived and run on that triple's OS.
+   */
+  readonly hostTests: CargoArchiveRunFacts;
+}
+
+/** How one triple's archived tests run: shared by the host's own test pieces and each cross triple's runners. */
+export interface CargoArchiveRunFacts {
+  readonly triple: string;
+  readonly toolConfig: string;
+  readonly pluginInstalled: boolean;
+  /** The archive file's own bytes as an input: they key a run whose archive arrived with its dependency excluded. */
+  readonly arrivedFileHashInput: (file: string) => { runtime: string };
 }
 
 export interface CargoFetchTargetInferenceInput {

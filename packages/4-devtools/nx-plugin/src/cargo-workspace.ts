@@ -11,7 +11,6 @@ import {
   type CompiledCargoInput,
   compiledInFiles,
 } from './cargo-source-hash.js';
-import { planCargoArchiveSlices } from './inference.js';
 import {
   CARGO_TEST_BUILD_TARGET,
   CARGO_TEST_EXCEPTIONS_SUFFIX,
@@ -967,71 +966,6 @@ function readTestShards(cratePackage: unknown, crateTomlPath: string): number {
  * same string, and a drifted copy would make the policy vacuous.
  */
 export { CARGO_TEST_BUILD_TARGET, CARGO_TEST_TARGET };
-
-export type CargoCrateArchiveSlice = ReturnType<typeof planCargoArchiveSlices>[number];
-
-interface CargoCrateArchiveManifest {
-  readonly package?: {
-    readonly autotests?: boolean;
-    readonly autobins?: boolean;
-  };
-  readonly lib?: {
-    readonly name?: string;
-    readonly path?: string;
-  };
-  readonly bin?: readonly {
-    readonly name?: string;
-  }[];
-  readonly test?: readonly {
-    readonly name?: string;
-  }[];
-}
-
-const isCargoCrateArchiveManifest = typia.createIs<CargoCrateArchiveManifest>();
-
-/**
- * Partitions a Cargo crate's cross-compiled test binaries into cacheable archive slices so
- * integration-heavy crates (e.g. 12-28 `tests/*.rs` binaries statically linking the crate) stay
- * well below Cloudflare's 100 MB remote-cache payload ceiling while improving cache granularity.
- */
-export function cargoCrateArchiveSlices(
-  absoluteWorkspaceRoot: string,
-  memberDir: string,
-  packageName: string,
-): CargoCrateArchiveSlice[] {
-  const crateDir = join(absoluteWorkspaceRoot, memberDir);
-  const manifestPath = join(crateDir, 'Cargo.toml');
-  if (!existsSync(manifestPath)) {
-    return planCargoArchiveSlices({ packageName, tests: [], hasLib: false, hasBins: false });
-  }
-  const parsed: unknown = parseToml(readFileSync(manifestPath, 'utf-8'));
-  if (!isCargoCrateArchiveManifest(parsed)) {
-    return planCargoArchiveSlices({ packageName, tests: [], hasLib: false, hasBins: false });
-  }
-  const autotests = parsed.package?.autotests !== false;
-  const autobins = parsed.package?.autobins !== false;
-  const integrationTests = new Set<string>();
-  for (const entry of parsed.test ?? []) {
-    if (typeof entry.name === 'string' && entry.name.length > 0) {
-      integrationTests.add(entry.name);
-    }
-  }
-  const testsDir = join(crateDir, 'tests');
-  if (autotests && existsSync(testsDir)) {
-    for (const entry of readdirSync(testsDir, { withFileTypes: true })) {
-      if (entry.isFile() && entry.name.endsWith('.rs')) {
-        integrationTests.add(entry.name.slice(0, -'.rs'.length));
-      } else if (entry.isDirectory() && existsSync(join(testsDir, entry.name, 'main.rs'))) {
-        integrationTests.add(entry.name);
-      }
-    }
-  }
-  const hasLib = parsed.lib !== undefined || existsSync(join(crateDir, 'src/lib.rs'));
-  const hasBins =
-    (parsed.bin?.length ?? 0) > 0 ||
-    (autobins && (existsSync(join(crateDir, 'src/main.rs')) || existsSync(join(crateDir, 'src/bin'))));
-  return planCargoArchiveSlices({ packageName, tests: [...integrationTests], hasLib, hasBins });
-}
 
 /**
  * One foreign target triple this cargo workspace also archives its tests for.

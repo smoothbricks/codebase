@@ -21,9 +21,10 @@ import typia from 'typia';
 import { prepareCargoFixture } from './__tests__/cargo-fixture.js';
 import { cargoClosureInputs, cargoCrateClosureInputs, indexedCargoSources } from './cargo-closure-input.js';
 import { readCargoResolve, resolutionIndexOf } from './cargo-source-hash.js';
-import { cargoPackagesTestInputs, cargoProducerOutputInputs } from './cargo-workspace.js';
-import { createMetadata, createNodesV2ForPlatform } from './index.js';
+import { cargoPackagesTestInputs, cargoProducerOutputInputs, nextestToolConfigArg } from './cargo-workspace.js';
+import { arrivedFileHashInput, createMetadata, createNodesV2ForPlatform, pluginInstalledIn } from './index.js';
 import {
+  applyDeclaredNativeTestTargets,
   boundedTestDefaults,
   boundedTimeoutDefaults,
   bunTestCommandLoadsTtscPreloadFromFs,
@@ -31,6 +32,7 @@ import {
   cargoRuntimeVersionSuffix,
   collectLiveDepHostTsconfigPathsFromFs,
   collectPackageHostTsconfigPathsFromFs,
+  createCargoTestArchiveTargets,
   detectTtscPreloadedTestTargets,
   discoverGoModuleFromFs,
   discoverTtscHostPlanFromFs,
@@ -49,7 +51,6 @@ import {
   isBuildOutputPackageJson,
   isManagedPackageJsonSource,
   nativeOutputPlatform,
-  normalizeDirectoryIdentity,
   packageExportsLiveTypeScript,
   planProjectLintCommands,
   posixDirname,
@@ -81,11 +82,13 @@ import {
   cargoCrossTestCrateArchiveTargetName,
   cargoFetchedInput,
   type CargoWorkspaceReadPlan,
+  type DeclaredTargetFacts,
   ESLINT_SOURCES_TOKEN,
   fileHashInput,
   GO_TOOLCHAIN_NAMED_INPUT,
   goCrossTestBuildTargetName,
   goToolchainInputs,
+  type InferredTargetConfig,
   NEXTEST_REPO_CONFIG_PATH,
   PLUGIN_NEXTEST_CONFIG_PATH,
   PLUGIN_PACKAGE,
@@ -178,6 +181,11 @@ function collectTransitiveImportSpecifiers(entryFiles: readonly string[]): {
   };
 }
 
+/** The shell command an inferred target runs ('' when it runs none). */
+function commandOf(target: InferredTargetConfig | undefined): string {
+  const options = target?.options;
+  return options !== undefined && 'command' in options && typeof options.command === 'string' ? options.command : '';
+}
 describe('@smoothbricks/nx-plugin/model and /inference contracts', () => {
   it('keeps model.ts and inference.ts 100% free of @nx/devkit, nx/*, node:*, typia, and smol-toml imports', () => {
     const srcDir = resolve(import.meta.dir);
@@ -357,21 +365,25 @@ describe('@smoothbricks/nx-plugin/model and /inference contracts', () => {
       hasDeclaredTestTarget: false,
       hasTestScript: false,
       hasExistingTestTarget: false,
+      hostTests: {
+        triple: 'aarch64-apple-darwin',
+        toolConfig: '--tool-config-file "smoo:$PWD/nextest.toml"',
+        pluginInstalled: false,
+        arrivedFileHashInput: (file) => runtimeInput(`hash ${file}`),
+      },
     });
     expect(rootPlan.validationTargets).toEqual([]);
     expect(rootPlan.targets[CARGO_TEST_TARGET]?.dependsOn).toEqual([
       { projects: ['core'], target: 'cargo-test-core-crate-shard1' },
       { projects: ['core'], target: 'cargo-test-core-crate-shard2' },
     ]);
-    expect(rootPlan.targets[`${CARGO_TEST_GROUP_PREFIX}host-exclusive`]?.options).toEqual({
-      cwd: '.',
-      nativeTest: {
-        cargoArgs: ['-p', 'core-crate'],
-        selectionArgs: ['-E', 'test(/exclusive/)'],
-        runArgs: ['--no-fail-fast'],
-      },
-      parallelism: 1,
-    });
+    // A serial group runs its group's host archive, one test at a time.
+    const group = rootPlan.targets[`${CARGO_TEST_GROUP_PREFIX}host-exclusive`];
+    expect(group?.dependsOn).toEqual(['cargo-cross-test-crate-archive-group-host-exclusive-aarch64-apple-darwin']);
+    expect(group?.options).toMatchObject({ cwd: '.', parallelism: 1 });
+    expect(commandOf(group)).toContain(
+      "--archive-file .cache/nextest/archive-aarch64-apple-darwin/group-host-exclusive.tar.zst --workspace-remap . -E 'test(/exclusive/)' --no-fail-fast",
+    );
     expect(rootPlan.targets[CARGO_CROSS_LINT_TARGET]?.metadata).toEqual(CARGO_PRODUCER_METADATA);
     expect(rootPlan.targets[CARGO_CROSS_LINT_TARGET]?.dependsOn).toEqual([
       { projects: ['codegen'], target: 'generate' },
@@ -413,9 +425,6 @@ describe('@smoothbricks/nx-plugin/model and /inference contracts', () => {
     expect(finalizedRoot.targets[CARGO_FETCH_TARGET]).toBeDefined();
     expect(finalizedRoot.targets['cargo-lint']?.dependsOn).toEqual([{ projects: ['core'], target: 'cargo-lint' }]);
     expect(finalizedRoot.targets[`${CARGO_TEST_GROUP_PREFIX}host-exclusive`]?.inputs).toContainEqual({
-      env: 'CARGO_BUILD_TARGET',
-    });
-    expect(finalizedRoot.targets[`${CARGO_TEST_GROUP_PREFIX}host-exclusive`]?.inputs).toContainEqual({
       env: 'NEXTEST_PROFILE',
     });
     expect(finalizedRoot.namedInputs[CARGO_TOOLCHAIN_NAMED_INPUT]).toBeDefined();
@@ -429,11 +438,21 @@ describe('@smoothbricks/nx-plugin/model and /inference contracts', () => {
       hasDeclaredTestTarget: false,
       hasTestScript: false,
       hasExistingTestTarget: false,
+      hostTests: {
+        triple: 'aarch64-apple-darwin',
+        toolConfig: '--tool-config-file "smoo:$PWD/nextest.toml"',
+        pluginInstalled: false,
+        arrivedFileHashInput: (file) => runtimeInput(`hash ${file}`),
+      },
     });
     expect(memberPlan.validationTargets).toEqual(['cargo-lint']);
-    expect(memberPlan.targets['cargo-test-core-crate-shard1']?.dependsOn).toEqual([
-      { projects: ['codegen'], target: 'generate' },
+    // A member's test piece runs its package's host archive, built on the workspace root, under its own name.
+    const shard1 = memberPlan.targets['cargo-test-core-crate-shard1'];
+    expect(shard1?.dependsOn).toEqual([
+      { projects: ['@example/root'], target: 'cargo-cross-test-crate-archive-core-crate-aarch64-apple-darwin' },
     ]);
+    expect(shard1?.metadata).toEqual({ platform: 'darwin-arm64' });
+    expect(commandOf(shard1)).toContain("-E 'all()' --partition hash:1/2 --no-fail-fast --no-tests=pass");
     expect(memberPlan.targets[CARGO_TEST_TARGET]?.dependsOn).toEqual([
       'cargo-test-core-crate-shard1',
       'cargo-test-core-crate-shard2',
@@ -459,6 +478,89 @@ describe('@smoothbricks/nx-plugin/model and /inference contracts', () => {
     expect(cargoRuntimeVersionSuffix('cargo-lint', '')).toBe(' && cargo clippy -V && cargo fmt --version');
     expect(cargoRuntimeVersionSuffix(CARGO_CROSS_LINT_TARGET, '')).toBe(' && cargo clippy -V');
     expect(cargoRuntimeVersionSuffix(CARGO_FETCH_TARGET, 'cargo nextest list')).toBe(' && cargo nextest --version');
+  });
+
+  it('archives each package and serial group once per triple and runs each test piece from its archive', () => {
+    const readPlan: CargoWorkspaceReadPlan = {
+      projectRoot: '.',
+      rootProjectName: '@example/root',
+      packages: [
+        {
+          packageName: 'core-crate',
+          dir: 'packages/core/crates/core',
+          projectName: 'core',
+          projectRoot: 'packages/core',
+          pieces: [
+            { targetName: 'cargo-test-core-crate-shard1', selector: 'not test(/exclusive/)', partition: 'hash:1/2' },
+            { targetName: 'cargo-test-core-crate-shard2', selector: 'not test(/exclusive/)', partition: 'hash:2/2' },
+          ],
+          reads: {
+            inputs: ['{workspaceRoot}/packages/core/crates/core/**/*.rs'],
+            dependsOn: [{ projects: ['codegen'], target: 'generate' }],
+          },
+        },
+      ],
+      serialGroups: [
+        {
+          group: {
+            group: 'host-exclusive',
+            filter: 'test(/exclusive/)',
+            scopeKind: 'packages',
+            memberNames: ['core-crate'],
+            memberDirs: ['packages/core/crates/core'],
+          },
+          reads: { inputs: ['{workspaceRoot}/packages/core/crates/core/**/*.rs'] },
+        },
+      ],
+      workspaceCargoReads: { inputs: [], dependsOn: [] },
+      nextestCodeBoundInput: runtimeInput('echo bound-hash'),
+    };
+    const facts = {
+      triple: 'aarch64-apple-darwin',
+      toolConfig: '--tool-config-file "smoo:$PWD/nextest.toml"',
+      pluginInstalled: false,
+      arrivedFileHashInput: (file: string) => runtimeInput(`hash ${file}`),
+    };
+    // Inferred on a linux host: aarch64-apple-darwin is a cross triple with runners of its own.
+    const targets = createCargoTestArchiveTargets(readPlan, facts, undefined, 'x86_64-unknown-linux-gnu');
+    const archive = targets['cargo-cross-test-crate-archive-core-crate-aarch64-apple-darwin'];
+    expect(archive?.outputs).toEqual(['{projectRoot}/.cache/nextest/archive-aarch64-apple-darwin/core-crate.tar.zst']);
+    expect(archive?.metadata).toMatchObject({ platform: 'darwin-arm64', targetTriple: 'aarch64-apple-darwin' });
+    expect(archive?.dependsOn).toEqual(['cargo-fetch', { projects: ['codegen'], target: 'generate' }]);
+    expect(commandOf(archive)).toContain(
+      'cargo-nextest nextest archive --package core-crate --target aarch64-apple-darwin --frozen',
+    );
+    // One archive per package serves every piece of it: each piece selects its tests and partition at run time.
+    const shard2 = targets['cargo-cross-test-run-core-crate-shard2-aarch64-apple-darwin'];
+    expect(shard2?.dependsOn).toEqual(['cargo-cross-test-crate-archive-core-crate-aarch64-apple-darwin']);
+    expect(commandOf(shard2)).toContain(
+      "--archive-file .cache/nextest/archive-aarch64-apple-darwin/core-crate.tar.zst --workspace-remap . -E 'not test(/exclusive/)' --partition hash:2/2 --no-fail-fast --no-tests=pass",
+    );
+    expect(shard2?.inputs).toContainEqual({ env: 'NEXTEST_PROFILE' });
+    expect(shard2?.metadata).toEqual({ platform: 'darwin-arm64' });
+    // A serial group runs on its host alone, outside every aggregate: a cross triple neither archives nor runs it.
+    expect(Object.keys(targets).filter((name) => name.includes('group-host-exclusive'))).toEqual([]);
+    expect(targets['cargo-cross-test-aarch64-apple-darwin']?.dependsOn).toEqual([
+      'cargo-cross-test-run-core-crate-shard1-aarch64-apple-darwin',
+      'cargo-cross-test-run-core-crate-shard2-aarch64-apple-darwin',
+    ]);
+    // Inferred on the mac itself: the same archives, run by the host's own test pieces, so nothing builds twice.
+    const onHost = createCargoTestArchiveTargets(readPlan, facts, undefined, 'aarch64-apple-darwin');
+    expect(Object.keys(onHost).filter((name) => name.startsWith('cargo-cross-test-run-'))).toEqual([]);
+    expect(onHost['cargo-cross-test-crate-archive-core-crate-aarch64-apple-darwin']).toEqual(
+      targets['cargo-cross-test-crate-archive-core-crate-aarch64-apple-darwin'],
+    );
+    // The host archives the group once for its own group target, and the aggregate, like cargo-test, leaves it out.
+    expect(commandOf(onHost['cargo-cross-test-crate-archive-group-host-exclusive-aarch64-apple-darwin'])).toContain(
+      'nextest archive --package core-crate --target aarch64-apple-darwin',
+    );
+    expect(onHost['cargo-cross-test-archive-aarch64-apple-darwin']?.dependsOn).toEqual([
+      'cargo-cross-test-crate-archive-core-crate-aarch64-apple-darwin',
+    ]);
+    expect(onHost['cargo-cross-test-aarch64-apple-darwin']?.dependsOn).toEqual([
+      { projects: ['core'], target: 'cargo-test-core-crate-shard1' },
+      { projects: ['core'], target: 'cargo-test-core-crate-shard2' },
+    ]);
   });
 
   it('infers TypeScript, watch, ttsc plugin hosts, lint, host-native, and build targets purely', () => {
@@ -954,6 +1056,12 @@ describe('@smoothbricks/nx-plugin/model and /inference contracts', () => {
         hasDeclaredTestTarget: true,
         hasTestScript: true,
         hasExistingTestTarget: false,
+        hostTests: {
+          triple: 'aarch64-apple-darwin',
+          toolConfig: nextestToolConfigArg('packages/demo'),
+          pluginInstalled: pluginInstalledIn(workspaceRoot),
+          arrivedFileHashInput,
+        },
       });
       const declaredFacts = {
         test: {
@@ -961,7 +1069,18 @@ describe('@smoothbricks/nx-plugin/model and /inference contracts', () => {
           options: { command: 'bun test --timeout=0', cwd: '{projectRoot}', hasIdleTimeout: true },
         },
       };
-      const assembled = { ...tsPlan.targets, ...goPlan.targets, ...cargoPlan.targets };
+      const hostTestFacts = {
+        triple: 'aarch64-apple-darwin',
+        toolConfig: nextestToolConfigArg('packages/demo'),
+        pluginInstalled: pluginInstalledIn(workspaceRoot),
+        arrivedFileHashInput,
+      };
+      const assembled = {
+        ...tsPlan.targets,
+        ...goPlan.targets,
+        ...createCargoTestArchiveTargets(cargoReadPlan, hostTestFacts, undefined, 'aarch64-apple-darwin'),
+        ...cargoPlan.targets,
+      };
       const lintTarget = inferLintTarget({
         projectRoot: 'packages/demo',
         validationTargets: [...tsPlan.validationTargets, ...goPlan.validationTargets, ...cargoPlan.validationTargets],
@@ -1113,8 +1232,8 @@ describe('@smoothbricks/nx-plugin/model and /inference contracts', () => {
     }
   });
 
-  it('preserves inferred cwd and serial parallelism=1 when declared nativeTest overrides omit them', async () => {
-    const workspaceRoot = mkdtempSync(join(tmpdir(), 'sb-native-test-merge-'));
+  it('builds a package declared features into its archive and runs its declared selection from it', async () => {
+    const workspaceRoot = mkdtempSync(join(tmpdir(), 'sb-cargo-test-declared-'));
     try {
       mkdirSync(join(workspaceRoot, 'packages/nested-cargo/.config'), { recursive: true });
       mkdirSync(join(workspaceRoot, 'packages/nested-cargo/crates/normal-crate/src'), { recursive: true });
@@ -1140,16 +1259,13 @@ describe('@smoothbricks/nx-plugin/model and /inference contracts', () => {
           '',
         ].join('\n'),
       );
-      writeFileSync(
-        join(workspaceRoot, 'packages/nested-cargo/crates/normal-crate/Cargo.toml'),
-        '[package]\nname = "normal-crate"\nversion = "0.1.0"\nedition = "2021"\n',
-      );
-      writeFileSync(join(workspaceRoot, 'packages/nested-cargo/crates/normal-crate/src/lib.rs'), 'pub fn n() {}\n');
-      writeFileSync(
-        join(workspaceRoot, 'packages/nested-cargo/crates/serial-crate/Cargo.toml'),
-        '[package]\nname = "serial-crate"\nversion = "0.1.0"\nedition = "2021"\n',
-      );
-      writeFileSync(join(workspaceRoot, 'packages/nested-cargo/crates/serial-crate/src/lib.rs'), 'pub fn s() {}\n');
+      for (const crate of ['normal-crate', 'serial-crate']) {
+        writeFileSync(
+          join(workspaceRoot, `packages/nested-cargo/crates/${crate}/Cargo.toml`),
+          `[package]\nname = "${crate}"\nversion = "0.1.0"\nedition = "2021"\n`,
+        );
+        writeFileSync(join(workspaceRoot, `packages/nested-cargo/crates/${crate}/src/lib.rs`), 'pub fn f() {}\n');
+      }
       writeFileSync(
         join(workspaceRoot, 'packages/nested-cargo/package.json'),
         JSON.stringify({
@@ -1157,19 +1273,11 @@ describe('@smoothbricks/nx-plugin/model and /inference contracts', () => {
           nx: {
             targets: {
               'cargo-test-normal-crate': {
-                executor: BOUNDED_EXEC_EXECUTOR,
-                options: {
-                  nativeTest: {
-                    cargoArgs: ['-p', 'normal-crate', '--all-features'],
-                  },
-                },
-              },
-              'cargo-test-group-real-apfs': {
-                executor: BOUNDED_EXEC_EXECUTOR,
-                options: {
-                  nativeTest: {
-                    cargoArgs: ['-p', 'serial-crate', '--all-features'],
-                    selectionArgs: ['-E', 'package(serial-crate)'],
+                metadata: {
+                  cargoTest: {
+                    features: ['--all-features'],
+                    selection: ['-E', 'package(normal-crate) & not test(/slow/)'],
+                    run: ['--no-fail-fast'],
                   },
                 },
               },
@@ -1185,288 +1293,109 @@ describe('@smoothbricks/nx-plugin/model and /inference contracts', () => {
         {},
         { workspaceRoot, nxJsonConfiguration: {} },
       );
-      const nestedProject = results.find(([file]) => file === 'packages/nested-cargo/package.json')?.[1].projects?.[
-        'packages/nested-cargo'
-      ];
-      expect(nestedProject?.targets?.['cargo-test-normal-crate']?.options).toMatchObject({
-        cwd: 'packages/nested-cargo',
-        nativeTest: { cargoArgs: ['-p', 'normal-crate', '--all-features'] },
-      });
-      expect(nestedProject?.targets?.['cargo-test-group-real-apfs']?.options).toMatchObject({
+      const targets =
+        results.find(([file]) => file === 'packages/nested-cargo/package.json')?.[1].projects?.['packages/nested-cargo']
+          ?.targets ?? {};
+      const commandOf = (name: string) => String(targets[name]?.options?.command ?? '');
+      // The declared features build into the package's archive, for every host that infers it.
+      expect(commandOf('cargo-cross-test-crate-archive-normal-crate-aarch64-apple-darwin')).toContain(
+        'nextest archive --package normal-crate --all-features --target aarch64-apple-darwin --frozen',
+      );
+      expect(targets['cargo-cross-test-crate-archive-normal-crate-aarch64-apple-darwin']?.outputs).toEqual([
+        '{projectRoot}/.cache/nextest/archive-aarch64-apple-darwin/normal-crate.tar.zst',
+      ]);
+      // A package that declares nothing archives and runs as inferred.
+      expect(commandOf('cargo-cross-test-crate-archive-serial-crate-aarch64-apple-darwin')).toContain(
+        'nextest archive --package serial-crate --target aarch64-apple-darwin',
+      );
+      expect(commandOf('cargo-test-serial-crate')).toContain('--no-fail-fast --no-tests=pass');
+      // The piece keeps its name and the cargo workspace cwd, and runs the declared selection and run flags.
+      expect(targets['cargo-test-normal-crate']?.options).toMatchObject({ cwd: 'packages/nested-cargo' });
+      expect(commandOf('cargo-test-normal-crate')).toContain(
+        "--workspace-remap . -E 'package(normal-crate) & not test(/slow/)' --no-fail-fast --user-config-file none",
+      );
+      // The serial group still runs one test at a time, from its group's archive.
+      expect(targets['cargo-test-group-real-apfs']?.options).toMatchObject({
         cwd: 'packages/nested-cargo',
         parallelism: 1,
-        nativeTest: {
-          cargoArgs: ['-p', 'serial-crate', '--all-features'],
-          selectionArgs: ['-E', 'package(serial-crate)'],
-        },
       });
-
-      // Equivalent cwd spellings with trailing slashes (`./`, `packages/nested-cargo/`, `{projectRoot}/`) must pass!
-      expect(normalizeDirectoryIdentity('./')).toBe('.');
-      expect(normalizeDirectoryIdentity('packages/nested-cargo/')).toBe('packages/nested-cargo');
-      expect(normalizeDirectoryIdentity('./packages/nested-cargo///')).toBe('packages/nested-cargo');
-      writeFileSync(
-        join(workspaceRoot, 'packages/nested-cargo/package.json'),
-        JSON.stringify({
-          name: '@merge/nested-cargo',
-          nx: {
-            targets: {
-              'cargo-test-normal-crate': {
-                executor: BOUNDED_EXEC_EXECUTOR,
-                options: {
-                  cwd: '{projectRoot}/',
-                  nativeTest: { cargoArgs: ['-p', 'normal-crate', '--all-features'] },
-                },
-                configurations: {
-                  trailing: { cwd: 'packages/nested-cargo/' },
-                },
-              },
+      expect(targets['cargo-test-group-real-apfs']?.dependsOn).toEqual([
+        'cargo-cross-test-crate-archive-group-real-apfs-aarch64-apple-darwin',
+      ]);
+      // After the merge: a nativeTest a project.json or targetDefaults puts on a piece is refused by name.
+      const merged = (piece: NonNullable<(typeof targets)[string]>): ProjectGraph => ({
+        nodes: {
+          '@merge/nested-cargo': {
+            name: '@merge/nested-cargo',
+            type: 'lib',
+            data: {
+              root: 'packages/nested-cargo',
+              name: '@merge/nested-cargo',
+              targets: { ...targets, 'cargo-test-normal-crate': piece },
             },
           },
-        }),
-      );
-      const trailingResults = await createNodes(
-        ['package.json', 'packages/nested-cargo/package.json'],
-        {},
-        { workspaceRoot, nxJsonConfiguration: {} },
-      );
-      expect(
-        trailingResults.find(([file]) => file === 'packages/nested-cargo/package.json')?.[1].projects?.[
-          'packages/nested-cargo'
-        ]?.targets?.['cargo-test-normal-crate']?.options,
-      ).toMatchObject({ cwd: '{projectRoot}/' });
+        },
+        externalNodes: {},
+        dependencies: { '@merge/nested-cargo': [] },
+      });
+      const piece = targets['cargo-test-normal-crate'];
+      if (piece === undefined) throw new Error('cargo-test-normal-crate was not inferred');
+      const metadataCtx = { workspaceRoot, nxJsonConfiguration: {} };
+      const refusal = 'declares nativeTest on an inferred cargo test piece';
+      expect(createMetadata(merged(piece), {}, metadataCtx)).toEqual({});
+      expect(() =>
+        createMetadata(
+          merged({ ...piece, options: { ...piece.options, nativeTest: { cargoArgs: ['-p', 'normal-crate'] } } }),
+          {},
+          metadataCtx,
+        ),
+      ).toThrow(`"cargo-test-normal-crate" (options) ${refusal}`);
+      expect(() =>
+        createMetadata(
+          merged({ ...piece, configurations: { ci: { nativeTest: { cargoArgs: ['-p', 'normal-crate'] } } } }),
+          {},
+          metadataCtx,
+        ),
+      ).toThrow(`"cargo-test-normal-crate" (configurations.ci) ${refusal}`);
     } finally {
       rmSync(workspaceRoot, { recursive: true, force: true });
     }
   });
 
-  it('refuses nativeTest overrides changing package selection or cwd via explicit executor, omitted executor, or configurations', async () => {
-    const workspaceRoot = mkdtempSync(join(tmpdir(), 'sb-native-test-pkg-mismatch-'));
-    try {
-      mkdirSync(join(workspaceRoot, 'crates/a/src'), { recursive: true });
-      mkdirSync(join(workspaceRoot, 'crates/b/src'), { recursive: true });
-      writeFileSync(
-        join(workspaceRoot, 'Cargo.toml'),
-        '[workspace]\nresolver = "2"\nmembers = ["crates/a", "crates/b"]\n',
-      );
-      writeFileSync(
-        join(workspaceRoot, 'crates/a/Cargo.toml'),
-        '[package]\nname = "a"\nversion = "0.1.0"\nedition = "2021"\n',
-      );
-      writeFileSync(join(workspaceRoot, 'crates/a/src/lib.rs'), 'pub fn a() {}\n');
-      writeFileSync(
-        join(workspaceRoot, 'crates/b/Cargo.toml'),
-        '[package]\nname = "b"\nversion = "0.1.0"\nedition = "2021"\n',
-      );
-      writeFileSync(join(workspaceRoot, 'crates/b/src/lib.rs'), 'pub fn b() {}\n');
-      await prepareCargoFixture(workspaceRoot);
-
-      const [, createNodes] = createNodesV2ForPlatform('darwin', 'arm64');
-      const isAggregateErrors = typia.createIs<{ readonly errors: readonly (readonly [string | null, Error])[] }>();
-      const expectRefusal = async (targetConfig: object, expectedFragments: readonly string[]): Promise<void> => {
-        writeFileSync(
-          join(workspaceRoot, 'package.json'),
-          JSON.stringify({
-            name: '@mismatch/root',
-            private: true,
-            nx: { targets: { 'cargo-test-a': targetConfig } },
-          }),
-        );
-        let caught: unknown;
-        try {
-          await createNodes(['package.json'], {}, { workspaceRoot, nxJsonConfiguration: {} });
-        } catch (error) {
-          caught = error;
-        }
-        expect(caught).toBeDefined();
-        const message = isAggregateErrors(caught)
-          ? caught.errors.map(([, err]) => err.message).join('\n')
-          : caught instanceof Error
-            ? caught.message
-            : String(caught);
-        for (const fragment of expectedFragments) {
-          expect(message).toContain(fragment);
-        }
-      };
-
-      // (a) Explicit executor + divergent package selection
-      await expectRefusal({ executor: BOUNDED_EXEC_EXECUTOR, options: { nativeTest: { cargoArgs: ['-p', 'b'] } } }, [
-        'cargo-test-a',
-        '-p b',
-        '-p a',
-      ]);
-      // (b) Omitted executor (inherits inferred bounded-exec) + divergent package selection
-      await expectRefusal({ options: { nativeTest: { cargoArgs: ['-p', 'b'] } } }, ['cargo-test-a', '-p b', '-p a']);
-      // (c) Configuration-only nativeTest override changing package selection
-      await expectRefusal({ configurations: { alt: { nativeTest: { cargoArgs: ['-p', 'b'] } } } }, [
-        'cargo-test-a',
-        'configurations.alt',
-        '-p b',
-        '-p a',
-      ]);
-      // (d) Base cwd override redirecting to another Cargo workspace
-      await expectRefusal({ options: { cwd: 'other-workspace' } }, ['cargo-test-a', 'other-workspace']);
-      // (e) Configuration-only cwd override redirecting to another Cargo workspace
-      await expectRefusal({ configurations: { alt: { cwd: 'other-workspace' } } }, [
-        'cargo-test-a',
-        'configurations.alt',
-        'other-workspace',
-      ]);
-      // (e2) Mixed configurations where an unrelated sibling carries non-string fields (`tsConfig: false` or `null`)
-      // must NOT suppress checking `configurations.alt` (for nativeTest, cwd, or malformed shapes).
-      await expectRefusal(
-        { configurations: { other: { tsConfig: false }, alt: { nativeTest: { cargoArgs: ['-p', 'b'] } } } },
-        ['cargo-test-a', 'configurations.alt', '-p b', '-p a'],
-      );
-      await expectRefusal({ configurations: { other: { tsConfig: false }, alt: { cwd: 'other-workspace' } } }, [
-        'cargo-test-a',
-        'configurations.alt',
-        'other-workspace',
-      ]);
-      await expectRefusal({ configurations: { other: null, alt: { nativeTest: 'bad' } } }, [
-        'cargo-test-a',
-        'configurations.alt',
-        'malformed nativeTest',
-      ]);
-      await expectRefusal({ configurations: { other: { tsConfig: false }, alt: { cwd: 123 } } }, [
-        'cargo-test-a',
-        'configurations.alt',
-        'non-string cwd',
-      ]);
-
-      // (f) Post-merge project.json / targetDefaults overrides validated in createMetadata:
-      // package.json is clean, so createNodesV2 succeeds and records inferred expectations;
-      // then Nx merges project.json overrides before calling createMetadata.
-      writeFileSync(join(workspaceRoot, 'package.json'), JSON.stringify({ name: '@mismatch/root', private: true }));
-      const cleanResults = await createNodes(['package.json'], {}, { workspaceRoot, nxJsonConfiguration: {} });
-      const inferredRoot = cleanResults.find(([file]) => file === 'package.json')?.[1].projects?.['.'];
-      expect(inferredRoot?.targets?.['cargo-test-a']).toBeDefined();
-      const baseTarget = inferredRoot?.targets?.['cargo-test-a'];
-      const makeMergedGraph = (mergedTarget: NonNullable<typeof baseTarget>): ProjectGraph => ({
-        nodes: {
-          '@mismatch/root': {
-            name: '@mismatch/root',
-            type: 'app',
-            data: {
-              root: '.',
-              name: '@mismatch/root',
-              targets: {
-                ...inferredRoot?.targets,
-                'cargo-test-a': mergedTarget,
-              },
-            },
-          },
-        },
-        externalNodes: {},
-        dependencies: { '@mismatch/root': [] },
-      });
-      const metadataCtx = { workspaceRoot, nxJsonConfiguration: {} };
-
-      // Equivalent trailing-slash cwd (`./`) + same package selection passes createMetadata!
-      expect(
-        createMetadata(
-          makeMergedGraph({
-            ...baseTarget,
-            options: {
-              ...(baseTarget?.options ?? {}),
-              cwd: './',
-              nativeTest: { cargoArgs: ['-p', 'a', '--all-features'] },
-            },
-          }),
-          undefined,
-          metadataCtx,
-        ),
-      ).toEqual({});
-
-      // Late project.json override switching package selection to `-p b` refuses!
-      expect(() =>
-        createMetadata(
-          makeMergedGraph({
-            ...baseTarget,
-            options: {
-              ...(baseTarget?.options ?? {}),
-              nativeTest: { cargoArgs: ['-p', 'b'] },
-            },
-          }),
-          undefined,
-          metadataCtx,
-        ),
-      ).toThrow(/cargo-test-a.*-p b.*-p a/);
-
-      // Late project.json override switching cwd to another Cargo workspace refuses!
-      expect(() =>
-        createMetadata(
-          makeMergedGraph({
-            ...baseTarget,
-            options: {
-              ...(baseTarget?.options ?? {}),
-              cwd: 'other-workspace',
-            },
-          }),
-          undefined,
-          metadataCtx,
-        ),
-      ).toThrow(/cargo-test-a.*other-workspace/);
-
-      // Late project.json configuration-only override switching package selection refuses!
-      expect(() =>
-        createMetadata(
-          makeMergedGraph({
-            ...baseTarget,
-            configurations: {
-              alt: { nativeTest: { cargoArgs: ['-p', 'b'] } },
-            },
-          }),
-          undefined,
-          metadataCtx,
-        ),
-      ).toThrow(/cargo-test-a.*configurations\.alt.*-p b/);
-
-      // Late project.json mixed configurations (unrelated sibling with `tsConfig: false`) still refuses `alt`!
-      expect(() =>
-        createMetadata(
-          makeMergedGraph({
-            ...baseTarget,
-            configurations: {
-              other: { tsConfig: false },
-              alt: { nativeTest: { cargoArgs: ['-p', 'b'] } },
-            },
-          }),
-          undefined,
-          metadataCtx,
-        ),
-      ).toThrow(/cargo-test-a.*configurations\.alt.*-p b/);
-
-      expect(() =>
-        createMetadata(
-          makeMergedGraph({
-            ...baseTarget,
-            configurations: {
-              other: { tsConfig: false },
-              alt: { cwd: 'other-workspace' },
-            },
-          }),
-          undefined,
-          metadataCtx,
-        ),
-      ).toThrow(/cargo-test-a.*configurations\.alt.*other-workspace/);
-
-      expect(() =>
-        createMetadata(
-          makeMergedGraph({
-            ...baseTarget,
-            configurations: {
-              other: { tsConfig: false },
-              alt: { nativeTest: { cargoArgs: 123 } },
-            },
-          }),
-          undefined,
-          metadataCtx,
-        ),
-      ).toThrow(/cargo-test-a.*configurations\.alt.*malformed nativeTest/);
-    } finally {
-      rmSync(workspaceRoot, { recursive: true, force: true });
-    }
+  it('refuses a nativeTest declared on an inferred piece, in options or a configuration, and keeps it on a custom target', () => {
+    const inferredPiece = (): Record<string, InferredTargetConfig> => ({
+      'cargo-test-a': {
+        executor: BOUNDED_EXEC_EXECUTOR,
+        cache: true,
+        options: { command: 'cargo-nextest nextest run --archive-file .cache/nextest/archive-x/a.tar.zst', cwd: '.' },
+      },
+    });
+    const merge = (declared: Readonly<Record<string, DeclaredTargetFacts>>) => () =>
+      applyDeclaredNativeTestTargets(inferredPiece(), declared, '.', '.');
+    const refusal = 'declares nativeTest on an inferred cargo test piece';
+    const nativeTest = { cargoArgs: ['-p', 'a'] };
+    expect(merge({ 'cargo-test-a': { nativeTestOptions: { nativeTest } } })).toThrow(
+      `"cargo-test-a" (options) ${refusal}`,
+    );
+    expect(merge({ 'cargo-test-a': { configurations: { alt: { nativeTest } } } })).toThrow(
+      `"cargo-test-a" (configurations.alt) ${refusal}`,
+    );
+    expect(merge({ 'cargo-test-a': { configurations: { alt: { malformedNativeTest: true } } } })).toThrow(
+      `"cargo-test-a" (configurations.alt) ${refusal}`,
+    );
+    // A declared metadata.cargoTest is how a package shapes its piece: no nativeTest, nothing refused.
+    expect(merge({ 'cargo-test-a': {} })).not.toThrow();
+    // A custom test target of its own name keeps the nativeTest fixture contract.
+    const custom = inferredPiece();
+    applyDeclaredNativeTestTargets(
+      custom,
+      { 'napi-test': { executor: BOUNDED_EXEC_EXECUTOR, nativeTestOptions: { nativeTest } } },
+      '.',
+      '.',
+    );
+    expect(custom['napi-test']?.options).toMatchObject({ nativeTest });
+    expect(custom['napi-test']?.executor).toBe(BOUNDED_EXEC_EXECUTOR);
+    expect(custom['cargo-test-a']?.options).not.toHaveProperty('nativeTest');
   });
 
   it('preserves in-tree and deep include_str! reads, declared build-script reads, and manifests inside unselected crate A/B on final serial runner', async () => {
@@ -1572,8 +1501,9 @@ describe('@smoothbricks/nx-plugin/model and /inference contracts', () => {
         { cargoTestGeneratedBy: 'repo:generated-sources' },
         { workspaceRoot, nxJsonConfiguration: {} },
       );
+      // The group's host archive builds what its serial run executes: it carries the group's reads and generators.
       const serialRunner = results.find(([file]) => file === 'package.json')?.[1].projects?.['.']?.targets?.[
-        'cargo-test-group-real-apfs'
+        'cargo-cross-test-crate-archive-group-real-apfs-aarch64-apple-darwin'
       ];
       expect(serialRunner).toBeDefined();
       expect(serialRunner?.dependsOn).toContain('tools:gen');
@@ -1963,7 +1893,8 @@ describe('@smoothbricks/nx-plugin/model and /inference contracts', () => {
         rootTargets?.[CARGO_CROSS_LINT_TARGET],
         rootTargets?.mutation,
         rootTargets?.bench,
-        rootTargets?.['cargo-test-reader'],
+        // The reader's host archive (this mac's own tests) builds with the same generated reads.
+        rootTargets?.[cargoCrossTestCrateArchiveTargetName('reader', 'aarch64-apple-darwin')],
       ];
       for (const target of workspaceCompileTargets) {
         expect(target?.dependsOn).toContain('tools:codec');
@@ -1971,8 +1902,9 @@ describe('@smoothbricks/nx-plugin/model and /inference contracts', () => {
         expect(target?.inputs).toContainEqual({ dependentTasksOutputFiles: 'shared/wire.js', transitive: false });
       }
       // Unrelated crate leaf stays unaffected by reader's generated input!
-      expect(rootTargets?.['cargo-test-other']?.dependsOn).not.toContain('tools:codec');
-      expect(rootTargets?.['cargo-test-other']?.inputs).not.toContain('{workspaceRoot}/shared/wire.js');
+      const otherHostArchive = rootTargets?.[cargoCrossTestCrateArchiveTargetName('other', 'aarch64-apple-darwin')];
+      expect(otherHostArchive?.dependsOn).not.toContain('tools:codec');
+      expect(otherHostArchive?.inputs).not.toContain('{workspaceRoot}/shared/wire.js');
       expect(
         rootTargets?.[cargoCrossTestCrateArchiveTargetName('other', 'aarch64-unknown-linux-gnu')]?.dependsOn,
       ).not.toContain('tools:codec');

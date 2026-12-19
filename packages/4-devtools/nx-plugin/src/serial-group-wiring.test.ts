@@ -141,7 +141,8 @@ describe('the real-APFS serial groups of this repository', () => {
       expect(target, name).toBeDefined();
       if (process.platform === 'darwin') {
         expect(target?.executor, name).toBe('@smoothbricks/nx-plugin:bounded-exec');
-        expect(target?.options?.nativeTest, name).toBeDefined();
+        // The group runs the archive its group archive target built, on the Mac it is for.
+        expect(String(target?.options?.command), name).toContain('nextest run --archive-file');
       } else {
         // Nx normalizes the package-declared placeholder to a no-op, never an APFS runner.
         expect(target?.executor, name).toBe('nx:noop');
@@ -315,7 +316,8 @@ describe('the per-user mount root the real-image fixtures keep their scratch tre
           expect(runner?.options?.nativeTest, lane).toBeUndefined();
           continue;
         }
-        expect(runner?.options?.nativeTest, lane).toBeDefined();
+        if (group) expect(String(runner?.options?.command), lane).toContain('nextest run --archive-file');
+        else expect(runner?.options?.nativeTest, lane).toBeDefined();
         const dependencies = tasks.dependencies[lane]?.map((edge) => edge.id);
         expect(dependencies, lane).toContain('cowshed:apfs-test-sweep-bin');
         expect(dependencies, lane).not.toContain(`${ROOT_PROJECT}:cargo-test-build`);

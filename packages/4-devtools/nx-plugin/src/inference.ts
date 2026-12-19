@@ -9,12 +9,6 @@
  */
 
 import { runnerDemand } from '@smoothbricks/exec-schedule/runner-sizing';
-type CargoCrateArchiveSlice = {
-  readonly id: string;
-  readonly lib: boolean;
-  readonly bins: boolean;
-  readonly tests: readonly string[];
-};
 import {
   ALL_VERDICTS_EXECUTOR,
   type AllVerdictsOptions,
@@ -38,10 +32,10 @@ import {
   CARGO_TEST_TARGET,
   CARGO_TOOLCHAIN_NAMED_INPUT,
   CARGO_ZIGBUILD_EXECUTOR,
+  type CargoArchiveRunFacts,
   cargoCrossTestArchiveFile,
   cargoCrossTestArchiveTargetName,
   cargoCrossTestCrateArchiveTargetName,
-  cargoCrossTestCrateTargetName,
   cargoCrossTestTargetName,
   cargoFetchCommand,
   type CargoFetchTargetInferenceInput,
@@ -54,7 +48,10 @@ import {
   type CargoSerialGroupSpec,
   type CargoTargetFinalizationFacts,
   type CargoTargetRef,
+  type CargoTestDeclaration,
+  cargoTestGroupArchiveTargetName,
   type CargoTestReadSpec,
+  cargoTestRunnerTargetName,
   cargoToolchainInputs,
   type CargoWorkspaceReadPlan,
   type DeclaredNativeTestOptions,
@@ -85,9 +82,9 @@ import {
   LOCAL_TYPED_LINTER_ENTRY,
   MUTATION_TIMEOUT_MS,
   type NamedInputsMap,
+  NAPI_TARGET_CONVENTIONS,
   type NapiPlatform,
   type NativeBoundedExecOptions,
-  type NativeTestOptions,
   NEXTEST_REPO_CONFIG_PATH,
   OXLINT_CONFIG_FILES,
   type PackageExportsValue,
@@ -99,6 +96,7 @@ import {
   runsFrozenCargo,
   runtimeInput,
   SCRIPTC_NATIVE_EXECUTOR,
+  shellWord,
   type TargetOptionsSpec,
   type TaskDependencySpec,
   type TaskInputSpec,
@@ -227,6 +225,15 @@ export function resolveHostPlatform(platform: string, architecture: string): Nap
 /** The platform tag of a host, as targets and workers name it. */
 export function hostPlatformTag(host: NapiPlatform): string {
   return `${host.targetFamily === 'macos' ? 'darwin' : 'linux'}-${host.architecture}`;
+}
+
+/** The rust triple a host builds natively (the gnu ABI on Linux): its own tests are archived for it. */
+export function hostRustTriple(host: NapiPlatform): string {
+  const native = Object.entries(NAPI_TARGET_CONVENTIONS).find(
+    ([, convention]) => convention.architecture === host.architecture && convention.targetFamily === host.targetFamily,
+  );
+  if (native === undefined) throw new Error(`no rust triple builds natively for ${hostPlatformTag(host)}`);
+  return native[0];
 }
 
 /** What a native build reads to know where its output runs; the command and the executor's triple. */
@@ -712,75 +719,6 @@ export function cargoTargetDependency(currentProjectName: string, target: CargoT
     : { projects: [target.projectName], target: target.targetName };
 }
 
-export function createCargoTestTarget(projectRoot: string): InferredTargetConfig {
-  return {
-    executor: BOUNDED_EXEC_EXECUTOR,
-    metadata: CARGO_PRODUCER_METADATA,
-    cache: true,
-    inputs: [...CARGO_INPUTS],
-    options: {
-      command: cargoFrozen('test --workspace'),
-      cwd: projectRoot,
-      ...boundedTestDefaults(),
-    },
-  };
-}
-
-export function createCargoTestRunnerTarget(
-  cargoWorkspaceRoot: string,
-  packageName: string,
-  reads: CargoTestReadSpec,
-  piece: CargoPieceSpec,
-): InferredTargetConfig {
-  return {
-    executor: BOUNDED_EXEC_EXECUTOR,
-    metadata: CARGO_PRODUCER_METADATA,
-    cache: true,
-    inputs: [...reads.inputs],
-    ...(reads.dependsOn !== undefined && reads.dependsOn.length > 0 ? { dependsOn: [...reads.dependsOn] } : {}),
-    options: {
-      cwd: cargoWorkspaceRoot,
-      nativeTest: {
-        cargoArgs: ['-p', packageName],
-        selectionArgs: [
-          '-E',
-          piece.selector,
-          ...(piece.partition === undefined ? [] : ['--partition', piece.partition]),
-        ],
-        runArgs: ['--no-fail-fast', '--no-tests=pass'],
-      },
-    },
-  };
-}
-
-export function createCargoTestGroupTarget(
-  cargoWorkspaceRoot: string,
-  reads: CargoTestReadSpec,
-  group: CargoSerialGroupSpec,
-  nextestCodeBoundInput: TaskInputSpec,
-): InferredTargetConfig {
-  return {
-    executor: BOUNDED_EXEC_EXECUTOR,
-    metadata: CARGO_PRODUCER_METADATA,
-    cache: true,
-    inputs: [...reads.inputs, nextestCodeBoundInput],
-    ...(reads.dependsOn !== undefined && reads.dependsOn.length > 0 ? { dependsOn: [...reads.dependsOn] } : {}),
-    options: {
-      cwd: cargoWorkspaceRoot,
-      nativeTest: {
-        cargoArgs:
-          group.scopeKind === 'workspace' ? ['--workspace'] : group.memberNames.flatMap((name) => ['-p', name]),
-        selectionArgs: ['-E', group.filter],
-        runArgs: ['--no-fail-fast'],
-      },
-      parallelism: 1,
-    },
-  };
-}
-
-/**
- * Pure Cargo workspace & member target inference driven by the unified {@link CargoWorkspaceReadPlan}.
- */
 export function inferCargoWorkspaceTargets(input: CargoMemberTargetInferenceInput): {
   readonly targets: Record<string, InferredTargetConfig>;
   readonly validationTargets: string[];
@@ -789,14 +727,41 @@ export function inferCargoWorkspaceTargets(input: CargoMemberTargetInferenceInpu
   const targets: Record<string, InferredTargetConfig> = {};
   const validationTargets: string[] = [];
   const cargoWorkspaceRoot = readPlan.projectRoot;
+  const hostTriple = input.hostTests.triple;
+  const workspaceLock = cargoLockNodeName(cargoWorkspaceRoot);
+  /** This host's run of `selection` from the host archive `archiveKey` names (the workspace's when null). */
+  const hostRun = (
+    archiveKey: string | null,
+    lockNode: string,
+    selection: readonly string[],
+    extraInputs: readonly TaskInputSpec[],
+    serial: boolean,
+  ): InferredTargetConfig =>
+    cargoArchiveRunTarget(input.hostTests, {
+      cargoWorkspaceRoot,
+      archiveFile: cargoCrossTestArchiveFile(hostTriple, archiveKey ?? undefined),
+      archiveTarget: cargoTargetDependency(projectName, {
+        projectName: readPlan.rootProjectName,
+        targetName:
+          archiveKey === null
+            ? cargoCrossTestArchiveTargetName(hostTriple)
+            : cargoCrossTestCrateArchiveTargetName(archiveKey, hostTriple),
+      }),
+      lockNode,
+      selection,
+      extraInputs,
+      serial,
+    });
 
   if (isCargoWorkspaceRoot) {
     for (const serialPlan of readPlan.serialGroups) {
-      targets[`${CARGO_TEST_GROUP_PREFIX}${serialPlan.group.group}`] = createCargoTestGroupTarget(
-        cargoWorkspaceRoot,
-        serialPlan.reads,
-        serialPlan.group,
-        readPlan.nextestCodeBoundInput,
+      const groupTarget = `${CARGO_TEST_GROUP_PREFIX}${serialPlan.group.group}`;
+      targets[groupTarget] = hostRun(
+        `group-${serialPlan.group.group}`,
+        workspaceLock,
+        cargoGroupSelection(serialPlan.group),
+        [readPlan.nextestCodeBoundInput],
+        true,
       );
     }
 
@@ -811,7 +776,7 @@ export function inferCargoWorkspaceTargets(input: CargoMemberTargetInferenceInpu
     targets[CARGO_TEST_TARGET] =
       aggregateDependencies.length > 0
         ? { executor: 'nx:noop', cache: true, outputs: [], dependsOn: aggregateDependencies }
-        : createCargoTestTarget(cargoWorkspaceRoot);
+        : hostRun(null, workspaceLock, ['--no-fail-fast', '--no-tests=pass'], [], false);
 
     const workspaceDeps =
       readPlan.workspaceCargoReads.dependsOn !== undefined && readPlan.workspaceCargoReads.dependsOn.length > 0
@@ -894,7 +859,13 @@ export function inferCargoWorkspaceTargets(input: CargoMemberTargetInferenceInpu
   for (const plan of ownedPackages) {
     for (const piece of plan.pieces) {
       packageTargetNames.push(piece.targetName);
-      targets[piece.targetName] = createCargoTestRunnerTarget(cargoWorkspaceRoot, plan.packageName, plan.reads, piece);
+      targets[piece.targetName] = hostRun(
+        plan.packageName,
+        cargoLockNodeName(posixJoin(cargoWorkspaceRoot, plan.dir)),
+        cargoPieceSelection(piece, plan.declaration),
+        [],
+        false,
+      );
     }
   }
 
@@ -1705,198 +1676,26 @@ export function mergeNativeTestTargetOptions(
   };
 }
 
-interface CargoPackageSelection {
-  readonly valid: boolean;
-  readonly workspace: boolean;
-  readonly packages: readonly string[];
-  readonly excludes: readonly string[];
-  readonly manifestPaths: readonly string[];
+/** Whether an inferred target name is a cargo test piece: `cargo-test`, `cargo-test-<package>…`, `cargo-test-group-…`. */
+export function isInferredCargoTestPiece(name: string): boolean {
+  return name === CARGO_TEST_TARGET || name.startsWith('cargo-test-');
 }
 
-function extractCargoPackageSelection(cargoArgs: readonly string[]): CargoPackageSelection {
-  let workspace = false;
-  const packages = new Set<string>();
-  const excludes = new Set<string>();
-  const manifestPaths = new Set<string>();
-  for (let index = 0; index < cargoArgs.length; index += 1) {
-    const arg = cargoArgs[index];
-    if (arg === undefined || arg === '--') break;
-    if (arg === '--workspace' || arg === '--all') {
-      workspace = true;
-      continue;
-    }
-    if (arg === '-p' || arg === '--package') {
-      const value = cargoArgs[index + 1];
-      if (value === undefined || value.startsWith('-')) {
-        return { valid: false, workspace, packages: [], excludes: [], manifestPaths: [] };
-      }
-      packages.add(value);
-      index += 1;
-      continue;
-    }
-    if (arg.startsWith('--package=')) {
-      const value = arg.slice('--package='.length);
-      if (value.length === 0) return { valid: false, workspace, packages: [], excludes: [], manifestPaths: [] };
-      packages.add(value);
-      continue;
-    }
-    if (arg.startsWith('-p=') || (arg.startsWith('-p') && arg.length > 2)) {
-      const value = arg.startsWith('-p=') ? arg.slice(3) : arg.slice(2);
-      if (value.length === 0) return { valid: false, workspace, packages: [], excludes: [], manifestPaths: [] };
-      packages.add(value);
-      continue;
-    }
-    if (arg === '--exclude') {
-      const value = cargoArgs[index + 1];
-      if (value === undefined || value.startsWith('-')) {
-        return { valid: false, workspace, packages: [], excludes: [], manifestPaths: [] };
-      }
-      excludes.add(value);
-      index += 1;
-      continue;
-    }
-    if (arg.startsWith('--exclude=')) {
-      const value = arg.slice('--exclude='.length);
-      if (value.length === 0) return { valid: false, workspace, packages: [], excludes: [], manifestPaths: [] };
-      excludes.add(value);
-      continue;
-    }
-    if (arg === '--manifest-path') {
-      const value = cargoArgs[index + 1];
-      if (value === undefined || value.startsWith('-')) {
-        return { valid: false, workspace, packages: [], excludes: [], manifestPaths: [] };
-      }
-      manifestPaths.add(value);
-      index += 1;
-      continue;
-    }
-    if (arg.startsWith('--manifest-path=')) {
-      const value = arg.slice('--manifest-path='.length);
-      if (value.length === 0) return { valid: false, workspace, packages: [], excludes: [], manifestPaths: [] };
-      manifestPaths.add(value);
-      continue;
-    }
-  }
-  return {
-    valid: true,
-    workspace,
-    packages: [...packages].sort(),
-    excludes: [...excludes].sort(),
-    manifestPaths: [...manifestPaths].sort(),
-  };
-}
-
-function sameCargoPackageSelection(left: CargoPackageSelection, right: CargoPackageSelection): boolean {
-  return (
-    left.valid &&
-    right.valid &&
-    left.workspace === right.workspace &&
-    left.packages.length === right.packages.length &&
-    left.packages.every((pkg, idx) => pkg === right.packages[idx]) &&
-    left.excludes.length === right.excludes.length &&
-    left.excludes.every((pkg, idx) => pkg === right.excludes[idx]) &&
-    left.manifestPaths.length === right.manifestPaths.length &&
-    left.manifestPaths.every((path, idx) => path === right.manifestPaths[idx])
+/**
+ * An inferred cargo test piece runs its package's archive (cargo tests split into an archive build and a run on the
+ * target OS); a `nativeTest` declared on it would build and run in place instead.
+ */
+export function nativeTestOnInferredPieceError(projectRoot: string, name: string, locations: readonly string[]): Error {
+  return new Error(
+    `${projectRoot}: target "${name}" (${locations.join(', ')}) declares nativeTest on an inferred cargo test piece, ` +
+      'which runs its package archive; declare metadata.cargoTest { features, selection, run } on it instead',
   );
 }
-
-function describeCargoPackageSelection(selection: CargoPackageSelection): string {
-  if (!selection.valid) return '<malformed package selection>';
-  const parts: string[] = [];
-  if (selection.workspace) parts.push('--workspace');
-  for (const pkg of selection.packages) parts.push(`-p ${pkg}`);
-  for (const pkg of selection.excludes) parts.push(`--exclude ${pkg}`);
-  for (const path of selection.manifestPaths) parts.push(`--manifest-path ${path}`);
-  return parts.length === 0 ? '<default workspace members>' : parts.join(' ');
-}
-
 /**
- * Canonical workspace-relative directory identity for `cwd` equivalence (`.` === `./`,
- * `packages/demo` === `packages/demo/`). Preserves leading `/` for root paths while stripping
- * non-root trailing slashes.
- */
-export function normalizeDirectoryIdentity(dir: string): string {
-  let normalized = posixNormalize(dir);
-  while (normalized.length > 1 && normalized.endsWith('/')) {
-    normalized = normalized.slice(0, -1);
-  }
-  return normalized === '' ? '.' : normalized;
-}
-
-export interface ValidateInferredNativeTestOverrideInput {
-  readonly projectRoot: string;
-  readonly targetName: string;
-  readonly location: string;
-  readonly inferredCargoArgs: readonly string[];
-  readonly inferredCwd: string | undefined;
-  readonly overrideNativeTest: NativeTestOptions | undefined;
-  readonly overrideCwd: string | undefined;
-  readonly malformedNativeTest?: boolean;
-  readonly malformedCwd?: boolean;
-  readonly resolveCwd?: (rawCwd: string, targetName: string) => string;
-}
-
-/**
- * Shared validator enforcing that an override (from `package.json`, `project.json`, or
- * `targetDefaults`, in base `options` or any `configurations.<name>`) does not diverge from an
- * inferred Cargo runner's package selection or Cargo workspace `cwd`.
- */
-export function validateInferredNativeTestOverride(input: ValidateInferredNativeTestOverrideInput): void {
-  const {
-    projectRoot,
-    targetName,
-    location,
-    inferredCargoArgs,
-    inferredCwd,
-    overrideNativeTest,
-    overrideCwd,
-    malformedNativeTest,
-    malformedCwd,
-  } = input;
-  const resolveCwd = input.resolveCwd ?? ((rawCwd: string) => rawCwd);
-  if (malformedNativeTest === true) {
-    throw new Error(
-      `${projectRoot}: target "${targetName}" (${location}) declares malformed nativeTest options on an inferred ` +
-        'Cargo runner; supply a valid nativeTest object matching the inferred package selection or declare a separate custom target name',
-    );
-  }
-  if (malformedCwd === true) {
-    throw new Error(
-      `${projectRoot}: target "${targetName}" (${location}) declares a non-string cwd on an inferred Cargo runner; ` +
-        'keep the inferred Cargo workspace cwd or declare a separate custom target name',
-    );
-  }
-  if (overrideNativeTest !== undefined) {
-    const inferredSelection = extractCargoPackageSelection(inferredCargoArgs);
-    const declaredSelection = extractCargoPackageSelection(overrideNativeTest.cargoArgs);
-    if (!sameCargoPackageSelection(inferredSelection, declaredSelection)) {
-      throw new Error(
-        `${projectRoot}: target "${targetName}" (${location}) overrides nativeTest.cargoArgs package selection ` +
-          `(${describeCargoPackageSelection(declaredSelection)}) in a way that diverges from the inferred ` +
-          `runner's Cargo closure (${describeCargoPackageSelection(inferredSelection)}); keep the inferred ` +
-          'package selection or declare a separate custom target name so cache inputs and lock scopes stay sound',
-      );
-    }
-  }
-  if (overrideCwd !== undefined && inferredCwd !== undefined) {
-    const normalizedInferredCwd = normalizeDirectoryIdentity(inferredCwd);
-    const resolvedOverrideCwd = normalizeDirectoryIdentity(resolveCwd(overrideCwd, targetName) || '.');
-    if (resolvedOverrideCwd !== normalizedInferredCwd) {
-      throw new Error(
-        `${projectRoot}: target "${targetName}" (${location}) overrides cwd to "${resolvedOverrideCwd}", which ` +
-          `diverges from the inferred Cargo runner workspace "${normalizedInferredCwd}"; keep the inferred cwd or ` +
-          'declare a separate custom target name so cache inputs and lock scopes stay sound',
-      );
-    }
-  }
-}
-
-/**
- * Pure merge pass for declared `bounded-exec` targets carrying `options.nativeTest`, preserving
- * compatible inferred options (`cwd`, `parallelism`, bounds, `env`), refusing package-selection
- * or Cargo-workspace `cwd` changes (whether base or configuration-level, and whether `executor`
- * is explicit or inherited) that would leave an inferred runner's Cargo closure stale, and
- * falling back to Cargo closure + nextest config inputs when no inputs were inferred.
+ * Pure merge pass for declared `bounded-exec` targets carrying `options.nativeTest` (custom test targets of their
+ * own name; an inferred cargo test piece refuses one), preserving compatible inferred options (`cwd`,
+ * `parallelism`, bounds, `env`) and falling back to Cargo closure + nextest config inputs when no inputs were
+ * inferred.
  */
 export function applyDeclaredNativeTestTargets(
   targets: Record<string, InferredTargetConfig>,
@@ -1904,53 +1703,21 @@ export function applyDeclaredNativeTestTargets(
   projectRoot: string,
   cargoWorkspaceProjectRoot: string | null,
   pluginNextestConfigInput?: TaskInputSpec,
-  resolveCwd: (rawCwd: string, targetName: string) => string = (rawCwd) => rawCwd,
 ): void {
   for (const [name, declared] of Object.entries(declaredTargets)) {
     const existingTarget = targets[name];
     const effectiveExecutor = declared.executor ?? existingTarget?.executor;
     if (effectiveExecutor !== BOUNDED_EXEC_EXECUTOR) continue;
-    const inferredNativeTest =
-      existingTarget?.options !== undefined &&
-      'nativeTest' in existingTarget.options &&
-      existingTarget.options.nativeTest !== undefined
-        ? existingTarget.options.nativeTest
-        : undefined;
-    const inferredCwd =
-      existingTarget?.options !== undefined &&
-      'cwd' in existingTarget.options &&
-      typeof existingTarget.options.cwd === 'string'
-        ? existingTarget.options.cwd
-        : undefined;
-    if (inferredNativeTest !== undefined) {
-      validateInferredNativeTestOverride({
-        projectRoot,
-        targetName: name,
-        location: 'options',
-        inferredCargoArgs: inferredNativeTest.cargoArgs,
-        inferredCwd,
-        overrideNativeTest: declared.nativeTestOptions?.nativeTest ?? declared.options?.nativeTest,
-        overrideCwd: declared.nativeTestOptions?.cwd ?? declared.options?.cwd,
-        malformedNativeTest: declared.options?.malformedNativeTest,
-        malformedCwd: declared.options?.malformedCwd,
-        resolveCwd,
-      });
-      if (declared.configurations !== undefined) {
-        for (const [cfgName, cfgFacts] of Object.entries(declared.configurations)) {
-          validateInferredNativeTestOverride({
-            projectRoot,
-            targetName: name,
-            location: `configurations.${cfgName}`,
-            inferredCargoArgs: inferredNativeTest.cargoArgs,
-            inferredCwd,
-            overrideNativeTest: cfgFacts.nativeTest,
-            overrideCwd: cfgFacts.cwd,
-            malformedNativeTest: cfgFacts.malformedNativeTest,
-            malformedCwd: cfgFacts.malformedCwd,
-            resolveCwd,
-          });
-        }
-      }
+    if (existingTarget !== undefined && isInferredCargoTestPiece(name)) {
+      const locations = [
+        ...(declared.nativeTestOptions !== undefined || declared.options?.malformedNativeTest === true
+          ? ['options']
+          : []),
+        ...Object.entries(declared.configurations ?? {}).flatMap(([cfg, facts]) =>
+          facts.nativeTest !== undefined || facts.malformedNativeTest === true ? [`configurations.${cfg}`] : [],
+        ),
+      ];
+      if (locations.length > 0) throw nativeTestOnInferredPieceError(projectRoot, name, locations);
     }
     if (declared.nativeTestOptions === undefined) continue;
     targets[name] ??= {};
@@ -2354,7 +2121,6 @@ export function finalizeProjectInference(facts: FinalizeProjectInferenceFacts): 
     facts.projectRoot,
     facts.cargoWorkspaceProjectRoot ?? null,
     facts.pluginNextestConfigInput,
-    facts.cargo.resolveLockDirectory,
   );
 
   wireProcinfoAddonConsumers(
@@ -2472,19 +2238,107 @@ export function finalizeProjectInference(facts: FinalizeProjectInferenceFacts): 
   return { targets, namedInputs, referencedCargoLockDirectories };
 }
 
+/** What a test piece runs from its package's archive: its filter and partition, every case, none required. */
 /**
- * One triple's test archives, and the targets that EXECUTE them.
+ * What a test piece runs from its package's archive: its filter (or the package's declared selection), its
+ * partition, and every case, none required (or the package's declared run flags).
+ */
+export function cargoPieceSelection(piece: CargoPieceSpec, declaration?: CargoTestDeclaration): string[] {
+  return [
+    ...(declaration?.selection ?? ['-E', piece.selector]).map(shellWord),
+    ...(piece.partition === undefined ? [] : ['--partition', piece.partition]),
+    ...(declaration?.run ?? ['--no-fail-fast', '--no-tests=pass']),
+  ];
+}
+
+/** What a serial test group runs from its group's archive: its filter, every case. */
+export function cargoGroupSelection(group: CargoSerialGroupSpec): string[] {
+  return ['-E', shellWord(group.filter), '--no-fail-fast'];
+}
+
+/**
+ * The bounded run of a selection from one archive, on the archive's triple. It depends on its archive and is keyed
+ * on the archive's bytes, the binaries it runs, never on the sources: a key of sources would vouch for binaries this
+ * machine did not build. Two inputs say so, one per way the archive comes. As its dependency's output, which makes Nx
+ * hash the run only after the archive is built (nx hash-task.js readsDependencyOutputs). As the file's own bytes,
+ * because CI runs it with task dependencies excluded on the machine the archive arrived on, and Nx hashes no outputs
+ * of a dependency it excluded. It needs no cargo: `nextest run --archive-file` extracts prebuilt binaries and never
+ * invokes cargo (measured, zero invocations).
+ */
+export function cargoArchiveRunTarget(
+  facts: CargoArchiveRunFacts,
+  run: {
+    readonly cargoWorkspaceRoot: string;
+    readonly archiveFile: string;
+    readonly archiveTarget: TaskDependencySpec;
+    readonly lockNode: string;
+    readonly selection: readonly string[];
+    readonly extraInputs: readonly TaskInputSpec[];
+    readonly serial: boolean;
+  },
+): InferredTargetConfig {
+  const runCommand = [
+    `cargo-nextest nextest run --archive-file ${run.archiveFile} --workspace-remap .`,
+    ...run.selection,
+    `--user-config-file none ${facts.toolConfig}`,
+  ].join(' ');
+  const archivePath = posixJoin(run.cargoWorkspaceRoot, run.archiveFile);
+  return {
+    executor: BOUNDED_EXEC_EXECUTOR,
+    metadata: { platform: archiveRunnerPlatform(facts.triple) },
+    cache: true,
+    inputs: [
+      { dependentTasksOutputFiles: archivePath, transitive: false },
+      facts.arrivedFileHashInput(archivePath),
+      // The profile a run selects (retries, slow-timeouts) is part of its verdict.
+      { env: 'NEXTEST_PROFILE' },
+      `{workspaceRoot}/${posixJoin(run.cargoWorkspaceRoot, NEXTEST_REPO_CONFIG_PATH)}`,
+      fileHashInput(PLUGIN_NEXTEST_CONFIG_PATH),
+      ...cargoToolchainInputs(),
+      cargoRuntimeInput(run.cargoWorkspaceRoot, 'cargo-nextest nextest --version'),
+      {
+        externalDependencies: cargoCommandNpmPackages(
+          { executor: BOUNDED_EXEC_EXECUTOR },
+          runCommand,
+          facts.pluginInstalled,
+        ),
+      },
+      { externalDependencies: [run.lockNode] },
+      ...run.extraInputs,
+    ],
+    outputs: [],
+    dependsOn: [run.archiveTarget],
+    options: {
+      command: runCommand,
+      cwd: run.cargoWorkspaceRoot,
+      idleTimeoutMs: BOUNDED_TEST_IDLE_TIMEOUT_MS,
+      killAfterMs: BOUNDED_TEST_KILL_AFTER_MS,
+      ...(run.serial ? { parallelism: 1 } : {}),
+    },
+  };
+}
+
+/**
+ * One triple's test archives, and the targets that EXECUTE them. Every triple's,
+ * the host's own included: cargo tests split into an archive build and a run on
+ * the target OS. The archive build runs wherever its triple can be compiled (a
+ * Darwin archive on Linux through the sealed darwinCross SDK); the run executes
+ * the archived binaries where the triple is native.
  *
- * Cargo tests split into an archive build and a run on the target OS: the archive
- * build runs anywhere its triple can be compiled (a Darwin archive on Linux
- * through the sealed darwinCross SDK), and the run executes the archived binaries
- * where the triple is native. Each slice of a crate (see `planCargoArchiveSlices`)
- * is one `cargo-nextest nextest archive` whose tarball is the target's declared
- * output, so it caches and travels on its own. Same tool config layering and
+ * One archive per package, and one per serial test group covering its member
+ * packages: `cargo-nextest nextest archive` whose tarball is the target's
+ * declared output, cached and shipped alone. Each test piece
+ * (`cargo-test-<package>[-<shard>]`, `cargo-test-group-<group>`) runs its tests
+ * from its archive (see `cargoArchiveRunTarget`). On the host's own triple the
+ * pieces are those runs, under their own names and with their own runtime
+ * dependencies, and `cargo-cross-test-<triple>` runs them; on a cross triple each
+ * piece's run is `cargo-cross-test-run-<piece>-<triple>`. Archive names and files
+ * are the same whichever host infers them, so an archive cross-built on one host
+ * runs on another as it arrived. Same tool config layering and
  * `--workspace-remap .` on the run as the in-place runners; `--target <triple>`
  * and an archive file per triple, because those archives coexist as declared Nx
- * outputs and one path for two triples would let a restored cache serve the wrong
- * machine's binaries.
+ * outputs and one path for two triples would let a restored cache serve the
+ * wrong machine's binaries.
  *
  * `cargo-nextest` where every other cargo target spells `cargo --frozen`, and
  * that is measured, not stylistic: cargo overwrites `CARGO` with its own path
@@ -2497,68 +2351,52 @@ export function finalizeProjectInference(facts: FinalizeProjectInferenceFacts): 
  * The archive target therefore states `CARGO_FETCH_TARGET` and the toolchain
  * inputs itself: both are otherwise attached by matching the
  * `cargo --frozen` prefix in a command, and this command does not carry it.
- *
- * The RUNNER depends on its archive and is keyed on the archive's bytes, the
- * binaries it runs, never on the sources: a key of sources would vouch for
- * binaries this machine did not build. Two inputs say so, one per way the
- * archive comes. As its dependency's output, which makes Nx hash the runner
- * only after the archive is built. As the file's own bytes, because CI runs the
- * runner with task dependencies excluded on the machine the archive arrived on,
- * and Nx hashes no outputs of a dependency it excluded. It is also the one cargo
- * target that needs no cargo: `nextest run --archive-file` extracts prebuilt
- * binaries and never invokes cargo (measured, zero invocations).
  */
-export function createCargoCrossTestTargets(
-  slicesFor: (
-    dir: string,
-    name: string,
-  ) => readonly {
-    readonly id: string;
-    readonly lib: boolean;
-    readonly bins: boolean;
-    readonly tests: readonly string[];
-  }[],
-  arrivedFileHashInput: (file: string) => { runtime: string },
+export function createCargoTestArchiveTargets(
   readPlan: CargoWorkspaceReadPlan,
-  toolConfig: string,
-  crossTarget: { readonly target: string; readonly cargo?: string },
-  pluginInstalled: boolean,
+  run: CargoArchiveRunFacts,
+  /** The cross cargo driver a repository declares for this triple (`CARGO`). */
+  cargo: string | undefined,
+  hostTriple: string,
 ): Record<string, InferredTargetConfig> {
   const projectRoot = readPlan.projectRoot;
-  const { target: triple, cargo } = crossTarget;
+  const { triple } = run;
   const archiveExecutor = 'nx:run-commands';
-  const runExecutor = BOUNDED_EXEC_EXECUTOR;
+  const isHost = triple === hostTriple;
 
   const makeArchiveTarget = (
     archiveFile: string,
     selectionFlags: string,
-    inputs: readonly TaskInputSpec[],
-    extraDependsOn: readonly TaskDependencySpec[],
-    /** The lock reach the inputs lack: a crate's closure inputs already name its lock scope. */
+    reads: CargoTestReadSpec,
+    /** The lock reach the inputs lack: a package's closure inputs already name its lock scope. */
     lockInputs: readonly TaskInputSpec[],
   ): InferredTargetConfig => {
     const archiveCommand = [
       `mkdir -p ${posixDirname(archiveFile)}`,
       `cargo-nextest nextest archive ${selectionFlags} --target ${triple} --frozen ` +
-        `--archive-file ${archiveFile} --user-config-file none ${toolConfig}`,
+        `--archive-file ${archiveFile} --user-config-file none ${run.toolConfig}`,
     ].join(' && ');
     return {
       executor: archiveExecutor,
       metadata: { ...CARGO_PRODUCER_METADATA, platform: archiveRunnerPlatform(triple), targetTriple: triple },
       cache: true,
       inputs: [
-        ...inputs,
+        ...reads.inputs,
         `{projectRoot}/${NEXTEST_REPO_CONFIG_PATH}`,
         ...cargoToolchainInputs(),
         ...(cargo === undefined ? [] : [`{projectRoot}/${cargo}`]),
         cargoRuntimeInput(projectRoot, 'rustc -vV && cargo -V && cargo nextest --version'),
         {
-          externalDependencies: cargoCommandNpmPackages({ executor: archiveExecutor }, archiveCommand, pluginInstalled),
+          externalDependencies: cargoCommandNpmPackages(
+            { executor: archiveExecutor },
+            archiveCommand,
+            run.pluginInstalled,
+          ),
         },
         ...lockInputs,
       ],
       outputs: [`{projectRoot}/${archiveFile}`],
-      dependsOn: [CARGO_FETCH_TARGET, ...extraDependsOn],
+      dependsOn: [CARGO_FETCH_TARGET, ...(reads.dependsOn ?? [])],
       options: {
         command: archiveCommand,
         cwd: projectRoot,
@@ -2566,135 +2404,98 @@ export function createCargoCrossTestTargets(
       },
     };
   };
+  /** The cross triple's run of `selection` from the archive `archiveTarget` builds into `archiveFile`. */
+  const crossRun = (archiveFile: string, archiveTarget: string, lockNode: string, selection: readonly string[]) =>
+    cargoArchiveRunTarget(run, {
+      cargoWorkspaceRoot: projectRoot,
+      archiveFile,
+      archiveTarget,
+      lockNode,
+      selection,
+      extraInputs: [],
+      serial: false,
+    });
 
-  const makeRunnerTarget = (archiveFile: string, archiveTarget: string, lockNode: string): InferredTargetConfig => {
-    const runCommand =
-      `cargo-nextest nextest run --archive-file ${archiveFile} --workspace-remap . ` +
-      `--no-tests=pass --user-config-file none ${toolConfig}`;
-    return {
-      executor: runExecutor,
-      metadata: { platform: archiveRunnerPlatform(triple) },
-      cache: true,
-      inputs: [
-        // The dependency's output defers Nx's hash until the archive is built (nx hash-task.js
-        // readsDependencyOutputs); the file's bytes key the run when CI excludes that dependency.
-        { dependentTasksOutputFiles: posixJoin(projectRoot, archiveFile), transitive: false },
-        arrivedFileHashInput(posixJoin(projectRoot, archiveFile)),
-        `{projectRoot}/${NEXTEST_REPO_CONFIG_PATH}`,
-        fileHashInput(PLUGIN_NEXTEST_CONFIG_PATH),
-        ...cargoToolchainInputs(),
-        cargoRuntimeInput(projectRoot, 'cargo-nextest nextest --version'),
-        { externalDependencies: cargoCommandNpmPackages({ executor: runExecutor }, runCommand, pluginInstalled) },
-        { externalDependencies: [lockNode] },
-      ],
-      outputs: [],
-      dependsOn: [archiveTarget],
-      options: {
-        command: runCommand,
-        cwd: projectRoot,
-        idleTimeoutMs: BOUNDED_TEST_IDLE_TIMEOUT_MS,
-        killAfterMs: BOUNDED_TEST_KILL_AFTER_MS,
-      },
-    };
-  };
-
+  const workspaceLock = cargoLockNodeName(projectRoot);
   const plans = [...readPlan.packages].sort((left, right) => left.packageName.localeCompare(right.packageName));
   if (plans.length === 0) {
     const archiveFile = cargoCrossTestArchiveFile(triple);
     const archiveTarget = cargoCrossTestArchiveTargetName(triple);
-    const lockNode = cargoLockNodeName(projectRoot);
     return {
-      [archiveTarget]: makeArchiveTarget(
-        archiveFile,
-        '--workspace',
-        readPlan.workspaceCargoReads.inputs,
-        readPlan.workspaceCargoReads.dependsOn ?? [],
-        [{ externalDependencies: [lockNode] }],
-      ),
-      [cargoCrossTestTargetName(triple)]: makeRunnerTarget(archiveFile, archiveTarget, lockNode),
+      [archiveTarget]: makeArchiveTarget(archiveFile, '--workspace', readPlan.workspaceCargoReads, [
+        { externalDependencies: [workspaceLock] },
+      ]),
+      [cargoCrossTestTargetName(triple)]: isHost
+        ? {
+            executor: 'nx:noop',
+            cache: true,
+            inputs: [{ externalDependencies: [] }],
+            outputs: [],
+            dependsOn: [CARGO_TEST_TARGET],
+          }
+        : crossRun(archiveFile, archiveTarget, workspaceLock, ['--no-fail-fast', '--no-tests=pass']),
     };
   }
 
   const out: Record<string, InferredTargetConfig> = {};
-  const leafArchiveNames: string[] = [];
-  const leafRunnerNames: string[] = [];
+  const archiveNames: string[] = [];
+  const runs: TaskDependencySpec[] = [];
   for (const plan of plans) {
-    const pkgName = plan.packageName;
+    const archiveFile = cargoCrossTestArchiveFile(triple, plan.packageName);
+    const archiveTarget = cargoCrossTestCrateArchiveTargetName(plan.packageName, triple);
+    const features = (plan.declaration?.features ?? []).map(shellWord).join(' ');
+    out[archiveTarget] = makeArchiveTarget(
+      archiveFile,
+      features === '' ? `--package ${plan.packageName}` : `--package ${plan.packageName} ${features}`,
+      plan.reads,
+      [],
+    );
+    archiveNames.push(archiveTarget);
     const lockNode = cargoLockNodeName(posixJoin(projectRoot, plan.dir));
-    // invariant[QUAD-NESTED-LOOP; bound <= 16]: a crate splits into a few slices of its integration tests
-    for (const slice of slicesFor(plan.dir, pkgName)) {
-      const archiveFile = cargoCrossTestArchiveFile(triple, slice.id);
-      const leafArchiveName = cargoCrossTestCrateArchiveTargetName(slice.id, triple);
-      const leafRunnerName = cargoCrossTestCrateTargetName(slice.id, triple);
-      const selection = [
-        `--package ${pkgName}`,
-        ...(slice.lib ? ['--lib'] : []),
-        ...(slice.bins ? ['--bins'] : []),
-        ...slice.tests.map((name) => `--test ${name}`),
-      ].join(' ');
-      out[leafArchiveName] = makeArchiveTarget(
-        archiveFile,
-        selection,
-        plan.reads.inputs,
-        plan.reads.dependsOn ?? [],
-        [],
-      );
-      out[leafRunnerName] = makeRunnerTarget(archiveFile, leafArchiveName, lockNode);
-      leafArchiveNames.push(leafArchiveName);
-      leafRunnerNames.push(leafRunnerName);
+    // invariant[QUAD-NESTED-LOOP; bound <= 16]: a package runs as a few timed shards
+    for (const piece of plan.pieces) {
+      if (isHost) {
+        // The host's piece runs this archive under its own name, on its own project.
+        runs.push(
+          cargoTargetDependency(readPlan.rootProjectName, {
+            projectName: plan.projectName,
+            targetName: piece.targetName,
+          }),
+        );
+        continue;
+      }
+      const runner = cargoTestRunnerTargetName(piece.targetName, triple);
+      out[runner] = crossRun(archiveFile, archiveTarget, lockNode, cargoPieceSelection(piece, plan.declaration));
+      runs.push(runner);
     }
+  }
+  // A serial group runs on the host alone and in no aggregate, as `cargo-test` leaves it: the host archives it for its
+  // own group target, and no cross runner or aggregate reaches it.
+  // invariant[QUAD-NESTED-LOOP; bound <= 4]: a workspace declares a few serial groups
+  for (const serialPlan of isHost ? readPlan.serialGroups : []) {
+    const { group } = serialPlan;
+    const selection =
+      group.scopeKind === 'workspace' ? '--workspace' : group.memberNames.map((name) => `--package ${name}`).join(' ');
+    out[cargoTestGroupArchiveTargetName(group.group, triple)] = makeArchiveTarget(
+      cargoCrossTestArchiveFile(triple, `group-${group.group}`),
+      selection,
+      serialPlan.reads,
+      [],
+    );
   }
   out[cargoCrossTestArchiveTargetName(triple)] = {
     executor: 'nx:noop',
     cache: true,
     inputs: [{ externalDependencies: [] }],
     outputs: [],
-    dependsOn: leafArchiveNames,
+    dependsOn: archiveNames,
   };
   out[cargoCrossTestTargetName(triple)] = {
     executor: 'nx:noop',
     cache: true,
     inputs: [{ externalDependencies: [] }],
     outputs: [],
-    dependsOn: leafRunnerNames,
+    dependsOn: runs,
   };
   return out;
-}
-const MAX_INTEGRATION_TESTS_PER_ARCHIVE = 3;
-const SPLIT_CRATE_INTEGRATION_TEST_THRESHOLD = 4;
-export function planCargoArchiveSlices(facts: {
-  readonly packageName: string;
-  readonly tests: readonly string[];
-  readonly hasLib: boolean;
-  readonly hasBins: boolean;
-}): CargoCrateArchiveSlice[] {
-  const { packageName, hasLib, hasBins } = facts;
-  const wholeCrate: CargoCrateArchiveSlice = {
-    id: packageName,
-    lib: false,
-    bins: false,
-    tests: [],
-  };
-  if (facts.tests.length <= SPLIT_CRATE_INTEGRATION_TEST_THRESHOLD) return [wholeCrate];
-  const sortedTests = [...facts.tests].sort();
-  const slices: CargoCrateArchiveSlice[] = [];
-  if (hasLib || hasBins) {
-    slices.push({
-      id: `${packageName}-lib`,
-      lib: hasLib,
-      bins: hasBins,
-      tests: [],
-    });
-  }
-  for (let index = 0; index < sortedTests.length; index += MAX_INTEGRATION_TESTS_PER_ARCHIVE) {
-    const chunk = sortedTests.slice(index, index + MAX_INTEGRATION_TESTS_PER_ARCHIVE);
-    const part = Math.floor(index / MAX_INTEGRATION_TESTS_PER_ARCHIVE) + 1;
-    slices.push({
-      id: `${packageName}-tests${part}`,
-      lib: false,
-      bins: false,
-      tests: chunk,
-    });
-  }
-  return slices.length > 0 ? slices : [wholeCrate];
 }

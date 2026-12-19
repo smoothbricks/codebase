@@ -49,7 +49,7 @@ import {
   pluginInstalledIn,
   scriptcBinModules,
 } from './index.js';
-import { runtimeInput, scriptcVersionInput, shellWord } from './runtime-input.js';
+import { runtimeInput, scriptcVersionInput } from './runtime-input.js';
 import { bunTestFileNamesInput } from './test-timings.js';
 import { GIT_FORMAT_STAGED_FILE, tidyPatternsInput } from './tidy-sources.js';
 import { nativeToolDependsOn, resolveNativeTools } from './tool-bins.js';
@@ -2225,7 +2225,8 @@ describe('@smoothbricks/nx-plugin inferred targets', () => {
       }
       expect(targets['cargo-fetch']?.metadata).toBeUndefined();
       // The test build compiles the tests, so it is test work as well as a producer, and says so beside the marker.
-      expect(targets['cargo-test-ferris-core']?.metadata).toEqual({ ...CARGO_PRODUCER_METADATA, smooTaskKind: 'test' });
+      // A test piece runs its package's archive: no cargo, on the host it is for.
+      expect(targets['cargo-test-ferris-core']?.metadata).toEqual({ platform: 'darwin-arm64', smooTaskKind: 'test' });
       // Build and test work state their kind and nothing else does: the final graph reads it from here, a crate named
       // `ferris-wasm` included, whose runner ends in a build family.
       expect(
@@ -2235,6 +2236,11 @@ describe('@smoothbricks/nx-plugin inferred targets', () => {
           ),
         ),
       ).toEqual({
+        // The host's own archives build test binaries: test work, as the pieces that run them are.
+        'cargo-cross-test-aarch64-apple-darwin': 'test',
+        'cargo-cross-test-archive-aarch64-apple-darwin': 'test',
+        'cargo-cross-test-crate-archive-ferris-core-aarch64-apple-darwin': 'test',
+        'cargo-cross-test-crate-archive-ferris-wasm-aarch64-apple-darwin': 'test',
         'cargo-test-ferris-core': 'test',
         'cargo-test-ferris-wasm': 'test',
         'cargo-test': 'test',
@@ -2275,34 +2281,35 @@ describe('@smoothbricks/nx-plugin inferred targets', () => {
         expect(targets[name]).toBeDefined();
         expect(targets[name]?.configurations?.[RELEASE_CONFIGURATION]).toBeUndefined();
       }
-      expect(targets['cargo-test-ferris-core']?.dependsOn).toEqual(['cargo-fetch']);
-      expect(targets['cargo-test-ferris-wasm']?.dependsOn).toEqual(['cargo-fetch']);
+      expect(targets['cargo-test-ferris-core']?.dependsOn).toEqual([
+        'cargo-cross-test-crate-archive-ferris-core-aarch64-apple-darwin',
+      ]);
+      expect(targets['cargo-test-ferris-wasm']?.dependsOn).toEqual([
+        'cargo-cross-test-crate-archive-ferris-wasm-aarch64-apple-darwin',
+      ]);
       expect(targets['cargo-test-ferris-core']).toMatchObject({
         cache: true,
         outputs: [],
-        options: {
-          cwd: 'packages/ferris',
-          nativeTest: {
-            cargoArgs: ['-p', 'ferris-core'],
-            selectionArgs: ['-E', 'package(ferris-core)'],
-            runArgs: ['--no-fail-fast', '--no-tests=pass'],
-          },
-        },
+        options: { cwd: 'packages/ferris' },
       });
+      expect(String(targets['cargo-test-ferris-core']?.options?.command)).toContain(
+        "--archive-file .cache/nextest/archive-aarch64-apple-darwin/ferris-core.tar.zst --workspace-remap . -E 'package(ferris-core)' --no-fail-fast --no-tests=pass",
+      );
+      // The package's archive builds what its pieces run: it reads the crate's closure.
+      const ferrisCoreArchive = targets['cargo-cross-test-crate-archive-ferris-core-aarch64-apple-darwin'];
+      expect(ferrisCoreArchive?.dependsOn).toEqual(['cargo-fetch']);
       expect(targets['cargo-test-ferris-core']?.inputs).toContain(
         '{workspaceRoot}/packages/ferris/.config/nextest.toml',
       );
-      expect(targets['cargo-test-ferris-core']?.inputs).toEqual(
+      expect(ferrisCoreArchive?.inputs).toEqual(
         expect.arrayContaining([
           '{workspaceRoot}/packages/ferris/Cargo.toml',
           { externalDependencies: ['cargo-lock:packages/ferris/crates/ferris-core'] },
           '{workspaceRoot}/packages/ferris/crates/ferris-core/**/*',
         ]),
       );
-      expect(targets['cargo-test-ferris-core']?.inputs).not.toContain(
-        '{workspaceRoot}/packages/ferris/crates/ferris-wasm/**/*',
-      );
-      expect(targets['cargo-test-ferris-core']?.inputs).not.toContain('{workspaceRoot}/packages/ferris/Cargo.lock');
+      expect(ferrisCoreArchive?.inputs).not.toContain('{workspaceRoot}/packages/ferris/crates/ferris-wasm/**/*');
+      expect(ferrisCoreArchive?.inputs).not.toContain('{workspaceRoot}/packages/ferris/Cargo.lock');
       // One clippy for the workspace, in a target dir of its own: sharing the
       // dev build's `target/` queued the test build behind clippy's build lock.
       const [fmt, clippy] = targets['cargo-lint']?.options?.commands ?? [];
@@ -3120,8 +3127,8 @@ describe('@smoothbricks/nx-plugin inferred targets', () => {
 
       for (const name of ['shard1', 'shard2', 'exceptions-shard1', 'exceptions-shard2']) {
         expect(runtime[`cargo-test-runtime-core-${name}`]).toMatchObject({
-          dependsOn: [rootFetch],
-          options: { cwd: '.', nativeTest: { cargoArgs: ['-p', 'runtime-core'] } },
+          dependsOn: [{ ...rootFetch, target: 'cargo-cross-test-crate-archive-runtime-core-aarch64-apple-darwin' }],
+          options: { cwd: '.' },
         });
       }
       expect(nativeSelection(native['cargo-test-native-napi'])).toContain('--no-tests=pass');
@@ -3141,7 +3148,9 @@ describe('@smoothbricks/nx-plugin inferred targets', () => {
       expect(runtime['cargo-lint-runtime-core']).toBeUndefined();
       expect(runtime.clean).toBeUndefined();
 
-      expect(wasm['cargo-test-runtime-wasm']?.dependsOn).toEqual([rootFetch]);
+      expect(wasm['cargo-test-runtime-wasm']?.dependsOn).toEqual([
+        { ...rootFetch, target: 'cargo-cross-test-crate-archive-runtime-wasm-aarch64-apple-darwin' },
+      ]);
       expect(wasm['cargo-wasm']?.inputs).toContain(CARGO_CLOSURE_INPUT);
       expect(wasm['cargo-wasm']?.inputs).not.toContain('{workspaceRoot}/**/*.rs');
       expect(wasm['cargo-wasm']?.options).toMatchObject({ cwd: '.' });
@@ -3170,7 +3179,9 @@ describe('@smoothbricks/nx-plugin inferred targets', () => {
 
       // A crate whose project also builds the debug cdylib takes no napi-debug edge: no test binary loads that addon
       // (only a target that sets NAPI_DEBUG_ADDON=1 does, through the package's loader).
-      expect(native['cargo-test-native-napi']?.dependsOn).toEqual([rootFetch]);
+      expect(native['cargo-test-native-napi']?.dependsOn).toEqual([
+        { ...rootFetch, target: 'cargo-cross-test-crate-archive-native-napi-aarch64-apple-darwin' },
+      ]);
       // The platform addon build keys on the package's napi block and the napi CLI's version, never on the package
       // version or the whole lockfile: a release bumps both before it builds, and that must not recompile native code.
       const napiInputs = native['napi-arm64-macos']?.inputs ?? [];
@@ -3282,7 +3293,9 @@ describe('@smoothbricks/nx-plugin inferred targets', () => {
       expect(leaf['cargo-lint']?.dependsOn).toContainEqual({ projects: ['inner-root'], target: 'cargo-fetch' });
       expect(leaf['cargo-lint-inner-leaf']).toBeUndefined();
       expect(leaf['cargo-test-inner-leaf']?.options?.cwd).toBe('nested');
-      expect(leaf['cargo-test-inner-leaf']?.dependsOn).toEqual([{ projects: ['inner-root'], target: 'cargo-fetch' }]);
+      expect(leaf['cargo-test-inner-leaf']?.dependsOn).toEqual([
+        { projects: ['inner-root'], target: 'cargo-cross-test-crate-archive-inner-leaf-aarch64-apple-darwin' },
+      ]);
       expect(resolveDeclaredOverInferred(group, declared, 'cargo-lint')).toMatchObject({
         executor: 'nx:run-commands',
         cache: true,
@@ -3307,10 +3320,10 @@ describe('@smoothbricks/nx-plugin inferred targets', () => {
       expect(cached.map(([name]) => name).sort()).toEqual([
         'bench',
         'cargo-cross-test-crate-archive-ferris-core-aarch64-apple-darwin',
-        'cargo-cross-test-run-ferris-core-aarch64-apple-darwin',
         'cargo-fetch',
         'cargo-lint',
         'cargo-lint-cross',
+        // On the host's own triple the piece is the archive's run.
         'cargo-test-ferris-core',
         'mutation',
       ]);
@@ -3572,7 +3585,7 @@ describe('@smoothbricks/nx-plugin inferred targets', () => {
         }
         expect(configured.sort()).toEqual([
           'cargo-cross-test-crate-archive-ferris-core-aarch64-apple-darwin',
-          'cargo-cross-test-run-ferris-core-aarch64-apple-darwin',
+          'cargo-test-ferris-core',
         ]);
         inferred.push(JSON.stringify(project, null, 2));
       }
@@ -3596,10 +3609,14 @@ describe('@smoothbricks/nx-plugin inferred targets', () => {
       const targets = await inferProjectTargets(workspace, 'packages/ferris/package.json');
 
       for (const crate of ['ferris-core', 'ferris-wasm']) {
-        expect(targets[`cargo-test-${crate}`]).toMatchObject({
-          dependsOn: ['cargo-fetch'],
-          options: { nativeTest: { cargoArgs: ['-p', crate], selectionArgs: ['-E', `package(${crate})`] } },
-        });
+        // Each piece runs its own package's archive, built by exactly that package's `--package`.
+        expect(targets[`cargo-test-${crate}`]?.dependsOn).toEqual([
+          `cargo-cross-test-crate-archive-${crate}-aarch64-apple-darwin`,
+        ]);
+        expect(nativeSelection(targets[`cargo-test-${crate}`])).toContain(`-E 'package(${crate})'`);
+        expect(
+          String(targets[`cargo-cross-test-crate-archive-${crate}-aarch64-apple-darwin`]?.options?.command),
+        ).toContain(`nextest archive --package ${crate} --target aarch64-apple-darwin`);
       }
       expect(targets['cargo-test']?.dependsOn).toEqual(['cargo-test-ferris-core', 'cargo-test-ferris-wasm']);
     } finally {
@@ -3994,10 +4011,12 @@ describe('@smoothbricks/nx-plugin inferred targets', () => {
       expect(linuxArm64Targets['napi-native']?.dependsOn).toEqual(['napi-arm64-linux']);
       expect(linuxArm64Targets.build?.dependsOn).toEqual(['^build', 'napi-native', 'tsc-js', 'napi-arm64-linux']);
       expect(targets['cargo-test']?.dependsOn).toEqual(['cargo-test-cowshed-napi']);
-      expect(targets['cargo-test-cowshed-napi']?.dependsOn).toEqual(['cargo-fetch']);
-      expect(targets['cargo-test-cowshed-napi']?.options?.nativeTest).toMatchObject({
-        cargoArgs: ['-p', 'cowshed-napi'],
-      });
+      expect(targets['cargo-test-cowshed-napi']?.dependsOn).toEqual([
+        'cargo-cross-test-crate-archive-cowshed-napi-aarch64-apple-darwin',
+      ]);
+      expect(
+        String(targets['cargo-cross-test-crate-archive-cowshed-napi-aarch64-apple-darwin']?.options?.command),
+      ).toContain('nextest archive --package cowshed-napi');
       expect(targets['napi-test']).toMatchObject({
         executor: '@smoothbricks/nx-plugin:bounded-exec',
         cache: true,
@@ -4162,7 +4181,10 @@ describe('@smoothbricks/nx-plugin inferred targets', () => {
         'cargo-test-big-exceptions-shard3',
         'cargo-test-small',
       ]) {
-        expect(targets[name]?.dependsOn).toEqual(['cargo-fetch']);
+        // Every piece of a crate runs that crate's one archive.
+        expect(targets[name]?.dependsOn).toEqual([
+          `cargo-cross-test-crate-archive-${name.startsWith('cargo-test-small') ? 'small' : 'big'}-aarch64-apple-darwin`,
+        ]);
       }
       // Pieces of one crate share its inputs: they are one suite, split only to
       // fit the bound, so any change to the crate invalidates all of them.
@@ -4245,12 +4267,11 @@ describe('@smoothbricks/nx-plugin inferred targets', () => {
       // ceiling like every test target, one CPU token, no partition and no thread flag. A filter that selects
       // nothing fails the run.
       expect(group?.executor).toBe('@smoothbricks/nx-plugin:bounded-exec');
-      expect(group?.dependsOn).toEqual(['cargo-fetch']);
-      expect(group?.options?.nativeTest).toMatchObject({
-        cargoArgs: ['--workspace'],
-        selectionArgs: ['-E', serial],
-        runArgs: ['--no-fail-fast'],
-      });
+      expect(group?.dependsOn).toEqual(['cargo-cross-test-crate-archive-group-real-apfs-aarch64-apple-darwin']);
+      expect(
+        String(macos['cargo-cross-test-crate-archive-group-real-apfs-aarch64-apple-darwin']?.options?.command),
+      ).toContain('nextest archive --workspace --target aarch64-apple-darwin');
+      expect(nativeSelection(group)).toBe(`-E '${serial}' --no-fail-fast`);
       expect(group?.options).not.toHaveProperty('timeoutMs');
       expect(group?.options?.parallelism).toBe(1);
       expect(group?.inputs).toContain('{workspaceRoot}/packages/rusty/.config/nextest.toml');
@@ -4306,9 +4327,10 @@ describe('@smoothbricks/nx-plugin inferred targets', () => {
         ...serialOverride('test(/wide_/)', 'wide'),
       ]);
       const root = (await inferApfsSplit(workspace)).get('.') ?? {};
-      const device = root['cargo-test-group-real-apfs'];
-      const host = root['cargo-test-group-real-apfs-host'];
-      const wide = root['cargo-test-group-wide'];
+      // A group's archive builds what its serial run executes: the archive is keyed on the closure.
+      const device = root['cargo-cross-test-crate-archive-group-real-apfs-aarch64-apple-darwin'];
+      const host = root['cargo-cross-test-crate-archive-group-real-apfs-host-aarch64-apple-darwin'];
+      const wide = root['cargo-cross-test-crate-archive-group-wide-aarch64-apple-darwin'];
 
       // A group scoped to packages hashes those crates and every crate they link, and no other.
       expect(hashedCrates(device)).toEqual(['cowshed-apfs', 'cowshed-apfs-tests', 'cowshed-os']);
@@ -4363,12 +4385,14 @@ describe('@smoothbricks/nx-plugin inferred targets', () => {
         expect(exclusions.filter((input) => /\btests?\b/.test(input))).toEqual([]);
       }
 
-      // Every scoped group still hashes every member manifest, the repository's nextest config and the
-      // run-wrapper its tests are bounded by: those decide a verdict whichever crates it selects.
+      // Every scoped group's archive still hashes every member manifest and the repository's nextest config, and
+      // its run hashes the run-wrapper its tests are bounded by: those decide a verdict whichever crates it selects.
       for (const group of [device, host, wide]) {
         expect(group?.inputs).toContain('{workspaceRoot}/packages/lmao/crates/lmao-core/Cargo.toml');
         expect(group?.inputs).toContain('{workspaceRoot}/.config/nextest.toml');
-        expect(JSON.stringify(group?.inputs)).toContain('nextest-code-bound.ts');
+      }
+      for (const name of ['real-apfs', 'real-apfs-host', 'wide']) {
+        expect(JSON.stringify(root[`cargo-test-group-${name}`]?.inputs)).toContain('nextest-code-bound.ts');
       }
     } finally {
       await workspace.cleanup();
@@ -4397,9 +4421,10 @@ describe('@smoothbricks/nx-plugin inferred targets', () => {
           '',
         ].join('\n'),
       );
-      const cowshed = (await inferApfsSplit(workspace)).get('packages/cowshed') ?? {};
-      const cli = cowshed['cargo-test-cowshed-cli'];
-      const core = cowshed['cargo-test-cowshed-core'];
+      // A crate's archive builds what its pieces run: the archive is keyed on what the crate links.
+      const root = (await inferApfsSplit(workspace)).get('.') ?? {};
+      const cli = root['cargo-cross-test-crate-archive-cowshed-cli-aarch64-apple-darwin'];
+      const core = root['cargo-cross-test-crate-archive-cowshed-core-aarch64-apple-darwin'];
 
       expect(hashedCrates(cli)).toEqual(['cowshed-apfs', 'cowshed-cli', 'cowshed-core', 'cowshed-os']);
       expect(hashedCrates(core)).toEqual(['cowshed-apfs', 'cowshed-core', 'cowshed-os', 'lmao-core']);
@@ -4446,12 +4471,12 @@ describe('@smoothbricks/nx-plugin inferred targets', () => {
           '',
         ].join('\n'),
       );
-      const inferred = await inferApfsSplit(workspace);
-      const cowshed = inferred.get('packages/cowshed') ?? {};
+      // Each crate's archive is built with the workspace test build's unified features: each keys the outside crate.
+      const root = (await inferApfsSplit(workspace)).get('.') ?? {};
       const runners = {
-        cli: cowshed['cargo-test-cowshed-cli'],
-        core: cowshed['cargo-test-cowshed-core'],
-        lmao: inferred.get('packages/lmao')?.['cargo-test-lmao-core'],
+        cli: root['cargo-cross-test-crate-archive-cowshed-cli-aarch64-apple-darwin'],
+        core: root['cargo-cross-test-crate-archive-cowshed-core-aarch64-apple-darwin'],
+        lmao: root['cargo-cross-test-crate-archive-lmao-core-aarch64-apple-darwin'],
       };
       for (const [name, runner] of Object.entries(runners)) {
         expect(runner?.inputs, name).toContain('externalRustCrates');
@@ -4519,8 +4544,10 @@ describe('@smoothbricks/nx-plugin inferred targets', () => {
       }
 
       // Inference orders nothing between the groups: that edge is the repository's explicit config.
-      for (const name of ['cargo-test-group-real-apfs', 'cargo-test-group-real-apfs-host']) {
-        expect(root[name]?.dependsOn).toEqual(['cargo-fetch']);
+      for (const group of ['real-apfs', 'real-apfs-host']) {
+        expect(root[`cargo-test-group-${group}`]?.dependsOn).toEqual([
+          `cargo-cross-test-crate-archive-group-${group}-aarch64-apple-darwin`,
+        ]);
       }
 
       // Every crate piece, scoped to a package the groups hold or not, excludes both groups' tests.
@@ -4571,7 +4598,10 @@ describe('@smoothbricks/nx-plugin inferred targets', () => {
         const target = result.projects?.['.']?.targets?.['cargo-test-group-real-apfs-host'];
         if (target) host = mergeTargetConfigurations(target, host);
       }
-      expect(host.dependsOn).toEqual(['cargo-fetch', 'cargo-test-group-real-apfs']);
+      expect(host.dependsOn).toEqual([
+        'cargo-cross-test-crate-archive-group-real-apfs-host-aarch64-apple-darwin',
+        'cargo-test-group-real-apfs',
+      ]);
 
       const nodes: Record<string, ProjectGraphProjectNode> = {
         [rootProject]: {
@@ -4722,7 +4752,8 @@ describe('@smoothbricks/nx-plugin inferred targets', () => {
       // — executor, options, inputs, cache — must survive the declaration
       // instead of being replaced wholesale by it.
       'cargo-test': { dependsOn: ['cargo-test-ferris-core', 'cargo-wasm'] },
-      'cargo-test-ferris-core': { dependsOn: ['cargo-wasm'] },
+      // A piece runs its archive: a package adds to its dependsOn with `...`, keeping that edge.
+      'cargo-test-ferris-core': { dependsOn: ['...', 'cargo-wasm'] },
       'cargo-lint': { inputs: ['{projectRoot}/clippy.toml'] },
       mutation: { options: { command: 'cargo mutants --in-diff' } },
       bench: { cache: true },
@@ -4753,8 +4784,13 @@ describe('@smoothbricks/nx-plugin inferred targets', () => {
       expect(nativeSelection(targets['cargo-test-ferris-core'])).toContain("-E 'package(ferris-core)'");
       const piece = resolveDeclaredOverInferred(targets, declared, 'cargo-test-ferris-core');
       expect(piece?.executor).toBe('@smoothbricks/nx-plugin:bounded-exec');
-      expect(piece?.dependsOn).toEqual(['cargo-wasm']);
-      expect(piece?.options?.nativeTest).toMatchObject({ cargoArgs: ['-p', 'ferris-core'] });
+      expect(piece?.dependsOn).toEqual([
+        'cargo-cross-test-crate-archive-ferris-core-aarch64-apple-darwin',
+        'cargo-wasm',
+      ]);
+      expect(String(piece?.options?.command)).toContain(
+        'nextest run --archive-file .cache/nextest/archive-aarch64-apple-darwin/ferris-core.tar.zst',
+      );
 
       // A declared array replaces the inferred one; the command it guards stays.
       const cargoLint = resolveDeclaredOverInferred(targets, declared, 'cargo-lint');
@@ -4981,6 +5017,7 @@ describe('@smoothbricks/nx-plugin inferred targets', () => {
   });
 
   it('archives a declared foreign triple beside the host test build, and runs it without building', async () => {
+    // Inferred on a linux host, aarch64-apple-darwin is a foreign triple with runners of its own.
     const workspace = await createWorkspace();
     try {
       await workspace.write('packages/ferris/package.json', '{"name":"ferris"}\n');
@@ -4993,7 +5030,11 @@ describe('@smoothbricks/nx-plugin inferred targets', () => {
       await workspace.write('packages/ferris/crates/ferris-core/Cargo.toml', '[package]\nname = "ferris-core"\n');
       await workspace.write('packages/ferris/scripts/cargo-for-nextest.sh', '#!/bin/sh\nexec cargo "$@"\n');
 
-      const targets = await inferProjectTargets(workspace, 'packages/ferris/package.json');
+      const targets = await inferProjectTargets(
+        workspace,
+        'packages/ferris/package.json',
+        createNodesV2ForPlatform('linux', 'x64'),
+      );
       const archiveAgg = targets['cargo-cross-test-archive-aarch64-apple-darwin'];
       const runAgg = targets['cargo-cross-test-aarch64-apple-darwin'];
       const archive = targets['cargo-cross-test-crate-archive-ferris-core-aarch64-apple-darwin'];
@@ -5045,7 +5086,7 @@ describe('@smoothbricks/nx-plugin inferred targets', () => {
       expect(run?.inputs).toContainEqual(
         arrivedFileHashInput('packages/ferris/.cache/nextest/archive-aarch64-apple-darwin/ferris-core.tar.zst'),
       );
-      expect(run?.inputs).toContain('{projectRoot}/.config/nextest.toml');
+      expect(run?.inputs).toContain('{workspaceRoot}/packages/ferris/.config/nextest.toml');
       expect(archive?.options?.commands).toBeUndefined();
       // One plugin-owned nextest archive per slice: its tarball is the declared output, cached and shipped alone.
       expect(String(archive?.options?.command)).toMatch(
@@ -5060,7 +5101,7 @@ describe('@smoothbricks/nx-plugin inferred targets', () => {
       expect(archive?.dependsOn).toEqual(['cargo-fetch']);
       expect(run?.dependsOn).toEqual(['cargo-cross-test-crate-archive-ferris-core-aarch64-apple-darwin']);
       expect(String(run?.options?.command)).toMatch(
-        /^cargo-nextest nextest run --archive-file \.cache\/nextest\/archive-aarch64-apple-darwin\/ferris-core\.tar\.zst --workspace-remap \. --no-tests=pass --user-config-file none --tool-config-file "smoo:\$PWD\/.*nextest\.toml"$/,
+        /^cargo-nextest nextest run --archive-file \.cache\/nextest\/archive-aarch64-apple-darwin\/ferris-core\.tar\.zst --workspace-remap \. -E 'package\(ferris-core\)' --no-fail-fast --no-tests=pass --user-config-file none --tool-config-file "smoo:\$PWD\/.*nextest\.toml"$/,
       );
       expect(run?.executor).toBe('@smoothbricks/nx-plugin:bounded-exec');
       // Not a crate in `cargo-test-*`: neither aggregate nor leaf may land in
@@ -5082,7 +5123,7 @@ describe('@smoothbricks/nx-plugin inferred targets', () => {
     }
   });
 
-  it('splits integration-heavy crates into lib and <=3-test cross archive slices under 100MB', async () => {
+  it('archives an integration-heavy crate whole, one archive per package and triple', async () => {
     const workspace = await createWorkspace();
     try {
       await workspace.write('packages/ferris/package.json', '{"name":"ferris"}\n');
@@ -5101,26 +5142,18 @@ describe('@smoothbricks/nx-plugin inferred targets', () => {
 
       const targets = await inferProjectTargets(workspace, 'packages/ferris/package.json');
       const agg = targets['cargo-cross-test-archive-aarch64-apple-darwin'];
-      expect(agg?.dependsOn).toEqual([
-        'cargo-cross-test-crate-archive-ferris-core-lib-aarch64-apple-darwin',
-        'cargo-cross-test-crate-archive-ferris-core-tests1-aarch64-apple-darwin',
-        'cargo-cross-test-crate-archive-ferris-core-tests2-aarch64-apple-darwin',
+      // Every piece of the package runs one archive of it: its five integration tests build into that archive.
+      expect(agg?.dependsOn).toEqual(['cargo-cross-test-crate-archive-ferris-core-aarch64-apple-darwin']);
+      expect(
+        String(targets['cargo-cross-test-crate-archive-ferris-core-aarch64-apple-darwin']?.options?.command),
+      ).toContain(
+        '--package ferris-core --target aarch64-apple-darwin --frozen --archive-file .cache/nextest/archive-aarch64-apple-darwin/ferris-core.tar.zst',
+      );
+      expect(targets['cargo-cross-test-crate-archive-ferris-core-lib-aarch64-apple-darwin']).toBeUndefined();
+      expect(targets['cargo-cross-test-crate-archive-ferris-core-tests1-aarch64-apple-darwin']).toBeUndefined();
+      expect(targets['cargo-test-ferris-core']?.dependsOn).toEqual([
+        'cargo-cross-test-crate-archive-ferris-core-aarch64-apple-darwin',
       ]);
-      expect(
-        String(targets['cargo-cross-test-crate-archive-ferris-core-lib-aarch64-apple-darwin']?.options?.command),
-      ).toContain(
-        '--package ferris-core --lib --target aarch64-apple-darwin --frozen --archive-file .cache/nextest/archive-aarch64-apple-darwin/ferris-core-lib.tar.zst',
-      );
-      expect(
-        String(targets['cargo-cross-test-crate-archive-ferris-core-tests1-aarch64-apple-darwin']?.options?.command),
-      ).toContain(
-        '--package ferris-core --test a --test b --test c --target aarch64-apple-darwin --frozen --archive-file .cache/nextest/archive-aarch64-apple-darwin/ferris-core-tests1.tar.zst',
-      );
-      expect(
-        String(targets['cargo-cross-test-crate-archive-ferris-core-tests2-aarch64-apple-darwin']?.options?.command),
-      ).toContain(
-        '--package ferris-core --test d --test e --target aarch64-apple-darwin --frozen --archive-file .cache/nextest/archive-aarch64-apple-darwin/ferris-core-tests2.tar.zst',
-      );
     } finally {
       await workspace.cleanup();
     }
@@ -5427,7 +5460,8 @@ function cachedCargoTargets(targets: Record<string, TargetConfiguration>): [stri
 async function inferProject(
   workspace: WorkspaceFixture,
   packageJsonPath: string,
-  createNodes: CreateNodesV2 = createNodesV2,
+  // A darwin-arm64 host unless a test names another: what a host archives and runs for itself is the host's own.
+  createNodes: CreateNodesV2 = createNodesV2ForPlatform('darwin', 'arm64'),
   cargoFixture?: CargoFixtureOptions,
 ) {
   const [, infer] = createNodes;
@@ -5494,14 +5528,12 @@ function resolveDeclaredOverInferred(
  * run cannot compile anything. Narrowing comes from the nextest filterset,
 /** Render the selected argv for readable assertions about the exact filters. */
 function nativeSelection(target: TargetConfiguration | undefined): string {
-  const recipe: unknown = target?.options?.nativeTest;
-  if (typeof recipe !== 'object' || recipe === null) return '';
-  const selection = 'selectionArgs' in recipe && Array.isArray(recipe.selectionArgs) ? recipe.selectionArgs : [];
-  const run = 'runArgs' in recipe && Array.isArray(recipe.runArgs) ? recipe.runArgs : [];
-  return [...selection, ...run]
-    .filter((arg): arg is string => typeof arg === 'string')
-    .map(shellWord)
-    .join(' ');
+  // What a test piece runs from its package archive: its selection and run flags, between the remap and the config.
+  const command: unknown = target?.options?.command;
+  if (typeof command !== 'string') return '';
+  const from = command.indexOf('--workspace-remap . ');
+  const to = command.indexOf(' --user-config-file');
+  return from < 0 || to < 0 ? '' : command.slice(from + '--workspace-remap . '.length, to);
 }
 
 /**

@@ -1457,35 +1457,34 @@ Concrete targets come from concrete files:
 - `test-watch` is inferred when the package already defines an explicit Bun or Vitest `test` command. The plugin derives
   the corresponding watch command and makes it depend on `typecheck-tests`.
 - A workspace-root `Cargo.toml` provides `cargo-test`, `test`, `cargo-lint`, `mutation`, and `bench`. Build targets
-  compile build outputs only. Each crate's inferred `cargo-test-<package>` caches its verdict and any declared report
-  outputs. A hit does not start Cargo's test build or nextest's run, even when the checkout has no test binaries. On a
-  miss, bounded-exec first uses the Cargo shim to build the crate's test binaries with
-  `nextest list -p <package> --list-type binaries-only`. The fixture has its own ceiling, before the reservation and
-  180-second test idle bound. The fixture reads the workspace's Cargo metadata from a content-keyed store in Nx's
-  workspace data (`BOUNDED_EXEC_FIXTURE_STORE_DIR`, never an Nx output), keyed by the Cargo identity, environment,
-  manifests, lockfile, configuration and target-discovery inputs Cargo reads. An unchanged repeat starts no
-  `cargo metadata` process and concurrent cold fixtures share one flight under a kernel file lock, while each invocation
-  still writes its private `cargo-metadata.json` to `BOUNDED_EXEC_FIXTURE_DIR`. Cargo and mbx reuse unchanged units
-  among shards and crates in the workspace's target directory; nothing copies it or scans it for binaries. An invocation
-  that needs Cargo's final artifacts gives Cargo a private final target in its existing fixture scratch: another build
-  can replace the shared executable alias without unlinking this invocation's selected file. Only final artifacts are
-  exported, not compiled units; Cargo can copy these bytes when the filesystem cannot share them. The ordinary nextest
-  version check lets mbx place this invocation's build view before selecting a private export, even when a warm target
-  link belongs to a different store. The executor retires the private exports with the invocation, after its command
-  subtree. Repositories that need the same feature resolution as `--workspace` use their existing Cargo workspace
-  feature unification policy. The run feeds the invocation's Cargo and nextest metadata back to nextest without
-  relocation, under the same filter, partition and nextest configuration. Valid inferred empty suites and partitions can
-  pass. Cross archives remain separate: the archive runner receives its binaries from another platform.
+  compile build outputs only. Cargo tests split into an archive build and a run on the target OS. For every triple it
+  tests (each declared `cross-targets` triple and the host's own), the workspace root owns one
+  `cargo-cross-test-crate-archive-<package>-<triple>` per package and one
+  `cargo-cross-test-crate-archive-group-<group>-<triple>` per serial test group: a
+  `cargo-nextest nextest archive --package <package> --target <triple> --frozen` whose tarball is its declared output,
+  cached and shipped alone, built wherever its triple compiles (a Darwin archive on Linux through darwinCross). Each
+  crate's inferred `cargo-test-<package>` (or its timed shards) and each `cargo-test-group-<group>` runs its tests from
+  its host archive with `nextest run --archive-file`, its filter and partition, and builds nothing. It is keyed on the
+  archive's bytes, as its dependency's output and as the file's own hash, so a run whose archive arrived with that
+  dependency excluded (`smoo github-ci nx-run-arrived`) keys the same bytes. A hit starts neither the archive nor the
+  run. A declared triple's runs are `cargo-cross-test-run-<piece>-<triple>`; on the host's own triple the pieces are
+  those runs, so no binary is built twice. A package declares its test on `cargo-test-<package>` as
+  `metadata.cargoTest { features, selection, run }`: `features` build into its archive, `selection` replaces a piece's
+  filter and `run` its run flags. A `nativeTest` declared on an inferred piece is refused.
 
   An explicit `@smoothbricks/nx-plugin:bounded-exec` target supplies `options.nativeTest` with literal argv arrays:
   `cargoArgs` selects packages, binary targets, Cargo profile, target triple and features; `selectionArgs` supplies
   nextest profile, filter, partition or ignored-test selection to both run and count; `runArgs` supplies run-only flags.
-  By default the generated run refuses an empty selection. A target that supplies `options.command` runs that launcher
-  instead: it reads `binaries-metadata.json` and `cargo-metadata.json` from the absolute `BOUNDED_EXEC_FIXTURE_DIR` the
-  executor supplies. This directory is private even to concurrent invocations of one target, retired with the task, and
-  never an Nx output. Custom targets retain their normal `cwd`, `env`, declared producer edges, source/toolchain/config
-  inputs and any runtime reports or outputs. An explicit `inputs` array uses `"..."` to retain inference. A binary that
-  is an input to another task remains a declared artifact of its own producer. The Cargo version input runs in the same
+  Such a target builds and runs in place: on a miss its fixture builds the selected binaries with
+  `nextest list -p <package> --list-type binaries-only` and reads the workspace's Cargo metadata from a content-keyed
+  store in Nx's workspace data (`BOUNDED_EXEC_FIXTURE_STORE_DIR`, never an Nx output). Repositories that need the same
+  feature resolution as `--workspace` use their existing Cargo workspace feature unification policy. By default the
+  generated run refuses an empty selection. A target that supplies `options.command` runs that launcher instead: it
+  reads `binaries-metadata.json` and `cargo-metadata.json` from the absolute `BOUNDED_EXEC_FIXTURE_DIR` the executor
+  supplies. This directory is private even to concurrent invocations of one target, retired with the task, and never an
+  Nx output. Custom targets retain their normal `cwd`, `env`, declared producer edges, source/toolchain/config inputs
+  and any runtime reports or outputs. An explicit `inputs` array uses `"..."` to retain inference. A binary that is an
+  input to another task remains a declared artifact of its own producer. The Cargo version input runs in the same
   directory as the fixture, after Nx resolves any `cwd` tokens.
 
   A target with `options.templateClones` (refused without a fixture) also gets `BOUNDED_EXEC_TEMPLATE_DIR`: a directory
