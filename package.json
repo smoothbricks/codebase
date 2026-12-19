@@ -81,6 +81,12 @@
             "projects": [
               "cowshed"
             ]
+          },
+          {
+            "target": "release-check",
+            "projects": [
+              "cowshed"
+            ]
           }
         ]
       },
@@ -234,6 +240,12 @@
         "cache": true,
         "inputs": [
           "{workspaceRoot}/**/*",
+          {
+            "env": "COWSHED_LAND_BASE"
+          },
+          {
+            "env": "SMOO_WIRING_BASE"
+          },
           {
             "externalDependencies": [
               "typescript"

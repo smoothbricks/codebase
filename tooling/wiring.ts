@@ -1880,8 +1880,9 @@ function changeScope(base: string | undefined, tree: WiringTree): { changes: Wir
 if (import.meta.main) {
   const args = process.argv.slice(2);
   const at = args.indexOf('--base');
-  const base = at >= 0 ? args[at + 1] : undefined;
   const whole = args.includes('--tree');
+  const envBase = process.env.SMOO_WIRING_BASE || process.env.COWSHED_LAND_BASE || undefined;
+  const base = at >= 0 ? args[at + 1] : whole ? undefined : envBase;
   if (whole === (base !== undefined) || (base !== undefined && !/^[0-9a-f]{40}$/.test(base))) {
     console.error(
       `wiring: pass --tree (every project tagged ${

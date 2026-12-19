@@ -592,7 +592,9 @@ struct ScratchSection {
 #[serde(deny_unknown_fields)]
 struct LandSection {
     turn: Spanned<String>,
-    gate: Spanned<Vec<String>>,
+    gate: Option<Spanned<Vec<String>>>,
+    gate_sandbox: Option<Spanned<Vec<String>>>,
+    gate_host: Option<Spanned<Vec<String>>>,
     push: Option<Spanned<String>>,
     #[serde(default)]
     after: Vec<Spanned<Vec<String>>>,
@@ -958,8 +960,46 @@ fn land_declaration(
             line,
             reason,
         };
-    let gate = GateCommand::parse(section.gate.get_ref().clone())
-        .map_err(|error| invalid("gate", line_of(input, &section.gate), error.to_string()))?;
+    if let Some(gate) = &section.gate
+        && (section.gate_sandbox.is_some() || section.gate_host.is_some())
+    {
+        return Err(invalid(
+            "gate",
+            line_of(input, gate),
+            "cannot combine `gate` with `gate_sandbox` or `gate_host`".to_owned(),
+        ));
+    }
+    if section.gate.is_none() && section.gate_sandbox.is_none() && section.gate_host.is_none() {
+        return Err(invalid(
+            "gate",
+            line_of(input, &section.turn),
+            "declare `gate`, or at least one of `gate_sandbox` and `gate_host`".to_owned(),
+        ));
+    }
+    let gate = section
+        .gate
+        .as_ref()
+        .map(|gate| {
+            GateCommand::parse(gate.get_ref().clone())
+                .map_err(|error| invalid("gate", line_of(input, gate), error.to_string()))
+        })
+        .transpose()?;
+    let gate_sandbox = section
+        .gate_sandbox
+        .as_ref()
+        .map(|gate| {
+            GateCommand::parse(gate.get_ref().clone())
+                .map_err(|error| invalid("gate_sandbox", line_of(input, gate), error.to_string()))
+        })
+        .transpose()?;
+    let gate_host = section
+        .gate_host
+        .as_ref()
+        .map(|gate| {
+            GateCommand::parse(gate.get_ref().clone())
+                .map_err(|error| invalid("gate_host", line_of(input, gate), error.to_string()))
+        })
+        .transpose()?;
     let push = section
         .push
         .map(|push| {
@@ -980,8 +1020,17 @@ fn land_declaration(
                 .map_err(|error| invalid("after", line_of(input, command), error.to_string()))
         })
         .collect::<Result<_, _>>()?;
-    LandDeclaration::new(section.turn.get_ref(), gate, push, after)
-        .map_err(|error| invalid("turn", line_of(input, &section.turn), error.to_string()))
+    match gate {
+        Some(gate) => LandDeclaration::new(section.turn.get_ref(), gate, push, after),
+        None => LandDeclaration::with_exec_gates(
+            section.turn.get_ref(),
+            gate_sandbox,
+            gate_host,
+            push,
+            after,
+        ),
+    }
+    .map_err(|error| invalid("turn", line_of(input, &section.turn), error.to_string()))
 }
 
 /// `[doc]`: at least one repository-relative pattern, and a check whose program is named.

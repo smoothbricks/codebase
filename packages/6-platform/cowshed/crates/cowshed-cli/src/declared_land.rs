@@ -152,6 +152,7 @@ where
         // the turn are the land's, so it never runs beside a land's gate, and what it answers is
         // what a land of this head would be told.
         let gated = gate_alone(
+            service,
             main,
             declaration,
             &land,
@@ -292,7 +293,9 @@ struct Routed {
 
 /// The declared gate on `land`'s workspace as it stands, under the land turn: no sync with the
 /// push remote, no rebase, no fast-forward and no retire.
-async fn gate_alone<W, E>(
+#[allow(clippy::too_many_arguments)]
+async fn gate_alone<S, W, E>(
+    service: &mut S,
     main: &Path,
     declaration: &LandDeclaration,
     land: &DeclaredLand<'_>,
@@ -302,6 +305,7 @@ async fn gate_alone<W, E>(
     output: &mut Output<W, E>,
 ) -> Result<()>
 where
+    S: CliService,
     W: Write + Send,
     E: Write + Send,
 {
@@ -310,13 +314,26 @@ where
         &format!(
             "gating {} as it stands with {}; nothing is rebased or landed",
             preflight.source_head.as_str(),
-            declaration.gate().program()
+            declaration.declared_gate().label()
         ),
     )?;
     if let Some(lost) = lost_now(turn).await {
         return Err(turn_lost(declaration.turn(), "before the gate", &lost));
     }
-    gate(main, declaration, land.workspace, environment, turn).await
+    let base = match &preflight.target_head {
+        cowshed_core::api::dto::ExpectedRefHead::Oid(oid) => Some(oid),
+        cowshed_core::api::dto::ExpectedRefHead::Missing => None,
+    };
+    gate(
+        service,
+        main,
+        declaration,
+        land.workspace,
+        base,
+        environment,
+        turn,
+    )
+    .await
 }
 
 /// Submit the after-land work for `request` to main's workspace supervisor as a background job at
@@ -629,13 +646,22 @@ where
                 "gating {} (rebased onto {}) with {}",
                 head.as_str(),
                 base.as_str(),
-                declaration.gate().program()
+                declaration.declared_gate().label()
             ),
         )?;
         if let Some(lost) = lost_now(turn).await {
             return Err(turn_lost(declaration.turn(), "before the gate", &lost));
         }
-        gate(main, declaration, workspace, environment, turn).await?;
+        gate(
+            service,
+            main,
+            declaration,
+            workspace,
+            Some(&base),
+            environment,
+            turn,
+        )
+        .await?;
         if let Err(lost) = turn.wait_active().await {
             return Err(turn_lost(
                 declaration.turn(),
@@ -844,14 +870,172 @@ where
 /// land" step 2). Its exit status is the land's verdict. A gate the gateway does not bind, or whose
 /// turn is lost while it runs, is sent SIGTERM and stops the land once it has ended, so no gate
 /// runs beside the next land.
-async fn gate(
+/// Run the declared gate: either the legacy host command (`gate`) or direct workspace-exec
+/// command(s) (`gate_sandbox` in `ExecScope::Workspace` and/or `gate_host` in
+/// `ExecScope::HostGate`), passing `COWSHED_LAND_BASE=<base>` to workspace-exec gates.
+async fn gate<S: CliService>(
+    service: &mut S,
     main: &Path,
     declaration: &LandDeclaration,
+    workspace: &str,
+    base: Option<&GitOid>,
+    environment: &[(OsString, OsString)],
+    turn: &mut Turn,
+) -> Result<()> {
+    match declaration.declared_gate() {
+        cowshed_core::declared_land::DeclaredGate::Host(command) => {
+            gate_legacy_host(main, declaration, command, workspace, environment, turn).await
+        }
+        cowshed_core::declared_land::DeclaredGate::Exec { sandbox, host } => {
+            if let Some(command) = sandbox {
+                gate_workspace_exec(
+                    service,
+                    declaration,
+                    command,
+                    workspace,
+                    base,
+                    cowshed_core::api::ExecScope::Workspace,
+                    environment,
+                    turn,
+                )
+                .await?;
+            }
+            if let Some(command) = host {
+                gate_workspace_exec(
+                    service,
+                    declaration,
+                    command,
+                    workspace,
+                    base,
+                    cowshed_core::api::ExecScope::HostGate,
+                    environment,
+                    turn,
+                )
+                .await?;
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Run one direct workspace-exec gate (`gate_sandbox` or `gate_host`) via `service.exec` with
+/// `ExecClass::Gate`, bound to this lander and raced against `turn.lost()`.
+#[allow(clippy::too_many_arguments)]
+async fn gate_workspace_exec<S: CliService>(
+    service: &mut S,
+    declaration: &LandDeclaration,
+    gate_command: &cowshed_core::declared_land::GateCommand,
+    workspace: &str,
+    base: Option<&GitOid>,
+    scope: cowshed_core::api::ExecScope,
+    environment: &[(OsString, OsString)],
+    turn: &mut Turn,
+) -> Result<()> {
+    let argv = gate_command.argv_strings(workspace);
+    let shown = argv
+        .iter()
+        .map(|word| shell_word(word))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let lander = crate::lander::Lander::this().map_err(|error| {
+        CowshedError::internal(format!("cannot name this land to its gate: {error}"))
+    })?;
+    let mut env = std::collections::HashMap::new();
+    if scope == cowshed_core::api::ExecScope::HostGate {
+        for (name, value) in environment {
+            env.insert(
+                name.to_string_lossy().into_owned(),
+                value.to_string_lossy().into_owned(),
+            );
+        }
+    }
+    if let Some(base) = base {
+        env.insert("COWSHED_LAND_BASE".to_owned(), base.as_str().to_owned());
+    }
+    let exec_command = crate::runtime::ExecCommand {
+        workspace: workspace.to_owned(),
+        request: cowshed_core::api::ExecRequest {
+            command: cowshed_core::api::ExecCommand::Argv(
+                argv.into_iter()
+                    .map(cowshed_core::api::CommandArg::from)
+                    .collect(),
+            ),
+            cwd: None,
+            mode: cowshed_core::api::RunSandboxMode::ReadWrite,
+            env,
+            trace: None,
+            stdin: cowshed_core::api::StdinSource::Empty,
+            stdout_copy: None,
+            stderr_copy: None,
+            admission_key: None,
+            class: cowshed_core::api::ExecClass::Gate,
+            lander: Some(lander.as_job_lander()),
+            want: None,
+            hold: false,
+            scope,
+            record: cowshed_core::api::JobRecord::Cowshed,
+        },
+        session: None,
+        background: false,
+        timeout: None,
+    };
+    let mut stdout_err = std::io::stderr();
+    let mut stderr_err = std::io::stderr();
+    // WHY unbounded: the gate is the land's own work and runs as long as it does; the turn's loss
+    // ends the wait so no gate runs beside the next land.
+    #[allow(clippy::disallowed_methods)]
+    let result = tokio::select! {
+        result = service.exec(
+            exec_command,
+            crate::runtime::ExecPresentation::Raw,
+            &mut stdout_err,
+            &mut stderr_err,
+        ) => result?,
+        error = turn.lost() => {
+            return Err(CowshedError::environment_missing(
+                format!(
+                    "the gate `{shown}` stopped: land turn {} was lost: {error}; the land stops and {workspace} stays as it is",
+                    declaration.turn()
+                ),
+                "check the host gateway (`cowshed gateway status`), then land again",
+            ));
+        }
+    };
+    match result.info.exit {
+        Some(cowshed_core::api::ExitStatus::Exited { code: 0 }) => Ok(()),
+        Some(cowshed_core::api::ExitStatus::Exited { code }) => Err(CowshedError::new(
+            ErrorCode::Conflict,
+            format!(
+                "the declared gate `{shown}` exited with status {code}; the land stops and {workspace} stays as it is"
+            ),
+            format!(
+                "fix what the gate refused in {workspace}, commit, then cowshed land {workspace}"
+            ),
+        )),
+        Some(cowshed_core::api::ExitStatus::Signaled { signal, .. }) => Err(CowshedError::new(
+            ErrorCode::Conflict,
+            format!(
+                "the declared gate `{shown}` was killed by signal {signal}; the land stops and {workspace} stays as it is"
+            ),
+            format!(
+                "fix what the gate refused in {workspace}, commit, then cowshed land {workspace}"
+            ),
+        )),
+        None => Err(CowshedError::internal(format!(
+            "the declared gate `{shown}` ended without an exit status"
+        ))),
+    }
+}
+
+async fn gate_legacy_host(
+    main: &Path,
+    declaration: &LandDeclaration,
+    gate_command: &cowshed_core::declared_land::GateCommand,
     workspace: &str,
     environment: &[(OsString, OsString)],
     turn: &mut Turn,
 ) -> Result<()> {
-    let argv = declaration.gate().argv(workspace);
+    let argv = gate_command.argv(workspace);
     let mut command = declared_bound_command(main, &argv, environment)?;
     // The gate's foreground execs end with this land (05_gateway.md, "A job lives with its
     // requester").
@@ -881,7 +1065,7 @@ async fn gate(
                 ));
             }
             return Err(crate::land_turn::spawn_error(
-                declaration.gate().program(),
+                gate_command.program(),
                 &error,
             ));
         }

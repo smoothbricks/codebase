@@ -1923,7 +1923,7 @@ fn land_and_doc_declare_the_route_and_refuse_what_it_could_not_run() {
     assert_eq!(land.turn().as_str(), "acme");
     assert_eq!(land.ref_turn().as_str(), "acme.ref");
     assert_eq!(
-        land.gate().argv("topic"),
+        land.gate().expect("legacy host gate").argv("topic"),
         ["sh", "tooling/land-host.sh", "--gate", "topic"].map(std::ffi::OsString::from)
     );
     assert_eq!(
@@ -1941,7 +1941,10 @@ fn land_and_doc_declare_the_route_and_refuse_what_it_could_not_run() {
     assert!(parse_cowshed_config("").unwrap().land().is_none());
 
     let invalid = [
-        ("[land]\nturn = \"acme\"\n", "missing field `gate`"),
+        (
+            "[land]\nturn = \"acme\"\n",
+            "declare `gate`, or at least one of `gate_sandbox` and `gate_host`",
+        ),
         (
             "[land]\nturn = \"acme.ref\"\ngate = [\"true\"]\n",
             "[land] turn at line 2",
@@ -2091,6 +2094,77 @@ env = { CACHE_URL = "http://{gateway}/svc/cache" }
         (
             "[gateway.services.daemon]\nupstream = \"http://127.0.0.1:8769\"\nunknown = 1\n",
             "unknown field `unknown`",
+        ),
+    ] {
+        let error = parse_cowshed_config(input).expect_err(input).to_string();
+        assert!(error.contains(expected), "{input:?}: {error}");
+    }
+}
+
+#[test]
+fn land_section_parses_exec_gates_and_rejects_invalid_combinations() {
+    use cowshed_core::declared_land::DeclaredGate;
+
+    let both = parse_cowshed_config(
+        r#"
+[land]
+turn = "repo"
+gate_sandbox = ["nx", "run", "root:gate-sandbox"]
+gate_host = ["direnv", "exec", ".", "nx", "run", "root:host-e2e"]
+"#,
+    )
+    .expect("both exec gates parse");
+    let land = both.land().expect("land section");
+    assert!(land.gate().is_none());
+    match land.declared_gate() {
+        DeclaredGate::Exec { sandbox, host } => {
+            assert_eq!(
+                sandbox.as_ref().expect("sandbox").argv_strings("topic"),
+                vec!["nx", "run", "root:gate-sandbox"]
+            );
+            assert_eq!(
+                host.as_ref().expect("host").argv_strings("topic"),
+                vec!["direnv", "exec", ".", "nx", "run", "root:host-e2e"]
+            );
+        }
+        other => panic!("expected DeclaredGate::Exec, got {other:?}"),
+    }
+
+    let sandbox_only = parse_cowshed_config(
+        r#"
+[land]
+turn = "repo"
+gate_sandbox = ["nx", "run", "root:gate-sandbox"]
+"#,
+    )
+    .expect("sandbox-only exec gate parses");
+    assert_eq!(
+        sandbox_only.land().expect("land").declared_gate().label(),
+        "nx (sandbox)"
+    );
+
+    for (input, expected) in [
+        (
+            r#"[land]
+turn = "repo"
+"#,
+            "declare `gate`, or at least one of `gate_sandbox` and `gate_host`",
+        ),
+        (
+            r#"[land]
+turn = "repo"
+gate = ["sh", "gate.sh"]
+gate_sandbox = ["nx", "run", "gate"]
+"#,
+            "cannot combine `gate` with `gate_sandbox` or `gate_host`",
+        ),
+        (
+            r#"[land]
+turn = "repo"
+gate = ["sh", "gate.sh"]
+gate_host = ["nx", "run", "host"]
+"#,
+            "cannot combine `gate` with `gate_sandbox` or `gate_host`",
         ),
     ] {
         let error = parse_cowshed_config(input).expect_err(input).to_string();

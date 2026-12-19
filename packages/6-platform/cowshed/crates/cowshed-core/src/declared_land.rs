@@ -133,6 +133,16 @@ impl DeclaredCommand<GateWord> {
             }))
             .collect()
     }
+
+    /// The gate's UTF-8 argv for direct workspace exec of `workspace`.
+    pub fn argv_strings(&self, workspace: &str) -> Vec<String> {
+        std::iter::once(self.program.clone())
+            .chain(self.words.iter().map(|word| match word {
+                GateWord::Text(text) => text.clone(),
+                GateWord::Workspace => workspace.to_owned(),
+            }))
+            .collect()
+    }
 }
 
 impl DeclaredCommand<AfterWord> {
@@ -188,13 +198,49 @@ impl From<RemoteName> for String {
     }
 }
 
+/// How `[land]` runs its gate: either a legacy host command (`gate = [...]`) or direct
+/// workspace-exec command(s) (`gate_sandbox = [...]` and/or `gate_host = [...]`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum DeclaredGate {
+    /// Legacy `[land] gate`: spawned on the host in main's pure environment.
+    Host(GateCommand),
+    /// Direct workspace-exec gate(s): `sandbox` runs in `ExecScope::Workspace`, `host` runs in
+    /// `ExecScope::HostGate` (at least one is `Some`).
+    Exec {
+        sandbox: Option<GateCommand>,
+        host: Option<GateCommand>,
+    },
+}
+
+impl DeclaredGate {
+    /// Short display label naming the program(s) that gate a land.
+    pub fn label(&self) -> String {
+        match self {
+            Self::Host(gate) => gate.program().to_owned(),
+            Self::Exec { sandbox, host } => match (sandbox, host) {
+                (Some(sandbox), Some(host)) => {
+                    format!(
+                        "{} (sandbox) + {} (host)",
+                        sandbox.program(),
+                        host.program()
+                    )
+                }
+                (Some(sandbox), None) => format!("{} (sandbox)", sandbox.program()),
+                (None, Some(host)) => format!("{} (host)", host.program()),
+                (None, None) => String::new(),
+            },
+        }
+    }
+}
+
 /// `[land]`: the repository lands into main by its declared route. Built only by
-/// [`LandDeclaration::new`], so its ref turn is always its turn plus `.ref`.
+/// [`LandDeclaration::new`] or [`LandDeclaration::with_exec_gates`], so its ref turn is always its
+/// turn plus `.ref`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct LandDeclaration {
     turn: LandTurnName,
     ref_turn: LandTurnName,
-    gate: GateCommand,
+    gate: DeclaredGate,
     push: Option<RemoteName>,
     after: Vec<AfterCommand>,
 }
@@ -230,6 +276,26 @@ impl LandDeclaration {
         push: Option<RemoteName>,
         after: Vec<AfterCommand>,
     ) -> Result<Self, TurnError> {
+        Self::with_gate(turn, DeclaredGate::Host(gate), push, after)
+    }
+
+    pub(crate) fn with_exec_gates(
+        turn: &str,
+        sandbox: Option<GateCommand>,
+        host: Option<GateCommand>,
+        push: Option<RemoteName>,
+        after: Vec<AfterCommand>,
+    ) -> Result<Self, TurnError> {
+        debug_assert!(sandbox.is_some() || host.is_some());
+        Self::with_gate(turn, DeclaredGate::Exec { sandbox, host }, push, after)
+    }
+
+    fn with_gate(
+        turn: &str,
+        gate: DeclaredGate,
+        push: Option<RemoteName>,
+        after: Vec<AfterCommand>,
+    ) -> Result<Self, TurnError> {
         if turn.ends_with(".ref") {
             return Err(TurnError::IsRefTurn(turn.to_owned()));
         }
@@ -254,8 +320,15 @@ impl LandDeclaration {
         &self.ref_turn
     }
 
-    pub fn gate(&self) -> &GateCommand {
+    pub fn declared_gate(&self) -> &DeclaredGate {
         &self.gate
+    }
+
+    pub fn gate(&self) -> Option<&GateCommand> {
+        match &self.gate {
+            DeclaredGate::Host(gate) => Some(gate),
+            DeclaredGate::Exec { .. } => None,
+        }
     }
 
     /// The remote a landed main is pushed to; `None` pushes nothing.
