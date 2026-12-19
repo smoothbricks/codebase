@@ -421,7 +421,7 @@ index d7ee773807a7d25214be89c5536c86a8e6589a44..fa08b44690e853ae7ff829115e75fd78
      setNxConsolePreferenceAndInstall(preference: boolean): Promise<SetNxConsolePreferenceAndInstallResponse>;
      getConfigureAiAgentsStatus(): Promise<ConfigureAiAgentsStatusResponse>;
 diff --git a/dist/src/daemon/client/client.js b/dist/src/daemon/client/client.js
-index 254e364999e993789bb077f6e86a5d6b72585b24..a2e8e925b9e3e960c18d100207ac410af49934dd 100644
+index 254e364999e993789bb077f6e86a5d6b72585b24..d138e270b5f64c62963233ec1cff3b8ee13eda30 100644
 --- a/dist/src/daemon/client/client.js
 +++ b/dist/src/daemon/client/client.js
 @@ -39,9 +39,7 @@ const get_sync_generator_changes_1 = require("../message-types/get-sync-generato
@@ -452,7 +452,20 @@ index 254e364999e993789bb077f6e86a5d6b72585b24..a2e8e925b9e3e960c18d100207ac410a
          try {
              this.nxJson = (0, configuration_1.readNxJson)();
          }
-@@ -149,12 +151,55 @@ class DaemonClient {
+@@ -133,9 +135,12 @@ class DaemonClient {
+             // docker=true,env=true => daemon
+             // WASM => no daemon because file watching does not work
+             // version mismatch => no daemon because the installed nx version differs from the running one
++            // plugin worker of a CLI => no daemon: it reads the index its CLI host published, and its
++            // CLI may be continuing without a daemon that stopped under it
+             if ((0, is_nx_version_mismatch_1.isNxVersionMismatch)() ||
+                 (((0, is_ci_1.isCI)() || isDocker()) && env !== 'true') ||
+                 (0, tmp_dir_1.isDaemonDisabled)() ||
++                global.NX_PLUGIN_WORKER_HOST?.kind === 'cli' ||
+                 nxJsonIsNotPresent() ||
+                 (useDaemonProcessOption === undefined && env === 'false') ||
+                 (useDaemonProcessOption === true && env === 'false') ||
+@@ -149,12 +154,55 @@ class DaemonClient {
                  });
                  this._enabled = false;
              }
@@ -508,7 +521,7 @@ index 254e364999e993789bb077f6e86a5d6b72585b24..a2e8e925b9e3e960c18d100207ac410a
      reset() {
          this.rejectFileWatcherRegistrations(new Error('Daemon client reset'));
          this.socketMessenger?.close();
-@@ -191,6 +236,24 @@ class DaemonClient {
+@@ -191,6 +239,24 @@ class DaemonClient {
          this._daemonStatus = DaemonStatus.DISCONNECTED;
          this._daemonReadyFailed?.(err);
      }
@@ -533,7 +546,7 @@ index 254e364999e993789bb077f6e86a5d6b72585b24..a2e8e925b9e3e960c18d100207ac410a
      getSocketPath() {
          const daemonProcessJson = (0, cache_1.readDaemonProcessJsonCache)();
          if (daemonProcessJson?.socketPath) {
-@@ -327,6 +390,7 @@ class DaemonClient {
+@@ -327,6 +393,7 @@ class DaemonClient {
                  // failure would otherwise leave this channel silent forever.
                  this.fileWatcherMessenger?.close();
              });
@@ -541,7 +554,7 @@ index 254e364999e993789bb077f6e86a5d6b72585b24..a2e8e925b9e3e960c18d100207ac410a
              await this.sendFileWatcherRegistration(callbackId);
          })
              .catch((error) => {
-@@ -391,6 +455,48 @@ class DaemonClient {
+@@ -391,6 +458,48 @@ class DaemonClient {
              registration.reject(error);
          }
      }
@@ -590,7 +603,7 @@ index 254e364999e993789bb077f6e86a5d6b72585b24..a2e8e925b9e3e960c18d100207ac410a
      async reconnectFileWatcher() {
          // Guard against concurrent reconnection attempts
          if (this.fileWatcherReconnecting) {
-@@ -482,6 +588,7 @@ class DaemonClient {
+@@ -482,6 +591,7 @@ class DaemonClient {
                  // not emit, so close explicitly to hand off to it.
                  this.fileWatcherMessenger?.close();
              });
@@ -598,7 +611,7 @@ index 254e364999e993789bb077f6e86a5d6b72585b24..a2e8e925b9e3e960c18d100207ac410a
              // Re-register all stored configs
              for (const cfg of this.fileWatcherConfigs.values()) {
                  this.fileWatcherMessenger.sendMessage({
-@@ -558,6 +665,7 @@ class DaemonClient {
+@@ -558,6 +668,7 @@ class DaemonClient {
                  }
                  this.projectGraphListenerMessenger?.close();
              });
@@ -606,7 +619,7 @@ index 254e364999e993789bb077f6e86a5d6b72585b24..a2e8e925b9e3e960c18d100207ac410a
              this.projectGraphListenerMessenger.sendMessage({
                  type: register_project_graph_listener_1.REGISTER_PROJECT_GRAPH_LISTENER,
              });
-@@ -658,6 +766,7 @@ class DaemonClient {
+@@ -658,6 +769,7 @@ class DaemonClient {
                  // not emit, so close explicitly to hand off to it.
                  this.projectGraphListenerMessenger?.close();
              });
@@ -614,7 +627,7 @@ index 254e364999e993789bb077f6e86a5d6b72585b24..a2e8e925b9e3e960c18d100207ac410a
              // Re-register
              this.projectGraphListenerMessenger.sendMessage({
                  type: register_project_graph_listener_1.REGISTER_PROJECT_GRAPH_LISTENER,
-@@ -748,27 +857,6 @@ class DaemonClient {
+@@ -748,27 +860,6 @@ class DaemonClient {
          };
          return this.sendToDaemonViaQueue(message);
      }
@@ -642,7 +655,7 @@ index 254e364999e993789bb077f6e86a5d6b72585b24..a2e8e925b9e3e960c18d100207ac410a
      getSyncGeneratorChanges(generators) {
          const message = {
              type: get_sync_generator_changes_1.GET_SYNC_GENERATOR_CHANGES,
-@@ -812,20 +900,6 @@ class DaemonClient {
+@@ -812,20 +903,6 @@ class DaemonClient {
          };
          return this.sendToDaemonViaQueue(message);
      }
@@ -663,7 +676,7 @@ index 254e364999e993789bb077f6e86a5d6b72585b24..a2e8e925b9e3e960c18d100207ac410a
      getNxConsoleStatus() {
          const message = {
              type: nx_console_1.GET_NX_CONSOLE_STATUS,
-@@ -889,6 +963,9 @@ class DaemonClient {
+@@ -889,6 +966,9 @@ class DaemonClient {
          if (this._pluginWorkerConnectionLost) {
              throw this._pluginWorkerConnectionLost;
          }
@@ -673,7 +686,7 @@ index 254e364999e993789bb077f6e86a5d6b72585b24..a2e8e925b9e3e960c18d100207ac410a
          if (this._daemonStatus == DaemonStatus.CONNECTED) {
              return;
          }
-@@ -914,6 +991,10 @@ class DaemonClient {
+@@ -914,6 +994,10 @@ class DaemonClient {
                      }
                  }
                  if (!probe.available) {
@@ -684,7 +697,7 @@ index 254e364999e993789bb077f6e86a5d6b72585b24..a2e8e925b9e3e960c18d100207ac410a
                      // Carried as a value so no other caller's probe can substitute for it.
                      daemonPid = await this.startInBackground(probe.refusal);
                  }
-@@ -953,17 +1034,36 @@ class DaemonClient {
+@@ -953,17 +1037,36 @@ class DaemonClient {
          }
      }
      async sendToDaemonViaQueue(messageToDaemon, spinner) {
@@ -731,7 +744,7 @@ index 254e364999e993789bb077f6e86a5d6b72585b24..a2e8e925b9e3e960c18d100207ac410a
      }
      setUpConnection() {
          const socketPath = this.getSocketPath();
-@@ -972,7 +1072,13 @@ class DaemonClient {
+@@ -972,7 +1075,13 @@ class DaemonClient {
          // sendMessageToDaemon method uses a keep-alive setTimeout to
          // explicitly hold the event loop open while awaiting a response.
          socket.unref();
@@ -746,7 +759,7 @@ index 254e364999e993789bb077f6e86a5d6b72585b24..a2e8e925b9e3e960c18d100207ac410a
              // it's ok for the daemon to terminate if the client doesn't wait on
              // any messages from the daemon
              if (this.queue.isEmpty()) {
-@@ -981,7 +1087,7 @@ class DaemonClient {
+@@ -981,7 +1090,7 @@ class DaemonClient {
              else {
                  // Connection closed while we had pending work - try to reconnect
                  this._daemonStatus = DaemonStatus.DISCONNECTED;
@@ -755,7 +768,7 @@ index 254e364999e993789bb077f6e86a5d6b72585b24..a2e8e925b9e3e960c18d100207ac410a
              }
          }, (err) => {
              // Every recovery path below is keyed on the socket 'close' event, and a
-@@ -1001,7 +1107,7 @@ class DaemonClient {
+@@ -1001,7 +1110,7 @@ class DaemonClient {
                  error = daemonPermissionException(socketPath, err.message);
              }
              else if (err.code === 'ENOENT') {
@@ -764,7 +777,7 @@ index 254e364999e993789bb077f6e86a5d6b72585b24..a2e8e925b9e3e960c18d100207ac410a
                      'The Daemon Server is not running',
                      // A denied bind leaves no socket file behind, so the client sees
                      // a missing socket rather than a refused connection. Outside a
-@@ -1010,13 +1116,19 @@ class DaemonClient {
+@@ -1010,13 +1119,19 @@ class DaemonClient {
                  ].join('\n'));
              }
              else if (err.message.startsWith('connect ECONNREFUSED')) {
@@ -787,7 +800,7 @@ index 254e364999e993789bb077f6e86a5d6b72585b24..a2e8e925b9e3e960c18d100207ac410a
              }
              this.currentReject(error);
              this.socketMessenger?.close();
-@@ -1024,6 +1136,10 @@ class DaemonClient {
+@@ -1024,6 +1139,10 @@ class DaemonClient {
      }
      async handleConnectionError(error) {
          logger_1.clientLogger.log(`[Reconnect] Connection error detected: ${error.message}`);
@@ -798,7 +811,7 @@ index 254e364999e993789bb077f6e86a5d6b72585b24..a2e8e925b9e3e960c18d100207ac410a
          // A plugin worker cannot bring a daemon back — `startInBackground` throws
          // in one — and it is usually hosted by the daemon that just died, so the
          // 60s reconnect poll almost always ends in the same failure. Make the loss
-@@ -1031,7 +1147,7 @@ class DaemonClient {
+@@ -1031,7 +1150,7 @@ class DaemonClient {
          // with a clear error. The cost is that a CLI-hosted worker no longer
          // survives a daemon restart, and that command fails.
          if (global.NX_PLUGIN_WORKER) {
@@ -807,7 +820,7 @@ index 254e364999e993789bb077f6e86a5d6b72585b24..a2e8e925b9e3e960c18d100207ac410a
              this._pluginWorkerConnectionLost = pluginWorkerError;
              if (this.currentReject) {
                  this.currentReject(pluginWorkerError);
-@@ -1066,16 +1182,18 @@ class DaemonClient {
+@@ -1066,16 +1185,18 @@ class DaemonClient {
              }
          }
          catch (err) {
@@ -834,7 +847,7 @@ index 254e364999e993789bb077f6e86a5d6b72585b24..a2e8e925b9e3e960c18d100207ac410a
              throw err;
          }
      }
-@@ -1138,14 +1256,31 @@ class DaemonClient {
+@@ -1138,14 +1259,32 @@ class DaemonClient {
          return { available: false, refusal };
      }
      async sendMessageToDaemon(message) {
@@ -847,11 +860,12 @@ index 254e364999e993789bb077f6e86a5d6b72585b24..a2e8e925b9e3e960c18d100207ac410a
              message.env = (0, daemon_environment_1.getDaemonEnv)();
              this.envReflectionSent = true;
          }
-+        // A plugin worker is no command: its request nests in a daemon operation
-+        // already current, so the daemon serves it without a probe of its own
-+        // (server.js, handleMessage).
-+        if (global.NX_PLUGIN_WORKER) {
-+            message.fromPluginWorker = true;
++        // A plugin worker's request, or the daemon's own (code the daemon runs that
++        // reaches it over its socket), is no command: it nests in a daemon
++        // operation already current, so the daemon serves it without a probe of
++        // its own (server.js, handleMessage).
++        if (global.NX_PLUGIN_WORKER || global.NX_DAEMON) {
++            message.nested = true;
 +        }
          await this.startDaemonIfNecessary();
 +        // The request waits on the daemon its record names. Its socket can outlive it: a
@@ -866,7 +880,7 @@ index 254e364999e993789bb077f6e86a5d6b72585b24..a2e8e925b9e3e960c18d100207ac410a
          return new Promise((resolve, reject) => {
              perf_hooks_1.performance.mark('sendMessageToDaemon-start');
              // An open promise isn't enough to keep the event loop
-@@ -1156,12 +1291,25 @@ class DaemonClient {
+@@ -1156,12 +1295,25 @@ class DaemonClient {
              keepAlive = setTimeout(() => {
                  reject(new Error('The daemon timed out while processing ' + message.type));
              }, 20 * 60 * 1000);
@@ -892,7 +906,7 @@ index 254e364999e993789bb077f6e86a5d6b72585b24..a2e8e925b9e3e960c18d100207ac410a
          });
      }
      async registerDaemonProcessWithMetricsService(daemonPid) {
-@@ -1195,7 +1343,13 @@ class DaemonClient {
+@@ -1195,7 +1347,13 @@ class DaemonClient {
                  console[parsedResult.level](parsedResult.message);
                  return;
              }
@@ -907,7 +921,7 @@ index 254e364999e993789bb077f6e86a5d6b72585b24..a2e8e925b9e3e960c18d100207ac410a
                  this.currentReject(parsedResult.error);
              }
              else {
-@@ -1272,8 +1426,11 @@ class DaemonClient {
+@@ -1272,8 +1430,11 @@ class DaemonClient {
           */
          const { available, refusal: polled } = await this.waitForServerToBeAvailable({ ignoreVersionMismatch: true });
          if (available) {
@@ -921,7 +935,7 @@ index 254e364999e993789bb077f6e86a5d6b72585b24..a2e8e925b9e3e960c18d100207ac410a
          }
          else {
              // A permission refusal from either source wins, then the poll's errno,
-@@ -1301,19 +1458,31 @@ class DaemonClient {
+@@ -1301,19 +1462,31 @@ class DaemonClient {
              ].join('\n'));
          }
      }
@@ -963,7 +977,7 @@ index 254e364999e993789bb077f6e86a5d6b72585b24..a2e8e925b9e3e960c18d100207ac410a
              }
          }
          (0, tmp_dir_1.removeSocketDir)();
-@@ -1340,6 +1509,59 @@ function isDocker() {
+@@ -1340,6 +1513,59 @@ function isDocker() {
  function nxJsonIsNotPresent() {
      return !(0, nx_json_1.hasNxJson)(workspace_root_1.workspaceRoot);
  }
@@ -1023,7 +1037,7 @@ index 254e364999e993789bb077f6e86a5d6b72585b24..a2e8e925b9e3e960c18d100207ac410a
  /**
   * The operating system refused the connection. Most often the socket belongs to
   * another user, which is the guarantee the owner-only socket directory buys —
-@@ -1367,19 +1589,17 @@ function daemonPermissionException(socketPath, cause) {
+@@ -1367,19 +1593,17 @@ function daemonPermissionException(socketPath, cause) {
      return error;
  }
  /**
@@ -1048,7 +1062,7 @@ index 254e364999e993789bb077f6e86a5d6b72585b24..a2e8e925b9e3e960c18d100207ac410a
              message,
              '',
              'Messages from the log:',
-@@ -1388,8 +1608,30 @@ function daemonProcessException(message) {
+@@ -1388,8 +1612,30 @@ function daemonProcessException(message) {
              `More information: ${tmp_dir_1.DAEMON_OUTPUT_LOG_FILE}`,
          ].join('\n');
      }
@@ -1440,7 +1454,7 @@ index 1d71c667412b7421b645dc0a9e66cfe3bfe9135d..673aad9790f37ef440e5d9fdc4046943
  }
  function getChangedEnvKeys(before, after) {
 diff --git a/dist/src/daemon/message-types/daemon-message.d.ts b/dist/src/daemon/message-types/daemon-message.d.ts
-index 9dd6123ad6d9adb20a07f7db56fc476be78cbcca..6ea90cf3fea484641b20aa11fd6a07d5a71c65fc 100644
+index 9dd6123ad6d9adb20a07f7db56fc476be78cbcca..b61abac4f36f1e516ff394a45dc504dd3b0f4372 100644
 --- a/dist/src/daemon/message-types/daemon-message.d.ts
 +++ b/dist/src/daemon/message-types/daemon-message.d.ts
 @@ -1,6 +1,12 @@
@@ -1448,11 +1462,11 @@ index 9dd6123ad6d9adb20a07f7db56fc476be78cbcca..6ea90cf3fea484641b20aa11fd6a07d5
      type: string;
      env?: Record<string, string>;
 +    /**
-+     * Set by a plugin worker's daemon client. The daemon serves such a request
-+     * without proving its watcher current: it nests in an operation already
-+     * current.
++     * Set by the daemon client of a plugin worker, or of code the daemon runs:
++     * the request is made inside a daemon operation already current, so the
++     * daemon serves it without proving its watcher current.
 +     */
-+    fromPluginWorker?: boolean;
++    nested?: boolean;
      /**
       * Stamped centrally by `DaemonSocketMessenger.sendMessage`, not by the ~30
       * sites that construct messages — hence optional. It can also be absent on a
@@ -1822,24 +1836,24 @@ index 0000000000000000000000000000000000000000..a3020e12bc219b7cbedb441a0a049ca8
 +}
 diff --git a/dist/src/daemon/server/file-watching/watcher-proof-admission.d.ts b/dist/src/daemon/server/file-watching/watcher-proof-admission.d.ts
 new file mode 100644
-index 0000000000000000000000000000000000000000..075995f139fcfc8e0dc29950120381d193ada310
+index 0000000000000000000000000000000000000000..eae00b32884bf9e80acc5d584ef23d7ed8fe62b5
 --- /dev/null
 +++ b/dist/src/daemon/server/file-watching/watcher-proof-admission.d.ts
 @@ -0,0 +1,7 @@
 +/** The fields of a daemon request that decide whether it waits for a watcher probe. */
 +export interface WatcherProofRequest {
 +    readonly type: string;
-+    readonly fromPluginWorker?: boolean;
++    readonly nested?: boolean;
 +}
 +export declare function answersFromFiles(payload: WatcherProofRequest): boolean;
 +export declare function needsWatcherProof(payload: WatcherProofRequest, connectionProven: boolean): boolean;
 \ No newline at end of file
 diff --git a/dist/src/daemon/server/file-watching/watcher-proof-admission.js b/dist/src/daemon/server/file-watching/watcher-proof-admission.js
 new file mode 100644
-index 0000000000000000000000000000000000000000..76f499168c8ea313cce30d8600e3ab88701d9636
+index 0000000000000000000000000000000000000000..145ab80ceabde5a92bd852419e8e21e8645efcac
 --- /dev/null
 +++ b/dist/src/daemon/server/file-watching/watcher-proof-admission.js
-@@ -0,0 +1,40 @@
+@@ -0,0 +1,41 @@
 +"use strict";
 +// Which requests the daemon answers only once its file watcher is proven current (watch-probe.js), apart from the
 +// connection they arrive on.
@@ -1872,13 +1886,14 @@ index 0000000000000000000000000000000000000000..76f499168c8ea313cce30d8600e3ab88
 + * workspace's files. An nx command opens its connection when it starts, so it
 + * sees every write made before it; later requests on the connection are served
 + * as Nx always did, so a write another process makes while the command runs is
-+ * as visible as it was. A plugin worker's request (`fromPluginWorker`) is no
-+ * command and makes no probe: it nests in a daemon operation already current,
-+ * the watcher's own recompute, which must read that recompute's files, or a
-+ * command whose connection made its probe.
++ * as visible as it was. A request made inside a daemon operation already
++ * current (`nested`), by a plugin worker or by code the daemon runs, is no
++ * command and makes no probe: it nests in that operation, the watcher's own
++ * recompute, which must read that recompute's files, or a command whose
++ * connection made its probe.
 + */
 +function needsWatcherProof(payload, connectionProven) {
-+    return answersFromFiles(payload) && !payload.fromPluginWorker && !connectionProven;
++    return answersFromFiles(payload) && !payload.nested && !connectionProven;
 +}
 \ No newline at end of file
 diff --git a/dist/src/daemon/server/handle-hash-tasks.js b/dist/src/daemon/server/handle-hash-tasks.js

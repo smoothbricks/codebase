@@ -1740,22 +1740,26 @@ map, and the probe's bookkeeping must not reach either candidate image.
   first request answered from file state write a probe the daemon must see come back through that stream; the stream
   delivers in order, so every write made before the command reached the daemon. A probe proves the stream only from its
   own write on, so every probe that comes back is followed by one walk of the files: a write the daemon's boot walk read
-  past, or one fseventsd dropped without a timely rescan flag, is in the command's answer. A plugin worker's request is
-  no command and makes no probe: it nests in a daemon operation already current. A probe lost for
-  `DAEMON_VALIDITY_SAFETY_INTERVAL_MS` tells the client "watcher stream stopped", which continues without a daemon, and
-  stops the daemon; the keeper (or the next host client) starts one with a fresh stream. A checkout with no directory
-  that takes a probe the watcher reports fails closed the same way. A write another process makes while a command runs
-  is seen as the stream delivers it; one the stream drops is in the next command's walk. Linux inotify has no daemon
-  between the kernel and the watcher that can stop serving it, so there the daemon only settles its watch, and an
-  overflow is Nx 24's own rescan. (`patches/README.md`, "A stopped watcher stream is never served from".) Nx 24's watch
-  reads its ignore rules once, as it starts, so a watch event or an applied change naming an ignore file whose bytes the
-  watch's filter may not hold stops the daemon, while a same-bytes rewrite, or an ignore file no rule comes from, keeps
-  it. Under host load fseventsd fails to post events to its clients, so a probe can be lost on a stream that is not
-  stopped; the client continuing without the daemon is then the outcome this policy gives, and a test that uses a real
-  daemon accepts it rather than requiring the daemon's answer.
+  past, or one fseventsd dropped without a timely rescan flag, is in the command's answer. A request made inside a
+  daemon operation already current, by a plugin worker or by the daemon itself, is no command: it nests in that
+  operation and makes no probe. A probe lost for `DAEMON_VALIDITY_SAFETY_INTERVAL_MS` tells the client "watcher stream
+  stopped", which continues without a daemon, and stops the daemon; the keeper (or the next host client) starts one with
+  a fresh stream. A checkout with no directory that takes a probe the watcher reports fails closed the same way. A write
+  another process makes while a command runs is seen as the stream delivers it; one the stream drops is in the next
+  command's walk. Linux inotify has no daemon between the kernel and the watcher that can stop serving it, so there the
+  daemon only settles its watch, and an overflow is Nx 24's own rescan. (`patches/README.md`, "A stopped watcher stream
+  is never served from".) Nx 24's watch reads its ignore rules once, as it starts, so a watch event or an applied change
+  naming an ignore file whose bytes the watch's filter may not hold stops the daemon, while a same-bytes rewrite, or an
+  ignore file no rule comes from, keeps it. Under host load fseventsd fails to post events to its clients, or a daemon
+  starved of CPU takes its probe back only after the bound, so a probe can be lost on a stream that is not stopped; the
+  client continuing without the daemon is then the outcome this policy gives, and a test that uses a real daemon accepts
+  it rather than requiring the daemon's answer. The command then builds its graph itself, and its isolated plugin
+  workers read the index it publishes: a worker hosted by a CLI uses no daemon.
   - **Enforced by**: `packages/4-devtools/nx-plugin/src/nx-daemon-watch-stream-host.test.ts` (`nx-plugin:test-host`) on
     the real stream; `packages/4-devtools/nx-plugin/src/nx-daemon-watcher-proof-admission.test.ts` and
-    `packages/4-devtools/nx-plugin/src/nx-daemon-ignore-filter-verdict.test.ts` for the decisions, as tables.
+    `packages/4-devtools/nx-plugin/src/nx-daemon-ignore-filter-verdict.test.ts` for the decisions, as tables;
+    `packages/4-devtools/nx-plugin/src/nx-daemon-idle-policy.test.ts` for the daemon's own nested request and
+    `packages/4-devtools/nx-plugin/src/nx-daemon-validity.test.ts` for the workers of a command its daemon stopped for.
 - An isolated plugin's full file-index read uses the index of its graph host. A daemon keeps one watched index; a CLI
   building the graph itself already publishes its index for workers. A kept worker reads that publication again only
   when its indexed files change. An old snapshot cannot answer for a missing current index, even when a newly tracked

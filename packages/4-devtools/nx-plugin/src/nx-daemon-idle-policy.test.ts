@@ -178,6 +178,12 @@ ${log}`);
       expect(log).toContain('Handled json message GLOB');
       return latestOpenConnections(log) === '0';
     });
+    // The generator's request nests in the daemon operation that runs it and makes no probe of its own: only the
+    // command proved the watcher (specs/cowshed/16_build_volumes.md, "A daemon answers from the files as they are").
+    if (process.platform === 'darwin') {
+      const probes = readFileSync(logPath, 'utf8').match(/watcher current: probe came back/g)?.length;
+      expect(probes, 'the probes the daemon made').toBe(1);
+    }
   });
 });
 

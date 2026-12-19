@@ -13,7 +13,7 @@ import { sendMessage } from 'nx/src/daemon/socket-utils.js';
 import { consumeMessagesFromSocket, parseMessage } from 'nx/src/utils/consume-messages-from-socket.js';
 import typia from 'typia';
 import { guardEvent } from './__tests__/counted-cargo.js';
-import { fixtureNxEnv, withNxFixture } from './__tests__/fixture-nx-env.js';
+import { DAEMON_GLOB_PLUGIN, fixtureNxEnv, withNxFixture } from './__tests__/fixture-nx-env.js';
 import { whenFound } from './path-change.js';
 import {
   awaitExit,
@@ -1090,6 +1090,43 @@ for (const host of ['kept', 'cli']) {
     });
   });
 }
+// A CLI building the graph itself publishes its index for its isolated workers, and their reads start no watcher
+// (specs/cowshed/16_build_volumes.md, "An isolated plugin's full file-index read uses the index of its graph host"). A
+// command its daemon stopped for, a lost probe, builds that graph itself: its workers must ask no daemon either.
+it.skipIf(process.platform !== 'darwin')(
+  'a command its daemon stopped for builds the graph with workers of its own, which ask no daemon',
+  async () => {
+    await withNxFixture(
+      'nx-cli-hosted-worker-',
+      async ({ root, workspace, socketDirectory }) => {
+        await fixtureWorkspace(workspace);
+        await writeFile(join(workspace, 'nx.json'), JSON.stringify({ plugins: ['./daemon-glob-plugin.js'] }));
+        await writeFile(join(workspace, 'daemon-glob-plugin.js'), DAEMON_GLOB_PLUGIN);
+        // Workspace data outside the checkout, a linked node_modules and no .git leave the daemon nowhere to put a probe
+        // its stream reports, so it stops at the command's first request and tells the command, as for a lost probe.
+        const data = join(root, 'elsewhere-data');
+        await mkdir(data);
+        const env = {
+          ...fixtureNxEnv(workspace, socketDirectory),
+          NX_WORKSPACE_DATA_DIRECTORY: data,
+          NX_DAEMON: 'true',
+          NX_ISOLATE_PLUGINS: 'true',
+        };
+        const shown = spawnSync('bun', [nxEntry, 'show', 'projects', '--json'], {
+          cwd: workspace,
+          env,
+          encoding: 'utf8',
+        });
+        const output = `${shown.stdout}${shown.stderr}`;
+        expect(output, 'the daemon stopped for the command').toContain('This command continues without it.');
+        expect(shown.status, output).toBe(0);
+        expect(JSON.parse(shown.stdout.trim().split('\n').at(-1) ?? ''), output).toEqual(['p']);
+      },
+      'ws',
+    );
+  },
+);
+
 it('stops each daemon as its state changes: an ignored lockfile, a replaced or removed socket, a taken record, and emptied workspace files', async () => {
   // Each step's messages keep the title of the original case it came from.
   const ignored =

@@ -1075,23 +1075,28 @@ wins over Nx's hard-coded ignores and every ignore file: a workspace that ignore
 repository does) does not hide it. Where none qualifies (a linked workspace data and `node_modules` and no `.git`, say),
 nothing can prove the stream current: the daemon answers the first file-state request with the reason, tagged as below,
 and stops. Every write made before the nx command reached the daemon by then. Requests that arrive while a probe is out
-share the next one. A plugin worker's request, which its daemon client tags `fromPluginWorker`, makes no probe: a worker
-is no command, and its request nests in a daemon operation already current, the watcher's own recompute, which must read
-that recompute's files, or a command whose connection made its probe
+share the next one. A request made inside a daemon operation already current makes no probe: a plugin worker's, and one
+that code the daemon runs makes back over its socket (a sync generator that reaches Nx through another copy of the
+package). Their daemon clients tag it `nested`. It is no command, and it nests in that operation, the watcher's own
+recompute, which must read that recompute's files, or a command whose connection made its probe
 (`daemon/server/file-watching/watcher-proof-admission.js`, judged as a table by
 `nx-daemon-watcher-proof-admission.test.ts`). Each worker connection's probe cost an isolated graph plugin a round trip
-through the stream (56 ms in the regression's fixture). The nx-plugin's producer census records `node_modules`
-membership without the probe (`packages/nx-plugin/README.md`, producer receipts), so a probe during a producer run is no
-tool change. A probe that has not come back after `DAEMON_VALIDITY_SAFETY_INTERVAL_MS` means the stream stopped: the
-daemon replies with an error tagged `daemonStartForbidden` (the client's "continue without this daemon in this process"
-tag), so the command goes on without a daemon at once (the client turns the daemon off for its own process,
+through the stream (56 ms in the regression's fixture), and a generator's own probe, lost under load, stopped the daemon
+in the middle of the operation that ran it. The nx-plugin's producer census records `node_modules` membership without
+the probe (`packages/nx-plugin/README.md`, producer receipts), so a probe during a producer run is no tool change. A
+probe that has not come back after `DAEMON_VALIDITY_SAFETY_INTERVAL_MS` means the stream stopped: the daemon replies
+with an error tagged `daemonStartForbidden` (the client's "continue without this daemon in this process" tag), so the
+command goes on without a daemon at once (the client turns the daemon off for its own process,
 `disableDaemonForThisProcess`, so no later request of the command dials the stopping daemon), then logs
 `watcher stream stopped` and stops. It stops rather than restarts: a successor it spawned would inherit the cause. The
-next client, or the shed's keeper, starts one with a fresh stream. Later requests on the same connection are served as
-Nx always served them: a write another process makes while a command runs is seen as the stream delivers it, and one the
-stream drops is in the next command's walk (below). Linux inotify has no daemon between the kernel and the watcher that
-can stop serving it, and Nx registers no watch under the hard-coded ignores where a probe could live; there the daemon
-only settles its watch, as Nx does before serving a graph, and an inotify overflow is Nx 24's own rescan.
+next client, or the shed's keeper, starts one with a fresh stream. The command builds its graph itself then, and its
+isolated plugin workers read the index it publishes: a worker whose host is a CLI never uses a daemon
+(`daemon/client/client.js`, `enabled()`), or its first request under `NX_DAEMON=true` would start one from a worker,
+which Nx refuses and the command fails on. Later requests on the same connection are served as Nx always served them: a
+write another process makes while a command runs is seen as the stream delivers it, and one the stream drops is in the
+next command's walk (below). Linux inotify has no daemon between the kernel and the watcher that can stop serving it,
+and Nx registers no watch under the hard-coded ignores where a probe could live; there the daemon only settles its
+watch, as Nx does before serving a graph, and an inotify overflow is Nx 24's own rescan.
 
 A probe proves the stream only from its own write on; the files the daemon holds can still lack a write the stream never
 delivered. Its boot walk can read past a write before the stream delivers it: a shed's keeper started the daemon while
