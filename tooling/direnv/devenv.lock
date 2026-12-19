@@ -209,17 +209,17 @@
         "nixpkgs": "nixpkgs_4"
       },
       "locked": {
-        "lastModified": 1797716246,
-        "narHash": "sha256-rheZDqoBcpVJ4v8wSSF7kU9DqBhwd7izHhjRFvWzmqE=",
+        "lastModified": 1797720071,
+        "narHash": "sha256-YCDKZHXovh4sUj5w38iilqqGerQu42ldspO9AZ2Juqg=",
         "owner": "smoothbricks",
         "repo": "scriptc",
-        "rev": "17b1a7d739bd59a07670021cb5adcb8b20252b9e",
+        "rev": "7a8b440104c66c1de294f87f57746e901d54dc98",
         "type": "github"
       },
       "original": {
         "owner": "smoothbricks",
         "repo": "scriptc",
-        "rev": "17b1a7d739bd59a07670021cb5adcb8b20252b9e",
+        "rev": "7a8b440104c66c1de294f87f57746e901d54dc98",
         "type": "github"
       }
     },
