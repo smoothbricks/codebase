@@ -627,6 +627,10 @@
           "test-shard10",
           "test-shard11",
           "test-shard12",
+          "test-shard13",
+          "test-shard14",
+          "test-shard15",
+          "test-shard16",
           "test-host",
           "test-go-bins",
           "test-pool-silence",
@@ -955,7 +959,7 @@
           "cargo-stream-archive"
         ],
         "options": {
-          "command": "bun test --timeout=0 --timings=test-timings.json --shard=1/12 --path-ignore-patterns='**/*-host.test.ts'",
+          "command": "bun test --timeout=0 --timings=test-timings.json --shard=1/16 --path-ignore-patterns='**/*-host.test.ts'",
           "cwd": "{projectRoot}",
           "idleTimeoutMs": 180000,
           "killAfterMs": 10000
@@ -986,7 +990,7 @@
           "cargo-stream-archive"
         ],
         "options": {
-          "command": "bun test --timeout=0 --timings=test-timings.json --shard=2/12 --path-ignore-patterns='**/*-host.test.ts'",
+          "command": "bun test --timeout=0 --timings=test-timings.json --shard=2/16 --path-ignore-patterns='**/*-host.test.ts'",
           "cwd": "{projectRoot}",
           "idleTimeoutMs": 180000,
           "killAfterMs": 10000
@@ -1017,7 +1021,7 @@
           "cargo-stream-archive"
         ],
         "options": {
-          "command": "bun test --timeout=0 --timings=test-timings.json --shard=3/12 --path-ignore-patterns='**/*-host.test.ts'",
+          "command": "bun test --timeout=0 --timings=test-timings.json --shard=3/16 --path-ignore-patterns='**/*-host.test.ts'",
           "cwd": "{projectRoot}",
           "idleTimeoutMs": 180000,
           "killAfterMs": 10000
@@ -1048,7 +1052,7 @@
           "cargo-stream-archive"
         ],
         "options": {
-          "command": "bun test --timeout=0 --timings=test-timings.json --shard=4/12 --path-ignore-patterns='**/*-host.test.ts'",
+          "command": "bun test --timeout=0 --timings=test-timings.json --shard=4/16 --path-ignore-patterns='**/*-host.test.ts'",
           "cwd": "{projectRoot}",
           "idleTimeoutMs": 180000,
           "killAfterMs": 10000
@@ -1079,7 +1083,7 @@
           "cargo-stream-archive"
         ],
         "options": {
-          "command": "bun test --timeout=0 --timings=test-timings.json --shard=5/12 --path-ignore-patterns='**/*-host.test.ts'",
+          "command": "bun test --timeout=0 --timings=test-timings.json --shard=5/16 --path-ignore-patterns='**/*-host.test.ts'",
           "cwd": "{projectRoot}",
           "idleTimeoutMs": 180000,
           "killAfterMs": 10000
@@ -1110,7 +1114,7 @@
           "cargo-stream-archive"
         ],
         "options": {
-          "command": "bun test --timeout=0 --timings=test-timings.json --shard=6/12 --path-ignore-patterns='**/*-host.test.ts'",
+          "command": "bun test --timeout=0 --timings=test-timings.json --shard=6/16 --path-ignore-patterns='**/*-host.test.ts'",
           "cwd": "{projectRoot}",
           "idleTimeoutMs": 180000,
           "killAfterMs": 10000
@@ -1141,7 +1145,7 @@
           "cargo-stream-archive"
         ],
         "options": {
-          "command": "bun test --timeout=0 --timings=test-timings.json --shard=7/12 --path-ignore-patterns='**/*-host.test.ts'",
+          "command": "bun test --timeout=0 --timings=test-timings.json --shard=7/16 --path-ignore-patterns='**/*-host.test.ts'",
           "cwd": "{projectRoot}",
           "idleTimeoutMs": 180000,
           "killAfterMs": 10000
@@ -1172,7 +1176,7 @@
           "cargo-stream-archive"
         ],
         "options": {
-          "command": "bun test --timeout=0 --timings=test-timings.json --shard=8/12 --path-ignore-patterns='**/*-host.test.ts'",
+          "command": "bun test --timeout=0 --timings=test-timings.json --shard=8/16 --path-ignore-patterns='**/*-host.test.ts'",
           "cwd": "{projectRoot}",
           "idleTimeoutMs": 180000,
           "killAfterMs": 10000
@@ -1203,7 +1207,7 @@
           "cargo-stream-archive"
         ],
         "options": {
-          "command": "bun test --timeout=0 --timings=test-timings.json --shard=9/12 --path-ignore-patterns='**/*-host.test.ts'",
+          "command": "bun test --timeout=0 --timings=test-timings.json --shard=9/16 --path-ignore-patterns='**/*-host.test.ts'",
           "cwd": "{projectRoot}",
           "idleTimeoutMs": 180000,
           "killAfterMs": 10000
@@ -1234,7 +1238,7 @@
           "cargo-stream-archive"
         ],
         "options": {
-          "command": "bun test --timeout=0 --timings=test-timings.json --shard=10/12 --path-ignore-patterns='**/*-host.test.ts'",
+          "command": "bun test --timeout=0 --timings=test-timings.json --shard=10/16 --path-ignore-patterns='**/*-host.test.ts'",
           "cwd": "{projectRoot}",
           "idleTimeoutMs": 180000,
           "killAfterMs": 10000
@@ -1265,7 +1269,7 @@
           "cargo-stream-archive"
         ],
         "options": {
-          "command": "bun test --timeout=0 --timings=test-timings.json --shard=11/12 --path-ignore-patterns='**/*-host.test.ts'",
+          "command": "bun test --timeout=0 --timings=test-timings.json --shard=11/16 --path-ignore-patterns='**/*-host.test.ts'",
           "cwd": "{projectRoot}",
           "idleTimeoutMs": 180000,
           "killAfterMs": 10000
@@ -1296,7 +1300,7 @@
           "cargo-stream-archive"
         ],
         "options": {
-          "command": "bun test --timeout=0 --timings=test-timings.json --shard=12/12 --path-ignore-patterns='**/*-host.test.ts'",
+          "command": "bun test --timeout=0 --timings=test-timings.json --shard=12/16 --path-ignore-patterns='**/*-host.test.ts'",
           "cwd": "{projectRoot}",
           "idleTimeoutMs": 180000,
           "killAfterMs": 10000
@@ -1342,6 +1346,130 @@
             "COWSHED_EXECUTABLE": "{workspaceRoot}/packages/6-platform/cowshed/bin/cowshed",
             "TTSC_CACHE_DIR": ".cache/ttsc-plugin-hosts"
           },
+          "idleTimeoutMs": 180000,
+          "killAfterMs": 10000
+        }
+      },
+      "test-shard13": {
+        "executor": "@smoothbricks/nx-plugin:bounded-exec",
+        "cache": true,
+        "inputs": [
+          "...",
+          "default",
+          "^dependencyDefault",
+          "bunToolchain",
+          "{workspaceRoot}/packages/6-platform/cowshed/crates/cowshed-core/src/port_zero.cjs",
+          "{workspaceRoot}/packages/3-compiler/lmao-ttsc/plugin.cjs",
+          {
+            "dependentTasksOutputFiles": "**/test-stream/archive.tar.zst",
+            "transitive": false
+          },
+          {
+            "env": "SMOO_TYPECHECK_TSC"
+          }
+        ],
+        "dependsOn": [
+          "...",
+          "^build",
+          "build",
+          "cargo-stream-archive"
+        ],
+        "options": {
+          "command": "bun test --timeout=0 --timings=test-timings.json --shard=13/16 --path-ignore-patterns='**/*-host.test.ts'",
+          "cwd": "{projectRoot}",
+          "idleTimeoutMs": 180000,
+          "killAfterMs": 10000
+        }
+      },
+      "test-shard14": {
+        "executor": "@smoothbricks/nx-plugin:bounded-exec",
+        "cache": true,
+        "inputs": [
+          "...",
+          "default",
+          "^dependencyDefault",
+          "bunToolchain",
+          "{workspaceRoot}/packages/6-platform/cowshed/crates/cowshed-core/src/port_zero.cjs",
+          "{workspaceRoot}/packages/3-compiler/lmao-ttsc/plugin.cjs",
+          {
+            "dependentTasksOutputFiles": "**/test-stream/archive.tar.zst",
+            "transitive": false
+          },
+          {
+            "env": "SMOO_TYPECHECK_TSC"
+          }
+        ],
+        "dependsOn": [
+          "...",
+          "^build",
+          "build",
+          "cargo-stream-archive"
+        ],
+        "options": {
+          "command": "bun test --timeout=0 --timings=test-timings.json --shard=14/16 --path-ignore-patterns='**/*-host.test.ts'",
+          "cwd": "{projectRoot}",
+          "idleTimeoutMs": 180000,
+          "killAfterMs": 10000
+        }
+      },
+      "test-shard15": {
+        "executor": "@smoothbricks/nx-plugin:bounded-exec",
+        "cache": true,
+        "inputs": [
+          "...",
+          "default",
+          "^dependencyDefault",
+          "bunToolchain",
+          "{workspaceRoot}/packages/6-platform/cowshed/crates/cowshed-core/src/port_zero.cjs",
+          "{workspaceRoot}/packages/3-compiler/lmao-ttsc/plugin.cjs",
+          {
+            "dependentTasksOutputFiles": "**/test-stream/archive.tar.zst",
+            "transitive": false
+          },
+          {
+            "env": "SMOO_TYPECHECK_TSC"
+          }
+        ],
+        "dependsOn": [
+          "...",
+          "^build",
+          "build",
+          "cargo-stream-archive"
+        ],
+        "options": {
+          "command": "bun test --timeout=0 --timings=test-timings.json --shard=15/16 --path-ignore-patterns='**/*-host.test.ts'",
+          "cwd": "{projectRoot}",
+          "idleTimeoutMs": 180000,
+          "killAfterMs": 10000
+        }
+      },
+      "test-shard16": {
+        "executor": "@smoothbricks/nx-plugin:bounded-exec",
+        "cache": true,
+        "inputs": [
+          "...",
+          "default",
+          "^dependencyDefault",
+          "bunToolchain",
+          "{workspaceRoot}/packages/6-platform/cowshed/crates/cowshed-core/src/port_zero.cjs",
+          "{workspaceRoot}/packages/3-compiler/lmao-ttsc/plugin.cjs",
+          {
+            "dependentTasksOutputFiles": "**/test-stream/archive.tar.zst",
+            "transitive": false
+          },
+          {
+            "env": "SMOO_TYPECHECK_TSC"
+          }
+        ],
+        "dependsOn": [
+          "...",
+          "^build",
+          "build",
+          "cargo-stream-archive"
+        ],
+        "options": {
+          "command": "bun test --timeout=0 --timings=test-timings.json --shard=16/16 --path-ignore-patterns='**/*-host.test.ts'",
+          "cwd": "{projectRoot}",
           "idleTimeoutMs": 180000,
           "killAfterMs": 10000
         }
