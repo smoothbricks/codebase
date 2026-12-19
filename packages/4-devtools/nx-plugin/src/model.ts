@@ -692,6 +692,10 @@ export interface DeclaredTargetFacts {
   readonly options?: DeclaredTargetOptionFacts;
   readonly nativeTestOptions?: DeclaredNativeTestOptions;
   readonly configurations?: Readonly<Record<string, DeclaredTargetOptionFacts>>;
+  /** Declared `outputs`: a native build declares what it leaves behind. */
+  readonly outputs?: readonly string[];
+  /** The triple a native executor builds for (`cargo-zigbuild` `target`, `scriptc-native` `triple`). */
+  readonly nativeTriple?: string;
 }
 
 export interface CargoTargetFinalizationFacts {

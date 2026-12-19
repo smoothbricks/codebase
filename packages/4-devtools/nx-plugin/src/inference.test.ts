@@ -47,6 +47,7 @@ import {
   inferTypescriptTargets,
   isBuildOutputPackageJson,
   isManagedPackageJsonSource,
+  nativeOutputPlatform,
   normalizeDirectoryIdentity,
   packageExportsLiveTypeScript,
   planProjectLintCommands,
@@ -1974,5 +1975,48 @@ describe('@smoothbricks/nx-plugin/model and /inference contracts', () => {
     } finally {
       rmSync(workspaceRoot, { recursive: true, force: true });
     }
+  });
+});
+
+describe('nativeOutputPlatform', () => {
+  const host = 'darwin-arm64';
+  const of = (command: string) => nativeOutputPlatform({ command }, host);
+
+  it('is the inferring host for a native build that names no target', () => {
+    expect(of('mkdir -p dist && ../../stsc/.bin/stsc build src/cli.ts --emit=exe --out dist/cli')).toBe(host);
+    expect(of('cargo build --release -p tool')).toBe(host);
+    expect(of('go build -o dist/tool ./cmd/tool')).toBe(host);
+    expect(of('bun build --compile src/cli.ts --outfile dist/cli')).toBe(host);
+    // A triple computed at run time may be the host's.
+    expect(of('for t in a b; do SCRIPTC_TARGET=$t scriptc build src/a.ts -o out/$t.o; done')).toBe(host);
+  });
+
+  it('is the platform a named triple runs on', () => {
+    expect(of('cargo zigbuild --release --target aarch64-unknown-linux-gnu')).toBe('linux-arm64');
+    expect(of('SCRIPTC_TARGET=x86_64-linux-musl scriptc build src/a.ts -o a.o')).toBe('linux-x64');
+    expect(of('GOOS=linux GOARCH=amd64 go build ./cmd/tool')).toBe('linux-x64');
+    expect(of('bun build --compile --target=bun-linux-arm64 src/cli.ts')).toBe('linux-arm64');
+    expect(
+      nativeOutputPlatform(
+        { executor: '@smoothbricks/nx-plugin:scriptc-native', triple: 'aarch64-apple-darwin' },
+        'linux-x64',
+      ),
+    ).toBe('darwin-arm64');
+  });
+
+  it('binds a build with a host-native part to the host', () => {
+    expect(of('cargo build && cargo zigbuild --target x86_64-unknown-linux-gnu')).toBe(host);
+  });
+
+  it('is nothing for WebAssembly, JavaScript or a command that compiles nothing native', () => {
+    expect(of('stsc build src/lib.ts --emit=wasm --out lib.wasm')).toBeUndefined();
+    expect(of('cargo build --target wasm32-unknown-unknown')).toBeUndefined();
+    expect(of('tsc -p tsconfig.build.json && cp -R src/@scriptc dist')).toBeUndefined();
+  });
+
+  it('refuses one command that builds for two named foreign platforms', () => {
+    expect(() =>
+      of('cargo zigbuild --target aarch64-unknown-linux-gnu && cargo zigbuild --target x86_64-unknown-linux-gnu'),
+    ).toThrow('builds native outputs for linux-arm64 and linux-x64');
   });
 });

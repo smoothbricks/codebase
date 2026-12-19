@@ -37,6 +37,7 @@ import {
   CARGO_TEST_GROUP_PREFIX,
   CARGO_TEST_TARGET,
   CARGO_TOOLCHAIN_NAMED_INPUT,
+  CARGO_ZIGBUILD_EXECUTOR,
   cargoCrossTestArchiveFile,
   cargoCrossTestArchiveTargetName,
   cargoCrossTestBuildKeyFile,
@@ -223,6 +224,87 @@ export function resolveHostPlatform(platform: string, architecture: string): Nap
   return targetFamily !== null && targetArchitecture !== null
     ? { architecture: targetArchitecture, targetFamily }
     : null;
+}
+
+/** The platform tag of a host, as targets and workers name it. */
+export function hostPlatformTag(host: NapiPlatform): string {
+  return `${host.targetFamily === 'macos' ? 'darwin' : 'linux'}-${host.architecture}`;
+}
+
+/** What a native build reads to know where its output runs; the command and the executor's triple. */
+export interface NativeBuildFacts {
+  readonly executor?: string;
+  readonly command?: string;
+  readonly triple?: string;
+}
+
+const CARGO_NATIVE_BUILD =
+  /(?:^|\s)cargo(?:\s+\+\S+)?\s+(?:build|rustc|zigbuild)(?:\s|$)|(?:^|\s)cargo-zigbuild\s+build(?:\s|$)/u;
+const STSC_NATIVE_BUILD = /(?:^|[\s/])(?:stsc|scriptc)\s+build(?:\s|$)/u;
+const GO_NATIVE_BUILD = /(?:^|\s)go\s+build(?:\s|$)/u;
+const BUN_COMPILE = /(?:^|\s)bun\s+build\s(?:.*\s)?--compile(?:\s|=|$)/u;
+
+function flagValue(segment: string, flag: string): string | undefined {
+  const match = new RegExp(`(?:^|\\s)${flag}(?:=|\\s+)(\\S+)`, 'u').exec(segment);
+  return match?.[1];
+}
+
+/** The platform a target triple's binaries run on; a WebAssembly triple is portable. */
+function triplePlatform(triple: string, host: string): string | undefined {
+  if (triple.includes('$')) return host;
+  return triple.startsWith('wasm') ? undefined : archiveRunnerPlatform(triple);
+}
+
+function segmentNativePlatform(segment: string, host: string): string | undefined {
+  if (CARGO_NATIVE_BUILD.test(segment)) {
+    const triple = flagValue(segment, '--target');
+    return triple === undefined ? host : triplePlatform(triple, host);
+  }
+  if (STSC_NATIVE_BUILD.test(segment)) {
+    const emit = flagValue(segment, '--emit');
+    if (emit === 'wasm' || emit === 'js') return undefined;
+    const triple = flagValue(segment, '--target') ?? /(?:^|\s)SCRIPTC_TARGET=(\S+)/u.exec(segment)?.[1];
+    return triple === undefined ? host : triplePlatform(triple, host);
+  }
+  if (GO_NATIVE_BUILD.test(segment)) {
+    const goos = /(?:^|\s)GOOS=(\S+)/u.exec(segment)?.[1];
+    const goarch = /(?:^|\s)GOARCH=(\S+)/u.exec(segment)?.[1];
+    if (goos === undefined && goarch === undefined) return host;
+    if (goos === 'js' || goos === 'wasip1') return undefined;
+    const [hostOs, hostArch] = host.split('-');
+    return `${goos ?? hostOs}-${goarch === undefined ? hostArch : goarch === 'amd64' ? 'x64' : goarch}`;
+  }
+  if (BUN_COMPILE.test(segment)) {
+    const target = flagValue(segment, '--target');
+    return target?.startsWith('bun-') ? target.slice('bun-'.length).replace(/-(?:baseline|modern|musl)$/u, '') : host;
+  }
+  return undefined;
+}
+
+/**
+ * What a target's outputs are for when it builds native code: the triple its build names, else
+ * the platform of the host this graph is inferred on. `undefined` when it builds no native output
+ * (a command that compiles nothing native); a triple computed at run time may be the host's.
+ * Ask it only for a target that declares outputs: one that leaves none produces nothing OS-native.
+ * A host-native part binds the whole output to the host; outputs for two named foreign platforms
+ * from one command are refused: one target, one platform.
+ */
+export function nativeOutputPlatform(facts: NativeBuildFacts, host: string): string | undefined {
+  if (facts.executor === CARGO_ZIGBUILD_EXECUTOR || facts.executor === SCRIPTC_NATIVE_EXECUTOR) {
+    return facts.triple === undefined ? host : triplePlatform(facts.triple, host);
+  }
+  if (facts.command === undefined) return undefined;
+  const platforms = new Set<string>();
+  for (const segment of facts.command.split(/&&|\|\||;|\n/u)) {
+    const named = segmentNativePlatform(segment.trim(), host);
+    if (named !== undefined) platforms.add(named);
+  }
+  // Foreign outputs are the same wherever they are cross-built; a host-native one is not.
+  if (platforms.has(host)) return host;
+  if (platforms.size <= 1) return platforms.values().next().value;
+  throw new Error(
+    `builds native outputs for ${[...platforms].sort().join(' and ')}; split it into one target per platform`,
+  );
 }
 
 export function sameHostPlatform(left: NapiPlatform, right: NapiPlatform | null): boolean {
@@ -967,17 +1049,21 @@ export function collectLiveDepHostTsconfigPathsFromFs(fs: WorkspaceFs, depRoot: 
   return found.sort();
 }
 
+/** @establish Array.isArray proves the array arm of the exports union; its elements are exports values. */
+function isPackageExportsArray(value: PackageExportsValue): value is readonly PackageExportsValue[] {
+  return Array.isArray(value);
+}
 export function packageExportsLiveTypeScript(exportsField: PackageExportsValue | undefined): boolean {
   if (exportsField === undefined || exportsField === null) return false;
   if (typeof exportsField === 'string') {
     return /\.(?:[mc]?ts|tsx)$/.test(exportsField) && !/\.d\.[mc]?ts$/.test(exportsField);
   }
-  if (Array.isArray(exportsField)) {
+  if (isPackageExportsArray(exportsField)) {
     return exportsField.some((entry) => packageExportsLiveTypeScript(entry));
   }
-  for (const [key, value] of Object.entries(exportsField)) {
+  for (const key of Object.keys(exportsField)) {
     if (key === 'types') continue;
-    if (packageExportsLiveTypeScript(value)) return true;
+    if (packageExportsLiveTypeScript(exportsField[key])) return true;
   }
   return false;
 }
@@ -2293,13 +2379,32 @@ export function finalizeProjectInference(facts: FinalizeProjectInferenceFacts): 
     facts.ttscHostTarget,
   );
 
+  const host = facts.hostPlatform === null ? undefined : hostPlatformTag(facts.hostPlatform);
   for (const name of new Set([...Object.keys(targets), ...declaredTargetNames])) {
     const target = targets[name];
-    const platform = resolveTargetPlatform(
-      name,
-      declaredTargets[name]?.platform ?? target?.metadata?.platform,
-      facts.platforms,
-    );
+    const declared = declaredTargets[name];
+    const inferredOptions = target?.options;
+    const platform =
+      resolveTargetPlatform(name, declared?.platform ?? target?.metadata?.platform, facts.platforms) ??
+      (host === undefined || (declared?.outputs ?? target?.outputs ?? []).length === 0
+        ? undefined
+        : nativeOutputPlatform(
+            {
+              executor: declared?.executor ?? target?.executor,
+              command:
+                declared?.command ??
+                declared?.options?.command ??
+                (inferredOptions !== undefined && 'command' in inferredOptions ? inferredOptions.command : undefined),
+              triple:
+                declared?.nativeTriple ??
+                (inferredOptions !== undefined && 'triple' in inferredOptions
+                  ? inferredOptions.triple
+                  : inferredOptions !== undefined && 'target' in inferredOptions
+                    ? inferredOptions.target
+                    : undefined),
+            },
+            host,
+          ));
     if (platform !== undefined) {
       targets[name] = { ...target, metadata: { ...target?.metadata, platform } };
     }
@@ -2413,7 +2518,7 @@ export function createCargoCrossTestTargets(
     ].join(' && ');
     return {
       executor: archiveExecutor,
-      metadata: { ...CARGO_PRODUCER_METADATA, targetTriple: triple },
+      metadata: { ...CARGO_PRODUCER_METADATA, platform: archiveRunnerPlatform(triple), targetTriple: triple },
       cache: true,
       inputs: [
         ...inputs,
@@ -2491,7 +2596,7 @@ export function createCargoCrossTestTargets(
 
   const makeBuildTarget = (): InferredTargetConfig => ({
     executor: archiveExecutor,
-    metadata: { ...CARGO_PRODUCER_METADATA, targetTriple: triple },
+    metadata: { ...CARGO_PRODUCER_METADATA, platform: archiveRunnerPlatform(triple), targetTriple: triple },
     cache: true,
     inputs: [
       ...archiveInputs,
@@ -2525,7 +2630,7 @@ export function createCargoCrossTestTargets(
       `--key-file ${keyFile} --archive-file ${archiveFile}${flags} ${toolConfig}`;
     return {
       executor: archiveExecutor,
-      metadata: { ...CARGO_PRODUCER_METADATA, targetTriple: triple },
+      metadata: { ...CARGO_PRODUCER_METADATA, platform: archiveRunnerPlatform(triple), targetTriple: triple },
       cache: true,
       inputs: [
         ...inputs,

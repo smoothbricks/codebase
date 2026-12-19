@@ -424,12 +424,26 @@ function summarizeDeclaredTargets(packageJson: PackageJson): Record<string, Decl
         }
       }
     }
+    const outputs: string[] = [];
+    if (isJsonObject(raw) && Array.isArray(raw.outputs)) {
+      for (const output of raw.outputs) if (typeof output === 'string') outputs.push(output);
+    }
+    const nativeTriple =
+      rawOptions === undefined
+        ? undefined
+        : typeof rawOptions.target === 'string'
+          ? rawOptions.target
+          : typeof rawOptions.triple === 'string'
+            ? rawOptions.triple
+            : undefined;
     summary[name] = {
       ...(isJsonObject(raw) && isJsonObject(raw.metadata) && typeof raw.metadata.platform === 'string'
         ? { platform: raw.metadata.platform }
         : {}),
       ...(executor !== undefined ? { executor } : {}),
       ...(command !== undefined ? { command } : {}),
+      ...(outputs.length > 0 ? { outputs } : {}),
+      ...(nativeTriple !== undefined ? { nativeTriple } : {}),
       ...(dependsOn !== undefined ? { dependsOn } : {}),
       ...(inputs !== undefined ? { inputs } : {}),
       ...(hasDeclaredInputs ? { hasDeclaredInputs: true } : {}),
