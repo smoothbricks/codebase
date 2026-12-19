@@ -51,6 +51,9 @@
   "files": [
     "bin",
     "dist",
+    "src",
+    "!src/**/*.test.ts",
+    "!src/**/__tests__",
     "skills",
     "nix",
     "crates/cowshed-os/test-backstop.d.ts",
