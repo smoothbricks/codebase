@@ -302,6 +302,17 @@ function judge(graph: ProjectGraph, runner: Runner, named: NamedInputs, reads: r
     for (const number of read) evidence[names[number] ?? ''] = file;
     return read;
   });
+  // A runner of a nextest archive reads that archive: its command names it (`nextest run --archive-file`).
+  const runnerConfiguration = configurationOf(taskOf(runner.id));
+  const archive = /--archive-file (\S+)/.exec(commandOf(runnerConfiguration))?.[1];
+  if (archive !== undefined) {
+    const cwd = runnerConfiguration.options?.cwd;
+    const file = posix.join(typeof cwd === 'string' ? cwd : (taskOf(runner.id).projectRoot ?? ''), archive);
+    const read = matching(file, waitsFor.get(runner.id) ?? []);
+    if (read.length === 0) throw new Error(`${runner.id} runs ${file}, which no task it waits for writes`);
+    for (const number of read) evidence[names[number] ?? ''] = `nextest run --archive-file ${archive}`;
+    readNumbers.push(...read);
+  }
   const targets: model.Tgt[] = names.map((id, index) => ({
     $: 'Tgt',
     id: index,
