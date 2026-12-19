@@ -604,14 +604,21 @@ func (t *fileTransformer) transformSourceFile(
 				return node
 			}
 			return f.UpdateBlock(b, stmts, b.MultiLine)
-		case shimast.KindCaseClause, shimast.KindDefaultClause:
-			c := node.AsCaseOrDefaultClause()
+		case shimast.KindCaseClause:
+			c := node.AsCaseClause()
 			expr := visitor.VisitNode(c.Expression)
 			stmts := visitStmtList(c.Statements)
 			if expr == c.Expression && stmts == c.Statements {
 				return node
 			}
-			return f.UpdateCaseOrDefaultClause(c, expr, stmts)
+			return f.UpdateCaseClause(c, expr, stmts)
+		case shimast.KindDefaultClause:
+			d := node.AsDefaultClause()
+			stmts := visitStmtList(d.Statements)
+			if stmts == d.Statements {
+				return node
+			}
+			return f.UpdateDefaultClause(d, stmts)
 		case shimast.KindModuleBlock:
 			m := node.AsModuleBlock()
 			stmts := visitStmtList(m.Statements)

@@ -35,9 +35,9 @@
   # as TTSC_TSGO_BINARY and compiles its plugin hosts against the same source
   # via TTSC_TSGO_SOURCE.
   #
-  # The revision is can1357's perf/checker-speedups-v3 rebased onto
-  # microsoft/TypeScript 28534d760906, the revision ttsc 0.39.3's 7.1 target
-  # pins, so the ttsc plugin hosts build from the same source as the binary.
+  # The revision is vizanto/TypeScript feat/batch-gc-on-v7.1.2 (2a496d11ff),
+  # matching TypeScript 7.1.2 so typecheck, emit, and ttsc plugin hosts all
+  # compile against the exact same compiler source.
   # The source also provides `internal/batch`, the collector pacing of a batch
   # compilation, which ttsc's one-shot plugin hosts call so a host paces the
   # collector as `tsc` does. Its Go module (tsc/, Go 1.27) builds with
@@ -48,17 +48,17 @@
   # module build.
   typecheckTsc = goPkgs.buildGo127Module {
     pname = "tsc";
-    version = "7.1.0-dev-45abdae3";
+    version = "7.1.2-2a496d11";
     src = pkgs.fetchFromGitHub {
       owner = "vizanto";
       repo = "TypeScript";
-      rev = "45abdae3c0318aeb0344389fade330ecc0ff0468";
+      rev = "2a496d11ff3ae758853cb50aabd1381797bc5647";
       sparseCheckout = ["tsc/cmd" "tsc/internal"];
-      hash = "sha256-oqhnxIy4TsQ/vE0SzFsRoUqOjTMlQVMr+WqPyA4o2F4=";
+      hash = "sha256-vOKdtJs7FEJoqNP+FX9DSC/EokXf6atzQtMucIHUhJU=";
     };
     modRoot = "tsc";
     subPackages = ["cmd/tsc"];
-    vendorHash = "sha256-XmN6VfL922FqKUHRnBfGTuEUFbPELf8F6JINVMTz1/w=";
+    vendorHash = "sha256-uOK8ZM6oSDhUNXRIoz49zntm6r9A4PUjyNw3bJvYCoA=";
     env = {
       CGO_ENABLED = "0";
       GOWORK = "off";

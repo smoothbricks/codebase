@@ -59,3 +59,59 @@ index 13b41a12d0e2ea076d99af4d45c495744cf56e07..30533f724f1d09aa86da5bfbc7b20f30
  func (featureProgrammerNamespace) Write(props FeatureProgrammer_WriteProps) *shimast.Node {
    f := nativecontext.NodeFactoryOf(props.Context.Emit)
    initialized := props.Config.Initializer(FeatureProgrammer_InitializerProps{
+diff --git a/native/core/programmers/protobuf/ProtobufDecodeProgrammer.go b/native/core/programmers/protobuf/ProtobufDecodeProgrammer.go
+index df2c9f0..7848086 100644
+--- a/native/core/programmers/protobuf/ProtobufDecodeProgrammer.go
++++ b/native/core/programmers/protobuf/ProtobufDecodeProgrammer.go
+@@ -234,9 +234,7 @@ func protobufDecodeProgrammer_write_object_function_body(props protobufDecodePro
+       Metadata: property.Value,
+     })...)
+   }
+-  clauses = append(clauses, f.NewCaseOrDefaultClause(
+-    shimast.KindDefaultClause,
+-    nil,
++  clauses = append(clauses, f.NewDefaultClause(
+     f.NewNodeList([]*shimast.Node{
+       f.NewExpressionStatement(protobufDecodeProgrammer_callReader("skipType", []*shimast.Node{
+         protobufDecodeProgrammer_bitwise_and(f.NewIdentifier(props.Tag), nativefactories.ExpressionFactory.Number(7, props.Context.Emit), props.Context.Emit),
+@@ -590,8 +588,7 @@ func protobufDecodeProgrammer_caseClause(index int, title string, statements []*
+   }
+   body = append(body, statements...)
+   body = append(body, f.NewBreakStatement(nil))
+-  return f.NewCaseOrDefaultClause(
+-    shimast.KindCaseClause,
++  return f.NewCaseClause(
+     nativefactories.ExpressionFactory.Number(index, emit),
+     f.NewNodeList(body),
+   )
+diff --git a/native/core/schemas/metadata/MetadataDependency.go b/native/core/schemas/metadata/MetadataDependency.go
+index 4f99287..e78c1dd 100644
+--- a/native/core/schemas/metadata/MetadataDependency.go
++++ b/native/core/schemas/metadata/MetadataDependency.go
+@@ -975,7 +975,7 @@ func metadataDependency_exported(module *nativeast.Symbol, declaration *nativeas
+   switch declaration.Kind {
+   case nativeast.KindImportClause:
+     // ast.InternalSymbolNameDefault, which the shim does not re-export.
+-    return nativeast.SymbolExportsOf(module)["default"]
++    return nativeast.SymbolExportsOf(module).Get("default")
+   case nativeast.KindImportSpecifier, nativeast.KindExportSpecifier:
+     name := declaration.PropertyNameOrName()
+     if name == nil {
+@@ -983,7 +983,7 @@ func metadataDependency_exported(module *nativeast.Symbol, declaration *nativeas
+     }
+     switch name.Kind {
+     case nativeast.KindIdentifier, nativeast.KindStringLiteral:
+-      return nativeast.SymbolExportsOf(module)[name.Text()]
++      return nativeast.SymbolExportsOf(module).Get(name.Text())
+     }
+   }
+   return nil
+@@ -1009,7 +1009,7 @@ func metadataDependency_local(declaration *nativeast.Node) *nativeast.Symbol {
+   if locals == nil {
+     return nil
+   }
+-  return locals.Locals[name.Text()]
++  return locals.Locals.Get(name.Text())
+ }
+ 
+ // metadataDependency_moduleSpecifier returns the module specifier of the

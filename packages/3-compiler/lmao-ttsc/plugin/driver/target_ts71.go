@@ -1,5 +1,3 @@
-//go:build ttsc_typescript_7_1
-
 package lmao
 
 import shimast "github.com/microsoft/typescript-go/shim/ast"

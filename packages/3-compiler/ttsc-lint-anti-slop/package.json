@@ -29,7 +29,7 @@
     "!**/*.tsbuildinfo"
   ],
   "dependencies": {
-    "ttsc": "0.40.1",
+    "ttsc": "github:vizanto/ttsc#d272400f15722ec85c150329918443d3ec2ebb72",
     "typescript": "^6.0.3"
   },
   "nx": {

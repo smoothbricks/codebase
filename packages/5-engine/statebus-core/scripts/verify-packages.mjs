@@ -59,10 +59,10 @@ function resolveInstalledManifest(fromManifest, dep) {
 function pinnedConsumerGraph(roots, directDependencies, packedNames) {
   const instances = new Map();
   const queue = [];
-  const addInstance = (path, range) => {
+  const addInstance = (path, range, lockKey = null) => {
     let instance = instances.get(path);
     if (!instance) {
-      instance = { id: path, path, lockKey: null, manifest: readManifest(path), ranges: new Set() };
+      instance = { id: path, path, lockKey, manifest: readManifest(path), ranges: new Set() };
       instances.set(path, instance);
       queue.push(instance);
     }
@@ -135,7 +135,7 @@ function pinnedConsumerGraph(roots, directDependencies, packedNames) {
     return instance;
   };
   const deferredPeers = [];
-  for (const root of roots) addInstance(root.manifestPath, root.version);
+  for (const root of roots) addInstance(root.manifestPath, root.version, root.lockKey ?? null);
   const edges = [];
   const visited = new Set();
   while (queue.length > 0) {
@@ -191,7 +191,7 @@ function pinnedConsumerGraph(roots, directDependencies, packedNames) {
               // A ranged dependency the installed tree lacks is platform-filtered as an exact one is
               // (fsevents, optional and darwin-only, off macOS): the lock records what it resolved to
               // below this package, and that is what a consumer's install on another host gets.
-              const parentKey = lockKeyFor(manifest.name, manifest.version);
+              const parentKey = instance.lockKey ?? lockKeyFor(manifest.name, manifest.version);
               const child = parentKey === null ? null : lockChild(parentKey, dep);
               if (child) {
                 childLockKey = child.key;
@@ -242,6 +242,9 @@ function pinnedConsumerGraph(roots, directDependencies, packedNames) {
     allowed.get(dep).add(version);
   };
   for (const [dep, version] of Object.entries(directDependencies)) allow(dep, version);
+  for (const root of roots) {
+    if (root.lockVersion) allow(root.name, root.lockVersion);
+  }
   for (const edge of edges) allow(edge.dep, edge.version);
   for (const peer of deferredPeers)
     assert.ok(
@@ -399,7 +402,7 @@ try {
           manifests.get(dep.slice('@smoothbricks/'.length)).version,
           `${name}: packed workspace dependency mismatch for ${dep}`,
         );
-      } else external.set(dep, source);
+      } else external.set(dep, { source, declaredRange: version });
     }
     dependencies[packed.name] = `file:${archive}`;
     overrides[packed.name] = dependencies[packed.name];
@@ -413,15 +416,20 @@ try {
   // workspace packages into /tmp made their declarations resolve peers from the
   // workspace/global store, bypassing the consumer's @types/react and hiding
   // dependency-closure problems.
-  for (const dep of ['typescript', '@types/node']) external.set(dep, root);
+  for (const dep of ['typescript', '@types/node']) external.set(dep, { source: root, declaredRange: null });
   for (const dep of ['@types/react', '@types/react-dom', 'react-dom', 'happy-dom'])
-    external.set(dep, packagePath('statebus-react'));
+    external.set(dep, { source: packagePath('statebus-react'), declaredRange: null });
+  const workspaceLock = Bun.JSONC.parse(readFileSync(join(root, 'bun.lock'), 'utf8')).packages;
   const installedRoots = [];
-  for (const [dep, source] of external) {
+  for (const [dep, { source, declaredRange }] of external) {
     const manifestPath = resolveInstalledManifest(join(source, 'package.json'), dep);
-    const version = readManifest(manifestPath).version;
+    const installedVersion = readManifest(manifestPath).version;
+    const isGitSpec = typeof declaredRange === 'string' && declaredRange.includes(':');
+    const version = isGitSpec ? declaredRange : installedVersion;
+    const lockEntry = isGitSpec ? workspaceLock[dep] : null;
+    const lockVersion = lockEntry ? lockedPackageIdentity(lockEntry[0]).version : null;
     dependencies[dep] = version;
-    installedRoots.push({ manifestPath, version });
+    installedRoots.push({ name: dep, manifestPath, version, lockKey: lockEntry ? dep : null, lockVersion });
   }
   // The ordinary check pins the transitive graph to that same frozen install, so its
   // verdict is a function of hashed inputs and Nx may cache it. --fresh instead keeps
@@ -442,6 +450,7 @@ try {
     });
     mkdirSync(join(consumer, 'patches'), { recursive: true });
     cpSync(join(root, flechettePatch.path), join(consumer, flechettePatch.path));
+    cpSync(join(root, 'patches/typia@15.6.0.patch'), join(consumer, 'patches/typia@15.6.0.patch'));
     writeFileSync(
       join(consumer, 'package.json'),
       // These exact prereleases are not on npm yet. Map transitive requests to the
@@ -452,7 +461,10 @@ try {
         type: 'module',
         dependencies,
         overrides,
-        patchedDependencies: { [flechettePatch.package]: flechettePatch.path },
+        patchedDependencies: {
+          [flechettePatch.package]: flechettePatch.path,
+          'typia@15.6.0': 'patches/typia@15.6.0.patch',
+        },
       }),
     );
     // Keep every dependency inside this disposable install, including with Bun's

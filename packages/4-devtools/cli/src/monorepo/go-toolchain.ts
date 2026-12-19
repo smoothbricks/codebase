@@ -95,7 +95,8 @@ export function readGoToolchainPair(
   if (platformPackage === null) {
     return new Error(`ttsc publishes no native package for ${process.platform}-${process.arch}`);
   }
-  const candidates = vendoredVersionCandidates(root, platformPackage, ttscVersion);
+  const platformVersion = ttscPackage.optionalDependencies?.[`@ttsc/${platformPackage}`] ?? ttscVersion;
+  const candidates = vendoredVersionCandidates(root, platformPackage, platformVersion);
   const vendoredPath = candidates.find((path) => existsSync(path));
   if (vendoredPath === undefined) {
     return new Error(

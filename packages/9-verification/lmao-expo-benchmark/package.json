@@ -26,7 +26,7 @@
     "@smoothbricks/lmao-ttsc": "workspace:*",
     "@ttsc/metro": "0.40.1",
     "@types/react": "^19.3.3",
-    "ttsc": "0.40.1",
+    "ttsc": "github:vizanto/ttsc#d272400f15722ec85c150329918443d3ec2ebb72",
     "typescript": "^6.0.3"
   },
   "nx": {

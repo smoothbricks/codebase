@@ -30,7 +30,7 @@
     "nx": "24.1.1",
     "oxlint-plugin-react-doctor": "^0.9.23",
     "tslib": "^2.9.1",
-    "ttsc": "0.40.1",
+    "ttsc": "github:vizanto/ttsc#d272400f15722ec85c150329918443d3ec2ebb72",
     "typescript": "^6.0.3",
     "typia": "15.6.0",
     "verdaccio": "6.8.0"
@@ -319,7 +319,6 @@
     "@conloca/content-api@0.1.16": "patches/@conloca%2Fcontent-api@0.1.16.patch",
     "@conloca/astro-cms@0.1.16": "patches/@conloca%2Fastro-cms@0.1.16.patch",
     "nx@24.1.1": "patches/nx@24.1.1.patch",
-    "ttsc@0.40.1": "patches/ttsc@0.40.1.patch",
     "typia@15.6.0": "patches/typia@15.6.0.patch",
     "@typia/interface@15.6.0": "patches/@typia%2Finterface@15.6.0.patch"
   },
