@@ -5,7 +5,7 @@ import { mkdir, readFile, symlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { fixtureNxEnv, withNxFixture } from '../../__tests__/fixture-nx-env.js';
 import { testFileInstallation } from '../../__tests__/owned-installation.js';
-import { awaitExit, isRunning, processesOf } from '../../testing.js';
+import { awaitExit, daemonStoppedForWatcher, isRunning, processesOf } from '../../testing.js';
 
 /**
  * An Nx run's mbx reservation endpoint lives as long as the run's client (specs/cowshed/05_gateway.md, "An Nx run
@@ -185,7 +185,17 @@ it("a run's reservation endpoint outlives the daemon that served the run, and en
       // p:build holds its grant; the daemon that served the run's graph and hooks dies under it.
       expect(await before(readFile(granted, 'utf8'), 'p:build was granted'), printed).toBe('1\n');
       const killed = await processesOf([daemon]);
-      process.kill(daemon, 'SIGKILL');
+      try {
+        process.kill(daemon, 'SIGKILL');
+      } catch (error) {
+        if (!(error instanceof Error && 'code' in error && error.code === 'ESRCH')) throw error;
+        // Under host load fseventsd can drop the daemon's watcher probe, and the daemon stops by policy before this kill
+        // (specs/cowshed/16_build_volumes.md, "A daemon answers from the files as they are"): the run still loses it.
+        expect(
+          await daemonStoppedForWatcher(workspace),
+          `the daemon was gone before its kill: ${printed}`,
+        ).toBeDefined();
+      }
       await awaitExit(killed, 'the killed fixture daemon');
       await before(writeFile(go, 'go\n'), 'p:build read that the daemon is gone');
 

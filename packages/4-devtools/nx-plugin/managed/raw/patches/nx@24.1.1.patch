@@ -1820,6 +1820,67 @@ index 0000000000000000000000000000000000000000..a3020e12bc219b7cbedb441a0a049ca8
 +    (0, node_fs_1.rmSync)(probePath, { force: true });
 +  }
 +}
+diff --git a/dist/src/daemon/server/file-watching/watcher-proof-admission.d.ts b/dist/src/daemon/server/file-watching/watcher-proof-admission.d.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..075995f139fcfc8e0dc29950120381d193ada310
+--- /dev/null
++++ b/dist/src/daemon/server/file-watching/watcher-proof-admission.d.ts
+@@ -0,0 +1,7 @@
++/** The fields of a daemon request that decide whether it waits for a watcher probe. */
++export interface WatcherProofRequest {
++    readonly type: string;
++    readonly fromPluginWorker?: boolean;
++}
++export declare function answersFromFiles(payload: WatcherProofRequest): boolean;
++export declare function needsWatcherProof(payload: WatcherProofRequest, connectionProven: boolean): boolean;
+\ No newline at end of file
+diff --git a/dist/src/daemon/server/file-watching/watcher-proof-admission.js b/dist/src/daemon/server/file-watching/watcher-proof-admission.js
+new file mode 100644
+index 0000000000000000000000000000000000000000..76f499168c8ea313cce30d8600e3ab88701d9636
+--- /dev/null
++++ b/dist/src/daemon/server/file-watching/watcher-proof-admission.js
+@@ -0,0 +1,40 @@
++"use strict";
++// Which requests the daemon answers only once its file watcher is proven current (watch-probe.js), apart from the
++// connection they arrive on.
++Object.defineProperty(exports, "__esModule", { value: true });
++exports.answersFromFiles = answersFromFiles;
++exports.needsWatcherProof = needsWatcherProof;
++const configure_ai_agents_1 = require("../../message-types/configure-ai-agents");
++const force_shutdown_1 = require("../../message-types/force-shutdown");
++const nx_console_1 = require("../../message-types/nx-console");
++const register_project_graph_listener_1 = require("../../message-types/register-project-graph-listener");
++/**
++ * Whether the answer to `payload` depends on the workspace's files: every
++ * request except liveness, shutdown, subscriptions and the Nx Console and AI
++ * agent status, which read none.
++ */
++function answersFromFiles(payload) {
++    return !(payload.type === 'PING' ||
++        payload.type === 'REQUEST_SHUTDOWN' ||
++        payload.type === 'REGISTER_FILE_WATCHER' ||
++        (0, register_project_graph_listener_1.isRegisterProjectGraphListenerMessage)(payload) ||
++        (0, force_shutdown_1.isHandleForceShutdownMessage)(payload) ||
++        (0, nx_console_1.isHandleGetNxConsoleStatusMessage)(payload) ||
++        (0, nx_console_1.isHandleSetNxConsolePreferenceAndInstallMessage)(payload) ||
++        (0, configure_ai_agents_1.isHandleGetConfigureAiAgentsStatusMessage)(payload) ||
++        (0, configure_ai_agents_1.isHandleResetConfigureAiAgentsStatusMessage)(payload));
++}
++/**
++ * Whether `payload` waits for a watcher probe before it is answered: the first
++ * request on a connection (`connectionProven` false) that is answered from the
++ * workspace's files. An nx command opens its connection when it starts, so it
++ * sees every write made before it; later requests on the connection are served
++ * as Nx always did, so a write another process makes while the command runs is
++ * as visible as it was. A plugin worker's request (`fromPluginWorker`) is no
++ * command and makes no probe: it nests in a daemon operation already current,
++ * the watcher's own recompute, which must read that recompute's files, or a
++ * command whose connection made its probe.
++ */
++function needsWatcherProof(payload, connectionProven) {
++    return answersFromFiles(payload) && !payload.fromPluginWorker && !connectionProven;
++}
+\ No newline at end of file
 diff --git a/dist/src/daemon/server/handle-hash-tasks.js b/dist/src/daemon/server/handle-hash-tasks.js
 index b05967a1a6fc2e726db31dbfb958999354c7c8a8..72a323fd82886ce222b4036ba3483e797e54dc8f 100644
 --- a/dist/src/daemon/server/handle-hash-tasks.js
@@ -1995,6 +2056,78 @@ index 2d5c114ed5c9b2b55acd614d8c306fabc362b408..00000000000000000000000000000000
 -        };
 -    }
 -}
+diff --git a/dist/src/daemon/server/ignore-filter-verdict.d.ts b/dist/src/daemon/server/ignore-filter-verdict.d.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..107731904b086999cb397afa6f1efa4cf755072e
+--- /dev/null
++++ b/dist/src/daemon/server/ignore-filter-verdict.d.ts
+@@ -0,0 +1,20 @@
++/** A stat's change times, in the filesystem's nanoseconds. */
++export interface ChangeStamp {
++    readonly ctimeNs: bigint;
++    readonly mtimeNs: bigint;
++}
++/** What the daemon knows of an ignore file's bytes. */
++export interface IgnoreFileBytes {
++    /** The hash of the bytes the watch's filter read, or undefined for a file it is not known to have read. */
++    readonly readHash: string | undefined;
++    /** The hash of the bytes on disk now, or null for a file that is gone. */
++    readonly currentHash: string | null;
++}
++export declare function latestChange(stamp: ChangeStamp): bigint;
++export declare function changedBefore(stamp: ChangeStamp | undefined, readFrom: bigint): boolean;
++export declare function filterHoldsBytes(file: IgnoreFileBytes & {
++    readonly unchangedSinceRead: boolean;
++}): boolean;
++export declare function ignoreFileStale(file: IgnoreFileBytes & {
++    readonly tracked: boolean;
++}): boolean;
+\ No newline at end of file
+diff --git a/dist/src/daemon/server/ignore-filter-verdict.js b/dist/src/daemon/server/ignore-filter-verdict.js
+new file mode 100644
+index 0000000000000000000000000000000000000000..586f7c420a7684259503cfd93316e500dd184521
+--- /dev/null
++++ b/dist/src/daemon/server/ignore-filter-verdict.js
+@@ -0,0 +1,38 @@
++"use strict";
++// The decisions of the daemon's ignore-file stop (restart-checks.js), apart from the files and stats they are taken
++// from. Nx 24's watch reads its ignore rules once, as it starts and before its scan, so a change to an ignore file
++// needs a new daemon unless the watch's filter already holds the file's bytes.
++Object.defineProperty(exports, "__esModule", { value: true });
++exports.latestChange = latestChange;
++exports.changedBefore = changedBefore;
++exports.filterHoldsBytes = filterHoldsBytes;
++exports.ignoreFileStale = ignoreFileStale;
++/** The later of a stat's ctime and mtime, in the filesystem's nanoseconds. */
++function latestChange(stamp) {
++    return stamp.ctimeNs > stamp.mtimeNs ? stamp.ctimeNs : stamp.mtimeNs;
++}
++/**
++ * Whether a path whose stat is `stamp` (undefined: the path is gone) is unchanged since `readFrom`, a change time
++ * from the same filesystem clock: file timestamps can lag the system clock or be truncated, so only that orders them.
++ */
++function changedBefore(stamp, readFrom) {
++    return stamp !== undefined && latestChange(stamp) < readFrom;
++}
++/**
++ * Whether the filter holds an ignore file's bytes: the file and the directory entry naming it are unchanged since the
++ * filter read its rules, or its bytes (`currentHash`, null for a file that is gone) are the ones the filter read
++ * (`readHash`, undefined for a file it is not known to have read). A table hash an adopted files archive proved for
++ * older bytes then differs from the disk with the filter current, and a change only corrects the table.
++ */
++function filterHoldsBytes(file) {
++    return file.unchangedSinceRead || (file.readHash !== undefined && file.currentHash === file.readHash);
++}
++/**
++ * Whether a watch event naming an ignore file leaves the filter stale: one the filter read whose bytes moved or that
++ * is gone, or a tracked workspace file it is not known to have read (one written between the watch's read and the
++ * daemon's). A rewrite with the same bytes (a checkout, a formatter) keeps the filter current, and so does an
++ * untracked ignore file, under an ignored directory, which no rule comes from.
++ */
++function ignoreFileStale(file) {
++    return file.readHash !== undefined ? file.currentHash !== file.readHash : file.tracked;
++}
+\ No newline at end of file
 diff --git a/dist/src/daemon/server/latest-nx.js b/dist/src/daemon/server/latest-nx.js
 index 59689127c457a683656aec3ea2ea648a44977f5b..4fef4c1d372ee623411f53a749fd4378eb1735a4 100644
 --- a/dist/src/daemon/server/latest-nx.js
@@ -2158,10 +2291,10 @@ index e99e10b616b35b81b1060b25eeb0acc2351c4776..66d6e21694a0a8607e7841167dd8d31c
 +/** Stops the daemon, naming `reason` in its log: its file watcher stopped delivering. */
 +export declare function stopDaemonForStoppedWatcher(reason: string): void;
 diff --git a/dist/src/daemon/server/restart-checks.js b/dist/src/daemon/server/restart-checks.js
-index e692c3cfc73bacf3252e117d4e895b981412f4b9..5be1211d5f00b81cb10bd3dba111a360c9a878b4 100644
+index e692c3cfc73bacf3252e117d4e895b981412f4b9..022d54f7012dd63746e6a047ededa121ef12d510 100644
 --- a/dist/src/daemon/server/restart-checks.js
 +++ b/dist/src/daemon/server/restart-checks.js
-@@ -1,22 +1,47 @@
+@@ -1,22 +1,48 @@
  "use strict";
  Object.defineProperty(exports, "__esModule", { value: true });
 -exports.relativeServerProcess = void 0;
@@ -2196,6 +2329,7 @@ index e692c3cfc73bacf3252e117d4e895b981412f4b9..5be1211d5f00b81cb10bd3dba111a360
 -// importing server.ts starts a server.
 +const workspace_context_1 = require("../../utils/workspace-context");
 +const cache_directory_1 = require("../../utils/cache-directory");
++const ignore_filter_verdict_1 = require("./ignore-filter-verdict");
 +// Adapted from nrwl/nx#37113. Kept apart from server.js: importing it starts a server.
  let daemon;
 -function registerDaemonForRestartChecks(server, sockets) {
@@ -2215,7 +2349,7 @@ index e692c3cfc73bacf3252e117d4e895b981412f4b9..5be1211d5f00b81cb10bd3dba111a360
  /**
   * The daemon's own process file, workspace-relative. It lives under the
   * hardcoded-ignored .nx/workspace-data, so the watch admits it explicitly;
-@@ -42,36 +67,583 @@ function changedPaths(batch) {
+@@ -42,36 +68,585 @@ function changedPaths(batch) {
  const IGNORE_FILE_NAMES = ['.gitignore', '.nxignore'];
  /**
   * The watch's ignore rules are fixed when it starts, so an ignore-file edit
@@ -2244,19 +2378,26 @@ index e692c3cfc73bacf3252e117d4e895b981412f4b9..5be1211d5f00b81cb10bd3dba111a360
 +/** Whether the watch's filter holds the bytes the workspace-relative ignore file `file` has now. */
 +function filterHoldsBytesOf(file) {
 +    const path = (0, path_1.join)(workspace_root_1.workspaceRoot, file);
-+    if (unchangedSinceFilterRead(path) && unchangedSinceFilterRead((0, path_1.dirname)(path)))
-+        return true;
-+    const read = ignoreFilesReadBytes?.get(file);
-+    // hashFile answers null for a file that is gone, which no read hash is.
-+    return read !== undefined && (0, native_1.hashFile)(path) === read;
++    return (0, ignore_filter_verdict_1.filterHoldsBytes)({
++        unchangedSinceRead: unchangedSinceFilterRead(path) && unchangedSinceFilterRead((0, path_1.dirname)(path)),
++        readHash: ignoreFilesReadBytes?.get(file),
++        // hashFile answers null for a file that is gone, which no read hash is.
++        currentHash: (0, native_1.hashFile)(path),
++    });
 +}
 +function isIgnoreFile(path) {
 +    return IGNORE_FILE_NAMES.includes(path.slice(path.lastIndexOf('/') + 1));
 +}
-+/** The later of a path's ctime and mtime, in the filesystem's nanoseconds. */
-+function changedAt(path) {
-+    const stat = (0, fs_1.statSync)(path, { bigint: true });
-+    return stat.ctimeNs > stat.mtimeNs ? stat.ctimeNs : stat.mtimeNs;
++/** The change stamp of `path`, or undefined when it is gone. */
++function changeStampOf(path) {
++    try {
++        return (0, fs_1.statSync)(path, { bigint: true });
++    }
++    catch (error) {
++        if (error.code === 'ENOENT')
++            return undefined;
++        throw error;
++    }
 +}
 +// The filesystem's own time, in nanoseconds, just before the daemon's watch
 +// read the ignore files its filter is built from: the change time of a probe it
@@ -2269,7 +2410,7 @@ index e692c3cfc73bacf3252e117d4e895b981412f4b9..5be1211d5f00b81cb10bd3dba111a360
 +    const probe = (0, path_1.join)(cache_directory_1.workspaceDataDirectory, `.watch-start-${process.pid}`);
 +    (0, fs_1.writeFileSync)(probe, '');
 +    try {
-+        filterReadFrom = changedAt(probe);
++        filterReadFrom = (0, ignore_filter_verdict_1.latestChange)((0, fs_1.statSync)(probe, { bigint: true }));
 +    }
 +    finally {
 +        (0, fs_1.unlinkSync)(probe);
@@ -2277,14 +2418,7 @@ index e692c3cfc73bacf3252e117d4e895b981412f4b9..5be1211d5f00b81cb10bd3dba111a360
 +}
 +/** Whether `path` is unchanged since the filter's read; a path that is gone is not. */
 +function unchangedSinceFilterRead(path) {
-+    try {
-+        return changedAt(path) < filterReadFrom;
-+    }
-+    catch (error) {
-+        if (error.code === 'ENOENT')
-+            return false;
-+        throw error;
-+    }
++    return (0, ignore_filter_verdict_1.changedBefore)(changeStampOf(path), filterReadFrom);
 +}
 +// The ignore files whose bytes the watch's filter is known to hold: each one's
 +// content hash, by workspace-relative path. Nx 24's watch reads its ignore
@@ -2334,10 +2468,12 @@ index e692c3cfc73bacf3252e117d4e895b981412f4b9..5be1211d5f00b81cb10bd3dba111a360
 +    const unread = paths.filter((path) => !read.has(path));
 +    const tracked = new Set(unread.length > 0 ? (0, workspace_context_1.trackedFilesInContext)(workspace_root_1.workspaceRoot, unread) : []);
 +    for (const path of paths) {
-+        // hashFile answers null for a file that is gone, which no read hash is.
-+        const stale = read.has(path)
-+            ? (0, native_1.hashFile)((0, path_1.join)(workspace_root_1.workspaceRoot, path)) !== read.get(path)
-+            : tracked.has(path);
++        const stale = (0, ignore_filter_verdict_1.ignoreFileStale)({
++            readHash: read.get(path),
++            // hashFile answers null for a file that is gone, which no read hash is.
++            currentHash: read.has(path) ? (0, native_1.hashFile)((0, path_1.join)(workspace_root_1.workspaceRoot, path)) : null,
++            tracked: tracked.has(path),
++        });
 +        if (stale) {
              stopDaemon('Stopping the daemon the set of ignored files changed (native)');
              return true;
@@ -2812,7 +2948,7 @@ index e692c3cfc73bacf3252e117d4e895b981412f4b9..5be1211d5f00b81cb10bd3dba111a360
 +    (0, shutdown_utils_1.handleServerProcessTerminationWithRestart)({ server: daemon.server, reason, sockets: daemon.sockets, notice });
  }
 diff --git a/dist/src/daemon/server/server.js b/dist/src/daemon/server/server.js
-index 3e15e9d3501ace3fc8ace1125bc3cd71695d683c..ca54475c729461ca8683511cc994e2ec963a0b84 100644
+index 3e15e9d3501ace3fc8ace1125bc3cd71695d683c..f785f30553cf91e6254fb01245439efee30d6bc6 100644
 --- a/dist/src/daemon/server/server.js
 +++ b/dist/src/daemon/server/server.js
 @@ -8,16 +8,12 @@ const fs_1 = require("fs");
@@ -2832,7 +2968,7 @@ index 3e15e9d3501ace3fc8ace1125bc3cd71695d683c..ca54475c729461ca8683511cc994e2ec
  const installed_nx_version_1 = require("../../utils/installed-nx-version");
  const logger_1 = require("../logger");
  const configure_ai_agents_1 = require("../message-types/configure-ai-agents");
-@@ -35,12 +31,12 @@ const glob_1 = require("../message-types/glob");
+@@ -35,12 +31,13 @@ const glob_1 = require("../message-types/glob");
  const hash_glob_1 = require("../message-types/hash-glob");
  const nx_console_1 = require("../message-types/nx-console");
  const register_project_graph_listener_1 = require("../message-types/register-project-graph-listener");
@@ -2843,11 +2979,12 @@ index 3e15e9d3501ace3fc8ace1125bc3cd71695d683c..ca54475c729461ca8683511cc994e2ec
  const file_change_events_1 = require("./file-watching/file-change-events");
  const file_watcher_sockets_1 = require("./file-watching/file-watcher-sockets");
 +const watch_probe_1 = require("./file-watching/watch-probe");
++const watcher_proof_admission_1 = require("./file-watching/watcher-proof-admission");
 +const local_plugin_source_1 = require("../../project-graph/plugins/local-plugin-source");
  const handle_configure_ai_agents_1 = require("./handle-configure-ai-agents");
  const handle_context_file_data_1 = require("./handle-context-file-data");
  const handle_flush_sync_generator_changes_to_disk_1 = require("./handle-flush-sync-generator-changes-to-disk");
-@@ -60,8 +56,6 @@ const handle_outputs_tracking_1 = require("./handle-outputs-tracking");
+@@ -60,8 +57,6 @@ const handle_outputs_tracking_1 = require("./handle-outputs-tracking");
  const handle_process_in_background_1 = require("./handle-process-in-background");
  const handle_request_project_graph_1 = require("./handle-request-project-graph");
  const handle_request_shutdown_1 = require("./handle-request-shutdown");
@@ -2856,7 +2993,7 @@ index 3e15e9d3501ace3fc8ace1125bc3cd71695d683c..ca54475c729461ca8683511cc994e2ec
  const handle_update_workspace_context_1 = require("./handle-update-workspace-context");
  const handle_watch_events_1 = require("./handle-watch-events");
  const project_graph_incremental_recomputation_1 = require("./project-graph-incremental-recomputation");
-@@ -70,7 +64,6 @@ const project_graph_listener_sockets_1 = require("./project-graph-listener-socke
+@@ -70,7 +65,6 @@ const project_graph_listener_sockets_1 = require("./project-graph-listener-socke
  const shutdown_utils_1 = require("./shutdown-utils");
  const sync_generators_1 = require("./sync-generators");
  const workspace_context_1 = require("../../utils/workspace-context");
@@ -2864,7 +3001,7 @@ index 3e15e9d3501ace3fc8ace1125bc3cd71695d683c..ca54475c729461ca8683511cc994e2ec
  let workspaceWatcherError;
  global.NX_DAEMON = true;
  process.env.NX_DAEMON_PROCESS = 'true';
-@@ -102,11 +95,17 @@ const server = (0, net_1.createServer)(async (socket) => {
+@@ -102,11 +96,17 @@ const server = (0, net_1.createServer)(async (socket) => {
          numberOfOpenConnections -= 1;
          exports.openSockets.delete(socket);
          logger_1.serverLogger.log(`Closed a connection. Number of open connections: ${numberOfOpenConnections}`);
@@ -2882,7 +3019,7 @@ index 3e15e9d3501ace3fc8ace1125bc3cd71695d683c..ca54475c729461ca8683511cc994e2ec
  async function handleMessage(socket, data) {
      if (workspaceWatcherError) {
          await (0, shutdown_utils_1.respondWithErrorAndExit)(socket, `File watcher error in the workspace '${workspace_root_1.workspaceRoot}'.`, workspaceWatcherError);
-@@ -139,14 +138,46 @@ async function handleMessage(socket, data) {
+@@ -139,14 +139,40 @@ async function handleMessage(socket, data) {
              return;
          }
      }
@@ -2895,17 +3032,11 @@ index 3e15e9d3501ace3fc8ace1125bc3cd71695d683c..ca54475c729461ca8683511cc994e2ec
          await (0, handle_client_env_1.handleClientEnv)(payload.env, socket);
      }
 +    // The first request on a connection that is answered from the workspace's
-+    // files waits until every write made before it has reached the daemon: an
-+    // nx command opens its connection when it starts, so it sees every write
-+    // made before it. Later requests on the connection are served as Nx
-+    // always did, so a write another process makes while the command runs is
-+    // as visible as it was. A watcher that stopped delivering stops the daemon
-+    // instead; the client is told so first, and continues without a daemon at
-+    // once. A plugin worker's request (`fromPluginWorker`) is no command and
-+    // makes no probe: it nests in a daemon operation already current, the
-+    // watcher's own recompute, which must read that recompute's files, or a
-+    // command whose connection made its probe.
-+    if (answersFromFiles(payload) && !payload.fromPluginWorker && !provenConnections.has(socket)) {
++    // files waits until every write made before it has reached the daemon
++    // (watcher-proof-admission.js). A watcher that stopped delivering stops the
++    // daemon instead; the client is told so first, and continues without a
++    // daemon at once.
++    if ((0, watcher_proof_admission_1.needsWatcherProof)(payload, provenConnections.has(socket))) {
 +        const stopped = await (0, watch_probe_1.proveWatcherCurrent)();
 +        if (stopped !== undefined) {
 +            const error = new Error(`The Nx daemon stopped: ${stopped}. This command continues without it.`);
@@ -2930,7 +3061,7 @@ index 3e15e9d3501ace3fc8ace1125bc3cd71695d683c..ca54475c729461ca8683511cc994e2ec
      }
      else if (payload.type === 'HASH_TASKS') {
          await handleResult(socket, 'HASH_TASKS', () => (0, handle_hash_tasks_1.handleHashTasks)(payload), mode);
-@@ -206,15 +237,6 @@ async function handleMessage(socket, data) {
+@@ -206,15 +232,6 @@ async function handleMessage(socket, data) {
      else if ((0, hash_glob_1.isHandleHashMultiGlobMessage)(payload)) {
          await handleResult(socket, hash_glob_1.HASH_GLOB, () => (0, handle_hash_glob_1.handleHashMultiGlob)(payload.globGroups), mode);
      }
@@ -2946,7 +3077,7 @@ index 3e15e9d3501ace3fc8ace1125bc3cd71695d683c..ca54475c729461ca8683511cc994e2ec
      else if ((0, force_shutdown_1.isHandleForceShutdownMessage)(payload)) {
          await handleResult(socket, 'FORCE_SHUTDOWN', () => (0, handle_force_shutdown_1.handleForceShutdown)(server), mode);
      }
-@@ -236,12 +258,6 @@ async function handleMessage(socket, data) {
+@@ -236,12 +253,6 @@ async function handleMessage(socket, data) {
      else if ((0, update_workspace_context_1.isHandleUpdateWorkspaceContextMessage)(payload)) {
          await handleResult(socket, update_workspace_context_1.UPDATE_WORKSPACE_CONTEXT, () => (0, handle_update_workspace_context_1.handleUpdateWorkspaceContext)(payload.createdFiles, payload.updatedFiles, payload.deletedFiles), mode);
      }
@@ -2959,30 +3090,7 @@ index 3e15e9d3501ace3fc8ace1125bc3cd71695d683c..ca54475c729461ca8683511cc994e2ec
      else if ((0, nx_console_1.isHandleGetNxConsoleStatusMessage)(payload)) {
          await handleResult(socket, nx_console_1.GET_NX_CONSOLE_STATUS, () => (0, handle_nx_console_1.handleGetNxConsoleStatus)(), mode);
      }
-@@ -258,6 +274,22 @@ async function handleMessage(socket, data) {
-         await (0, shutdown_utils_1.respondWithErrorAndExit)(socket, `Invalid payload from the client`, new Error(`Unsupported payload sent to daemon server: ${(0, consume_messages_from_socket_1.describeMessage)(unparsedPayload, { maxBytes: 200 })}`));
-     }
- }
-+/**
-+ * Whether the answer to `payload` depends on the workspace's files: every
-+ * request except liveness, shutdown, subscriptions and the Nx Console and AI
-+ * agent status, which read none.
-+ */
-+function answersFromFiles(payload) {
-+    return !(payload.type === 'PING' ||
-+        payload.type === 'REQUEST_SHUTDOWN' ||
-+        payload.type === 'REGISTER_FILE_WATCHER' ||
-+        (0, register_project_graph_listener_1.isRegisterProjectGraphListenerMessage)(payload) ||
-+        (0, force_shutdown_1.isHandleForceShutdownMessage)(payload) ||
-+        (0, nx_console_1.isHandleGetNxConsoleStatusMessage)(payload) ||
-+        (0, nx_console_1.isHandleSetNxConsolePreferenceAndInstallMessage)(payload) ||
-+        (0, configure_ai_agents_1.isHandleGetConfigureAiAgentsStatusMessage)(payload) ||
-+        (0, configure_ai_agents_1.isHandleResetConfigureAiAgentsStatusMessage)(payload));
-+}
- async function handleResult(socket, type, hrFn, mode, respondToError = shutdown_utils_1.respondWithErrorAndExit) {
-     let hr;
-     const startMark = new Date();
-@@ -283,9 +315,10 @@ async function handleResult(socket, type, hrFn, mode, respondToError = shutdown_
+@@ -283,9 +294,10 @@ async function handleResult(socket, type, hrFn, mode, respondToError = shutdown_
      logger_1.serverLogger.log(`Handled ${mode} message ${type}. Handling time: ${doneHandlingMark.getTime() - startMark.getTime()}. Response time: ${endMark.getTime() - doneHandlingMark.getTime()}.`);
  }
  function handleInactivityTimeout() {
@@ -2995,7 +3103,7 @@ index 3e15e9d3501ace3fc8ace1125bc3cd71695d683c..ca54475c729461ca8683511cc994e2ec
          (0, shutdown_utils_1.resetInactivityTimeout)(handleInactivityTimeout);
      }
      else {
-@@ -314,35 +347,21 @@ function registerProcessTerminationListeners() {
+@@ -314,35 +326,21 @@ function registerProcessTerminationListeners() {
          sockets: exports.openSockets,
      }));
  }
@@ -3045,7 +3153,7 @@ index 3e15e9d3501ace3fc8ace1125bc3cd71695d683c..ca54475c729461ca8683511cc994e2ec
      }
  }
  /**
-@@ -365,6 +384,10 @@ const handleWorkspaceChanges = (err, batch) => {
+@@ -365,6 +363,10 @@ const handleWorkspaceChanges = (err, batch) => {
              (0, file_watcher_sockets_1.notifyFileWatcherSocketsOfError)(error);
              return;
          }
@@ -3056,7 +3164,7 @@ index 3e15e9d3501ace3fc8ace1125bc3cd71695d683c..ca54475c729461ca8683511cc994e2ec
          (0, project_graph_incremental_recomputation_1.routeAppliedChanges)(batch);
      }
      catch (err) {
-@@ -374,68 +397,90 @@ const handleWorkspaceChanges = (err, batch) => {
+@@ -374,68 +376,90 @@ const handleWorkspaceChanges = (err, batch) => {
          (0, file_watcher_sockets_1.notifyFileWatcherSocketsOfError)(err);
      }
  };
@@ -3187,7 +3295,7 @@ index 3e15e9d3501ace3fc8ace1125bc3cd71695d683c..ca54475c729461ca8683511cc994e2ec
      return new Promise(async (resolve, reject) => {
          // `listen` reports a failed bind asynchronously on the server, which the
          // try below cannot catch — without this an EACCES became an uncaught
-@@ -461,33 +506,16 @@ async function startServer() {
+@@ -461,33 +485,16 @@ async function startServer() {
                              // Best effort; the 0700 socket directory is the primary control.
                          }
                      }

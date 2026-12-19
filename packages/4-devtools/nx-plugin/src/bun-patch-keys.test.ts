@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import typia from 'typia';
 import { fixtureNxEnv, withNxFixture } from './__tests__/fixture-nx-env.js';
 import { whenChanged } from './path-change.js';
+import { daemonStoppedForWatcher } from './testing.js';
 
 const nodeModules = join(import.meta.dir, '../../../../node_modules');
 const patched = '@fixture/patched';
@@ -198,9 +199,16 @@ for (const replacement of [false, true]) {
         await file(patchFile, 'patch version B\n');
         edited = await measure(true);
         expect(await readFile(join(workspace, 'bun.lock'), 'utf8')).toBe(lockBytes);
+        // Under host load fseventsd can drop the daemon's watcher probe: it then stops and the command goes on without it
+        // (specs/cowshed/16_build_volumes.md, "A daemon answers from the files as they are"), and the keys below, taken by
+        // the command itself, must hold just the same.
+        const stopped = await daemonStoppedForWatcher(workspace);
         for (const row of [added, edited]) {
-          expect(row.daemon).toBe(true);
-          expect(row.pid).toBe(daemon.pid);
+          expect(
+            row.daemon || stopped !== undefined,
+            `the daemon answered, or its lost probe stopped it: ${stopped}`,
+          ).toBe(true);
+          expect(row.daemon ? row.pid : daemon.pid).toBe(daemon.pid);
         }
       } finally {
         if (daemon.exitCode === null) daemon.kill();

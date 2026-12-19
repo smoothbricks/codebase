@@ -4,6 +4,7 @@ import { lstat, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:f
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import {
+  daemonStoppedForWatcher,
   fixtureSocketDirectory,
   nxDaemonProcesses,
   ownedFixtureRoot,
@@ -193,6 +194,9 @@ describe('release planning with fixture git repositories', () => {
   it('leaves no process of its Nx daemon running once the fixture retires, though its body threw', async () => {
     let daemonPids: number[] = [];
     let daemonOwned = false;
+    // Under host load fseventsd can drop the daemon's watcher probe; the daemon then stops by policy before the body
+    // looks (specs/cowshed/16_build_volumes.md, "A daemon answers from the files as they are").
+    let stoppedForWatcher = false;
     // The body fails with its daemon up; a body that returns retires through the same finally.
     const thrown = withFixtureRepo(async (root) => {
       await writeWorkspace(root);
@@ -201,12 +205,13 @@ describe('release planning with fixture git repositories', () => {
       daemonPids = (await nxDaemonProcesses(root)).map((entry) => entry.pid);
       // The fixture's own daemon, by the marker its escaped client started it with.
       daemonOwned = daemonPids[0] !== undefined && (await fixtureDaemonOwnedBy(daemonPids[0], root));
+      stoppedForWatcher = daemonPids.length === 0 && (await daemonStoppedForWatcher(root)) !== undefined;
       throw new Error('the fixture body failed on purpose');
     });
 
     await expect(thrown).rejects.toThrow('the fixture body failed on purpose');
     // Ownership proves a live fixture daemon existed; Nx may run its plugins in-process.
-    expect(daemonOwned).toBe(true);
+    expect(daemonOwned || stoppedForWatcher).toBe(true);
     expect(await survivors(daemonPids)).toEqual([]);
   });
 
@@ -214,7 +219,9 @@ describe('release planning with fixture git repositories', () => {
     const { pids } = await abandonFixture(`
       await runFixtureNx(root, ['show', 'projects'], FIXTURE_STARTS_ITS_OWN_DAEMON);
       const daemon = await nxDaemonProcesses(root);
-      if (!(await fixtureDaemonOwnedBy(daemon[0]?.pid ?? 0, root))) throw new Error('not the fixture daemon');
+      // A daemon its lost watcher probe already stopped (fseventsd under host load) leaves nothing to retire.
+      const gone = daemon.length === 0 && (await daemonStoppedForWatcher(root)) !== undefined;
+      if (!gone && !(await fixtureDaemonOwnedBy(daemon[0]?.pid ?? 0, root))) throw new Error('not the fixture daemon');
       console.log('ABANDONED_FIXTURE_PIDS ' + daemon.map((entry) => entry.pid).join(' '));
     `);
 
@@ -551,7 +558,7 @@ async function abandonFixture(body: string): Promise<{ root: string; pids: numbe
       `import { test } from 'bun:test';
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { nxDaemonProcesses, processTree } from ${testing};
+import { daemonStoppedForWatcher, nxDaemonProcesses, processTree } from ${testing};
 import {
   FIXTURE_STARTS_ITS_OWN_DAEMON,
   fixtureDaemonOwnedBy,

@@ -647,14 +647,16 @@ adopted with a build volume can prove an older file's hash. A change the context
 watcher batch or an explicit `UPDATE_WORKSPACE_CONTEXT` (smoo-nx-exec's ensureBuilt reports files whose bytes differ
 from the daemon's table), is judged the same way: it keeps the daemon when the file and its directory entry are
 unchanged since the watch started, or its bytes are the ones the filter read, and the update then only corrects the
-table and is answered; any other ignore-file change stops the daemon as before. `nx-daemon-ignore-files.test.ts` holds
-such an adopted stale hash: the explicit update is answered by the same daemon, a same-bytes rewrite keeps it, and new
-bytes stop it. This follows `specs/cowshed/04_sandbox.md`'s fixture ownership and one-state-per- checkout contract and
-`packages/nx-plugin/README.md`'s runtime-state exclusions and daemon policy. `nx-daemon-validity.test.ts` exercises the
-installed product's lockfiles, metadata, ownership and socket lifecycle; the existing claim, ignore-file and idle-policy
-regressions remain required. The opt-in `nx-daemon-idle-cpu.test.ts` measures an owned idle daemon using the kernel's
-cumulative CPU time, without a profiler or writes during the 30-second window. Run it through the host-only
-process-census lane:
+table and is answered; any other ignore-file change stops the daemon as before. Those decisions are
+`daemon/server/ignore-filter-verdict.js`, apart from the files and stats they are taken from, and
+`nx-daemon-ignore-filter-verdict.test.ts` judges them as a table; `nx-daemon-ignore-files.test.ts` carries them through
+a real daemon: it holds such an adopted stale hash, the explicit update is answered by the same daemon, a same-bytes
+rewrite keeps it, and new bytes stop it. This follows `specs/cowshed/04_sandbox.md`'s fixture ownership and
+one-state-per- checkout contract and `packages/nx-plugin/README.md`'s runtime-state exclusions and daemon policy.
+`nx-daemon-validity.test.ts` exercises the installed product's lockfiles, metadata, ownership and socket lifecycle; the
+existing claim, ignore-file and idle-policy regressions remain required. The opt-in `nx-daemon-idle-cpu.test.ts`
+measures an owned idle daemon using the kernel's cumulative CPU time, without a profiler or writes during the 30-second
+window. Run it through the host-only process-census lane:
 
 ```sh
 direnv exec <shed> nx run nx-plugin:test-shard1 \
@@ -1075,13 +1077,15 @@ nothing can prove the stream current: the daemon answers the first file-state re
 and stops. Every write made before the nx command reached the daemon by then. Requests that arrive while a probe is out
 share the next one. A plugin worker's request, which its daemon client tags `fromPluginWorker`, makes no probe: a worker
 is no command, and its request nests in a daemon operation already current, the watcher's own recompute, which must read
-that recompute's files, or a command whose connection made its probe. Each worker connection's probe cost an isolated
-graph plugin a round trip through the stream (56 ms in the regression's fixture). The nx-plugin's producer census
-records `node_modules` membership without the probe (`packages/nx-plugin/README.md`, producer receipts), so a probe
-during a producer run is no tool change. A probe that has not come back after `DAEMON_VALIDITY_SAFETY_INTERVAL_MS` means
-the stream stopped: the daemon replies with an error tagged `daemonStartForbidden` (the client's "continue without this
-daemon in this process" tag), so the command goes on without a daemon at once (the client turns the daemon off for its
-own process, `disableDaemonForThisProcess`, so no later request of the command dials the stopping daemon), then logs
+that recompute's files, or a command whose connection made its probe
+(`daemon/server/file-watching/watcher-proof-admission.js`, judged as a table by
+`nx-daemon-watcher-proof-admission.test.ts`). Each worker connection's probe cost an isolated graph plugin a round trip
+through the stream (56 ms in the regression's fixture). The nx-plugin's producer census records `node_modules`
+membership without the probe (`packages/nx-plugin/README.md`, producer receipts), so a probe during a producer run is no
+tool change. A probe that has not come back after `DAEMON_VALIDITY_SAFETY_INTERVAL_MS` means the stream stopped: the
+daemon replies with an error tagged `daemonStartForbidden` (the client's "continue without this daemon in this process"
+tag), so the command goes on without a daemon at once (the client turns the daemon off for its own process,
+`disableDaemonForThisProcess`, so no later request of the command dials the stopping daemon), then logs
 `watcher stream stopped` and stops. It stops rather than restarts: a successor it spawned would inherit the cause. The
 next client, or the shed's keeper, starts one with a fresh stream. Later requests on the same connection are served as
 Nx always served them: a write another process makes while a command runs is seen as the stream delivers it, and one the

@@ -34,7 +34,7 @@
  * library and imported by Bun tests in other packages.
  */
 import { createHash } from 'node:crypto';
-import { lstatSync, readlinkSync, realpathSync, statSync } from 'node:fs';
+import { existsSync, lstatSync, readlinkSync, realpathSync, statSync } from 'node:fs';
 import { lstat, mkdir, mkdtemp, readdir, readFile, readlink, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import { createServer, type Server } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -263,6 +263,26 @@ export async function nxDaemonProcesses(workspace: string): Promise<ProcessEntry
   return processTree([parsed.processId]);
 }
 
+/**
+ * Why the Nx daemon of `workspace` stopped for its file watcher, the line its log
+ * gives, or `undefined` when its log says no such stop. A probe that did not come
+ * back stops the daemon and its client continues without it
+ * (specs/cowshed/16_build_volumes.md, "A daemon answers from the files as they
+ * are"); under host load fseventsd drops events, a probe among them, so a test
+ * that uses a real daemon checks that outcome where it would check the daemon's
+ * answer. `workspaceData` is the daemon's workspace data directory.
+ */
+export async function daemonStoppedForWatcher(
+  workspace: string,
+  workspaceData = join(workspace, '.nx', 'workspace-data'),
+): Promise<string | undefined> {
+  const log = join(workspaceData, 'd', 'daemon.log');
+  if (!existsSync(log)) {
+    return undefined;
+  }
+  const lines = (await readFile(log, 'utf8')).split('\n');
+  return lines.find((line) => line.includes('Server stopped because:') && line.includes('watcher stream stopped'));
+}
 /**
  * Release the Nx daemon `workspace` started and wait until the daemon and
  * every process it ran have exited. `stop` runs `nx daemon --stop` against
