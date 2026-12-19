@@ -331,13 +331,10 @@
       "refresh-harnesses": {
         "executor": "nx:run-commands",
         "cache": true,
-        "//": "Cached on upstream vercel-labs/skills main, the revision the script reads, and on the script: generated.rs is its output.",
+        "//": "Reads the pinned upstream revision generated.rs records, so a gate never fetches a moving upstream; refresh by bumping the revision here (and adapting the script to upstream's layout).",
         "inputs": [
           "{projectRoot}/scripts/refresh-harnesses.ts",
           "{workspaceRoot}/packages/4-devtools/nx-plugin/runtime-input.sh",
-          {
-            "runtime": "sh node_modules/@smoothbricks/nx-plugin/runtime-input.sh git ls-remote https://github.com/vercel-labs/skills refs/heads/main"
-          },
           {
             "externalDependencies": []
           }
@@ -347,7 +344,7 @@
         ],
         "options": {
           "cwd": "packages/6-platform/cowshed",
-          "command": "bun scripts/refresh-harnesses.ts"
+          "command": "bun scripts/refresh-harnesses.ts c6f69c631292444cc541ac6d91e2226b0ff247da"
         }
       },
       "cli-arm64-macos": {
