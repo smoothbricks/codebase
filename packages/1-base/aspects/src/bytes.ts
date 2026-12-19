@@ -85,6 +85,18 @@ export type ConstantValue = 'ConstantValue';
 /** Block carries a verified quotient/range summary envelope. */
 export type BlockQuotientSummary = 'BlockQuotientSummary';
 
+/** Coarsest-homomorphism (orAll, andAll) 32-bit bit-summary quotient envelope. */
+export type BitSummary<
+  OrAll extends number = number,
+  AndAll extends number = number,
+> = `BitSummary(${OrAll},${AndAll})`;
+
+/** Sequence forms a contiguous dense integer interval: `xs[i] === xs[0] + i`. */
+export type DenseInterval = 'DenseInterval';
+
+/** Sequence forms a constant-stride arithmetic progression: `xs[i] === base + i * step`. */
+export type Stride<Base extends number = number, Step extends number = number> = `Stride(${Base},${Step})`;
+
 // ── Sound Runtime Boundary Admission Predicates ──────────────────────────────
 
 // oxlint-disable-next-line no-control-regex
@@ -603,6 +615,66 @@ export function isSortedDescU32<T extends Uint32Array>(values: T): values is Wit
     if (values[i - 1] < values[i]) {
       return false;
     }
+  }
+  return true;
+}
+
+/**
+ * Verifies that every element in `values` is a 32-bit signed integer and that
+ * the array's exact bitwise OR/AND fold matches `(orAll, andAll)` (or is empty
+ * with valid int32 summary parameters).
+ *
+ * @establish BitSummary, BlockQuotientSummary
+ */
+export function hasBitSummaryI32<T extends ArrayLike<number>, OrAll extends number, AndAll extends number>(
+  values: T,
+  orAll: OrAll,
+  andAll: AndAll,
+): values is WithAspect<T, BitSummary<OrAll, AndAll> | BlockQuotientSummary> {
+  if ((orAll | 0) !== orAll || (andAll | 0) !== andAll) {
+    return false;
+  }
+  const n = values.length;
+  if (n === 0) {
+    return true;
+  }
+  let accOr = 0;
+  let accAnd = -1;
+  for (let i = 0; i < n; i++) {
+    const v = values[i];
+    if (typeof v !== 'number' || (v | 0) !== v) {
+      return false;
+    }
+    accOr = accOr | v | 0;
+    accAnd = (accAnd & v) | 0;
+  }
+  return accOr === (orAll | 0) && accAnd === (andAll | 0);
+}
+
+/**
+ * Verifies that `values` is a contiguous dense 32-bit integer interval
+ * (`values[i] === values[i - 1] + 1`).
+ *
+ * @establish DenseInterval, Sorted(asc,self), StrictlySorted(asc,self), UniqueKeys
+ */
+export function isDenseIntervalI32<T extends ArrayLike<number>>(
+  values: T,
+): values is WithAspect<T, DenseInterval | SortedAsc | StrictlySorted<'asc'> | UniqueKeys> {
+  const n = values.length;
+  if (n === 0) {
+    return true;
+  }
+  const first = values[0];
+  if (typeof first !== 'number' || (first | 0) !== first) {
+    return false;
+  }
+  let prev = first;
+  for (let i = 1; i < n; i++) {
+    const v = values[i];
+    if (typeof v !== 'number' || (v | 0) !== v || v !== prev + 1) {
+      return false;
+    }
+    prev = v;
   }
   return true;
 }

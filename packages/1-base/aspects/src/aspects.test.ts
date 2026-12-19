@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'bun:test';
+import './globals.js';
 import type {
   ChildPid as ExperimentalChildPid,
   LockFd as ExperimentalLockFd,
@@ -73,6 +74,7 @@ import {
   type EventFd,
   type ExactByteLength,
   type HasAspect,
+  hasBitSummaryI32,
   hasExactByteLength,
   hasMinByteLength,
   type HexDigest64,
@@ -94,6 +96,7 @@ import {
   isBlake3Hex,
   isBoundedInt,
   isByteCount,
+  isDenseIntervalI32,
   isDurationMs,
   isHex64Lower,
   isHexLowerBytes,
@@ -265,7 +268,7 @@ describe('@smoothbricks/aspects metadata & zero-overhead contracts', () => {
     }
 
     const pkg = await Bun.file(new URL('../package.json', import.meta.url)).json();
-    expect(Object.keys(pkg.dependencies ?? {})).toEqual(['@scriptc/types']);
+    expect<string[]>(Object.keys(pkg.dependencies ?? {})).toEqual(['@scriptc/types']);
     // @scriptc/types is pure type-only (zero runtime JS import/export emitted into dist/*.js).
     const emittedNumericJs = await Bun.file(new URL('../dist/numeric.js', import.meta.url)).text();
     expect(emittedNumericJs).not.toMatch(/^\s*(?:import|export)\b.*@scriptc\/types/m);
@@ -274,14 +277,14 @@ describe('@smoothbricks/aspects metadata & zero-overhead contracts', () => {
     expect(pkg.sideEffects).toBe(false);
     expect(pkg.license).toBe('MIT');
     expect(pkg.imports).toBeUndefined();
-    expect(Object.keys(pkg.exports['.'])).toEqual(['scriptc', 'types', 'import', 'default']);
+    expect<string[]>(Object.keys(pkg.exports['.'])).toEqual(['scriptc', 'types', 'import', 'default']);
     expect(pkg.exports['.']).toEqual({
       scriptc: './src/index.ts',
       types: './dist/index.d.ts',
       import: './dist/index.js',
       default: './dist/index.js',
     });
-    expect(Object.keys(pkg.exports['./source'])).toEqual(['scriptc', 'types', 'import', 'default']);
+    expect<string[]>(Object.keys(pkg.exports['./source'])).toEqual(['scriptc', 'types', 'import', 'default']);
     expect(pkg.exports['./source']).toEqual({
       scriptc: './src/index.ts',
       types: './src/index.ts',
@@ -2100,5 +2103,84 @@ describe('isNoAsciiUpperString, isNoC0ControlString, isNoPercentOrPlusString & i
     } else {
       throw new Error('Expected 32-byte Uint8Array to satisfy ExactByteLength<32>');
     }
+  });
+});
+
+describe('BitSummary, DenseInterval & JS global .d.ts aspect augmentations', () => {
+  it('validates hasBitSummaryI32 and isDenseIntervalI32 runtime boundaries', () => {
+    const bs = [164, 165, 166, 167];
+    expect(hasBitSummaryI32(bs, 167, 164)).toBe(true);
+    expect(hasBitSummaryI32(bs, 167, 160)).toBe(false);
+    expect(hasBitSummaryI32([1.5, 2], 3, 0)).toBe(false);
+    expect(hasBitSummaryI32([], 0, -1)).toBe(true);
+    expect(hasBitSummaryI32([], 1.5, 0)).toBe(false);
+
+    const dense = [-2, -1, 0, 1, 2];
+    expect(isDenseIntervalI32(dense)).toBe(true);
+    expect(isDenseIntervalI32([])).toBe(true);
+    expect(isDenseIntervalI32([42])).toBe(true);
+    expect(isDenseIntervalI32([1, 3, 4])).toBe(false);
+    expect(isDenseIntervalI32([1, 2, 2])).toBe(false);
+    expect(isDenseIntervalI32([1.5, 2.5])).toBe(false);
+  });
+
+  it('mints and preserves aspects on built-in JS globals at compile time', () => {
+    type AssertTrue<T extends true> = T;
+
+    const low = 'HELLO'.toLowerCase();
+    const wf = 'abc'.toWellFormed();
+    const enc = encodeURIComponent('a b');
+    const prod = Math.imul(7, 9);
+    const lz = Math.clz32(16);
+    const keys = Object.keys({ a: 1, b: 2 });
+    const uniq = Array.from(new Set([1, 2, 3]));
+    const utf8 = new TextEncoder().encode('ok');
+    const sortedI32 = new Int32Array([3, 1, 2]).sort();
+
+    type _CheckLow = AssertTrue<HasAspect<typeof low, 'NoAsciiUpper'>>;
+    type _CheckWf = AssertTrue<HasAspect<typeof wf, 'Utf8'>>;
+    type _CheckEnc = AssertTrue<HasAspect<typeof enc, 'Ascii' | 'NoC0Control'>>;
+    type _CheckProd = AssertTrue<HasAspect<typeof prod, 'Int32' | 'Finite'>>;
+    type _CheckLz = AssertTrue<HasAspect<typeof lz, 'Int32' | 'Uint32' | 'NonNegative' | 'Finite'>>;
+    type _CheckKeys = AssertTrue<HasAspect<typeof keys, 'UniqueKeys'>>;
+    type _CheckUniq = AssertTrue<HasAspect<typeof uniq, 'UniqueKeys'>>;
+    type _CheckUtf8 = AssertTrue<HasAspect<typeof utf8, 'Utf8'>>;
+    type _CheckSortedI32 = AssertTrue<HasAspect<typeof sortedI32, 'Sorted(asc,self)' | 'Int32'>>;
+
+    const d = [10, 11, 12, 13];
+    if (isDenseIntervalI32(d)) {
+      const sliced = d.slice(1, 3);
+      const filtered = d.filter((x) => x > 11);
+      type _CheckSliceKeepsDense = AssertTrue<
+        HasAspect<typeof sliced, 'DenseInterval' | 'Sorted(asc,self)' | 'UniqueKeys'>
+      >;
+      type _CheckFilterKeepsSorted = AssertTrue<HasAspect<typeof filtered, 'Sorted(asc,self)' | 'UniqueKeys'>>;
+      type _CheckFilterDropsDense = AssertTrue<
+        HasAspect<typeof filtered, 'DenseInterval'> extends false ? true : false
+      >;
+      const _s: [_CheckSliceKeepsDense, _CheckFilterKeepsSorted, _CheckFilterDropsDense] = [true, true, true];
+      expect(_s.length).toBe(3);
+      expect<number[]>(sliced).toEqual([11, 12]);
+      expect<number[]>(filtered).toEqual([12, 13]);
+    }
+
+    const _all: [
+      _CheckLow,
+      _CheckWf,
+      _CheckEnc,
+      _CheckProd,
+      _CheckLz,
+      _CheckKeys,
+      _CheckUniq,
+      _CheckUtf8,
+      _CheckSortedI32,
+    ] = [true, true, true, true, true, true, true, true, true];
+    expect(_all.length).toBe(9);
+    expect<string>(low).toBe('hello');
+    expect<number>(prod).toBe(63);
+    expect<number>(lz).toBe(27);
+    expect<string[]>(keys).toEqual(['a', 'b']);
+    expect<number[]>(uniq).toEqual([1, 2, 3]);
+    expect(sortedI32[0]).toBe(1);
   });
 });
