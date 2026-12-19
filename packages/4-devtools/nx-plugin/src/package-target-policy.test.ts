@@ -1197,6 +1197,52 @@ describe('NO_SERIAL_HEAVY_TARGET_CHAIN policy', () => {
     );
     expect(issues).toEqual([]);
   });
+
+  test('rejects serial heavy invocations hidden behind shell variable aliases', () => {
+    const issues = checkPackageTargets(
+      {
+        name: '@scope/pkg',
+        nx: {
+          targets: {
+            build: {
+              executor: 'nx:run-commands',
+              options: {
+                command:
+                  'set -euo pipefail; bin=../../3-compiler/stsc/.bin/stsc; "$bin" build src/a.ts --emit=obj --out dist/a.o; "$bin" build src/b.ts --emit=obj --out dist/b.o',
+                cwd: '{projectRoot}',
+              },
+            },
+          },
+        },
+      },
+      'packages/pkg',
+    );
+    expect(issues).toHaveLength(1);
+    expect(issues[0]?.message).toContain(NO_SERIAL_HEAVY_TARGET_CHAIN);
+    expect(issues[0]?.message).toContain('stsc build, stsc build');
+  });
+
+  test('allows a single variable-aliased heavy invocation with archive and rustabi', () => {
+    const issues = checkPackageTargets(
+      {
+        name: '@scope/pkg',
+        nx: {
+          targets: {
+            build: {
+              executor: 'nx:run-commands',
+              options: {
+                command:
+                  'set -euo pipefail; bin=../../3-compiler/stsc/.bin/stsc; "$bin" build src/a.ts --emit=obj --out dist/a.o; stsc-llvm-ar rcs dist/liba.a dist/a.o; "$bin" rustabi src/a.ts > dist/a.rs',
+                cwd: '{projectRoot}',
+              },
+            },
+          },
+        },
+      },
+      'packages/pkg',
+    );
+    expect(issues).toEqual([]);
+  });
 });
 
 async function writeJson(path: string, value: unknown): Promise<void> {

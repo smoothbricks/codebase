@@ -209,6 +209,44 @@ function isEnvAssignment(token: string): boolean {
   return /^[A-Za-z_][A-Za-z0-9_]*=/.test(token);
 }
 
+function recordVariableAssignments(words: readonly string[], varAliases: Map<string, string>): void {
+  for (const raw of words) {
+    const clean = stripQuotes(raw);
+    const eq = clean.indexOf('=');
+    if (eq <= 0) {
+      return;
+    }
+    const name = clean.slice(0, eq);
+    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) {
+      return;
+    }
+  }
+  for (const raw of words) {
+    const clean = stripQuotes(raw);
+    const eq = clean.indexOf('=');
+    const name = clean.slice(0, eq);
+    const value = clean.slice(eq + 1);
+    if (value.length > 0 && !value.includes('$(')) {
+      varAliases.set(name, value);
+    }
+  }
+}
+
+function resolveCommandWord(raw: string, varAliases: ReadonlyMap<string, string>): string {
+  const clean = stripQuotes(raw);
+  const match = /^\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?$/.exec(clean);
+  if (match !== null) {
+    const varName = match[1];
+    if (varName !== undefined) {
+      const resolved = varAliases.get(varName);
+      if (resolved !== undefined) {
+        return resolved;
+      }
+    }
+  }
+  return clean;
+}
+
 function unwrapSubshellCommand(words: readonly string[]): string | null {
   const first = words[0];
   if (words.length < 3 || first === undefined) {
@@ -289,7 +327,10 @@ function extractOutputsAndInputs(
   return { outputs, inputs };
 }
 
-function classifySimpleCommand(words: readonly string[]): HeavyInvocation | null {
+function classifySimpleCommand(
+  words: readonly string[],
+  varAliases: ReadonlyMap<string, string>,
+): HeavyInvocation | null {
   let idx = 0;
   while (idx < words.length) {
     const current = words[idx];
@@ -341,7 +382,7 @@ function classifySimpleCommand(words: readonly string[]): HeavyInvocation | null
     return null;
   }
 
-  let cmd = basename(stripQuotes(headWord));
+  let cmd = basename(resolveCommandWord(headWord, varAliases));
   let argStart = idx + 1;
 
   if (cmd === 'bun' || cmd === 'node' || cmd === 'npx' || cmd === 'bunx') {
@@ -470,6 +511,7 @@ function parseBlock(
   tokens: readonly ShellToken[],
   startIndex: number,
   stopKeywords: ReadonlySet<string>,
+  varAliases: Map<string, string>,
 ): {
   analysis: BlockAnalysis;
   nextIndex: number;
@@ -489,9 +531,11 @@ function parseBlock(
     const words = currentWords;
     currentWords = [];
 
+    recordVariableAssignments(words, varAliases);
+
     const inner = unwrapSubshellCommand(words);
     if (inner !== null) {
-      const innerAnalysis = analyzeShellCommand(inner);
+      const innerAnalysis = analyzeShellCommand(inner, new Map(varAliases));
       analysis.loopViolations.push(...innerAnalysis.loopViolations);
       analysis.branchViolations.push(...innerAnalysis.branchViolations);
       const innerRoots = findIndependentHeavyRoots(innerAnalysis.heavy);
@@ -503,7 +547,7 @@ function parseBlock(
       return;
     }
 
-    const heavy = classifySimpleCommand(words);
+    const heavy = classifySimpleCommand(words, varAliases);
     if (heavy) {
       analysis.heavy.push(heavy);
     }
@@ -521,7 +565,7 @@ function parseBlock(
         break;
       }
       if (tok.value === '(') {
-        const sub = parseBlock(tokens, i + 1, new Set());
+        const sub = parseBlock(tokens, i + 1, new Set(), new Map(varAliases));
         analysis.loopViolations.push(...sub.analysis.loopViolations);
         analysis.branchViolations.push(...sub.analysis.branchViolations);
         analysis.heavy.push(...sub.analysis.heavy);
@@ -541,7 +585,7 @@ function parseBlock(
         break;
       }
       if (kw === 'if') {
-        const res = parseIfBlock(tokens, i + 1);
+        const res = parseIfBlock(tokens, i + 1, varAliases);
         analysis.loopViolations.push(...res.analysis.loopViolations);
         analysis.branchViolations.push(...res.analysis.branchViolations);
         analysis.heavy.push(...res.analysis.heavy);
@@ -549,14 +593,14 @@ function parseBlock(
         continue;
       }
       if (kw === 'for' || kw === 'while' || kw === 'until') {
-        const res = parseLoopBlock(tokens, i + 1);
+        const res = parseLoopBlock(tokens, i + 1, varAliases);
         analysis.loopViolations.push(...res.analysis.loopViolations);
         analysis.branchViolations.push(...res.analysis.branchViolations);
         i = res.nextIndex;
         continue;
       }
       if (kw === '{') {
-        const res = parseBlock(tokens, i + 1, new Set(['}']));
+        const res = parseBlock(tokens, i + 1, new Set(['}']), varAliases);
         analysis.loopViolations.push(...res.analysis.loopViolations);
         analysis.branchViolations.push(...res.analysis.branchViolations);
         analysis.heavy.push(...res.analysis.heavy);
@@ -576,6 +620,7 @@ function parseBlock(
 function parseIfBlock(
   tokens: readonly ShellToken[],
   startIndex: number,
+  varAliases: Map<string, string>,
 ): {
   analysis: BlockAnalysis;
   nextIndex: number;
@@ -585,7 +630,7 @@ function parseIfBlock(
   const branchHeavies: HeavyInvocation[][] = [];
 
   while (i < tokens.length) {
-    const cond = parseBlock(tokens, i, new Set(['then', 'fi']));
+    const cond = parseBlock(tokens, i, new Set(['then', 'fi']), varAliases);
     result.loopViolations.push(...cond.analysis.loopViolations);
     result.branchViolations.push(...cond.analysis.branchViolations);
     i = cond.nextIndex;
@@ -594,7 +639,7 @@ function parseIfBlock(
     }
     i++;
 
-    const body = parseBlock(tokens, i, new Set(['elif', 'else', 'fi']));
+    const body = parseBlock(tokens, i, new Set(['elif', 'else', 'fi']), new Map(varAliases));
     result.loopViolations.push(...body.analysis.loopViolations);
     result.branchViolations.push(...body.analysis.branchViolations);
     const bodyRoots = findIndependentHeavyRoots(body.analysis.heavy);
@@ -612,7 +657,7 @@ function parseIfBlock(
     }
     if (nextKw === 'else') {
       i++;
-      const elseBody = parseBlock(tokens, i, new Set(['fi']));
+      const elseBody = parseBlock(tokens, i, new Set(['fi']), new Map(varAliases));
       result.loopViolations.push(...elseBody.analysis.loopViolations);
       result.branchViolations.push(...elseBody.analysis.branchViolations);
       const elseRoots = findIndependentHeavyRoots(elseBody.analysis.heavy);
@@ -639,6 +684,7 @@ function parseIfBlock(
 function parseLoopBlock(
   tokens: readonly ShellToken[],
   startIndex: number,
+  varAliases: Map<string, string>,
 ): {
   analysis: BlockAnalysis;
   nextIndex: number;
@@ -654,7 +700,7 @@ function parseLoopBlock(
   }
   i++;
 
-  const body = parseBlock(tokens, i, new Set(['done']));
+  const body = parseBlock(tokens, i, new Set(['done']), new Map(varAliases));
   result.loopViolations.push(...body.analysis.loopViolations);
   result.branchViolations.push(...body.analysis.branchViolations);
   for (const inv of body.analysis.heavy) {
@@ -668,9 +714,9 @@ function parseLoopBlock(
   return { analysis: result, nextIndex: i };
 }
 
-function analyzeShellCommand(command: string): BlockAnalysis {
+function analyzeShellCommand(command: string, varAliases: Map<string, string> = new Map()): BlockAnalysis {
   const tokens = tokenizeShell(command);
-  return parseBlock(tokens, 0, STOP_KEYWORDS).analysis;
+  return parseBlock(tokens, 0, STOP_KEYWORDS, varAliases).analysis;
 }
 
 function extractCommandStringsFromArray(rawCommands: readonly (string | RunCommandEntry)[] | undefined): string[] {
