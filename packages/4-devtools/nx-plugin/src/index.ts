@@ -2215,6 +2215,17 @@ async function createProjectTargets(
     testWatchCommand: hasTestTsconfig ? inferTestWatchCommand(packageJson) : null,
   });
   if (hasLibTsconfig && libTsconfigFile !== null && (libTsconfigFile !== 'tsconfig.lib.json' || hasScriptcOverlay)) {
+    const declaredBuild = isRecord(declaredTargets.build) ? declaredTargets.build : null;
+    const hasConcreteDeclaredBuild =
+      declaredBuild !== null &&
+      declaredBuild.executor !== 'nx:noop' &&
+      (typeof declaredBuild.executor === 'string' || typeof declaredBuild.command === 'string');
+    const hasDeclaredBuildJs = declaredTargets['build-js'] !== undefined;
+    const suppressBuildTsconfigTscJs =
+      libTsconfigFile === 'tsconfig.build.json' && (hasDeclaredBuildJs || hasConcreteDeclaredBuild);
+    if (suppressBuildTsconfigTscJs) {
+      delete tsInference.targets['tsc-js'];
+    }
     const inferredTscJs = tsInference.targets['tsc-js'];
     if (inferredTscJs !== undefined) {
       const inputs = (inferredTscJs.inputs ?? []).map((input) =>
