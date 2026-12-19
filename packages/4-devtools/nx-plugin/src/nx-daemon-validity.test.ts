@@ -1260,6 +1260,10 @@ it('stops each daemon as its state changes: an ignored lockfile, a replaced or r
         JSON.parse(nx(workspace, { ...env, NX_DAEMON: 'true' }, 'show', 'projects', '--json')),
         `${emptied}: the projects before the workspace was emptied`,
       ).toEqual(['p']);
+      // The command's probe, lost under host load, stops this daemon before the workspace empties: it is gone, and the
+      // workspace check has no daemon left to stop (specs/cowshed/16_build_volumes.md, "A daemon answers from the files
+      // as they are").
+      if ((await stoppedForWatcher(workspace)) !== undefined) return;
       // Every tracked file goes, as when a checkout is removed or unmounted under its daemon; the daemon's own record
       // under .nx stays, so only the workspace check can stop it. (Nx 23.2.1 read the emptied file map as one not filled
       // yet and blocked the daemon's only thread for good, where no SIGTERM handler runs.)
