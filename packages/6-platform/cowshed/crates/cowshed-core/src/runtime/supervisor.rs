@@ -3164,7 +3164,20 @@ async fn prepare_spawn(
     let cwd = crate::exec::contained_cwd(&request.policy.ceiling().workspace_mount, &request.cwd)
         .map_err(map_exec_error)?;
     if request.scope == ExecScope::HostGate {
-        let command = host_gate_command(&request, &cwd)?;
+        let mount = &request.policy.ceiling().workspace_mount;
+        let record_path = request
+            .policy
+            .ceiling()
+            .store_root
+            .join("host-shell")
+            .join(request.authority.repo_id.as_str())
+            .join(super::shell_inherit::RECORD_FILE);
+        let baseline: BTreeMap<OsString, OsString> = caller_environment(&request.env)
+            .filter(|(name, _)| *name != "COWSHED_LAND_BASE")
+            .map(|(name, value)| (OsString::from(name), OsString::from(value)))
+            .collect();
+        let activated = super::host_gate_shell::activate(mount, &record_path, &baseline).await?;
+        let command = host_gate_command_with_env(&request, &cwd, activated.as_ref())?;
         return Ok(PreparedSpawn::HostGate {
             command,
             monitor: ProcessMonitor::prepare(super::process_tree::TreeOwner::Job(request.job_id))?,
@@ -3285,7 +3298,16 @@ async fn refused_membership(
 /// names already withheld), with the job's jobserver and count laid over it and
 /// `NX_DAEMON_START=never` last, so no job's Nx client starts a daemon (04_sandbox.md). Admission
 /// refused a host-gate script, which needs the sandboxed exec host's interpreter.
+#[cfg(test)]
 fn host_gate_command(request: &ProcessSpawnRequest, cwd: &Path) -> Result<tokio::process::Command> {
+    host_gate_command_with_env(request, cwd, None)
+}
+
+fn host_gate_command_with_env(
+    request: &ProcessSpawnRequest,
+    cwd: &Path,
+    activated: Option<&BTreeMap<OsString, OsString>>,
+) -> Result<tokio::process::Command> {
     let SpawnCommand::Argv(argv) = &request.command else {
         return Err(CowshedError::internal(format!(
             "job {} was admitted as a host-gate script",
@@ -3298,13 +3320,21 @@ fn host_gate_command(request: &ProcessSpawnRequest, cwd: &Path) -> Result<tokio:
             request.job_id.get()
         )));
     };
-    refuse_unstartable(program, cwd, request.env.get("PATH").map(OsStr::new))?;
+    let search_path = activated
+        .and_then(|env| env.get(OsStr::new("PATH")).map(OsString::as_os_str))
+        .or_else(|| request.env.get("PATH").map(OsStr::new));
+    refuse_unstartable(program, cwd, search_path)?;
     let mut command = tokio::process::Command::new(program);
+    command.env_clear().args(arguments).current_dir(cwd);
+    if let Some(activated) = activated {
+        command.envs(activated);
+        if let Some(base) = request.env.get("COWSHED_LAND_BASE") {
+            command.env("COWSHED_LAND_BASE", base);
+        }
+    } else {
+        command.envs(caller_environment(&request.env));
+    }
     command
-        .env_clear()
-        .args(arguments)
-        .current_dir(cwd)
-        .envs(caller_environment(&request.env))
         .envs(
             request.cpu.environment(
                 &request.authority.workspace_incarnation,

@@ -541,6 +541,25 @@ pub fn write_record(
     contents: &Contents,
     export: &BTreeMap<String, Option<String>>,
 ) -> Result<(), RecordError> {
+    write_record_at(
+        &record_path(placement.root),
+        placement,
+        baseline_environment,
+        entries,
+        contents,
+        export,
+    )
+}
+
+/// Write an activation record to an explicit path (creating its parent directory when absent).
+pub fn write_record_at(
+    path: &Path,
+    placement: &Placement<'_>,
+    baseline_environment: &BTreeMap<OsString, OsString>,
+    entries: &[WatchEntry],
+    contents: &Contents,
+    export: &BTreeMap<String, Option<String>>,
+) -> Result<(), RecordError> {
     let watches: Vec<RecordedWatch> = entries
         .iter()
         .map(|entry| RecordedWatch {
@@ -561,10 +580,7 @@ pub fn write_record(
         environment,
         from_tail,
     };
-    crate::metadata::write_atomic_bytes(
-        &record_path(placement.root),
-        &serde_json::to_vec(&record)?,
-    )?;
+    crate::metadata::write_atomic_bytes(path, &serde_json::to_vec(&record)?)?;
     Ok(())
 }
 
@@ -645,8 +661,11 @@ pub fn recorded_key(mount: &Path) -> Option<String> {
 /// Read a checkout's record, refusing one no record may be: oversized, of another version,
 /// or carrying a withheld name.
 fn read_record(mount: &Path) -> Result<ActivationRecord, AdoptionMiss> {
-    let path = record_path(mount);
-    let file = match std::fs::File::open(&path) {
+    read_record_at(&record_path(mount))
+}
+
+fn read_record_at(path: &Path) -> Result<ActivationRecord, AdoptionMiss> {
+    let file = match std::fs::File::open(path) {
         Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Err(AdoptionMiss::Absent),
         Err(error) => return Err(AdoptionMiss::Unreadable(error)),
@@ -684,7 +703,20 @@ pub fn verify(
     placement: &Placement<'_>,
     baseline_environment: &BTreeMap<OsString, OsString>,
 ) -> Result<VerifiedActivation, AdoptionMiss> {
-    let record = read_record(placement.root)?;
+    verify_at(
+        &record_path(placement.root),
+        placement,
+        baseline_environment,
+    )
+}
+
+/// Prove an inherited record stored at an explicit path, or say why it cannot serve.
+pub fn verify_at(
+    path: &Path,
+    placement: &Placement<'_>,
+    baseline_environment: &BTreeMap<OsString, OsString>,
+) -> Result<VerifiedActivation, AdoptionMiss> {
+    let record = read_record_at(path)?;
     if record.shared_daemons.len() != placement.shared_daemons.len()
         || (!record.shared_daemons.is_empty() && {
             let origin_alias = crate::sandbox::workspace_runtime_link(&record.root);

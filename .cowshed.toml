@@ -45,7 +45,7 @@ turn = "smoothbricks"
 gate_host = [
   "sh",
   "-c",
-  "(direnv status 2>/dev/null | grep -q 'Found RC allowed 0' || direnv allow .) && direnv exec . sh -c 'nx run-many -t wiring gate && nx run cowshed:release-check'",
+  "if command -v nx >/dev/null 2>&1; then nx run-many -t wiring gate && nx run cowshed:release-check; else (direnv status 2>/dev/null | grep -q 'Found RC allowed 0' || direnv allow .) && direnv exec . sh -c 'nx run-many -t wiring gate && nx run cowshed:release-check'; fi",
 ]
 push = "codebase"
 # First main's built products: the ordinary compiler outputs, whose producer receipts consumers' snapshot captures read,

@@ -4,6 +4,7 @@ mod command_start;
 pub mod commitment_feed;
 pub(crate) mod daemon_watch;
 pub(crate) mod held_bundles;
+mod host_gate_shell;
 mod host_hold;
 pub mod job_accounting;
 pub mod job_admission;
