@@ -2,8 +2,8 @@
  * Representation, wire-encoding, canonicality, injectivity, and path-safety
  * aspects with sound, fail-closed, zero-allocation boundary admission predicates.
  *
- * Carrying `RawBytes` and `EncodedText<Format>` lets compilers and static Datalog
- * analyzers (e.g. `hyperf` / `stsc`) detect redundant format-conversion cycles
+ * Carrying `RawBytes` and `EncodedText<Format>` lets compilers and static
+ * analyzers detect redundant format-conversion cycles
  * (`R1 -> EncodedText<F> -> R1` across hex, base64, base64url, base32, nix32,
  * JSON, EDN, UTF-8, or custom codecs) and internal representation detours
  * (`RawBytes -> EncodedText<F>` used solely as a Map/Set key or `===` operand)
@@ -71,7 +71,7 @@ export type UriEncoded = EncodedText<'uri'>;
 
 /**
  * Serialization is canonical: every logical value in the schema has a unique
- * byte/text representation (e.g. RFC 8785 JCS JSON, canonical VO1, lowercase hex,
+ * byte/text representation (e.g. RFC 8785 JCS JSON, canonical binary encodings, lowercase hex,
  * canonical RFC 4648 base64 with zeroed trailing pad bits).
  * Enables raw byte or cryptographic digest equality without re-parsing.
  */

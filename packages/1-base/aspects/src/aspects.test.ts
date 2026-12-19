@@ -100,9 +100,12 @@ import {
   isNetworkPort,
   isNix32String,
   isNoAsciiUpperBytes,
+  isNoAsciiUpperString,
   isNoC0ControlBytes,
+  isNoC0ControlString,
   isNoJsonEscapeBytes,
   isNoJsonEscapeString,
+  isNonEmpty,
   isNonNegativeInt32,
   isNoNulBytes,
   isNoNulString,
@@ -110,6 +113,7 @@ import {
   isNonZeroDurationMs,
   isNonZeroI32,
   isNoPercentOrPlusBytes,
+  isNoPercentOrPlusString,
   isNormalizedRelPath,
   isPortablePosixSignal,
   isPosixAbsPath,
@@ -122,6 +126,8 @@ import {
   isSortedDescU32,
   isStrictlySortedAscU32,
   isUnblockedPort,
+  isUtf8Bytes,
+  isValidUtf16String,
   type JwtToken,
   type LocalhostHostname,
   type LockFd,
@@ -1725,5 +1731,217 @@ describe('encoding, canonicality, injectivity, and normalized-path aspects', () 
       'packages/1-base/aspects/src/encoding.ts',
     );
     expect(() => asNormalizedRelPath('../escape')).toThrow(RangeError);
+  });
+});
+
+describe('isUtf8Bytes & isValidUtf16String', () => {
+  it('accepts empty, ASCII, valid 2/3/4-byte sequences, and U+10FFFF boundary in isUtf8Bytes', () => {
+    const validCases: Uint8Array[] = [
+      new Uint8Array([]),
+      new Uint8Array([0x00, 0x41, 0x7f]),
+      // 2-byte boundaries: U+0080 (C2 80) and U+07FF (DF BF)
+      new Uint8Array([0xc2, 0x80]),
+      new Uint8Array([0xdf, 0xbf]),
+      // 3-byte boundaries: U+0800 (E0 A0 80), U+D7FF (ED 9F BF), U+E000 (EE 80 80), U+FFFF (EF BF BF)
+      new Uint8Array([0xe0, 0xa0, 0x80]),
+      new Uint8Array([0xed, 0x9f, 0xbf]),
+      new Uint8Array([0xee, 0x80, 0x80]),
+      new Uint8Array([0xef, 0xbf, 0xbf]),
+      // 4-byte boundaries: U+10000 (F0 90 80 80), U+1F600 (F0 9F 98 80), U+10FFFF (F4 8F BF BF)
+      new Uint8Array([0xf0, 0x90, 0x80, 0x80]),
+      new Uint8Array([0xf0, 0x9f, 0x98, 0x80]),
+      new Uint8Array([0xf4, 0x8f, 0xbf, 0xbf]),
+      // Mixed multi-byte sequence
+      new TextEncoder().encode('hello, 世界! 😀'),
+    ];
+
+    for (const bytes of validCases) {
+      expect(isUtf8Bytes(bytes)).toBe(true);
+    }
+
+    const raw = new Uint8Array([0xf4, 0x8f, 0xbf, 0xbf]);
+    if (isUtf8Bytes(raw)) {
+      const narrowed: WithAspect<Uint8Array, Utf8> = raw;
+      const proof: HasAspect<typeof narrowed, Utf8> = true;
+      expect(proof).toBe(true);
+      expect(narrowed.byteLength).toBe(4);
+    } else {
+      throw new Error('Expected U+10FFFF UTF-8 sequence to be admitted');
+    }
+  });
+
+  it('rejects overlong encodings, surrogates, > U+10FFFF, truncated tails, and invalid continuations in isUtf8Bytes', () => {
+    const invalidCases: Uint8Array[] = [
+      // Stray continuation bytes
+      new Uint8Array([0x80]),
+      new Uint8Array([0xbf]),
+      // Overlong 2-byte sequences
+      new Uint8Array([0xc0, 0x80]),
+      new Uint8Array([0xc1, 0xbf]),
+      // Overlong 3-byte sequences
+      new Uint8Array([0xe0, 0x80, 0x80]),
+      new Uint8Array([0xe0, 0x9f, 0xbf]),
+      // Overlong 4-byte sequences
+      new Uint8Array([0xf0, 0x80, 0x80, 0x80]),
+      new Uint8Array([0xf0, 0x8f, 0xbf, 0xbf]),
+      // UTF-16 surrogates U+D800 (ED A0 80) and U+DFFF (ED BF BF)
+      new Uint8Array([0xed, 0xa0, 0x80]),
+      new Uint8Array([0xed, 0xbf, 0xbf]),
+      // Above U+10FFFF: U+110000 (F4 90 80 80) and invalid lead bytes F5..FF
+      new Uint8Array([0xf4, 0x90, 0x80, 0x80]),
+      new Uint8Array([0xf5, 0x80, 0x80, 0x80]),
+      new Uint8Array([0xff]),
+      // Truncated 2/3/4-byte tails
+      new Uint8Array([0xc2]),
+      new Uint8Array([0xe0, 0xa0]),
+      new Uint8Array([0xe2, 0x82]),
+      new Uint8Array([0xf0, 0x90, 0x80]),
+      new Uint8Array([0x61, 0xf0, 0x9f]),
+      // Invalid continuation bytes
+      new Uint8Array([0xc2, 0x7f]),
+      new Uint8Array([0xc2, 0xc0]),
+      new Uint8Array([0xe2, 0x28, 0xa1]),
+      new Uint8Array([0xe2, 0x82, 0x28]),
+      new Uint8Array([0xf0, 0x90, 0x28, 0xbc]),
+      new Uint8Array([0xf0, 0x90, 0x80, 0x28]),
+      new Uint8Array([0xf1, 0x28, 0x80, 0x80]),
+    ];
+
+    for (const bytes of invalidCases) {
+      expect(isUtf8Bytes(bytes)).toBe(false);
+    }
+  });
+
+  it('validates well-formed UTF-16 strings and rejects unpaired or reversed surrogates in isValidUtf16String', () => {
+    const validStrings = [
+      '',
+      'hello world 0123',
+      '\u0000\u007f\u0080\ud7ff\ue000\uffff',
+      '\ud800\udc00', // U+10000
+      '\ud83d\ude00', // 😀
+      '\udbff\udfff', // U+10FFFF
+      'prefix-😀-middle-世界-suffix',
+    ];
+    for (const s of validStrings) {
+      expect(isValidUtf16String(s)).toBe(true);
+    }
+
+    const invalidStrings = [
+      '\ud800', // lone high at end
+      '\udbff', // lone high at end
+      'abc\ud800def', // lone high mid-string
+      '\ud800\ud800\udc00', // high followed by high
+      '\udc00', // lone low
+      '\udfff', // lone low
+      'abc\udc00def', // lone low mid-string
+      '\udc00\ud800', // reversed surrogate pair
+      'ok\udfff\ud800ok', // reversed surrogate pair mid-string
+    ];
+    for (const s of invalidStrings) {
+      expect(isValidUtf16String(s)).toBe(false);
+    }
+
+    const raw: string = 'valid 😀';
+    if (isValidUtf16String(raw)) {
+      const narrowed: Aspect<string, Utf8> = raw;
+      const proof: HasAspect<typeof narrowed, Utf8> = true;
+      expect(proof).toBe(true);
+      expect<string>(narrowed).toBe('valid 😀');
+    } else {
+      throw new Error('Expected valid UTF-16 string to be admitted');
+    }
+  });
+});
+
+describe('isNoAsciiUpperString, isNoC0ControlString, isNoPercentOrPlusString & isNonEmpty', () => {
+  it('validates isNoAsciiUpperString across empty and boundary code points', () => {
+    expect(isNoAsciiUpperString('')).toBe(true);
+    expect(isNoAsciiUpperString('\x00\x1f\x20\x25\x2b@[_`az\x7e\x7f\x80É')).toBe(true);
+    expect(isNoAsciiUpperString(String.fromCharCode(0x40))).toBe(true); // '@'
+    expect(isNoAsciiUpperString(String.fromCharCode(0x5b))).toBe(true); // '['
+    expect(isNoAsciiUpperString(String.fromCharCode(0x41))).toBe(false); // 'A'
+    expect(isNoAsciiUpperString(String.fromCharCode(0x5a))).toBe(false); // 'Z'
+    expect(isNoAsciiUpperString('helloWorld')).toBe(false);
+
+    const raw: string = 'lower-123';
+    if (isNoAsciiUpperString(raw)) {
+      const narrowed: Aspect<string, NoAsciiUpper> = raw;
+      const proof: HasAspect<typeof narrowed, NoAsciiUpper> = true;
+      expect(proof).toBe(true);
+    } else {
+      throw new Error('Expected lowercase string to satisfy NoAsciiUpper');
+    }
+  });
+
+  it('validates isNoC0ControlString across empty and boundary code points', () => {
+    expect(isNoC0ControlString('')).toBe(true);
+    expect(isNoC0ControlString('\x20\x25\x2bAZ\x7e\x80😀')).toBe(true);
+    expect(isNoC0ControlString(String.fromCharCode(0x00))).toBe(false);
+    expect(isNoC0ControlString(String.fromCharCode(0x1f))).toBe(false);
+    expect(isNoC0ControlString(String.fromCharCode(0x20))).toBe(true);
+    expect(isNoC0ControlString(String.fromCharCode(0x7e))).toBe(true);
+    expect(isNoC0ControlString(String.fromCharCode(0x7f))).toBe(false);
+    expect(isNoC0ControlString(String.fromCharCode(0x80))).toBe(true);
+
+    const raw: string = 'printable ~';
+    if (isNoC0ControlString(raw)) {
+      const narrowed: Aspect<string, NoC0Control> = raw;
+      const proof: HasAspect<typeof narrowed, NoC0Control> = true;
+      expect(proof).toBe(true);
+    } else {
+      throw new Error('Expected printable string to satisfy NoC0Control');
+    }
+  });
+
+  it('validates isNoPercentOrPlusString across empty and boundary code points', () => {
+    expect(isNoPercentOrPlusString('')).toBe(true);
+    expect(isNoPercentOrPlusString('\x00\x1f\x20$&*,AZ\x7e\x7f\x80')).toBe(true);
+    expect(isNoPercentOrPlusString(String.fromCharCode(0x25))).toBe(false); // '%'
+    expect(isNoPercentOrPlusString(String.fromCharCode(0x2b))).toBe(false); // '+'
+    expect(isNoPercentOrPlusString('a%20b')).toBe(false);
+    expect(isNoPercentOrPlusString('a+b')).toBe(false);
+
+    const raw: string = 'safe-query-value';
+    if (isNoPercentOrPlusString(raw)) {
+      const narrowed: Aspect<string, NoPercentOrPlus> = raw;
+      const proof: HasAspect<typeof narrowed, NoPercentOrPlus> = true;
+      expect(proof).toBe(true);
+    } else {
+      throw new Error('Expected string without % or + to satisfy NoPercentOrPlus');
+    }
+  });
+
+  it('validates isNonEmpty across strings, arrays, typed arrays, and array-likes', () => {
+    expect(isNonEmpty('')).toBe(false);
+    expect(isNonEmpty([])).toBe(false);
+    expect(isNonEmpty(new Uint8Array(0))).toBe(false);
+    expect(isNonEmpty({ length: 0 })).toBe(false);
+    expect(isNonEmpty({ length: -1 })).toBe(false);
+    expect(isNonEmpty({ length: Number.NaN })).toBe(false);
+
+    expect(isNonEmpty('a')).toBe(true);
+    expect(isNonEmpty([0])).toBe(true);
+    expect(isNonEmpty(new Uint8Array([0]))).toBe(true);
+    expect(isNonEmpty({ length: 1, 0: 'x' })).toBe(true);
+
+    const bytes = new Uint8Array([1, 2, 3]);
+    if (isNonEmpty(bytes)) {
+      const narrowedBytes: WithAspect<Uint8Array, NonEmpty> = bytes;
+      const proofBytes: HasAspect<typeof narrowedBytes, NonEmpty> = true;
+      expect(proofBytes).toBe(true);
+      expect(narrowedBytes.length).toBe(3);
+    } else {
+      throw new Error('Expected non-empty Uint8Array to satisfy NonEmpty');
+    }
+
+    const str: string = 'x';
+    if (isNonEmpty(str)) {
+      const narrowedStr: WithAspect<string, NonEmpty> = str;
+      const proofStr: HasAspect<typeof narrowedStr, NonEmpty> = true;
+      expect(proofStr).toBe(true);
+      expect(narrowedStr.length).toBe(1);
+    } else {
+      throw new Error('Expected non-empty string to satisfy NonEmpty');
+    }
   });
 });

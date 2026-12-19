@@ -103,6 +103,103 @@ export function isAsciiString(value: string): value is Aspect<string, Ascii | Ut
 }
 
 /**
+ * Verifies that `bytes` is a strictly valid RFC 3629 UTF-8 byte sequence.
+ * Rejects overlong encodings, UTF-16 surrogate code points (`U+D800..U+DFFF`),
+ * code points above `U+10FFFF`, invalid continuation bytes, and truncated
+ * multi-byte sequences. An empty byte slice vacuously satisfies `Utf8`.
+ *
+ * @establish Utf8
+ */
+export function isUtf8Bytes<T extends Uint8Array>(bytes: T): bytes is WithAspect<T, Utf8> {
+  const len = bytes.length;
+  let i = 0;
+  while (i < len) {
+    const b0 = bytes[i];
+    if (b0 < 0x80) {
+      i += 1;
+    } else if (b0 >= 0xc2 && b0 <= 0xdf) {
+      if (i + 1 >= len || (bytes[i + 1] & 0xc0) !== 0x80) {
+        return false;
+      }
+      i += 2;
+    } else if (b0 >= 0xe0 && b0 <= 0xef) {
+      if (i + 2 >= len) {
+        return false;
+      }
+      const b1 = bytes[i + 1];
+      const b2 = bytes[i + 2];
+      if ((b2 & 0xc0) !== 0x80) {
+        return false;
+      }
+      if (b0 === 0xe0) {
+        if (b1 < 0xa0 || b1 > 0xbf) {
+          return false;
+        }
+      } else if (b0 === 0xed) {
+        if (b1 < 0x80 || b1 > 0x9f) {
+          return false;
+        }
+      } else if ((b1 & 0xc0) !== 0x80) {
+        return false;
+      }
+      i += 3;
+    } else if (b0 >= 0xf0 && b0 <= 0xf4) {
+      if (i + 3 >= len) {
+        return false;
+      }
+      const b1 = bytes[i + 1];
+      const b2 = bytes[i + 2];
+      const b3 = bytes[i + 3];
+      if ((b2 & 0xc0) !== 0x80 || (b3 & 0xc0) !== 0x80) {
+        return false;
+      }
+      if (b0 === 0xf0) {
+        if (b1 < 0x90 || b1 > 0xbf) {
+          return false;
+        }
+      } else if (b0 === 0xf4) {
+        if (b1 < 0x80 || b1 > 0x8f) {
+          return false;
+        }
+      } else if ((b1 & 0xc0) !== 0x80) {
+        return false;
+      }
+      i += 4;
+    } else {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * Verifies that `value` is well-formed UTF-16 (encodable losslessly as UTF-8):
+ * rejects lone high surrogates (`0xD800..0xDBFF` not followed by `0xDC00..0xDFFF`)
+ * and lone low surrogates (`0xDC00..0xDFFF`). An empty string vacuously satisfies `Utf8`.
+ *
+ * @establish Utf8
+ */
+export function isValidUtf16String(value: string): value is Aspect<string, Utf8> {
+  const len = value.length;
+  for (let i = 0; i < len; i++) {
+    const c = value.charCodeAt(i);
+    if (c >= 0xd800 && c <= 0xdbff) {
+      if (i + 1 >= len) {
+        return false;
+      }
+      const next = value.charCodeAt(i + 1);
+      if (next < 0xdc00 || next > 0xdfff) {
+        return false;
+      }
+      i++;
+    } else if (c >= 0xdc00 && c <= 0xdfff) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
  * Verifies that every byte in `bytes` is lowercase ASCII hexadecimal:
  * `0x30..0x39` (`'0'..'9'`) or `0x61..0x66` (`'a'..'f'`).
  * Implies `Ascii`, `Utf8`, `NoAsciiUpper`, `NoC0Control`, `NoPercentOrPlus`, and `NoJsonEscape`.
@@ -141,6 +238,22 @@ export function isNoAsciiUpperBytes<T extends Uint8Array>(bytes: T): bytes is Wi
 }
 
 /**
+ * Verifies that no code unit in `value` is an ASCII uppercase letter (`0x41..0x5a`, `'A'..'Z'`).
+ * Non-ASCII code units are permitted because this predicate classifies ASCII uppercase code units only.
+ *
+ * @establish NoAsciiUpper
+ */
+export function isNoAsciiUpperString(value: string): value is Aspect<string, NoAsciiUpper> {
+  for (let i = 0; i < value.length; i++) {
+    const c = value.charCodeAt(i);
+    if (c >= 0x41 && c <= 0x5a) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
  * Verifies that no byte in `bytes` is a C0 control byte (`0x00..0x1f`) or DEL (`0x7f`).
  *
  * @establish NoC0Control
@@ -156,6 +269,21 @@ export function isNoC0ControlBytes<T extends Uint8Array>(bytes: T): bytes is Wit
 }
 
 /**
+ * Verifies that no code unit in `value` is a C0 control code unit (`< 0x20`) or DEL (`0x7f`).
+ *
+ * @establish NoC0Control
+ */
+export function isNoC0ControlString(value: string): value is Aspect<string, NoC0Control> {
+  for (let i = 0; i < value.length; i++) {
+    const c = value.charCodeAt(i);
+    if (c < 0x20 || c === 0x7f) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
  * Verifies that no byte in `bytes` is `'%'` (`0x25`) or `'+'` (`0x2b`).
  *
  * @establish NoPercentOrPlus
@@ -164,6 +292,21 @@ export function isNoPercentOrPlusBytes<T extends Uint8Array>(bytes: T): bytes is
   for (let i = 0; i < bytes.length; i++) {
     const b = bytes[i];
     if (b === 0x25 || b === 0x2b) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * Verifies that no code unit in `value` is `'%'` (`0x25`) or `'+'` (`0x2b`).
+ *
+ * @establish NoPercentOrPlus
+ */
+export function isNoPercentOrPlusString(value: string): value is Aspect<string, NoPercentOrPlus> {
+  for (let i = 0; i < value.length; i++) {
+    const c = value.charCodeAt(i);
+    if (c === 0x25 || c === 0x2b) {
       return false;
     }
   }
@@ -248,6 +391,15 @@ export function isPow2Length<T extends ArrayLike<unknown>>(value: T): value is W
   }
   const big = BigInt(len);
   return (big & (big - 1n)) === 0n;
+}
+
+/**
+ * Verifies that `value` has at least one element (`value.length > 0`).
+ *
+ * @establish NonEmpty
+ */
+export function isNonEmpty<T extends ArrayLike<unknown>>(value: T): value is WithAspect<T, NonEmpty> {
+  return value.length > 0;
 }
 
 /**
