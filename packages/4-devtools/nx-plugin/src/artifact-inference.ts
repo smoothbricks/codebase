@@ -1114,6 +1114,15 @@ function declaredWantsInferredDependsOn(declared: ClosedTargetConfiguration | un
   return declared.dependsOn.includes('...');
 }
 
+function isTtscPluginHostsDep(dep: ArtifactDependsOnItem): boolean {
+  return dep === 'ttsc-plugin-hosts' || (typeof dep === 'object' && dep !== null && dep.target === 'ttsc-plugin-hosts');
+}
+
+function isBlanketTestBuildDependsOn(deps: readonly ArtifactDependsOnItem[]): boolean {
+  if (!deps.includes('^build') || !deps.includes('build')) return false;
+  return deps.every((d) => d === '^build' || d === 'build' || isTtscPluginHostsDep(d));
+}
+
 function isProductionTsFile(relPath: string): boolean {
   return (
     !relPath.includes('/__tests__/') &&
@@ -1712,6 +1721,7 @@ function applyWorkspaceArtifactInferenceCore(
     if (summary === undefined) return [manifestFile, result] as const;
 
     const nextTargets: Record<string, ClosedTargetConfiguration> = { ...summary.inferredTargets };
+    const ownTsTypes = tsTypesByProject.get(summary.projectName) ?? [];
     const ownTsCodegen = tsCodegenByProject.get(summary.projectName) ?? [];
     const ownAllCodegen = allCodegenByProject.get(summary.projectName) ?? [];
     const ownNativeLibs = nativeLibByProject.get(summary.projectName) ?? [];
@@ -1772,8 +1782,17 @@ function applyWorkspaceArtifactInferenceCore(
       }
 
       if (tName === 'typecheck-tests' && existingInf !== undefined) {
-        const current = (existingInf.dependsOn ?? []).filter((d) => d !== '^build');
+        const existingDeps = existingInf.dependsOn ?? [];
+        const existingStrs = new Set(collectStringEdges(existingDeps));
+        const buildRoles = new Set(rolesByKey.get(`${summary.projectName}:build`) ?? []);
+        const buildIsNonTsAggregate = existingStrs.has('build') && !buildRoles.has('ts-types');
+        const current = existingDeps.filter((d) => d !== '^build' && !(buildIsNonTsAggregate && d === 'build'));
         const extra = new Set<string>();
+        if (buildIsNonTsAggregate) {
+          for (const tsTarget of ownTsTypes) {
+            if (tsTarget !== 'build') extra.add(tsTarget);
+          }
+        }
         for (const cg of ownTsCodegen) extra.add(cg);
         for (const hit of scanTsMatchedProducers(
           summary,
@@ -1838,8 +1857,7 @@ function applyWorkspaceArtifactInferenceCore(
 
       if (isTestTargetName(tName) && effTarget.executor !== 'nx:noop') {
         const existingDeps = existingInf?.dependsOn ?? [];
-        const hasBlanketBuild =
-          existingDeps.includes('^build') && existingDeps.includes('build') && existingDeps.length === 2;
+        const hasBlanketBuild = isBlanketTestBuildDependsOn(existingDeps);
         if (existingInf !== undefined && !hasBlanketBuild && tName.startsWith('cargo-test')) {
           const rustMatched = scanRustMatchedProducers(summary);
           if (rustMatched.length > 0) {
@@ -1899,10 +1917,11 @@ function applyWorkspaceArtifactInferenceCore(
               }
             }
           }
+          const preservedDeps = hasBlanketBuild ? existingDeps.filter((d) => d !== '^build' && d !== 'build') : [];
+          for (const s of collectStringEdges(preservedDeps)) edges.add(s);
+          const mergedDeps: ArtifactDependsOnItem[] = [...collectObjectEdges(preservedDeps), ...[...edges].sort()];
           nextTargets[tName] =
-            existingInf !== undefined
-              ? { ...existingInf, dependsOn: [...edges].sort() }
-              : { dependsOn: [...edges].sort() };
+            existingInf !== undefined ? { ...existingInf, dependsOn: mergedDeps } : { dependsOn: mergedDeps };
         }
       }
     }
@@ -1910,15 +1929,17 @@ function applyWorkspaceArtifactInferenceCore(
     const testWatchInf = nextTargets['test-watch'];
     if (
       testWatchInf?.dependsOn !== undefined &&
-      testWatchInf.dependsOn.length === 2 &&
-      testWatchInf.dependsOn.includes('^build') &&
-      testWatchInf.dependsOn.includes('build') &&
+      isBlanketTestBuildDependsOn(testWatchInf.dependsOn) &&
       (summary.allDepProjects.length > 0 || ownTsCodegen.length > 0 || ensureTsFiles().length > 0)
     ) {
+      const preservedWatch = testWatchInf.dependsOn.filter((d) => d !== '^build' && d !== 'build');
       const watchEdges = getAllTsClosure(summary);
       nextTargets['test-watch'] = {
         ...testWatchInf,
-        dependsOn: [...new Set([...ownTsCodegen, ...watchEdges])].sort(),
+        dependsOn: [
+          ...collectObjectEdges(preservedWatch),
+          ...[...new Set([...ownTsCodegen, ...watchEdges, ...collectStringEdges(preservedWatch)])].sort(),
+        ],
       };
     }
 

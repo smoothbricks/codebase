@@ -513,4 +513,144 @@ describe('artifact-inference', () => {
     }
     expect(getArtifactInferenceBackend()).toBe(DEFAULT_JS_ARTIFACT_INFERENCE_BACKEND);
   });
+
+  it('narrows blanket ^build/build on ttsc-preloaded test targets while preserving ttsc-plugin-hosts dependencies', () => {
+    const workspaceRoot = mkdtempSync(join(tmpdir(), 'artifact-inference-ttsc-hosts-'));
+    try {
+      mkdirSync(join(workspaceRoot, 'packages/runtime/src'), { recursive: true });
+      mkdirSync(join(workspaceRoot, 'packages/app/src'), { recursive: true });
+
+      writeFileSync(
+        join(workspaceRoot, 'packages/runtime/package.json'),
+        JSON.stringify({
+          name: '@repo/runtime',
+          nx: { name: 'runtime' },
+          exports: { '.': { types: './dist/index.d.ts', default: './dist/index.js' } },
+        }),
+      );
+      writeFileSync(
+        join(workspaceRoot, 'packages/app/package.json'),
+        JSON.stringify({
+          name: '@repo/app',
+          nx: {
+            name: 'app',
+            targets: {
+              test: { executor: 'nx:run-commands', options: { command: 'bun test' } },
+            },
+          },
+          dependencies: { '@repo/runtime': 'workspace:*' },
+        }),
+      );
+      writeFileSync(join(workspaceRoot, 'packages/app/src/app.test.ts'), "import '@repo/runtime';\n");
+
+      const rawTuples: readonly (readonly [string, CreateNodesResult])[] = [
+        [
+          'packages/runtime/package.json',
+          {
+            projects: {
+              'packages/runtime': {
+                name: 'runtime',
+                root: 'packages/runtime',
+                targets: {
+                  'tsc-js': { executor: '@smoothbricks/nx-plugin:typescript-emit', outputs: ['{projectRoot}/dist'] },
+                  'build-native': {
+                    executor: 'nx:run-commands',
+                    outputs: ['{projectRoot}/dist/libnative.a'],
+                    options: { command: 'cargo build --release' },
+                  },
+                  build: { executor: 'nx:noop', dependsOn: ['tsc-js', 'build-native'] },
+                },
+              },
+            },
+          },
+        ],
+        [
+          'packages/app/package.json',
+          {
+            projects: {
+              'packages/app': {
+                name: 'app',
+                root: 'packages/app',
+                targets: {
+                  'tsc-js': { executor: '@smoothbricks/nx-plugin:typescript-emit', outputs: ['{projectRoot}/dist'] },
+                  build: { executor: 'nx:noop', dependsOn: ['^build', 'tsc-js'] },
+                  test: {
+                    dependsOn: [
+                      '^build',
+                      'build',
+                      'ttsc-plugin-hosts',
+                      { projects: ['runtime'], target: 'ttsc-plugin-hosts' },
+                    ],
+                  },
+                },
+              },
+            },
+          },
+        ],
+      ];
+
+      const inferred = applyWorkspaceArtifactInference(workspaceRoot, rawTuples);
+      expect(inferred[1]?.[1].projects?.['packages/app']?.targets?.test?.dependsOn).toEqual([
+        { projects: ['runtime'], target: 'ttsc-plugin-hosts' },
+        'runtime:tsc-js',
+        'ttsc-plugin-hosts',
+      ]);
+    } finally {
+      rmSync(workspaceRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('drops non-ts-types self build from typecheck-tests while keeping ts-types and codegen producers', () => {
+    const workspaceRoot = mkdtempSync(join(tmpdir(), 'artifact-inference-tct-native-'));
+    try {
+      mkdirSync(join(workspaceRoot, 'packages/superset/src'), { recursive: true });
+      writeFileSync(
+        join(workspaceRoot, 'packages/superset/package.json'),
+        JSON.stringify({
+          name: '@repo/superset',
+          nx: { name: 'superset' },
+        }),
+      );
+      writeFileSync(join(workspaceRoot, 'packages/superset/src/superset.test.ts'), 'export const ok = 1;\n');
+
+      const rawTuples: readonly (readonly [string, CreateNodesResult])[] = [
+        [
+          'packages/superset/package.json',
+          {
+            projects: {
+              'packages/superset': {
+                name: 'superset',
+                root: 'packages/superset',
+                targets: {
+                  build: {
+                    executor: 'nx:run-commands',
+                    outputs: ['{projectRoot}/dist/reducer.wasm'],
+                    options: { command: 'stsc build src/index.ts --target=wasm32 --emit=wasm --out dist/reducer.wasm' },
+                  },
+                  'generate-wire': {
+                    executor: 'nx:run-commands',
+                    outputs: ['{projectRoot}/src/wire.gen.ts'],
+                    options: { command: 'bun emit-wire.ts' },
+                  },
+                  'typecheck-tests': {
+                    executor: 'nx:run-commands',
+                    dependsOn: ['^*-js', 'build'],
+                    options: { command: 'tsgo -p tsconfig.test.json --noEmit' },
+                  },
+                },
+              },
+            },
+          },
+        ],
+      ];
+
+      const inferred = applyWorkspaceArtifactInference(workspaceRoot, rawTuples);
+      expect(inferred[0]?.[1].projects?.['packages/superset']?.targets?.['typecheck-tests']?.dependsOn).toEqual([
+        '^*-js',
+        'generate-wire',
+      ]);
+    } finally {
+      rmSync(workspaceRoot, { recursive: true, force: true });
+    }
+  });
 });
