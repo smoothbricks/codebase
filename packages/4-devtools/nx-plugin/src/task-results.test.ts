@@ -3,6 +3,7 @@ import { mkdir, readdir, readFile, realpath, stat, symlink, writeFile } from 'no
 import { join } from 'node:path';
 import { fixtureNxEnv, withNxFixture } from './__tests__/fixture-nx-env.js';
 import { testFileInstallation } from './__tests__/owned-installation.js';
+import { daemonStoppedForWatcher } from './testing.js';
 
 /**
  * The plugin's `preTasksExecution`/`postTasksExecution` hooks, run by a real Nx subprocess in a
@@ -155,6 +156,22 @@ it('records a task hint only under a controller receipt, and never on an ordinar
   );
 });
 
+// A daemon-backed replay keeps untouched outputs in place. A command whose daemon stopped on a lost watch probe
+// (spec 16) continues without it: its replay either already kept them through the daemon or restores the same outputs
+// from the local cache, depending on which request lost the probe. A stop in an earlier command of the test counts too:
+// the replay then runs on a fresh daemon (or none) that never recorded those outputs.
+type ReplayStatus = 'local-cache-kept-existing' | ReturnType<typeof expect.stringMatching>;
+async function replayOutcome(
+  ...logs: readonly string[]
+): Promise<{ readonly marker: RegExp; readonly status: ReplayStatus }> {
+  return (await daemonStoppedForWatcher({ command: logs.join('\n') })) !== undefined
+    ? {
+        marker: /\[(?:local cache|existing outputs match the cache, left as is)\]/,
+        status: expect.stringMatching(/^local-cache(?:-kept-existing)?$/),
+      }
+    : { marker: /\[existing outputs match the cache, left as is\]/, status: 'local-cache-kept-existing' };
+}
+
 it('records hints through a daemon-backed Nx only under a checked receipt', async () => {
   await withNxFixture(
     'task-results-daemon',
@@ -173,7 +190,8 @@ it('records hints through a daemon-backed Nx only under a checked receipt', asyn
 
       const checkedA = await nx(workspace, { ...ordinary, [RECEIPT_ENV]: RECEIPT }, 'app:build');
       expect(checkedA.exitCode, checkedA.log).toBe(0);
-      expect(checkedA.log).toContain('[existing outputs match the cache, left as is]');
+      const replayA = await replayOutcome(first.log, checkedA.log);
+      expect(checkedA.log).toMatch(replayA.marker);
       expect(await runCount(workspace)).toBe(1);
       expect(await readHint(namespaceA)).toMatchObject({
         version: 1,
@@ -183,7 +201,7 @@ it('records hints through a daemon-backed Nx only under a checked receipt', asyn
         tasks: [
           {
             task: { id: 'app:build', hash: expect.stringMatching(/^\d+$/) },
-            status: 'local-cache-kept-existing',
+            status: replayA.status,
             code: 0,
           },
         ],
@@ -205,6 +223,7 @@ it('records hints through a daemon-backed Nx only under a checked receipt', asyn
       // A new valid receipt records its own namespace, and the unchanged task is still not executed.
       const checkedB = await nx(workspace, { ...ordinary, [RECEIPT_ENV]: CHANGED_RECEIPT }, 'app:build');
       expect(checkedB.exitCode, checkedB.log).toBe(0);
+      const replayB = await replayOutcome(first.log, checkedA.log, ordinaryAgain.log, checkedB.log);
       expect(await runCount(workspace)).toBe(1);
       expect((await readdir(hints)).sort()).toEqual([RECEIPT, CHANGED_RECEIPT].sort());
       expect(await readHint(join(hints, CHANGED_RECEIPT))).toMatchObject({
@@ -215,7 +234,7 @@ it('records hints through a daemon-backed Nx only under a checked receipt', asyn
         tasks: [
           {
             task: { id: 'app:build', hash: expect.stringMatching(/^\d+$/) },
-            status: 'local-cache-kept-existing',
+            status: replayB.status,
             code: 0,
           },
         ],
