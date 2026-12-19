@@ -20,6 +20,32 @@ import { AggregateCreateNodesError } from 'nx/src/project-graph/error-types.js';
 import { resolveNxTokensInOptions } from 'nx/src/project-graph/utils/project-configuration/target-merging.js';
 import { parse as parseToml } from 'smol-toml';
 import typia from 'typia';
+import {
+  applyWorkspaceArtifactInference,
+  applyWorkspaceArtifactInferenceAsync,
+  type ArtifactInferenceBackend,
+  type ArtifactMemoCache,
+  type ArtifactOutputMatcher,
+  DEFAULT_JS_ARTIFACT_INFERENCE_BACKEND,
+  getArtifactInferenceBackend,
+  type OutputProducerEntry,
+  type ProducerOutputTarget,
+  registerArtifactInferenceBackend,
+  resetArtifactInferenceBackend,
+} from './artifact-inference.js';
+export {
+  type ArtifactInferenceBackend,
+  type ArtifactMemoCache,
+  type ArtifactOutputMatcher,
+  applyWorkspaceArtifactInference,
+  applyWorkspaceArtifactInferenceAsync,
+  DEFAULT_JS_ARTIFACT_INFERENCE_BACKEND,
+  getArtifactInferenceBackend,
+  type OutputProducerEntry,
+  type ProducerOutputTarget,
+  registerArtifactInferenceBackend,
+  resetArtifactInferenceBackend,
+};
 import { refuseOverlappingOutputs } from './build-state-output-policy.js';
 import { builtOutputLockfileDependencies, builtOutputLockfileNodes } from './built-output-packages.js';
 import {
@@ -207,7 +233,7 @@ import { readTidyHookPatterns, tidyPatternsInput } from './tidy-sources.js';
 import { nativeToolCommand, nativeToolDependsOn, type NativeTools, resolveNativeTools } from './tool-bins.js';
 import { createNodeWorkspaceFs, discoverTtscHostPlanNode } from './ttsc-host-node.js';
 import { typecheckRoute } from './typecheck-route.js';
-import { globIndexedFiles } from './workspace-index.js';
+import { globIndexedFiles, indexedFileData } from './workspace-index.js';
 
 export { cargoCommandNpmPackages, DEPLOY_BUILD_TARGET, DEPLOY_TARGET };
 
@@ -1404,7 +1430,9 @@ function createNodesHandler(hostPlatform: NapiPlatform | null): CreateNodesHandl
     }
     inferredNativeTestExpectations.set(realpathSync(context.workspaceRoot), nativeTestExpectations);
 
-    return results;
+    return applyWorkspaceArtifactInferenceAsync(context.workspaceRoot, results, () =>
+      indexedFileData(context.workspaceRoot),
+    );
   };
 
   return async (...args) => {
@@ -1862,8 +1890,13 @@ async function createProjectTargets(
   }
   const targets: Record<string, InferredTargetConfig> = {};
   const validationTargets: string[] = [];
-  const libTsconfigPath = join(absoluteProjectRoot, 'tsconfig.lib.json');
-  const hasLibTsconfig = existsSync(libTsconfigPath);
+  const libTsconfigFile = existsSync(join(absoluteProjectRoot, 'tsconfig.lib.json'))
+    ? 'tsconfig.lib.json'
+    : existsSync(join(absoluteProjectRoot, 'tsconfig.build.json'))
+      ? 'tsconfig.build.json'
+      : null;
+  const hasLibTsconfig = libTsconfigFile !== null;
+  const libTsconfigPath = join(absoluteProjectRoot, libTsconfigFile ?? 'tsconfig.lib.json');
   const testTsconfigPath = join(absoluteProjectRoot, 'tsconfig.test.json');
   const hasTestTsconfig = existsSync(testTsconfigPath);
   const cargoTomlPath = join(absoluteProjectRoot, 'Cargo.toml');
@@ -2014,16 +2047,30 @@ async function createProjectTargets(
     packageJson.private === true && WRANGLER_CONFIG_FILES.some((file) => existsSync(join(absoluteProjectRoot, file)));
 
   const fs = createNodeWorkspaceFs(workspaceRoot);
+  const libOutDir = hasLibTsconfig ? typescriptOutDir(libTsconfigPath, packageJsonPath) : null;
+  const usesCompilerPlugins =
+    typecheck.dependsOn.length > 0 ||
+    'typia' in (packageJson.dependencies ?? {}) ||
+    'typia' in (packageJson.devDependencies ?? {}) ||
+    libConfigChain.transformLoads.length > 0;
+  const hasScriptcOverlay =
+    hasLibTsconfig &&
+    (libOutDir === 'dist' || libOutDir === 'dist-node') &&
+    existsSync(join(absoluteProjectRoot, 'src', '@scriptc'));
+  const usesRunCommandsTscJs = hasScriptcOverlay || (libTsconfigFile === 'tsconfig.build.json' && !usesCompilerPlugins);
+  const replacesTscJsCommand =
+    hasLibTsconfig &&
+    (usesRunCommandsTscJs
+      ? replacesDeclaredTargetCommand(declaredTargetFacts['tsc-js'], 'nx:run-commands')
+      : replacesDeclaredTargetCommand(declaredTargetFacts['tsc-js'], TYPESCRIPT_EMIT_EXECUTOR, 'tsConfig'));
   const tsInference = inferTypescriptTargets({
     projectRoot,
     hasLibTsconfig,
     hasTestTsconfig,
-    libOutDir: hasLibTsconfig ? typescriptOutDir(libTsconfigPath, packageJsonPath) : null,
+    libOutDir,
     binOutputs: hasLibTsconfig ? packageBinOutputs(packageJson, packageJsonPath) : [],
     hasCargoWasm: cargoWasmConfig !== null,
-    replacesTscJsCommand:
-      hasLibTsconfig &&
-      replacesDeclaredTargetCommand(declaredTargetFacts['tsc-js'], TYPESCRIPT_EMIT_EXECUTOR, 'tsConfig'),
+    replacesTscJsCommand,
     selfProduction,
     selfDefault,
     dependencyProduction,
@@ -2034,6 +2081,69 @@ async function createProjectTargets(
     typecheck,
     testWatchCommand: hasTestTsconfig ? inferTestWatchCommand(packageJson) : null,
   });
+  if (hasLibTsconfig && libTsconfigFile !== null && (libTsconfigFile !== 'tsconfig.lib.json' || hasScriptcOverlay)) {
+    const inferredTscJs = tsInference.targets['tsc-js'];
+    if (inferredTscJs !== undefined) {
+      const inputs = (inferredTscJs.inputs ?? []).map((input) =>
+        input === '{projectRoot}/tsconfig.lib.json' ? `{projectRoot}/${libTsconfigFile}` : input,
+      );
+      const outputs = [...(inferredTscJs.outputs ?? [])];
+      if (hasScriptcOverlay && libOutDir !== null) {
+        const overlayOut = `{projectRoot}/${libOutDir}/@scriptc/**/*`;
+        if (!outputs.includes(overlayOut)) outputs.push(overlayOut);
+      }
+      const dependsOn = [...(inferredTscJs.dependsOn ?? []), ...(usesCompilerPlugins ? typecheck.dependsOn : [])];
+      if (usesRunCommandsTscJs) {
+        const emitCmd = usesCompilerPlugins ? `ttsc -p ${libTsconfigFile}` : typecheckCommand(`-p ${libTsconfigFile}`);
+        const command =
+          hasScriptcOverlay && libOutDir !== null
+            ? `${emitCmd} && rm -rf ${libOutDir}/@scriptc && cp -R src/@scriptc ${libOutDir}/@scriptc`
+            : emitCmd;
+        tsInference.targets['tsc-js'] = {
+          executor: 'nx:run-commands',
+          cache: true,
+          inputs,
+          outputs,
+          dependsOn: [...new Set(dependsOn)],
+          options: {
+            command,
+            cwd: projectRoot,
+          },
+        };
+      } else {
+        tsInference.targets['tsc-js'] = {
+          ...inferredTscJs,
+          inputs,
+          outputs,
+          dependsOn: [...new Set(dependsOn)],
+          options: {
+            ...(inferredTscJs.options !== undefined && 'executableOutputs' in inferredTscJs.options
+              ? { executableOutputs: inferredTscJs.options.executableOutputs }
+              : {}),
+            tsConfig: libTsconfigFile,
+            cwd: projectRoot,
+          },
+        };
+      }
+    }
+    const inferredTypecheck = tsInference.targets.typecheck;
+    if (
+      inferredTypecheck !== undefined &&
+      libTsconfigFile !== 'tsconfig.lib.json' &&
+      inferredTypecheck.executor === 'nx:run-commands'
+    ) {
+      tsInference.targets.typecheck = {
+        ...inferredTypecheck,
+        inputs: (inferredTypecheck.inputs ?? []).map((input) =>
+          input === '{projectRoot}/tsconfig.lib.json' ? `{projectRoot}/${libTsconfigFile}` : input,
+        ),
+        options: {
+          ...inferredTypecheck.options,
+          command: typecheck.command(`-p ${libTsconfigFile} --noEmit`),
+        },
+      };
+    }
+  }
   Object.assign(targets, tsInference.targets);
   validationTargets.push(...tsInference.validationTargets);
   if (hasLibTsconfig) {

@@ -191,6 +191,8 @@
     "src/nx-daemon-watcher-proof-admission.test.ts": 5,
     "src/nx-daemon-ignore-filter-verdict.test.ts": 4,
     "src/platform-targets.test.ts": 50,
-    "src/native-bin-trampoline.test.ts": 50
+    "src/native-bin-trampoline.test.ts": 50,
+    "src/artifact-inference.test.ts": 100,
+    "src/dependson-overrides-policy.test.ts": 100
   }
 }

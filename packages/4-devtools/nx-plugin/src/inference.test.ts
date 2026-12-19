@@ -1995,6 +1995,109 @@ describe('@smoothbricks/nx-plugin/model and /inference contracts', () => {
       rmSync(workspaceRoot, { recursive: true, force: true });
     }
   });
+
+  it('infers implicit TS targets from tsconfig.build.json, preserves src/@scriptc overlays, and narrows artifact dependsOn', async () => {
+    const workspaceRoot = mkdtempSync(join(tmpdir(), 'sb-implicit-ts-'));
+    try {
+      writeFileSync(join(workspaceRoot, 'package.json'), JSON.stringify({ name: 'root', private: true }));
+      writeFileSync(join(workspaceRoot, 'tsconfig.base.json'), JSON.stringify({ compilerOptions: {} }));
+
+      // 1. Plain tsconfig.build.json package (no typia / compiler plugins) -> $SMOO_TYPECHECK_TSC + typecheck + build + typecheck-tests
+      mkdirSync(join(workspaceRoot, 'packages/plain/src'), { recursive: true });
+      writeFileSync(
+        join(workspaceRoot, 'packages/plain/package.json'),
+        JSON.stringify({ name: '@acme/plain', nx: { name: 'plain' } }),
+      );
+      writeFileSync(
+        join(workspaceRoot, 'packages/plain/tsconfig.build.json'),
+        JSON.stringify({ compilerOptions: { outDir: 'dist' } }),
+      );
+      writeFileSync(
+        join(workspaceRoot, 'packages/plain/tsconfig.test.json'),
+        JSON.stringify({ compilerOptions: { noEmit: true } }),
+      );
+      writeFileSync(join(workspaceRoot, 'packages/plain/src/index.ts'), 'export const plain = 1;\n');
+
+      // 2. tsconfig.build.json with typia -> @smoothbricks/nx-plugin:typescript-emit
+      mkdirSync(join(workspaceRoot, 'packages/typed/src'), { recursive: true });
+      writeFileSync(
+        join(workspaceRoot, 'packages/typed/package.json'),
+        JSON.stringify({
+          name: '@acme/typed',
+          dependencies: { typia: '^7.0.0' },
+          nx: { name: 'typed' },
+        }),
+      );
+      writeFileSync(
+        join(workspaceRoot, 'packages/typed/tsconfig.build.json'),
+        JSON.stringify({ compilerOptions: { outDir: 'dist' } }),
+      );
+      writeFileSync(join(workspaceRoot, 'packages/typed/src/index.ts'), 'export const typed = 2;\n');
+
+      // 3. Package with src/@scriptc overlay and outDir: dist-node + runtime dep on plain + devDep on typed
+      mkdirSync(join(workspaceRoot, 'packages/overlay/src/@scriptc'), { recursive: true });
+      writeFileSync(
+        join(workspaceRoot, 'packages/overlay/package.json'),
+        JSON.stringify({
+          name: '@acme/overlay',
+          dependencies: { '@acme/plain': 'workspace:*' },
+          devDependencies: { '@acme/typed': 'workspace:*' },
+          nx: {
+            name: 'overlay',
+            targets: {
+              test: { executor: 'nx:run-commands', options: { command: 'bun test' } },
+            },
+          },
+        }),
+      );
+      writeFileSync(
+        join(workspaceRoot, 'packages/overlay/tsconfig.build.json'),
+        JSON.stringify({ compilerOptions: { outDir: 'dist-node' } }),
+      );
+      writeFileSync(
+        join(workspaceRoot, 'packages/overlay/tsconfig.test.json'),
+        JSON.stringify({ compilerOptions: { noEmit: true } }),
+      );
+      writeFileSync(join(workspaceRoot, 'packages/overlay/src/@scriptc/index.d.ts'), 'export type Overlay = string;\n');
+      writeFileSync(join(workspaceRoot, 'packages/overlay/src/index.ts'), 'export const ok = true;\n');
+
+      const [, createNodes] = createNodesV2ForPlatform('linux', 'x64');
+      const results = await createNodes(
+        ['packages/plain/package.json', 'packages/typed/package.json', 'packages/overlay/package.json'],
+        undefined,
+        { workspaceRoot, nxJsonConfiguration: {} },
+      );
+
+      const plainTargets = results.find(([f]) => f === 'packages/plain/package.json')?.[1].projects?.['packages/plain']
+        ?.targets;
+      expect(plainTargets?.['tsc-js']?.executor).toBe('nx:run-commands');
+      expect(String(plainTargets?.['tsc-js']?.options?.command)).toContain('SMOO_TYPECHECK_TSC');
+      expect(String(plainTargets?.['tsc-js']?.options?.command)).toContain('-p tsconfig.build.json');
+      expect(plainTargets?.['tsc-js']?.inputs).toContain('{projectRoot}/tsconfig.build.json');
+      expect(plainTargets?.typecheck).toEqual({ executor: 'nx:noop', inputs: [], dependsOn: ['tsc-js'] });
+      expect(plainTargets?.['typecheck-tests']?.executor).toBe('nx:run-commands');
+      expect(plainTargets?.build?.executor).toBe('nx:noop');
+      expect(plainTargets?.build?.dependsOn).toContain('tsc-js');
+
+      const typedTargets = results.find(([f]) => f === 'packages/typed/package.json')?.[1].projects?.['packages/typed']
+        ?.targets;
+      expect(typedTargets?.['tsc-js']?.executor).toBe('@smoothbricks/nx-plugin:typescript-emit');
+      expect(typedTargets?.['tsc-js']?.options?.tsConfig).toBe('tsconfig.build.json');
+
+      const overlayTargets = results.find(([f]) => f === 'packages/overlay/package.json')?.[1].projects?.[
+        'packages/overlay'
+      ]?.targets;
+      expect(overlayTargets?.['tsc-js']?.executor).toBe('nx:run-commands');
+      expect(String(overlayTargets?.['tsc-js']?.options?.command)).toContain('cp -R src/@scriptc dist-node/@scriptc');
+      expect(overlayTargets?.['tsc-js']?.outputs).toContain('{projectRoot}/dist-node/@scriptc/**/*');
+      // Narrow artifact dependsOn: overlay:tsc-js depends ONLY on runtime dep plain:tsc-js, never devDep typed:tsc-js.
+      expect(overlayTargets?.['tsc-js']?.dependsOn).toEqual(['plain:tsc-js']);
+      // overlay:test replaces blanket [^build, build] with runtime + dev ts-types.
+      expect(overlayTargets?.test?.dependsOn).toEqual(['plain:tsc-js', 'typed:tsc-js']);
+    } finally {
+      rmSync(workspaceRoot, { recursive: true, force: true });
+    }
+  });
 });
 
 describe('nativeOutputPlatform', () => {
