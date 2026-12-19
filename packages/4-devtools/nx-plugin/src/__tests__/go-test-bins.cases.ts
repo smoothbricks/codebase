@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'bun:test';
 import { spawnSync } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { cp, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { declaredGoTests, goRunSummaryText } from '../executors/bounded-exec/go-run-summary.js';
@@ -77,9 +77,15 @@ async function writeModule(root: string, files: Readonly<Record<string, string>>
   }
 }
 
-/** The toolchain the target hashes, with a build cache of the test's own and no network or workspace. */
-function goEnvironment(root: string): NodeJS.ProcessEnv {
-  return { ...process.env, GOCACHE: join(root, 'go-build'), GOWORK: 'off', GOTOOLCHAIN: 'local', GOPROXY: 'off' };
+const stdlibCache = join(packageRoot, '.cache', 'go-test-bins-stdlib-cache');
+
+/** The toolchain the target hashes, with a build cache seeded from the prebuilt Go stdlib cache and no network or workspace. */
+async function goEnvironment(root: string): Promise<NodeJS.ProcessEnv> {
+  const goCache = join(root, 'go-build');
+  if (existsSync(stdlibCache)) {
+    await cp(stdlibCache, goCache, { recursive: true });
+  }
+  return { ...process.env, GOCACHE: goCache, GOWORK: 'off', GOTOOLCHAIN: 'local', GOPROXY: 'off' };
 }
 
 /** What bounded-exec records from `stdout` as `command`'s, with timings, which no two runs share, set aside. */
@@ -100,7 +106,7 @@ describe('a Go run summary', () => {
     const root = await mkdtemp(join(tmpdir(), 'go-run-summary-'));
     try {
       await writeModule(root, PARITY_MODULE);
-      const env = goEnvironment(root);
+      const env = await goEnvironment(root);
       const direct = spawnSync('go', ['test', '-json', './...'], { cwd: root, env, encoding: 'utf8' });
       const progress = createRunProgress('go test -json ./...');
       progress.scan('stdout', direct.stdout);
@@ -128,7 +134,7 @@ describe('prebuilt Go test binaries', () => {
     try {
       const module = join(root, 'module');
       await writeModule(module, PARITY_MODULE);
-      const env = goEnvironment(root);
+      const env = await goEnvironment(root);
       const direct = spawnSync('go', ['test', '-json', './...'], { cwd: module, env, encoding: 'utf8' });
       expect(direct.status).toBe(1);
 
@@ -190,7 +196,7 @@ describe('prebuilt Go test binaries', () => {
         'go.mod': 'module example.com/untested\n\ngo 1.21\n',
         'untested/untested.go': 'package untested\n',
       });
-      const env = goEnvironment(root);
+      const env = await goEnvironment(root);
       await mkdir(join(root, 'out'));
       await writeFile(join(root, 'out', 'kept.txt'), 'not the build');
       const foreign = spawnSync('node', [build, '../out', './...'], { cwd: module, env, encoding: 'utf8' });

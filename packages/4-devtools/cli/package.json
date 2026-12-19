@@ -123,7 +123,10 @@
           "test-shard-2",
           "test-shard-3",
           "test-shard-4",
-          "test-shard-5"
+          "test-shard-5",
+          "test-shard-6",
+          "test-shard-7",
+          "test-shard-8"
         ]
       },
       "test-shard-1": {
@@ -137,7 +140,7 @@
           "bunToolchain"
         ],
         "options": {
-          "command": "bun test --timeout=0 --timings=test-timings.json --shard=1/5",
+          "command": "bun test --timeout=0 --timings=test-timings.json --shard=1/8",
           "cwd": "{projectRoot}",
           "idleTimeoutMs": 180000,
           "killAfterMs": 10000
@@ -154,7 +157,7 @@
           "bunToolchain"
         ],
         "options": {
-          "command": "bun test --timeout=0 --timings=test-timings.json --shard=2/5",
+          "command": "bun test --timeout=0 --timings=test-timings.json --shard=2/8",
           "cwd": "{projectRoot}",
           "idleTimeoutMs": 180000,
           "killAfterMs": 10000
@@ -171,7 +174,7 @@
           "bunToolchain"
         ],
         "options": {
-          "command": "bun test --timeout=0 --timings=test-timings.json --shard=3/5",
+          "command": "bun test --timeout=0 --timings=test-timings.json --shard=3/8",
           "cwd": "{projectRoot}",
           "idleTimeoutMs": 180000,
           "killAfterMs": 10000
@@ -188,7 +191,7 @@
           "bunToolchain"
         ],
         "options": {
-          "command": "bun test --timeout=0 --timings=test-timings.json --shard=4/5",
+          "command": "bun test --timeout=0 --timings=test-timings.json --shard=4/8",
           "cwd": "{projectRoot}",
           "idleTimeoutMs": 180000,
           "killAfterMs": 10000
@@ -205,7 +208,58 @@
           "bunToolchain"
         ],
         "options": {
-          "command": "bun test --timeout=0 --timings=test-timings.json --shard=5/5",
+          "command": "bun test --timeout=0 --timings=test-timings.json --shard=5/8",
+          "cwd": "{projectRoot}",
+          "idleTimeoutMs": 180000,
+          "killAfterMs": 10000
+        }
+      },
+      "test-shard-6": {
+        "executor": "@smoothbricks/nx-plugin:bounded-exec",
+        "cache": true,
+        "inputs": [
+          "...",
+          "default",
+          "^dependencyDefault",
+          "installLockFixture",
+          "bunToolchain"
+        ],
+        "options": {
+          "command": "bun test --timeout=0 --timings=test-timings.json --shard=6/8",
+          "cwd": "{projectRoot}",
+          "idleTimeoutMs": 180000,
+          "killAfterMs": 10000
+        }
+      },
+      "test-shard-7": {
+        "executor": "@smoothbricks/nx-plugin:bounded-exec",
+        "cache": true,
+        "inputs": [
+          "...",
+          "default",
+          "^dependencyDefault",
+          "installLockFixture",
+          "bunToolchain"
+        ],
+        "options": {
+          "command": "bun test --timeout=0 --timings=test-timings.json --shard=7/8",
+          "cwd": "{projectRoot}",
+          "idleTimeoutMs": 180000,
+          "killAfterMs": 10000
+        }
+      },
+      "test-shard-8": {
+        "executor": "@smoothbricks/nx-plugin:bounded-exec",
+        "cache": true,
+        "inputs": [
+          "...",
+          "default",
+          "^dependencyDefault",
+          "installLockFixture",
+          "bunToolchain"
+        ],
+        "options": {
+          "command": "bun test --timeout=0 --timings=test-timings.json --shard=8/8",
           "cwd": "{projectRoot}",
           "idleTimeoutMs": 180000,
           "killAfterMs": 10000
