@@ -72,6 +72,21 @@ export type BlockQuotientSummary = 'BlockQuotientSummary';
 
 // ── Sound Runtime Boundary Admission Predicates ──────────────────────────────
 
+const ASCII_UPPER_RE = /[A-Z]/;
+// oxlint-disable-next-line no-control-regex
+const C0_OR_DEL_RE = /[\x00-\x1f\x7f]/;
+// oxlint-disable-next-line no-control-regex
+const JSON_ESCAPE_RE = /[\x00-\x1f"\\]/;
+
+const nativeIsWellFormed: ((value: string) => boolean) | undefined = (() => {
+  const desc = Object.getOwnPropertyDescriptor(String.prototype, 'isWellFormed');
+  if (desc === undefined || typeof desc.value !== 'function') {
+    return undefined;
+  }
+  const fn: (this: string) => boolean = desc.value;
+  return (value: string): boolean => fn.call(value);
+})();
+
 /**
  * Verifies that every byte in `bytes` is 7-bit ASCII (`< 0x80`).
  * An empty byte slice vacuously satisfies `Ascii` (and `Utf8`), without implying `NonEmpty`.
@@ -180,6 +195,9 @@ export function isUtf8Bytes<T extends Uint8Array>(bytes: T): bytes is WithAspect
  * @establish Utf8
  */
 export function isValidUtf16String(value: string): value is Aspect<string, Utf8> {
+  if (nativeIsWellFormed !== undefined) {
+    return nativeIsWellFormed(value);
+  }
   const len = value.length;
   for (let i = 0; i < len; i++) {
     const c = value.charCodeAt(i);
@@ -244,13 +262,7 @@ export function isNoAsciiUpperBytes<T extends Uint8Array>(bytes: T): bytes is Wi
  * @establish NoAsciiUpper
  */
 export function isNoAsciiUpperString(value: string): value is Aspect<string, NoAsciiUpper> {
-  for (let i = 0; i < value.length; i++) {
-    const c = value.charCodeAt(i);
-    if (c >= 0x41 && c <= 0x5a) {
-      return false;
-    }
-  }
-  return true;
+  return !ASCII_UPPER_RE.test(value);
 }
 
 /**
@@ -274,13 +286,7 @@ export function isNoC0ControlBytes<T extends Uint8Array>(bytes: T): bytes is Wit
  * @establish NoC0Control
  */
 export function isNoC0ControlString(value: string): value is Aspect<string, NoC0Control> {
-  for (let i = 0; i < value.length; i++) {
-    const c = value.charCodeAt(i);
-    if (c < 0x20 || c === 0x7f) {
-      return false;
-    }
-  }
-  return true;
+  return !C0_OR_DEL_RE.test(value);
 }
 
 /**
@@ -289,13 +295,7 @@ export function isNoC0ControlString(value: string): value is Aspect<string, NoC0
  * @establish NoPercentOrPlus
  */
 export function isNoPercentOrPlusBytes<T extends Uint8Array>(bytes: T): bytes is WithAspect<T, NoPercentOrPlus> {
-  for (let i = 0; i < bytes.length; i++) {
-    const b = bytes[i];
-    if (b === 0x25 || b === 0x2b) {
-      return false;
-    }
-  }
-  return true;
+  return bytes.indexOf(0x25) === -1 && bytes.indexOf(0x2b) === -1;
 }
 
 /**
@@ -304,13 +304,7 @@ export function isNoPercentOrPlusBytes<T extends Uint8Array>(bytes: T): bytes is
  * @establish NoPercentOrPlus
  */
 export function isNoPercentOrPlusString(value: string): value is Aspect<string, NoPercentOrPlus> {
-  for (let i = 0; i < value.length; i++) {
-    const c = value.charCodeAt(i);
-    if (c === 0x25 || c === 0x2b) {
-      return false;
-    }
-  }
-  return true;
+  return value.indexOf('%') === -1 && value.indexOf('+') === -1;
 }
 
 /**
@@ -337,25 +331,10 @@ export function isNoJsonEscapeBytes<T extends Uint8Array>(bytes: T): bytes is Wi
  * @establish NoJsonEscape, Utf8
  */
 export function isNoJsonEscapeString(value: string): value is Aspect<string, NoJsonEscape | Utf8> {
-  for (let i = 0; i < value.length; i++) {
-    const c = value.charCodeAt(i);
-    if (c <= 0x1f || c === 0x22 || c === 0x5c) {
-      return false;
-    }
-    if (c >= 0xd800 && c <= 0xdbff) {
-      if (i + 1 >= value.length) {
-        return false;
-      }
-      const next = value.charCodeAt(i + 1);
-      if (next < 0xdc00 || next > 0xdfff) {
-        return false;
-      }
-      i++;
-    } else if (c >= 0xdc00 && c <= 0xdfff) {
-      return false;
-    }
+  if (JSON_ESCAPE_RE.test(value)) {
+    return false;
   }
-  return true;
+  return isValidUtf16String(value);
 }
 
 /**

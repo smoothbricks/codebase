@@ -335,10 +335,7 @@ export function isNix32String(value: string): value is Nix32String {
  * @establish NoNulBytes
  */
 export function isNoNulBytes<T extends Uint8Array>(bytes: T): bytes is WithAspect<T, NoNulBytes> {
-  for (let i = 0; i < bytes.length; i += 1) {
-    if (bytes[i] === 0) return false;
-  }
-  return true;
+  return bytes.indexOf(0) === -1;
 }
 
 /**
@@ -347,10 +344,7 @@ export function isNoNulBytes<T extends Uint8Array>(bytes: T): bytes is WithAspec
  * @establish NoNulBytes
  */
 export function isNoNulString(value: string): value is Aspect<string, NoNulBytes> {
-  for (let i = 0; i < value.length; i += 1) {
-    if (value.charCodeAt(i) === 0) return false;
-  }
-  return true;
+  return value.indexOf('\0') === -1;
 }
 
 /**
