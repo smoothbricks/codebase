@@ -2467,7 +2467,7 @@ func (a *programAnalyzer) checkTypeScriptNode(sf *shimast.SourceFile, relFile st
 		a.checkAsExpression(sf, relFile, node.AsAsExpression(), launderOrigins)
 
 	case shimast.KindTypePredicate:
-		if !isInEstablishMint(sf, relFile, node) {
+		if !isAmbientDeclaration(node) && !isInEstablishMint(sf, relFile, node) {
 			a.report(sf, node, CodeNoHandrolledTypeguard, RuleNoHandrolledTypeguard,
 				"hand-written type predicate (`x is T` / `asserts x is T`) is banned outside @establish mints; use `typia.json.createIsParse<ClosedType>()` or `typia.createIs<ClosedType>()`.")
 		}
