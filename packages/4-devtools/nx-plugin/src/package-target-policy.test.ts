@@ -1036,15 +1036,15 @@ describe('NO_SERIAL_HEAVY_TARGET_CHAIN policy', () => {
   it('rejects serial && and ; chains of independent heavy compiler/codegen/test invocations', () => {
     const cases: Array<{ name: string; executor: string; command: string }> = [
       {
-        name: 'stsc build &&',
+        name: 'scriptc build &&',
         executor: 'nx:run-commands',
         command:
-          'mkdir -p dist && ../../3-compiler/stsc/.bin/stsc build src/a.ts --emit=obj --out dist/a.o && ../../3-compiler/stsc/.bin/stsc build src/b.ts --emit=obj --out dist/b.o',
+          'mkdir -p dist && scriptc build src/a.ts --emit=obj --out dist/a.o && scriptc build src/b.ts --emit=obj --out dist/b.o',
       },
       {
-        name: 'stsc build ;',
+        name: 'scriptc build ;',
         executor: 'nx:run-commands',
-        command: 'set -eu; stsc build src/a.ts --out dist/a.o; stsc build src/b.ts --out dist/b.o',
+        command: 'set -eu; scriptc build src/a.ts --out dist/a.o; scriptc build src/b.ts --out dist/b.o',
       },
       {
         name: 'bend-emit &&',
@@ -1102,7 +1102,7 @@ describe('NO_SERIAL_HEAVY_TARGET_CHAIN policy', () => {
               executor: 'nx:run-commands',
               options: {
                 command:
-                  'set -eu; for target in a b c; do stsc build src/$target.ts --emit=obj --out dist/$target.o; done',
+                  'set -eu; for target in a b c; do scriptc build src/$target.ts --emit=obj --out dist/$target.o; done',
                 cwd: '{projectRoot}',
               },
             },
@@ -1151,7 +1151,7 @@ describe('NO_SERIAL_HEAVY_TARGET_CHAIN policy', () => {
               executor: 'nx:run-commands',
               options: {
                 command:
-                  'set -eu; stage=$(mktemp -d); trap "rm -rf \\"$stage\\"" EXIT; mkdir -p dist; ../../3-compiler/stsc/.bin/stsc build src/a.ts --emit=obj --out "$stage/a.o" && stsc-llvm-ar rcs "$stage/liba.a" "$stage/a.o" && mv -f "$stage/liba.a" dist/liba.a',
+                  'set -eu; stage=$(mktemp -d); trap "rm -rf \\\\"$stage\\\\"" EXIT; mkdir -p dist; scriptc build src/a.ts --emit=obj --out "$stage/a.o" && llvm-ar rcs "$stage/liba.a" "$stage/a.o" && mv -f "$stage/liba.a" dist/liba.a',
                 cwd: '{projectRoot}',
               },
             },
@@ -1159,7 +1159,7 @@ describe('NO_SERIAL_HEAVY_TARGET_CHAIN policy', () => {
               executor: 'nx:run-commands',
               options: {
                 command:
-                  'mkdir -p dist && ../../3-compiler/stsc/.bin/stsc build src/kernel.ts --emit=llvm --out dist/kernel.ll && stsc-clang -O3 -c dist/kernel.ll -o dist/kernel.o',
+                  'mkdir -p dist && scriptc build src/kernel.ts --emit=llvm --out dist/kernel.ll && custom-clang -O3 -c dist/kernel.ll -o dist/kernel.o',
                 cwd: '{projectRoot}',
               },
             },
@@ -1167,7 +1167,7 @@ describe('NO_SERIAL_HEAVY_TARGET_CHAIN policy', () => {
               executor: 'nx:run-commands',
               options: {
                 command:
-                  'set -eu; if [ "$(uname -s)" = "Darwin" ]; then env -u SCRIPTC_TARGET stsc build src/native.ts --out dist/a.o; else SCRIPTC_CODEGEN_THREADS=1 stsc build src/native.ts --out dist/a.o; fi; stsc-llvm-ar rcs dist/liba.a dist/a.o',
+                  'set -eu; if [ "$(uname -s)" = "Darwin" ]; then env -u SCRIPTC_TARGET scriptc build src/native.ts --out dist/a.o; else SCRIPTC_CODEGEN_THREADS=1 scriptc build src/native.ts --out dist/a.o; fi; llvm-ar rcs dist/liba.a dist/a.o',
                 cwd: '{projectRoot}',
               },
             },
@@ -1208,7 +1208,7 @@ describe('NO_SERIAL_HEAVY_TARGET_CHAIN policy', () => {
               executor: 'nx:run-commands',
               options: {
                 command:
-                  'set -euo pipefail; bin=../../3-compiler/stsc/.bin/stsc; "$bin" build src/a.ts --emit=obj --out dist/a.o; "$bin" build src/b.ts --emit=obj --out dist/b.o',
+                  'set -euo pipefail; bin=node_modules/.bin/scriptc; "$bin" build src/a.ts --emit=obj --out dist/a.o; "$bin" build src/b.ts --emit=obj --out dist/b.o',
                 cwd: '{projectRoot}',
               },
             },
@@ -1219,10 +1219,10 @@ describe('NO_SERIAL_HEAVY_TARGET_CHAIN policy', () => {
     );
     expect(issues).toHaveLength(1);
     expect(issues[0]?.message).toContain(NO_SERIAL_HEAVY_TARGET_CHAIN);
-    expect(issues[0]?.message).toContain('stsc build, stsc build');
+    expect(issues[0]?.message).toContain('scriptc build, scriptc build');
   });
 
-  test('allows a single variable-aliased heavy invocation with archive and rustabi', () => {
+  test('allows a single variable-aliased heavy invocation with archive and emit', () => {
     const issues = checkPackageTargets(
       {
         name: '@scope/pkg',
@@ -1232,7 +1232,7 @@ describe('NO_SERIAL_HEAVY_TARGET_CHAIN policy', () => {
               executor: 'nx:run-commands',
               options: {
                 command:
-                  'set -euo pipefail; bin=../../3-compiler/stsc/.bin/stsc; "$bin" build src/a.ts --emit=obj --out dist/a.o; stsc-llvm-ar rcs dist/liba.a dist/a.o; "$bin" rustabi src/a.ts > dist/a.rs',
+                  'set -euo pipefail; bin=node_modules/.bin/scriptc; "$bin" build src/a.ts --emit=obj --out dist/a.o; llvm-ar rcs dist/liba.a dist/a.o; "$bin" check src/a.ts',
                 cwd: '{projectRoot}',
               },
             },

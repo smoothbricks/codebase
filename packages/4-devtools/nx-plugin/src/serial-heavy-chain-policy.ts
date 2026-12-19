@@ -411,13 +411,7 @@ function classifySimpleCommand(
         return { label: 'bun test', outputs, inputs };
       }
       const subBase = basename(subRaw);
-      if (
-        subBase === 'bend-emit' ||
-        subBase === 'tsc' ||
-        subBase === 'ttsc' ||
-        subBase === 'stsc' ||
-        subBase === 'scriptc'
-      ) {
+      if (subBase === 'bend-emit' || subBase === 'tsc' || subBase === 'ttsc' || subBase === 'scriptc') {
         cmd = subBase;
         argStart = probe + 1;
       } else {
@@ -428,7 +422,7 @@ function classifySimpleCommand(
     }
   }
 
-  if (cmd === 'stsc' || cmd === 'scriptc') {
+  if (cmd === 'scriptc') {
     const subWord = words[argStart];
     const sub = subWord !== undefined ? stripQuotes(subWord) : null;
     if (sub === 'build') {
@@ -471,7 +465,7 @@ function classifySimpleCommand(
     return null;
   }
 
-  if (cmd === 'clang' || cmd === 'clang++' || cmd === 'stsc-clang') {
+  if (cmd === 'clang' || cmd === 'clang++' || cmd.endsWith('-clang') || cmd.endsWith('-clang++')) {
     const { outputs, inputs } = extractOutputsAndInputs(words, argStart);
     return { label: cmd, outputs, inputs };
   }
