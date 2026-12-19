@@ -1,10 +1,10 @@
 import { expect, it } from 'bun:test';
-import { execFileSync, spawn, spawnSync } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { mkdir, readFile, symlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { guardEvent } from './__tests__/counted-cargo.js';
 import { fixtureNxEnv, withNxFixture } from './__tests__/fixture-nx-env.js';
-import { daemonStoppedForWatcher } from './testing.js';
+import { daemonStoppedForWatcher, processTree } from './testing.js';
 
 /**
  * Guards the resident-worker hunk of `patches/nx@24.1.1.patch`, the local build
@@ -75,15 +75,12 @@ async function showApp(root: string, env: Record<string, string>): Promise<{ rea
 }
 
 /** The pids of the isolated plugin workers `daemon` has running now. */
-function pluginWorkers(daemon: number): number[] {
-  const found = spawnSync('pgrep', ['-P', String(daemon), '-f', 'plugin-worker.js'], { encoding: 'utf8' });
-  // pgrep exits 1 when nothing matches, and 2 or more on a real failure.
-  if (found.status === 1) return [];
-  if (found.status !== 0) throw new Error(`pgrep failed (${found.status}): ${found.stderr}`, { cause: found.error });
-  return found.stdout
-    .split('\n')
-    .filter((line) => line !== '')
-    .map(Number)
+async function pluginWorkers(daemon: number): Promise<number[]> {
+  // `ps`, as the shared process tree reads it: `pgrep` asks sysmond, which a loaded host fails to answer
+  // ("sysmon request failed with error: sysmond service not found").
+  return (await processTree([daemon]))
+    .filter(({ ppid, command }) => ppid === daemon && command.includes('plugin-worker.js'))
+    .map(({ pid }) => pid)
     .sort((a, b) => a - b);
 }
 
@@ -109,7 +106,7 @@ it('keeps the daemon graph plugin workers running from one tracked change to the
       throw new Error(`the fixture daemon record names no process: ${record}`);
     }
     const daemon = Number(server.processId);
-    const afterFirstGraph = pluginWorkers(daemon);
+    const afterFirstGraph = await pluginWorkers(daemon);
     expect(afterFirstGraph).not.toEqual([]);
 
     // A tracked edit the daemon recomputes the graph for, through the same
@@ -119,6 +116,6 @@ it('keeps the daemon graph plugin workers running from one tracked change to the
     if (second === 'stopped') return;
     expect(second.project).toMatchObject({ tags: ['second'] });
     expect(await readFile(join(root, '.nx/workspace-data/d/server-process.json'), 'utf8')).toBe(record);
-    expect(pluginWorkers(daemon)).toEqual(afterFirstGraph);
+    expect(await pluginWorkers(daemon)).toEqual(afterFirstGraph);
   });
 });

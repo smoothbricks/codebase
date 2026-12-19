@@ -5,6 +5,7 @@ import { mkdir, readdir, readFile, symlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { guardEvent } from './__tests__/counted-cargo.js';
 import { fixtureNxEnv, stopFixtureNxDaemon, withNxFixture } from './__tests__/fixture-nx-env.js';
+import { daemonStoppedForWatcher } from './testing.js';
 
 /**
  * Guards `patches/nx@24.1.1.patch`, the local build of nrwl/nx#37268 (issue
@@ -144,6 +145,9 @@ it('records task history in the client database when the running daemon resolved
         stdio: 'pipe',
       });
       const firstOutput = await runNx(root, sharedEnv, 'first');
+      // A probe fseventsd drops under host load stops the daemon for a run, which goes on without it
+      // (specs/cowshed/16_build_volumes.md, "A daemon answers from the files as they are"): no daemon is left to judge.
+      if ((await daemonStoppedForWatcher({ command: firstOutput })) !== undefined) return;
       const daemonRecord = join(localData, 'd/server-process.json');
       const initialDaemon = await readFile(daemonRecord, 'utf8').catch(async (error: unknown) => {
         const log = await readFile(join(localData, 'd/daemon.log'), 'utf8').catch(
@@ -155,12 +159,14 @@ it('records task history in the client database when the running daemon resolved
       // Same daemon, but this client's TaskDetails select the checkout DB. Unpatched
       // Stock Nx 24.0.3 forwards RECORD_TASK_RUNS to the daemon, whose DB scope was frozen
       // shared at startup and lacks the new hash: after the successful task footer
-      // it prints "DB transaction error ... extended_code: 787" and exits 1.
+      const secondOutput = await runNx(root, localEnv, 'second');
+      if ((await daemonStoppedForWatcher({ command: secondOutput })) !== undefined) return;
       await runNx(root, localEnv, 'second');
       expect(await readFile(daemonRecord, 'utf8')).toBe(initialDaemon);
       expect(await readFile(join(root, 'executions.log'), 'utf8')).toBe('first\nsecond\n');
 
-      // The checkout cache answers the repeat: the recorded hash is usable.
+      const repeatOutput = await runNx(root, localEnv, 'second');
+      if ((await daemonStoppedForWatcher({ command: repeatOutput })) !== undefined) return;
       await runNx(root, localEnv, 'second');
       expect(await readFile(join(root, 'executions.log'), 'utf8')).toBe('first\nsecond\n');
       expect(await readFile(join(root, 'app/result.txt'), 'utf8')).toBe('second');

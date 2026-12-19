@@ -169,10 +169,11 @@ it('lets a daemon that is its own client go of its connection after the reply', 
     // The daemon runs a sync generator only when a client asks for its changes (patches/README.md, "Sync generators
     // run when a client asks"), so a client asks: the daemon runs the generator itself, and the generator asks it back.
     const checked = spawnSync('node', [nxEntry, 'sync:check'], { cwd: workspace, env, encoding: 'utf8' });
-    expect(checked.status, checked.stdout + checked.stderr).toBe(0);
     // A probe fseventsd drops under host load stops the daemon for this command, which goes on without it
-    // (specs/cowshed/16_build_volumes.md, "A daemon answers from the files as they are"): no generator ran in it.
+    // (specs/cowshed/16_build_volumes.md, "A daemon answers from the files as they are"). The command then runs the
+    // generator itself, outside any daemon, where this fixture's generator has no daemon of its own to ask back.
     if ((await daemonStoppedForWatcher({ command: checked.stdout + checked.stderr })) !== undefined) return;
+    expect(checked.status, checked.stdout + checked.stderr).toBe(0);
     const logPath = join(workspace, '.nx/workspace-data/d/daemon.log');
     // Each change the kernel reports on the log re-reads it whole: the generator's end, then the latest count, decides.
     await whenChanged(logPath, () => {

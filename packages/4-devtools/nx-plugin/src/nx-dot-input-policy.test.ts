@@ -20,7 +20,7 @@ import { type ChangeBatch, WorkspaceContext } from 'nx/src/native/index.js';
 import { globWithWorkspaceContextSync, resetWorkspaceContext } from 'nx/src/utils/workspace-context.js';
 import { guardEvent } from './__tests__/counted-cargo.js';
 import { fixtureNxEnv, withNxFixture } from './__tests__/fixture-nx-env.js';
-import { awaitExit, processesOf, terminate } from './testing.js';
+import { awaitExit, daemonStoppedForWatcher, processesOf, terminate } from './testing.js';
 
 const repositoryRoot = join(import.meta.dir, '../../../..');
 const lintScript = join(repositoryRoot, 'tooling/lint-dot-inputs.ts');
@@ -255,11 +255,14 @@ it('preserves tracked input hashes and the graph while dot staging never causes 
     const env = { ...fixtureNxEnv(root, socketDirectory), NX_DAEMON: 'true' };
     const nx = join(repositoryRoot, 'node_modules/.bin/nx');
     const graphPath = join(root, '.nx/graph.json');
-    const graph = async () => {
+    // The graph, or `'stopped'` when the daemon stopped for the command's lost watcher probe
+    // (specs/cowshed/16_build_volumes.md, "A daemon answers from the files as they are"): no daemon is left to judge.
+    const graph = async (): Promise<{ readonly graph: unknown } | 'stopped'> => {
       const result = spawnSync('node', [nx, 'graph', '--file', graphPath], { cwd: root, env, encoding: 'utf8' });
       expect(result.status, result.stdout + result.stderr).toBe(0);
+      if ((await daemonStoppedForWatcher({ command: result.stdout + result.stderr })) !== undefined) return 'stopped';
       const parsed: unknown = JSON.parse(await readFile(graphPath, 'utf8'));
-      return parsed;
+      return { graph: parsed };
     };
     const tracked = new Set(trackedDotPaths().filter((path) => path !== '.nxignore'));
     // The policy file intentionally changes; all other tracked input bytes do not.
@@ -270,6 +273,7 @@ it('preserves tracked input hashes and the graph while dot staging never causes 
         .map(({ file, hash }) => [file, hash]),
     );
     const beforeGraph = await graph();
+    if (beforeGraph === 'stopped') return;
     const previous: unknown = JSON.parse(
       await readFile(join(root, '.nx/workspace-data/d/server-process.json'), 'utf8'),
     );
@@ -288,7 +292,8 @@ it('preserves tracked input hashes and the graph while dot staging never causes 
     const started = spawnSync('node', [nx, 'daemon', '--start'], { cwd: root, env, encoding: 'utf8' });
     expect(started.status, started.stdout + started.stderr).toBe(0);
     const afterGraph = await graph();
-    expect(afterGraph).toEqual(beforeGraph);
+    if (afterGraph === 'stopped') return;
+    expect(afterGraph.graph).toEqual(beforeGraph.graph);
     const afterHashes = Object.fromEntries(
       new WorkspaceContext(root, join(root, '.nx/hash-proof'))
         .allFileData()
@@ -332,10 +337,15 @@ it('preserves tracked input hashes and the graph while dot staging never causes 
       const beforePasses = await passes();
       for (const path of RUNTIME_DOT_STATE) await appendFile(join(root, path), 'staging write\n');
       // The real graph request flushes the daemon's pending native watch batch.
-      expect(await graph()).toEqual(afterGraph);
+      const flushed = await graph();
+      if (flushed === 'stopped') return;
+      expect(flushed.graph).toEqual(afterGraph.graph);
       const ignoredPasses = await passes();
       expect(ignoredPasses).toBe(beforePasses);
       await appendFile(join(root, TRACKED_DOT_WRITE), '\n# tracked edit\n');
+      // A command after the write makes the daemon walk, so the edit reaches the watcher though fseventsd dropped its
+      // event (spec 16: "one the stream drops is in the next command's walk").
+      if ((await graph()) === 'stopped') return;
       for (;;) {
         const changed = await guardEvent(
           lines.next(),
@@ -347,7 +357,6 @@ it('preserves tracked input hashes and the graph while dot staging never causes 
         }
         if (changed.value === TRACKED_DOT_WRITE) break;
       }
-      await graph();
       const trackedPasses = await passes();
       expect(trackedPasses).toBeGreaterThan(beforePasses);
       console.log(

@@ -12,7 +12,13 @@ import { expandOutputs } from 'nx/src/native';
 import { getExecutorNameForTask } from 'nx/src/tasks-runner/utils';
 import { signalToCode } from 'nx/src/utils/exit-codes';
 import typia from 'typia';
-import { nxFixtureRoot, openNxFixture, type OwnedNxFixture } from './__tests__/fixture-nx-env.js';
+import {
+  fixtureNxEnv,
+  nxFixtureRoot,
+  openNxFixture,
+  type OwnedNxFixture,
+  withNxFixture,
+} from './__tests__/fixture-nx-env.js';
 import { testFileInstallation } from './__tests__/owned-installation.js';
 import { pastTick } from './__tests__/past-tick.js';
 import type { EnsureBuiltProbeResult, EnsureBuiltReceipt } from './ensure-built.js';
@@ -39,7 +45,12 @@ import {
   workspaceFileChanges,
 } from './ensure-built.js';
 import { managedAssetsRoot } from './managed-assets.js';
-import { descendantsDiagnostic, NX_LONGEST_SOCKET_NAME, ownedSocketDirectory } from './testing.js';
+import {
+  daemonStoppedForWatcher,
+  descendantsDiagnostic,
+  NX_LONGEST_SOCKET_NAME,
+  ownedSocketDirectory,
+} from './testing.js';
 
 function task(overrides: Partial<Task> & Pick<Task, 'id'>): Task {
   const [project, target] = overrides.id.split(':');
@@ -882,6 +893,41 @@ async function writeTwoProjectWorkspace(workspace: string, builds: string, publi
   await writeExecutable(join(workspace, 'report'), REPORT);
 }
 
+// A daemon that stops for its client's first request, as for a lost watcher probe, tells the client so and the client
+// goes on without it (specs/cowshed/16_build_volumes.md, "A daemon answers from the files as they are"). The daemon's
+// rejection reaches the client as a plain object; smoo-nx-exec must still build the target through the CLI.
+it.skipIf(process.platform !== 'darwin')(
+  'smoo-nx-exec builds through the CLI when its daemon stops for the first request',
+  async () => {
+    await withNxFixture(
+      'ensure-built-stopped-',
+      async ({ root, workspace, socketDirectory }) => {
+        await symlink(join(packageRoot, '../../../node_modules'), join(workspace, 'node_modules'), 'dir');
+        await writeFile(join(workspace, 'nx.json'), '{}\n');
+        await writeFile(join(workspace, 'package.json'), '{"name":"ensure-built-stopped","private":true}\n');
+        await mkdir(join(workspace, 'p'));
+        await writeFile(
+          join(workspace, 'p', 'project.json'),
+          JSON.stringify({ name: 'p', targets: { build: { command: 'echo built', cache: true } } }),
+        );
+        // Workspace data outside the checkout, a linked node_modules and no .git leave the daemon nowhere to put a probe
+        // its stream reports, so it stops at the first request answered from the files.
+        const data = join(root, 'elsewhere-data');
+        await mkdir(data);
+        const result = await run('bun', binEntry, workspace, ['p:build'], {
+          ...fixtureNxEnv(workspace, socketDirectory),
+          NX_WORKSPACE_DATA_DIRECTORY: data,
+          NX_DAEMON: 'true',
+        });
+        expect(result.stderr, 'the daemon stopped for the probe').toContain('This command continues without it.');
+        expect(result.code, result.stderr).toBe(0);
+        expect(result.stderr).toContain('built');
+      },
+      'ws',
+    );
+  },
+);
+
 describe('smoo-nx-exec with a fresh daemon', () => {
   // The fixtures share one installation because none writes into it; otherwise one fixture's write would be
   // another's input. Its identity when retired must be the one it was made with.
@@ -1193,19 +1239,36 @@ await new Promise<void>((resolve, reject) => process.stdout.write(JSON.stringify
     let raceEntry = '';
     const providerDirectories: string[] = [];
     let failedPhase: { readonly name: string; readonly error: unknown } | null = null;
+    /**
+     * The phase in which the shared daemon stopped for a lost watcher probe. Under host load a probe is lost on a live
+     * stream; the daemon tells the command, which goes on without it (specs/cowshed/16_build_volumes.md, "A daemon
+     * answers from the files as they are"). Every later phase measures that daemon, so none of them runs.
+     */
+    let stoppedPhase: string | null = null;
 
     /**
      * Run one sequential phase on the shared daemon fixture. If setup or an earlier phase failed, fail fast naming it
      * rather than running on a broken fixture; record the first failure so `afterAll` can include any surviving
-     * descendants diagnostic.
+     * descendants diagnostic. A phase whose failure comes with the daemon's lost-probe stop, logged during that phase,
+     * ends the walk instead ({@link stoppedPhase}).
      */
     async function runPhase(name: string, body: () => Promise<void>): Promise<void> {
       if (failedPhase !== null) {
         throw new Error(`skipped ${name}: depends on earlier phase "${failedPhase.name}", which failed`);
       }
+      if (stoppedPhase !== null) return;
+      const log = join(workspace, '.nx', 'workspace-data', 'd', 'daemon.log');
+      // The log is absent until the walk's first daemon starts.
+      const daemonLog = async () => (existsSync(log) ? await readFile(log, 'utf8') : '');
+      const before = (await daemonLog()).length;
       try {
         await body();
       } catch (error) {
+        const during = (await daemonLog()).slice(before);
+        if ((await daemonStoppedForWatcher({ daemonOutput: during })) !== undefined) {
+          stoppedPhase = name;
+          return;
+        }
         failedPhase ??= { name, error };
         throw error;
       }

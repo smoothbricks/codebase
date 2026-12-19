@@ -896,19 +896,23 @@ async function withTaskHooks<Result>(
 }
 
 /**
- * `work`, or `withoutDaemon` when the daemon it was using stopped under a client
- * that may never start one (NX_DAEMON_START=never): the patched client's error
- * carries `daemonStartForbidden`, and has already turned the daemon off for
- * this process. The probe then answers as it does without a daemon.
+ * `work`, or `withoutDaemon` when the daemon it was using stopped under this client, a lost watcher probe among
+ * the causes (specs/cowshed/16_build_volumes.md, "A daemon answers from the files as they are"). Nx's own client tells
+ * that rejection apart (`orWithoutDaemon`: the patched client's tag, on an error or on the plain object a daemon
+ * rejects with) and turns the daemon off for this process; `work` loaded that client when it reached a daemon.
  */
-async function orNoDaemon<Result>(work: () => Promise<Result>, withoutDaemon: () => Result): Promise<Result> {
+async function orNoDaemon<Result>(
+  workspaceRoot: string,
+  work: () => Promise<Result>,
+  withoutDaemon: () => Result,
+): Promise<Result> {
   try {
     return await work();
   } catch (error) {
-    if (error instanceof Error && 'daemonStartForbidden' in error && error.daemonStartForbidden === true) {
-      return withoutDaemon();
-    }
-    throw error;
+    const { daemonClient } = createWorkspaceNxRequire(workspaceRoot)('nx/src/daemon/client/client');
+    return daemonClient.orWithoutDaemon(async () => {
+      throw error;
+    }, withoutDaemon);
   }
 }
 
@@ -918,6 +922,7 @@ function noDaemonProbe(selector: TargetSelector): Extract<PreparedWorkspaceProbe
 
 async function ensureBuiltInWorkspace(workspaceRoot: string, selector: TargetSelector): Promise<EnsureBuiltResult> {
   const prepared = await orNoDaemon(
+    workspaceRoot,
     () => prepareWorkspaceProbe(workspaceRoot, selector, 'build'),
     (): PreparedWorkspaceProbe => noDaemonProbe(selector),
   );
@@ -947,6 +952,7 @@ async function buildPreparedTarget(
   const reason =
     missBeforeProbe(process.env, selectorTaskId(selector)) ??
     (await orNoDaemon(
+      workspaceRoot,
       () => probe(workspaceRoot, nxJson, nxArgs, projectGraph, taskGraph, tasks, requireNx),
       (): MissReason => noDaemonProbe(selector).reason,
     ));
@@ -986,6 +992,7 @@ async function probeBuiltInWorkspace(workspaceRoot: string, selector: TargetSele
   // generation, but never hashes against the consumer environment, starts a
   // provider runner or starts the provider's daemon.
   const prepared = await orNoDaemon(
+    workspaceRoot,
     () => prepareWorkspaceProbe(workspaceRoot, selector, 'read-only'),
     (): PreparedWorkspaceProbe => noDaemonProbe(selector),
   );

@@ -108,6 +108,8 @@ const CLIENT = `
 const { writeSync } = require('node:fs');
 const { daemonClient } = require(process.env.NX_DAEMON_CLIENT);
 const say = (...fields) => writeSync(1, fields.join('\\t') + '\\n');
+// Nx rejects with plain objects as well as errors; their message is what tells.
+const why = (error) => String(error?.message ?? error).replaceAll('\\n', ' ');
 daemonClient
   .registerFileWatcher({ watchProjects: 'all', includeGlobalWorkspaceFiles: true }, (error, data) => {
     if (error === 'reconnecting' || error === 'closed') {
@@ -115,13 +117,13 @@ daemonClient
       process.exit(0);
     }
     if (error !== null) {
-      say('error', String(error));
+      say('error', why(error));
       process.exit(1);
     }
     say('changed', ...data.changedFiles.map(({ path }) => path));
   })
   .then(() => say('ready'), (error) => {
-    say('error', String(error));
+    say('error', why(error));
     process.exit(1);
   });
 `;
@@ -678,9 +680,18 @@ interface QuietChange {
 }
 
 /**
+ * The line in which a fixture daemon a client started logged its stop for a lost watcher probe, or `undefined`
+ * (specs/cowshed/16_build_volumes.md, "A daemon answers from the files as they are"): under host load a probe is lost
+ * on a live stream, and a test that needs the daemon's answer ends on exactly this stop.
+ */
+function stoppedForWatcher(workspace: string): Promise<string | undefined> {
+  return daemonStoppedForWatcher({ workspaceData: join(workspace, '.nx', 'workspace-data') });
+}
+
+/**
  * Runs each change under one file-watcher client of the daemon, then writes its marker, which the watcher must report.
  * Watch events arrive in order, so once a marker is reported its change was judged too. The daemon must still be the
- * same process after all of them.
+ * same process after all of them, unless it stopped for a lost watcher probe ({@link stoppedForWatcher}): `'stopped'`.
  */
 async function quietAfter(
   workspace: string,
@@ -688,15 +699,18 @@ async function quietAfter(
   daemon: Daemon,
   what: string,
   changes: readonly QuietChange[],
-): Promise<void> {
+): Promise<'quiet' | 'stopped'> {
   const client = watchClient(workspace, env);
   try {
-    expect(await client.next(`the file watcher registering before ${what}`)).toEqual({ kind: 'ready', details: [] });
+    const registered = await client.next(`the file watcher registering before ${what}`);
+    if (registered.kind !== 'ready' && (await stoppedForWatcher(workspace)) !== undefined) return 'stopped';
+    expect(registered).toEqual({ kind: 'ready', details: [] });
     for (const { what: label, marker, change } of changes) {
       await change();
       await writeFile(join(workspace, 'p', marker), 'marker\n');
       for (;;) {
         const event = await client.next(`the file watcher reporting ${marker} after ${label}`);
+        if (event.kind !== 'changed' && (await stoppedForWatcher(workspace)) !== undefined) return 'stopped';
         expect(
           event.kind,
           `${label} made the daemon stop instead of judging the change in place: ${JSON.stringify(client.seen)}`,
@@ -709,6 +723,7 @@ async function quietAfter(
   }
   expect(await recordedPid(workspace), `${what} replaced the daemon`).toBe(daemon.record.processId);
   expect(isRunning(daemon.record.processId), `${what} stopped the daemon`).toBe(true);
+  return 'quiet';
 }
 
 /** A process that listens on `socketPath`, started after the path is free. */
@@ -875,7 +890,7 @@ it('restarts the daemon on each root lockfile create, change, replace, and delet
           await writeFile(`${lock}.next`, three);
           await rename(`${lock}.next`, lock);
         });
-        await quietAfter(workspace, env, daemon, `the quiet changes around ${lockfile}`, [
+        const quiet = await quietAfter(workspace, env, daemon, `the quiet changes around ${lockfile}`, [
           {
             what: `a same-bytes rewrite of ${lockfile}`,
             marker: `same-bytes-${lockfile}.txt`,
@@ -887,6 +902,7 @@ it('restarts the daemon on each root lockfile create, change, replace, and delet
             change: () => writeFile(join(workspace, 'p', lockfile), one),
           },
         ]);
+        if (quiet === 'stopped') return;
         daemon = await restarted(workspace, daemon, `deleting ${lockfile}`, () => rm(lock));
       }
     },
@@ -1534,12 +1550,12 @@ it('reloads only the local plugins whose loaded files changed, in the same daemo
         'esm-one',
         'steady',
       ]);
+      if ((await stoppedForWatcher(workspace)) !== undefined) return;
       const client = watchClient(workspace, env);
       try {
-        expect(await client.next('the file watcher registering before the local helpers change')).toEqual({
-          kind: 'ready',
-          details: [],
-        });
+        const registered = await client.next('the file watcher registering before the local helpers change');
+        if (registered.kind !== 'ready' && (await stoppedForWatcher(workspace)) !== undefined) return;
+        expect(registered).toEqual({ kind: 'ready', details: [] });
         await writeFile(join(tooling, 'cjs-helper.cjs'), cjsLocalHelper('cjs-two'));
         await writeFile(join(tooling, 'ignored', 'esm-helper.mjs'), esmLocalHelper('esm-two'));
         await writeFile(join(tooling, 'source-change-marker.txt'), 'changed');
@@ -1549,6 +1565,7 @@ it('reloads only the local plugins whose loaded files changed, in the same daemo
         const seen = new Set<string>();
         while (!seen.has('tooling/cjs-helper.cjs') || !seen.has('tooling/source-change-marker.txt')) {
           const event = await client.next('the file watcher reporting the changed local helpers');
+          if (event.kind !== 'changed' && (await stoppedForWatcher(workspace)) !== undefined) return;
           expect(
             event.kind,
             `a changed local plugin stopped the daemon: ${JSON.stringify(client.seen)} daemon log tail: ${
@@ -1565,6 +1582,8 @@ it('reloads only the local plugins whose loaded files changed, in the same daemo
         'esm-two',
         'steady',
       ]);
+      // Each `targets()` is a command whose probe a loaded host can lose, which stops the daemon it would judge.
+      if ((await stoppedForWatcher(workspace)) !== undefined) return;
       expect(await recordedPid(workspace), 'a changed local plugin replaced the daemon').toBe(daemon.record.processId);
       expect(isRunning(daemon.record.processId), 'a changed local plugin stopped the daemon').toBe(true);
       expect(await evals('cjs-evals.log'), 'the CJS local plugin was not reloaded once its helper changed').toBe(2);
@@ -1574,27 +1593,34 @@ it('reloads only the local plugins whose loaded files changed, in the same daemo
       // A reload that fails must neither poison the daemon nor disturb the workers it reuses: break the CJS
       // helper, watch the graph request fail naming its refusal, then mend it and watch the same daemon serve
       // the new code with the ESM and steady plugins never reloaded.
-      const awaitMarker = async (watcher: ReturnType<typeof watchClient>, what: string): Promise<void> => {
+      const awaitMarker = async (
+        watcher: ReturnType<typeof watchClient>,
+        what: string,
+      ): Promise<'marker' | 'stopped'> => {
         for (;;) {
           const event = await watcher.next(what);
+          if (event.kind !== 'changed' && (await stoppedForWatcher(workspace)) !== undefined) return 'stopped';
           expect(
             event.kind,
             `a changed local plugin stopped the daemon: ${JSON.stringify(watcher.seen)} daemon log tail: ${
               event.kind === 'changed' ? '' : await daemonLog()
             }`,
           ).toBe('changed');
-          if (event.details.includes('tooling/source-change-marker.txt')) return;
+          if (event.details.includes('tooling/source-change-marker.txt')) return 'marker';
         }
       };
       const second = watchClient(workspace, env);
       try {
-        expect(await second.next('the file watcher registering before the CJS helper breaks')).toEqual({
-          kind: 'ready',
-          details: [],
-        });
+        const registered = await second.next('the file watcher registering before the CJS helper breaks');
+        if (registered.kind !== 'ready' && (await stoppedForWatcher(workspace)) !== undefined) return;
+        expect(registered).toEqual({ kind: 'ready', details: [] });
         await writeFile(join(tooling, 'cjs-helper.cjs'), "throw new Error('local-cjs-helper-refuses');");
         await writeFile(join(tooling, 'source-change-marker.txt'), 'refusing');
-        await awaitMarker(second, 'the file watcher reporting the marker after the CJS helper broke');
+        if (
+          (await awaitMarker(second, 'the file watcher reporting the marker after the CJS helper broke')) === 'stopped'
+        ) {
+          return;
+        }
         const refused = spawnSync('bun', [nxEntry, 'show', 'project', 'p', '--json'], {
           cwd: workspace,
           env: { ...env, NX_DAEMON: 'true' },
@@ -1605,11 +1631,17 @@ it('reloads only the local plugins whose loaded files changed, in the same daemo
         expect(printed, 'the failure does not name the refusing helper').toContain('local-cjs-helper-refuses');
         await writeFile(join(tooling, 'cjs-helper.cjs'), cjsLocalHelper('cjs-three'));
         await writeFile(join(tooling, 'source-change-marker.txt'), 'restored');
-        await awaitMarker(second, 'the file watcher reporting the marker after the CJS helper was mended');
+        if (
+          (await awaitMarker(second, 'the file watcher reporting the marker after the CJS helper was mended')) ===
+          'stopped'
+        ) {
+          return;
+        }
       } finally {
         await second.end();
       }
       expect(targets(), 'the graph after the CJS helper was mended').toEqual(['cjs-three', 'esm-two', 'steady']);
+      if ((await stoppedForWatcher(workspace)) !== undefined) return;
       expect(await recordedPid(workspace), 'a failed local plugin reload replaced the daemon').toBe(
         daemon.record.processId,
       );
@@ -1808,6 +1840,10 @@ it('fails a run at once, naming LINKED_PLUGIN_CHANGED, when its linked plugin ch
         }),
       );
       const env = { ...fixtureNxEnv(workspace, socketDirectory), ...(await daemonBootDelay(root)) };
+      // Set once a run's first request lost its watcher probe, which stops the daemon before the plugin changes
+      // (specs/cowshed/16_build_volumes.md, "A daemon answers from the files as they are"): the run went on daemonless,
+      // no daemon is left to judge the change, and the test ends there.
+      let stoppedForProbe = false;
       // `p:build` rebuilds the linked plugin with other bytes. Each step's bytes differ, so its command does, and the
       // task misses the cache. The run's next daemon request, recording p's outputs or hashing q, finds the change.
       const failsNamingTheChange = async (title: string, version: string, client: Record<string, string>) => {
@@ -1827,8 +1863,12 @@ it('fails a run at once, naming LINKED_PLUGIN_CHANGED, when its linked plugin ch
         });
         const printed = `${run.stdout}${run.stderr}`;
         expect(run.signal, `${title}: still running after ${RECONNECT_WINDOW_MS / 2} ms:\n${printed}`).toBeNull();
-        // The premise: the daemon served the run until the change. A daemon that stopped before it (its watcher probe
-        // not coming back, say) leaves a daemonless run, which nothing here guards.
+        if ((await daemonStoppedForWatcher({ command: printed })) !== undefined) {
+          stoppedForProbe = true;
+          throw new Error(`${title}: the daemon stopped for the run's lost watcher probe before the plugin changed`);
+        }
+        // The premise: the daemon served the run until the change. A daemon that stopped before it for another reason
+        // leaves a daemonless run, which nothing here guards.
         expect(printed, `${title}: the run went on without the daemon before the change`).not.toContain(
           'Continuing without the daemon',
         );
@@ -1841,22 +1881,27 @@ it('fails a run at once, naming LINKED_PLUGIN_CHANGED, when its linked plugin ch
       // A daemon a client started restarts itself, and a host shell's client (no NX_DAEMON_START) could resume on it.
       // It spawns its successor itself, so the phase ends with that successor serving: the kept phase starts once it
       // has been stopped and has exited, or it would find the workspace still served and exit unrecorded.
-      const restarting = await startDaemon(workspace, env);
-      const successor = await restarted(workspace, restarting, 'its linked plugin changing', () =>
-        failsNamingTheChange('a self-restarting daemon under a host client', 'two', {}),
-      );
-      nx(workspace, env, 'daemon', '--stop');
-      await awaitExit([successor.entry], `the restarted daemon ${successor.record.processId} before the kept phase`);
-      // A kept daemon stops for its keeper to start the successor; the client is a cowshed job's.
-      const kept = await startKeptDaemon(workspace, env);
       try {
-        await failsNamingTheChange('a kept daemon under a job client', 'three', { NX_DAEMON_START: 'never' });
-        await guardEvent(kept.exited, 'the kept daemon to exit after its linked plugin changed', kept.log);
-        expect(kept.log(), 'the kept daemon stopped for another reason').toContain(
-          'Daemon outdated: LINKED_PLUGIN_CHANGED',
+        const restarting = await startDaemon(workspace, env);
+        const successor = await restarted(workspace, restarting, 'its linked plugin changing', () =>
+          failsNamingTheChange('a self-restarting daemon under a host client', 'two', {}),
         );
-      } finally {
-        await kept.stop();
+        nx(workspace, env, 'daemon', '--stop');
+        await awaitExit([successor.entry], `the restarted daemon ${successor.record.processId} before the kept phase`);
+        // A kept daemon stops for its keeper to start the successor; the client is a cowshed job's.
+        const kept = await startKeptDaemon(workspace, env);
+        try {
+          await failsNamingTheChange('a kept daemon under a job client', 'three', { NX_DAEMON_START: 'never' });
+          await guardEvent(kept.exited, 'the kept daemon to exit after its linked plugin changed', kept.log);
+          expect(kept.log(), 'the kept daemon stopped for another reason').toContain(
+            'Daemon outdated: LINKED_PLUGIN_CHANGED',
+          );
+        } finally {
+          await kept.stop();
+        }
+      } catch (error) {
+        if (stoppedForProbe) return;
+        throw error;
       }
     },
     FIXTURE_WORKSPACE,

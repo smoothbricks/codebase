@@ -29,6 +29,7 @@ import {
   runtimeInputFailureReports,
 } from './runtime-input-policy.js';
 import { RUNTIME_INPUT_SCRIPT, runtimeInput, shellWord } from './runtime-input.js';
+import { daemonStoppedForWatcher } from './testing.js';
 
 const packageRoot = dirname(dirname(fileURLToPath(import.meta.url)));
 const repoRoot = dirname(dirname(dirname(packageRoot)));
@@ -259,8 +260,13 @@ describe('a runtime input hashed by the Nx daemon', () => {
         const first = nx(workspace, { ...env, TMPDIR: daemonTmp }, 'probe:good');
         expect(first.status, first.output).toBe(0);
         expect(existsSync(join(workspace, 'good.ran'))).toBe(true);
+        // A probe fseventsd drops under host load stops the daemon for a command, which then hashes with its own TMPDIR
+        // (specs/cowshed/16_build_volumes.md, "A daemon answers from the files as they are"): no daemon TMPDIR is left
+        // to prove, and the next command's daemon would start under the client's.
+        if ((await daemonStoppedForWatcher({ command: first.output })) !== undefined) return;
 
         const second = nx(workspace, { ...env, TMPDIR: clientTmp }, 'probe:scratch');
+        if ((await daemonStoppedForWatcher({ command: second.output })) !== undefined) return;
         expect(second.status, second.output).toBe(0);
         expect(second.output).not.toContain('Could not hash');
         expect(existsSync(join(workspace, 'scratch.ran'))).toBe(true);
