@@ -72,7 +72,7 @@ describe('cowshedChanged', () => {
       'packages/4-devtools/nx-cache-server/a.ts',
       'yes',
     ],
-    ['cowshed is not affected', '["tooling","@smoothbricks/codebase"]', 'tooling/land-host.sh', 'no'],
+    ['cowshed is not affected', '["tooling","@smoothbricks/codebase"]', 'tooling/wiring.ts', 'no'],
     ['an empty affected set', '[]', '', 'no'],
     [
       'the root Cargo.lock, which Nx attributes to the root project alone',

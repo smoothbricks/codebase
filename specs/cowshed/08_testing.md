@@ -981,19 +981,19 @@ owns their package-scoped selection filters, and the code-time wrapper rules sel
 exceptions shards exclude those filters. The root `host-e2e` target depends on both groups and on
 `cowshed:host-napi-test`; the root `gate` target depends on every project's `lint`, `test` and `build` plus `host-e2e`
 and cowshed's `cli-native` and `napi-native` in their `production` configuration (the shipping producers, built in the
-same Nx graph; `packages/4-devtools/nx-plugin/README.md`, "Cargo profiles"). The declared land gate
-(`tooling/land-host.sh --gate`, `[land] gate`) runs `nx run-many -t gate --parallel=$(sysctl -n hw.ncpu)` after rebasing
-and stopping the workspace's daemon. **The landing gate is never CPU-limited**: it runs at the core count, at gate class
-(05_gateway.md, "Classes"), with no QoS clamp, no I/O throttle and no outer deadline, because it is the run that moves
-main. Measured 2026-10-16: the same gate took 40 minutes capped at `--parallel=2` under `taskpolicy -b` and 4m44s
-uncapped, and two per-test timeouts that reproduced in every capped run did not reproduce once the cap was removed - the
-failures were the cap, not the tests. Exploratory runs are the ones that get limited, and they are limited by being
-stopped rather than by being niced. This reaches the same checks as naming the ordinary targets, both host groups and
-`cowshed:host-napi-test` explicitly, but Nx owns the target list. Ordinary `test` remains free of the expensive host
-groups and of that proof: Rule 2 keeps the inner loop cheap, while the explicit land gate includes host coverage and
-each proof replays from cache unless its own inputs changed. `nx run-many -t host-e2e` is the focused host proof. Every
-test has one runner, and non-macOS inference supplies neither APFS runner; package-declared placeholders and explicit
-dependency edges may remain.
+same Nx graph; `packages/4-devtools/nx-plugin/README.md`, "Cargo profiles"). The declared land gate (`[land] gate_host`
+in `.cowshed.toml`) runs `nx run-many -t gate --parallel=$(sysctl -n hw.ncpu)` after rebasing and stopping the
+workspace's daemon. **The landing gate is never CPU-limited**: it runs at the core count, at gate class (05_gateway.md,
+"Classes"), with no QoS clamp, no I/O throttle and no outer deadline, because it is the run that moves main. Measured
+2026-10-16: the same gate took 40 minutes capped at `--parallel=2` under `taskpolicy -b` and 4m44s uncapped, and two
+per-test timeouts that reproduced in every capped run did not reproduce once the cap was removed - the failures were the
+cap, not the tests. Exploratory runs are the ones that get limited, and they are limited by being stopped rather than by
+being niced. This reaches the same checks as naming the ordinary targets, both host groups and `cowshed:host-napi-test`
+explicitly, but Nx owns the target list. Ordinary `test` remains free of the expensive host groups and of that proof:
+Rule 2 keeps the inner loop cheap, while the explicit land gate includes host coverage and each proof replays from cache
+unless its own inputs changed. `nx run-many -t host-e2e` is the focused host proof. Every test has one runner, and
+non-macOS inference supplies neither APFS runner; package-declared placeholders and explicit dependency edges may
+remain.
 
 `cowshed:host-napi-test` is the built addon's host proof, run against this checkout's launcher and development CLI
 build, which is why it depends on `cli-native`. `host.napi.test.ts` runs `openHost`: each host row answers what its verb
@@ -1019,16 +1019,16 @@ or production Git configuration.
 A red names the commits to read first. The gate script reads the run summary its Nx wrote (`run.json` in Nx's cache
 directory, refusing one whose `run.startTime` precedes the second the gate began in) and lists the tasks that failed; a
 task Nx skipped because a task it waits for failed has no row and is not listed. For each failed task it prints the
-commits of the land (`base..head`) that change a file Nx hashes for that task or for a task it waits for
-(`tooling/land-attribution.ts`). The files come from Nx's hash plan (`HashPlanInspector.inspectTaskInputs`), asked for
-the failed tasks alone by the workspace's `tooling/land-inputs.mts` under node, the runtime `bun nx` runs Nx's CLI in:
-bun resolves some external packages to other versions, so a plan read under bun is not the one the gate ran. A commit
-that only deletes input files is not seen, and a failed task no commit reaches fails on what the land shares with main
-or on an input that is no workspace file. Naming is reporting only: a step that fails is said, and Nx's exit status
-stays the verdict. A red land's next attempt gates whole again. Nx's cache already replays every task whose inputs did
-not move, and a task Nx does not cache has a verdict its hash does not decide, so no record of earlier passes stands in
-for running it. After a passing gate, task hashes that cannot be read from the run summary are said and the land goes on
-without publishing them: the cache never blocks a land (05_gateway.md, "/nx/v1/cache/{hash}").
+commits of the land (`base..head`) that change a file Nx hashes for that task or for a task it waits for (the land gate
+attribution helper). The files come from Nx's hash plan (`HashPlanInspector.inspectTaskInputs`), asked for the failed
+tasks alone by a task-inputs inspection helper under node, the runtime `bun nx` runs Nx's CLI in: bun resolves some
+external packages to other versions, so a plan read under bun is not the one the gate ran. A commit that only deletes
+input files is not seen, and a failed task no commit reaches fails on what the land shares with main or on an input that
+is no workspace file. Naming is reporting only: a step that fails is said, and Nx's exit status stays the verdict. A red
+land's next attempt gates whole again. Nx's cache already replays every task whose inputs did not move, and a task Nx
+does not cache has a verdict its hash does not decide, so no record of earlier passes stands in for running it. After a
+passing gate, task hashes that cannot be read from the run summary are said and the land goes on without publishing
+them: the cache never blocks a land (05_gateway.md, "/nx/v1/cache/{hash}").
 
 <a id="smoo/cowshed!n/awake-idle-bound"></a>Every test target, the groups included, is bounded by progress alone: the
 run ends when the awake time since its last progress reaches its configured `idleTimeoutMs`

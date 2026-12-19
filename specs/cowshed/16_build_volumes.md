@@ -1832,12 +1832,11 @@ Concretely:
   (`tooling/direnv/compiler-variables.sh`), so a host shell, `direnv exec`, a sandboxed job's shell and the land's pure
   shell agree. A host-gate job runs its argv in exactly its caller's environment, so its Cargo is the checkout's only
   through that shell: its caller is the shell, or its argv enters it, as the land's `direnv exec <checkout>` does.
-  - **Enforced by**: `packages/4-devtools/cli/src/monorepo/compiler-variables.test.ts`; and the land. Before gating,
-    `tooling/land-host.sh` compares the shed's dev-profile build-script records with what Cargo sees in the gate's
-    shell, the shell main's seed is built in, and names each variable they disagree on, its recorded and current values
-    and the packages whose scripts read it (`@smoothbricks/nx-plugin/cargo-build-script-env`, which a real Cargo build
-    holds to Cargo's own rerun decision). It is said, never a reason to stop: drift costs the gate a rebuild, not
-    correctness.
+  - **Enforced by**: `packages/4-devtools/cli/src/monorepo/compiler-variables.test.ts`; and the land. Before gating, The
+    land gate compares the shed's dev-profile build-script records with what Cargo sees in the gate's shell, the shell
+    main's seed is built in, and names each variable they disagree on, its recorded and current values and the packages
+    whose scripts read it (`@smoothbricks/nx-plugin/cargo-build-script-env`, which a real Cargo build holds to Cargo's
+    own rerun decision). It is said, never a reason to stop: drift costs the gate a rebuild, not correctness.
 - **No absolute checkout paths in compiler flags.** `--remap-path-prefix=<absolute checkout>=…` puts the checkout path
   into `RUSTFLAGS`, which is part of every unit's identity, so every checkout builds its own units. Use
   `-Zremap-cwd-prefix` (relative), or no remap.

@@ -3006,11 +3006,11 @@ runners in turn, which waited 261, 473, 664 and 887 s for it, and the run took 2
 ### Gates and lands
 
 - **A land is a gate job.** The land turn's holder, a declared land (02_workspaces.md "A declared land"), runs its
-  repository's `[land] gate` (`tooling/land-host.sh --gate <ws>` in SmoothBricks), the only path that gates a tree
-  before main fast-forwards to it, and the gate runs as `cowshed exec <workspace> --class gate --host -- …`. The trusted
-  route alone grants the class (class-not-permitted for a worker). The jobs a land's own cowshed steps start are
-  gate-class work too, since the land waits on each of them: each `cowshed land --check` command (02_workspaces.md,
-  "`cowshed land`" step 2).
+  repository's `[land] gate` (`[land] gate_host` in SmoothBricks), the only path that gates a tree before main
+  fast-forwards to it, and the gate runs as `cowshed exec <workspace> --class gate --host -- …`. The trusted route alone
+  grants the class (class-not-permitted for a worker). The jobs a land's own cowshed steps start are gate-class work
+  too, since the land waits on each of them: each `cowshed land --check` command (02_workspaces.md, "`cowshed land`"
+  step 2).
 - **One land per repository is the land turn's.** A repository's lands are serialized by its land turn ("Land turns"),
   which a land holds from before its gate to its fast-forward; the gateway keeps no gate order of its own. A
   `gate`-class job is not a lock: kernel placement and mbx priority follow "Classes", and only the land turn decides

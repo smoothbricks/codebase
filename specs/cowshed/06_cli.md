@@ -832,7 +832,7 @@ daemon_idle = "5m"       # a shed unused this long has its kept Nx daemon stoppe
 remote_cache = "builtin" # "builtin" (default) or "external" to opt out of cowshed's loopback /nx cache; main's copy only
 [land] # main's copy only: the declared land route (02_workspaces.md "A declared land")
 turn = "acme"                                                     # the land-turn queue; the ref turn is "acme.ref"
-gate = ["sh", "tooling/land-host.sh", "--gate", "{workspace}"]    # the gate; {workspace} is the landing workspace
+gate_host = ["sh", "-c", "direnv allow . && direnv exec . nx run-many -t wiring gate"]    # direct workspace gate
 push = "origin"                                                   # the remote a landed main is pushed to; omitted, nothing is pushed
 after = [["sh", "tooling/land-install.sh", "{before}", "{head}"]] # run in order after the push, detached
 [doc] # main's copy only: `cowshed doc-commit` (02_workspaces.md)

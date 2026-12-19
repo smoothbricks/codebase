@@ -1341,7 +1341,7 @@ upstream version contains its respective repair, retaining the regressions.
 Stock Nx (23.2.1 through 24.0.3) runs every task of a graph in the configuration the run asked for (a target's own
 `defaultConfiguration` aside): a `dependsOn` entry cannot say that its dependency runs in another. A land gate,
 `nx run-many -t gate` in the default configuration, therefore could not hold the host's production CLI and addon, and
-`tooling/land-host.sh` built them in a second Nx run after the gate, sequentially and outside the graph that schedules
+The former land script built them in a second Nx run after the gate, sequentially and outside the graph that schedules
 every other task: 501 s of an 804 s SmoothBricks land (2026-10-31).
 
 The `create-task-graph` hunk reads an optional `configuration` on a `dependsOn` object. The dependency runs in it, if

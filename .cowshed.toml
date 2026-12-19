@@ -42,7 +42,11 @@ provider = ["bun", "packages/4-devtools/nx-plugin/dist/executors/bounded-exec/sc
 # turn smoothbricks.ref (rebasing and gating again when main moved) and retires <ws>, then runs the after commands and
 # pushes main to codebase, detached.
 turn = "smoothbricks"
-gate = ["sh", "tooling/land-host.sh", "--gate", "{workspace}"]
+gate_host = [
+  "sh",
+  "-c",
+  "direnv allow . && direnv exec . sh -c 'nx run-many -t wiring gate && nx run cowshed:release-check'",
+]
 push = "codebase"
 # First main's built products: the ordinary compiler outputs, whose producer receipts consumers' snapshot captures read,
 # then exactly the build units developer links in other checkouts judge stale here (tooling/rebuild-linked.ts runs the

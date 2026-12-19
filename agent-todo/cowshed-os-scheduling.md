@@ -69,8 +69,8 @@ The design did not name these. Each is handled, as `rg` in the shed shows.
   decision `restart_blockers` in `packages/cowshed/crates/cowshed-cli/src/agent_cycle.rs` read the land turns alone
   (`specs/cowshed/05_gateway.md` "An install refuses while a land runs"). The status lines that read the ledger give way
   to `scheduling_lines`, over `read_scheduling`.
-- `tooling/land-install.ts`: `installReadiness` reads the land turns alone, and `tooling/land-install.sh` and
-  `tooling/land-host.sh` say the same.
+- `tooling/land-install.ts`: `installReadiness` reads the land turns alone, and `tooling/land-install.sh` and the land
+  gate say the same.
 - The generated readers and bindings are regenerated (`cowshed:api-generate`, `cowshed:wire-fixtures`), and no
   CPU-budget type remains in `packages/cowshed/crates/cowshed-core/src/api/reader.generated.rs`,
   `packages/cowshed/src/api.generated.ts`, `packages/cowshed/src/reader.generated.ts`,

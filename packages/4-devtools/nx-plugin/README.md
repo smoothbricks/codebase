@@ -482,9 +482,9 @@ see now, with both values and the packages whose scripts read it; `cargoSees(fil
 configuration chain `cargoConfigFiles(directory, cargoHome)` lists (the deepest `[env]` entry decides: forced, else the
 environment's value, else the entry's), and `runBuildScriptEnvironmentDrift([checkout])` prints the drift of
 `<checkout>/target/debug`. Variables Cargo sets for the processes it runs (`CARGO_*`, `OUT_DIR` and the other documented
-build-script names) are not compared: a run that recorded one was started by a `cargo` a Cargo-run process spawned.
-`tooling/land-host.sh` calls it through `tooling/land-cargo-env.ts` before each gate (cowshed
-`specs/cowshed/16_build_volumes.md`, "One Cargo environment on every path").
+build-script names) are not compared: a run that recorded one was started by a `cargo` a Cargo-run process spawned. A
+land gate can call it before running Cargo (cowshed `specs/cowshed/16_build_volumes.md`, "One Cargo environment on every
+path").
 
 A target whose inputs a repository DECLARES replaces the inferred list, toolchain identity included. Name
 `cargoToolchain` in that declaration, or in the named input it uses: inference defines it, in every project that has
@@ -2822,9 +2822,9 @@ a jobserver (`CARGO_MAKEFLAGS`, `MAKEFLAGS`, `MFLAGS`); a parent make's jobserve
 ungranted command. The verdict records the grant and its actual local wait as `cpu`. Pool setup, listener and cleanup
 errors fail rather than bypassing accounting. Command bounds stay unchanged.
 
-A land gate (`tooling/land-host.sh`) runs as `cowshed exec <workspace> --class gate --host -- COMMAND [ARGS...]` after
-daemon-stop. It is never CPU-limited: its class sets the priority the kernel schedules it at, and its Nx run serves its
-own pool like any other (`specs/cowshed/05_gateway.md`, "Host scheduling", "Classes").
+A declared `[land] gate_host` runs inside the landing workspace with `ExecClass::Gate` on the host after daemon-stop. It
+is never CPU-limited: its class sets the priority the kernel schedules it at, and its Nx run serves its own pool like
+any other (`specs/cowshed/05_gateway.md`, "Host scheduling", "Classes").
 
 Every `bounded-exec` task records why it ended in `.nx/workspace-data/bounded-exec/<task>/verdict.json`, keyed by the
 task id and the hash it ran at:
@@ -2997,13 +2997,14 @@ readiness follow [`specs/cowshed/08_testing.md`](../../specs/cowshed/08_testing.
 `StoreRunInformationLifeCycle` writes: the checkout's own `.nx/cache` under smoo's workspace policy) against those
 records and prints one line per failed task. It exits 0 only when the run failed and every failed task's record, for
 that task's hash, is a `bound`; a failed task without one is not. This diagnostic is not land acceptance. The land gate,
-`tooling/land-host.sh --gate`, requires `nx run-many -t gate` to exit zero: bounds, assertions and infrastructure
-failures all stop the land without a retry or waiver. `smoo-nx-failures OUTPUT`, from `@smoothbricks/failure-summary`,
-reports unique failing tasks and deduplicated exact diagnostics from that invocation's retained output, not a shared
-last-run record. That package's `summarizeFailures(output)` and `runFailureSummary(args)` are the one parser;
-`tooling/land-host.sh` runs main's native build of its bin (`dist/bin/<platform>/smoo-nx-failures`). Its zero exit means
-reporting succeeded, never that the failed gate may land. Known diagnostic sections omit fixture progress and daemon
-debug dumps while preserving multiline assertions and source locations; unknown formats retain their output.
+`.cowshed.toml` `[land] gate_host`, requires `nx run-many -t wiring gate` to exit zero: bounds, assertions and
+infrastructure failures all stop the land without a retry or waiver. `smoo-nx-failures OUTPUT`, from
+`@smoothbricks/failure-summary`, reports unique failing tasks and deduplicated exact diagnostics from that invocation's
+retained output, not a shared last-run record. That package's `summarizeFailures(output)` and `runFailureSummary(args)`
+are the one parser; Failure reporting can run main's native build of its bin (`dist/bin/<platform>/smoo-nx-failures`).
+Its zero exit means reporting succeeded, never that the failed gate may land. Known diagnostic sections omit fixture
+progress and daemon debug dumps while preserving multiline assertions and source locations; unknown formats retain their
+output.
 
 The shared policy API is exported from `@smoothbricks/nx-plugin/bounded-test-policy` for generators or other workspace
 tools that need to normalize package JSON consistently.

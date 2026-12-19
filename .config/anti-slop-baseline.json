@@ -737,8 +737,6 @@
     "tooling/direnv/setup-environment.ts:AS0804": 1,
     "tooling/git-hooks/pinned-revisions-served.ts:AS0105": 1,
     "tooling/git-hooks/pinned-revisions-served.ts:AS0106": 1,
-    "tooling/land-attribution.test.ts:AS0104": 3,
-    "tooling/land-attribution.ts:AS0105": 4,
     "tooling/land-install.test.ts:AS0101": 1,
     "tooling/land-install.test.ts:AS0104": 20,
     "tooling/land-install.test.ts:AS0105": 1,

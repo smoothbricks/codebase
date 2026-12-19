@@ -31,8 +31,8 @@ is the host-installed CLI of `packages/6-platform/cowshed`.
   competes with every job unweighted and unbounded. Host targets that a sandbox can't run (`host-e2e`) use
   `cowshed exec <ws> --host -- direnv exec . <cmd>`.
 - **Land**: the land command (see Commands). Under the repository's **land turn** (a FIFO queue per repo, holder named),
-  it rebases the shed onto `main`, runs the gate main's `.cowshed.toml` declares (`tooling/land-host.sh --gate`: it
-  refuses what the rebased tree adds that no production code reaches (`@smoothbricks/codebase:wiring`), then runs
+  it rebases the shed onto `main`, runs the gate main's `.cowshed.toml` declares (`[land] gate_host` in `.cowshed.toml`:
+  it refuses what the rebased tree adds that no production code reaches (`@smoothbricks/codebase:wiring`), then runs
   `nx run-many -t gate`, the root aggregate of every project's lint, test and build plus `host-e2e`, the Linux cross
   lint (`cargo-lint-cross`) and the host production CLI and addon, then `cowshed:release-check` on those shipping
   bytes), fast-forwards `main` on green and retires the shed, then pushes `main` and runs the declared after-land
@@ -66,8 +66,8 @@ is the host-installed CLI of `packages/6-platform/cowshed`.
    of 2026-10-18 and 2026-10-26: cleaning up is as important as creating, if not more, and `--abandon` may be used for
    it. A fix that removes a fleet bottleneck, such as a failure that blocks more than one shed, comes before local
    polish. Combine related fixes into one train, with one lander per project: a second land of the same project loses
-   the cache hits the first just wrote. _Enforced by: the land turn and `tooling/land-host.sh`; `cowshed rm`'s
-   containment refusal; review for the flags._
+   the cache hits the first just wrote. _Enforced by: the land turn and `.cowshed.toml` `[land] gate_host`;
+   `cowshed rm`'s containment refusal; review for the flags._
 3. **Edits.** When you are about to edit while other agents work in the repository → work in your own shed (one owner
    per unit, no git worktrees, never a peer's path until released). Use absolute workspace paths in filesystem and edit
    tools, so a session's cwd cannot redirect an edit into `main`. Markdown that belongs to no code unit goes straight to
@@ -129,7 +129,7 @@ is the host-installed CLI of `packages/6-platform/cowshed`.
    checks against its own tree, and lands in the same round as that call; a private repository's consumer is declared
    `consumer = "private"` with a one-line `why` naming the capability, never its name or path. _Enforced by:
    `tooling/wiring.ts`, which refuses each added item no production code reaches (`@smoothbricks/codebase:wiring`, run
-   by `tooling/land-host.sh` before the gate) and every unreached item of a project tagged `wiring:enforced`
+   by `.cowshed.toml` `[land] gate_host` before the gate) and every unreached item of a project tagged `wiring:enforced`
    (`wiring-lint`, in the root `lint`); review for the rest._
 8. **Byproducts.** When you choose a data structure, a storage or wire format, a log or trace shape, a crate boundary,
    or a pass over data, or when you are about to add a cache, an index, a copy or a second pass → among designs with the
@@ -227,7 +227,7 @@ is the host-installed CLI of `packages/6-platform/cowshed`.
   platform-conditional Rust, `bun run check:linux` proves Linux compilation before a push (the land gate's graph runs
   the same `cargo-lint-cross`), not Linux test execution.
 - **Land:** `cowshed land <ws>` from the trusted host shell. Main's `.cowshed.toml` declares the route (`[land]`):
-  cowshed takes the land turn, rebases `<ws>` onto main, runs the declared gate `tooling/land-host.sh --gate <ws>`,
+  cowshed takes the land turn, rebases `<ws>` onto main, runs the declared gate `[land] gate_host` from `.cowshed.toml`,
   which owns acceptance of the rebased tree (do not invoke it directly or reconstruct its retry/waiver taxonomy in this
   file), fast-forwards main under the ref turn (rebasing and gating again when main moved), retires `<ws>`, then pushes
   and runs the declared after-land commands, detached. `--no-push` skips the push.
@@ -268,7 +268,6 @@ conversion. The specs below own the rest, not a handwritten API or enum inventor
 - `packages/6-platform/cowshed/skills/cowshed/SKILL.md`: the shed workflow: fork, exec, land, and what to do when `rm`
   refuses.
 - `packages/6-platform/cowshed/docs/agents.md`: workspace ownership and the agent-facing CLI workflow.
-- `tooling/land-host.sh` and `tooling/land-host.test.ts`: the declared land gate and its refusal evidence.
 
 ## Documentation custody
 
