@@ -6,7 +6,7 @@
  */
 
 import type { Aspect, WithAspect } from './brands.js';
-import type { MinByteLength, NonEmpty, Pow2Length } from './memory.js';
+import type { ExactByteLength, MinByteLength, NonEmpty, Pow2Length } from './memory.js';
 import type { NonZero } from './numeric.js';
 
 // ── Byte-Class Aspect Tags ───────────────────────────────────────────────────
@@ -31,6 +31,21 @@ export type NoPercentOrPlus = 'NoPercentOrPlus';
 
 /** No byte requires JSON string escaping (`'\\'` `0x5c`, `'"'` `0x22`, or C0 `< 0x20`). Implied by `HexLower`. */
 export type NoJsonEscape = 'NoJsonEscape';
+
+/** Non-empty ASCII decimal digits (`'0'..'9'`, `0x30..0x39`). Implies `NonEmpty`, `Ascii`, `Utf8`, `NoAsciiUpper`, `NoC0Control`, `NoPercentOrPlus`, `NoPercent`, `NoJsonEscape`. */
+export type AsciiDigits = 'AsciiDigits';
+
+/** No byte is a backslash (`'\\'`, `0x5c`). Useful for POSIX path fast paths that elide separator rewriting. */
+export type NoBackslash = 'NoBackslash';
+
+/** No byte is a POSIX glob metacharacter (`'*'`, `'?'`, `'{'`, `'['`, `']'`). */
+export type NoGlobMeta = 'NoGlobMeta';
+
+/** No byte is `'%'` (`0x25`). Implied by `NoPercentOrPlus`, `HexLower`, and `AsciiDigits`. */
+export type NoPercent = 'NoPercent';
+
+/** No byte is `'?'` (`0x3f`) or `'#'` (`0x23`). Useful for URL pathname fast paths that elide query/fragment splitting. */
+export type NoQueryOrFragment = 'NoQueryOrFragment';
 
 // ── Ordering & Summary Aspect Tags ───────────────────────────────────────────
 
@@ -72,11 +87,15 @@ export type BlockQuotientSummary = 'BlockQuotientSummary';
 
 // ── Sound Runtime Boundary Admission Predicates ──────────────────────────────
 
+// oxlint-disable-next-line no-control-regex
+const NON_ASCII_RE = /[^\x00-\x7f]/;
+const NON_ASCII_DIGIT_RE = /[^0-9]/;
 const ASCII_UPPER_RE = /[A-Z]/;
 // oxlint-disable-next-line no-control-regex
 const C0_OR_DEL_RE = /[\x00-\x1f\x7f]/;
 // oxlint-disable-next-line no-control-regex
 const JSON_ESCAPE_RE = /[\x00-\x1f"\\]/;
+const GLOB_META_RE = /[*?{[\]]/;
 
 const nativeIsWellFormed: ((value: string) => boolean) | undefined = (() => {
   const desc = Object.getOwnPropertyDescriptor(String.prototype, 'isWellFormed');
@@ -94,10 +113,20 @@ const nativeIsWellFormed: ((value: string) => boolean) | undefined = (() => {
  * @establish Ascii, Utf8
  */
 export function isAsciiBytes<T extends Uint8Array>(bytes: T): bytes is WithAspect<T, Ascii | Utf8> {
-  for (let i = 0; i < bytes.length; i++) {
+  const len = bytes.length;
+  let i = 0;
+  const n4 = len - 3;
+  while (i < n4) {
+    if (((bytes[i] | bytes[i + 1] | bytes[i + 2] | bytes[i + 3]) & 0x80) !== 0) {
+      return false;
+    }
+    i += 4;
+  }
+  while (i < len) {
     if ((bytes[i] & 0x80) !== 0) {
       return false;
     }
+    i += 1;
   }
   return true;
 }
@@ -109,12 +138,7 @@ export function isAsciiBytes<T extends Uint8Array>(bytes: T): bytes is WithAspec
  * @establish Ascii, Utf8
  */
 export function isAsciiString(value: string): value is Aspect<string, Ascii | Utf8> {
-  for (let i = 0; i < value.length; i++) {
-    if (value.charCodeAt(i) >= 0x80) {
-      return false;
-    }
-  }
-  return true;
+  return !NON_ASCII_RE.test(value);
 }
 
 /**
@@ -129,6 +153,12 @@ export function isUtf8Bytes<T extends Uint8Array>(bytes: T): bytes is WithAspect
   const len = bytes.length;
   let i = 0;
   while (i < len) {
+    while (i + 4 <= len && ((bytes[i] | bytes[i + 1] | bytes[i + 2] | bytes[i + 3]) & 0x80) === 0) {
+      i += 4;
+    }
+    if (i >= len) {
+      break;
+    }
     const b0 = bytes[i];
     if (b0 < 0x80) {
       i += 1;
@@ -343,6 +373,129 @@ export function isNoJsonEscapeString(value: string): value is Aspect<string, NoJ
  *
  * @establish MinByteLength
  */
+/**
+ * Verifies that `value` is non-empty ASCII decimal digits (`'0'..'9'`, `0x30..0x39`).
+ *
+ * @establish AsciiDigits, NonEmpty, Ascii, Utf8, NoAsciiUpper, NoC0Control, NoPercentOrPlus, NoPercent, NoJsonEscape
+ */
+export function isAsciiDigitsString(
+  value: string,
+): value is Aspect<
+  string,
+  AsciiDigits | NonEmpty | Ascii | Utf8 | NoAsciiUpper | NoC0Control | NoPercentOrPlus | NoPercent | NoJsonEscape
+> {
+  return value.length > 0 && !NON_ASCII_DIGIT_RE.test(value);
+}
+
+/**
+ * Verifies that `bytes` is non-empty ASCII decimal digits (`0x30..0x39`).
+ *
+ * @establish AsciiDigits, NonEmpty, Ascii, Utf8, NoAsciiUpper, NoC0Control, NoPercentOrPlus, NoPercent, NoJsonEscape
+ */
+export function isAsciiDigitsBytes<T extends Uint8Array>(
+  bytes: T,
+): bytes is WithAspect<
+  T,
+  AsciiDigits | NonEmpty | Ascii | Utf8 | NoAsciiUpper | NoC0Control | NoPercentOrPlus | NoPercent | NoJsonEscape
+> {
+  const len = bytes.length;
+  if (len === 0) {
+    return false;
+  }
+  for (let i = 0; i < len; i += 1) {
+    const b = bytes[i];
+    if (b < 0x30 || b > 0x39) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * Verifies that no code unit in `value` is a backslash (`'\\'`, `0x5c`).
+ *
+ * @establish NoBackslash
+ */
+export function isNoBackslashString(value: string): value is Aspect<string, NoBackslash> {
+  return value.indexOf('\\') === -1;
+}
+
+/**
+ * Verifies that no byte in `bytes` is a backslash (`'\\'`, `0x5c`).
+ *
+ * @establish NoBackslash
+ */
+export function isNoBackslashBytes<T extends Uint8Array>(bytes: T): bytes is WithAspect<T, NoBackslash> {
+  return bytes.indexOf(0x5c) === -1;
+}
+
+/**
+ * Verifies that no code unit in `value` is a POSIX glob metacharacter (`'*'`, `'?'`, `'{'`, `'['`, `']'`).
+ *
+ * @establish NoGlobMeta
+ */
+export function isNoGlobMetaString(value: string): value is Aspect<string, NoGlobMeta> {
+  return !GLOB_META_RE.test(value);
+}
+
+/**
+ * Verifies that no byte in `bytes` is a POSIX glob metacharacter (`'*'`, `'?'`, `'{'`, `'['`, `']'`).
+ *
+ * @establish NoGlobMeta
+ */
+export function isNoGlobMetaBytes<T extends Uint8Array>(bytes: T): bytes is WithAspect<T, NoGlobMeta> {
+  const len = bytes.length;
+  for (let i = 0; i < len; i += 1) {
+    const b = bytes[i];
+    if (b === 0x2a || b === 0x3f || b === 0x7b || b === 0x5b || b === 0x5d) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * Verifies that no code unit in `value` is `'%'` (`0x25`).
+ *
+ * @establish NoPercent
+ */
+export function isNoPercentString(value: string): value is Aspect<string, NoPercent> {
+  return value.indexOf('%') === -1;
+}
+
+/**
+ * Verifies that no byte in `bytes` is `'%'` (`0x25`).
+ *
+ * @establish NoPercent
+ */
+export function isNoPercentBytes<T extends Uint8Array>(bytes: T): bytes is WithAspect<T, NoPercent> {
+  return bytes.indexOf(0x25) === -1;
+}
+
+/**
+ * Verifies that no code unit in `value` is `'?'` (`0x3f`) or `'#'` (`0x23`).
+ *
+ * @establish NoQueryOrFragment
+ */
+export function isNoQueryOrFragmentString(value: string): value is Aspect<string, NoQueryOrFragment> {
+  return value.indexOf('?') === -1 && value.indexOf('#') === -1;
+}
+
+/**
+ * Verifies that no byte in `bytes` is `'?'` (`0x3f`) or `'#'` (`0x23`).
+ *
+ * @establish NoQueryOrFragment
+ */
+export function isNoQueryOrFragmentBytes<T extends Uint8Array>(bytes: T): bytes is WithAspect<T, NoQueryOrFragment> {
+  return bytes.indexOf(0x3f) === -1 && bytes.indexOf(0x23) === -1;
+}
+
+/**
+ * Verifies that `minBytes` is a non-negative safe integer and `view.byteLength >= minBytes`.
+ * Always measures bytes (`byteLength`), never TypedArray element counts.
+ *
+ * @establish MinByteLength
+ */
 export function hasMinByteLength<T extends ArrayBufferView, N extends number>(
   view: T,
   minBytes: N,
@@ -351,6 +504,22 @@ export function hasMinByteLength<T extends ArrayBufferView, N extends number>(
     return false;
   }
   return view.byteLength >= minBytes;
+}
+
+/**
+ * Verifies that `expectedBytes` is a non-negative safe integer and `view.byteLength === expectedBytes`.
+ * Always measures bytes (`byteLength`), never TypedArray element counts.
+ *
+ * @establish ExactByteLength
+ */
+export function hasExactByteLength<T extends ArrayBufferView, N extends number>(
+  view: T,
+  expectedBytes: N,
+): view is WithAspect<T, ExactByteLength<N>> {
+  if (!Number.isSafeInteger(expectedBytes) || expectedBytes < 0) {
+    return false;
+  }
+  return view.byteLength === expectedBytes;
 }
 
 /**

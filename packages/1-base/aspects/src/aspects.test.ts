@@ -29,6 +29,7 @@ import {
   asBase64String,
   asBase64UrlString,
   type Ascii,
+  type AsciiDigits,
   asHexLowerString,
   asNix32String,
   asNormalizedRelPath,
@@ -72,6 +73,7 @@ import {
   type EventFd,
   type ExactByteLength,
   type HasAspect,
+  hasExactByteLength,
   hasMinByteLength,
   type HexDigest64,
   type HexEncoded,
@@ -82,6 +84,8 @@ import {
   type Int32,
   type Int64,
   isAsciiBytes,
+  isAsciiDigitsBytes,
+  isAsciiDigitsString,
   isAsciiString,
   isBase32LowerString,
   isBase64String,
@@ -101,8 +105,12 @@ import {
   isNix32String,
   isNoAsciiUpperBytes,
   isNoAsciiUpperString,
+  isNoBackslashBytes,
+  isNoBackslashString,
   isNoC0ControlBytes,
   isNoC0ControlString,
+  isNoGlobMetaBytes,
+  isNoGlobMetaString,
   isNoJsonEscapeBytes,
   isNoJsonEscapeString,
   isNonEmpty,
@@ -112,8 +120,12 @@ import {
   isNonZeroByteCount,
   isNonZeroDurationMs,
   isNonZeroI32,
+  isNoPercentBytes,
   isNoPercentOrPlusBytes,
   isNoPercentOrPlusString,
+  isNoPercentString,
+  isNoQueryOrFragmentBytes,
+  isNoQueryOrFragmentString,
   isNormalizedRelPath,
   isPortablePosixSignal,
   isPosixAbsPath,
@@ -140,7 +152,9 @@ import {
   type Nix32Encoded,
   type Nix32String,
   type NoAsciiUpper,
+  type NoBackslash,
   type NoC0Control,
+  type NoGlobMeta,
   type NoJsonEscape,
   type NonEmpty,
   type NonEscaping,
@@ -149,7 +163,9 @@ import {
   type NonZero,
   type NonZeroByteCount,
   type NonZeroDurationMs,
+  type NoPercent,
   type NoPercentOrPlus,
+  type NoQueryOrFragment,
   type NormalizedRelPath,
   type NoThrow,
   type PidFd,
@@ -1942,6 +1958,147 @@ describe('isNoAsciiUpperString, isNoC0ControlString, isNoPercentOrPlusString & i
       expect(narrowedStr.length).toBe(1);
     } else {
       throw new Error('Expected non-empty string to satisfy NonEmpty');
+    }
+  });
+
+  it('validates isAsciiDigitsString and isAsciiDigitsBytes', () => {
+    expect(isAsciiDigitsString('')).toBe(false);
+    expect(isAsciiDigitsString('0')).toBe(true);
+    expect(isAsciiDigitsString('0123456789')).toBe(true);
+    expect(isAsciiDigitsString('123a')).toBe(false);
+    expect(isAsciiDigitsString('-1')).toBe(false);
+    expect(isAsciiDigitsString(' 1')).toBe(false);
+    expect(isAsciiDigitsString('/')).toBe(false); // 0x2f
+    expect(isAsciiDigitsString(':')).toBe(false); // 0x3a
+
+    const s: string = '4200';
+    if (isAsciiDigitsString(s)) {
+      const narrowed: Aspect<string, AsciiDigits | NonEmpty | Ascii | Utf8 | NoPercent> = s;
+      const proof: HasAspect<typeof narrowed, AsciiDigits> = true;
+      expect(proof).toBe(true);
+      expect<string>(narrowed).toBe('4200');
+    } else {
+      throw new Error('Expected ASCII digits string to satisfy AsciiDigits');
+    }
+
+    expect(isAsciiDigitsBytes(new Uint8Array(0))).toBe(false);
+    expect(isAsciiDigitsBytes(new Uint8Array([0x30, 0x39]))).toBe(true);
+    expect(isAsciiDigitsBytes(new Uint8Array([0x2f]))).toBe(false);
+    expect(isAsciiDigitsBytes(new Uint8Array([0x3a]))).toBe(false);
+    const b = new Uint8Array([0x31, 0x32, 0x33]);
+    if (isAsciiDigitsBytes(b)) {
+      const narrowed: WithAspect<Uint8Array, AsciiDigits | NonEmpty | NoPercent> = b;
+      const proof: HasAspect<typeof narrowed, AsciiDigits> = true;
+      expect(proof).toBe(true);
+      expect(narrowed.length).toBe(3);
+    } else {
+      throw new Error('Expected ASCII digits bytes to satisfy AsciiDigits');
+    }
+  });
+
+  it('validates isNoBackslashString and isNoBackslashBytes', () => {
+    expect(isNoBackslashString('')).toBe(true);
+    expect(isNoBackslashString('packages/1-base/aspects')).toBe(true);
+    expect(isNoBackslashString('packages\\1-base')).toBe(false);
+    expect(isNoBackslashBytes(new Uint8Array(0))).toBe(true);
+    expect(isNoBackslashBytes(new Uint8Array([0x2f, 0x61]))).toBe(true);
+    expect(isNoBackslashBytes(new Uint8Array([0x5c]))).toBe(false);
+
+    const p: string = 'src/index.ts';
+    if (isNoBackslashString(p)) {
+      const narrowed: Aspect<string, NoBackslash> = p;
+      const proof: HasAspect<typeof narrowed, NoBackslash> = true;
+      expect(proof).toBe(true);
+    } else {
+      throw new Error('Expected forward-slash path to satisfy NoBackslash');
+    }
+  });
+
+  it('validates isNoGlobMetaString and isNoGlobMetaBytes', () => {
+    expect(isNoGlobMetaString('')).toBe(true);
+    expect(isNoGlobMetaString('src/index.ts')).toBe(true);
+    expect(isNoGlobMetaString('src/*.ts')).toBe(false);
+    expect(isNoGlobMetaString('src/?.ts')).toBe(false);
+    expect(isNoGlobMetaString('src/{a,b}.ts')).toBe(false);
+    expect(isNoGlobMetaString('src/[a-z].ts')).toBe(false);
+    expect(isNoGlobMetaString('src/a].ts')).toBe(false);
+
+    expect(isNoGlobMetaBytes(new Uint8Array(0))).toBe(true);
+    expect(isNoGlobMetaBytes(new Uint8Array([0x61, 0x2f, 0x62]))).toBe(true);
+    expect(isNoGlobMetaBytes(new Uint8Array([0x2a]))).toBe(false);
+    expect(isNoGlobMetaBytes(new Uint8Array([0x3f]))).toBe(false);
+    expect(isNoGlobMetaBytes(new Uint8Array([0x7b]))).toBe(false);
+    expect(isNoGlobMetaBytes(new Uint8Array([0x5b]))).toBe(false);
+    expect(isNoGlobMetaBytes(new Uint8Array([0x5d]))).toBe(false);
+
+    const lit: string = 'packages/1-base/aspects/src/bytes.ts';
+    if (isNoGlobMetaString(lit)) {
+      const narrowed: Aspect<string, NoGlobMeta> = lit;
+      const proof: HasAspect<typeof narrowed, NoGlobMeta> = true;
+      expect(proof).toBe(true);
+    } else {
+      throw new Error('Expected literal path to satisfy NoGlobMeta');
+    }
+  });
+
+  it('validates isNoPercentString and isNoPercentBytes', () => {
+    expect(isNoPercentString('')).toBe(true);
+    expect(isNoPercentString('hello+world')).toBe(true);
+    expect(isNoPercentString('hello%20world')).toBe(false);
+    expect(isNoPercentBytes(new Uint8Array(0))).toBe(true);
+    expect(isNoPercentBytes(new Uint8Array([0x2b]))).toBe(true); // '+' is allowed
+    expect(isNoPercentBytes(new Uint8Array([0x25]))).toBe(false); // '%' is rejected
+
+    const seg: string = 'user+tag';
+    if (isNoPercentString(seg)) {
+      const narrowed: Aspect<string, NoPercent> = seg;
+      const proof: HasAspect<typeof narrowed, NoPercent> = true;
+      expect(proof).toBe(true);
+    } else {
+      throw new Error('Expected segment without % to satisfy NoPercent');
+    }
+  });
+
+  it('validates isNoQueryOrFragmentString and isNoQueryOrFragmentBytes', () => {
+    expect(isNoQueryOrFragmentString('')).toBe(true);
+    expect(isNoQueryOrFragmentString('/v1/items/42')).toBe(true);
+    expect(isNoQueryOrFragmentString('/v1/items?a=1')).toBe(false);
+    expect(isNoQueryOrFragmentString('/v1/items#top')).toBe(false);
+    expect(isNoQueryOrFragmentBytes(new Uint8Array(0))).toBe(true);
+    expect(isNoQueryOrFragmentBytes(new Uint8Array([0x2f, 0x76, 0x31]))).toBe(true);
+    expect(isNoQueryOrFragmentBytes(new Uint8Array([0x3f]))).toBe(false);
+    expect(isNoQueryOrFragmentBytes(new Uint8Array([0x23]))).toBe(false);
+
+    const pathStr: string = '/v1/cache/abc';
+    if (isNoQueryOrFragmentString(pathStr)) {
+      const narrowed: Aspect<string, NoQueryOrFragment> = pathStr;
+      const proof: HasAspect<typeof narrowed, NoQueryOrFragment> = true;
+      expect(proof).toBe(true);
+    } else {
+      throw new Error('Expected clean pathname to satisfy NoQueryOrFragment');
+    }
+  });
+
+  it('validates hasExactByteLength across typed arrays and DataView', () => {
+    const u8 = new Uint8Array(32);
+    const i32 = new Int32Array(8);
+    expect(hasExactByteLength(u8, 32)).toBe(true);
+    expect(hasExactByteLength(u8, 31)).toBe(false);
+    expect(hasExactByteLength(u8, 33)).toBe(false);
+    expect(hasExactByteLength(i32, 32)).toBe(true);
+    expect(hasExactByteLength(i32, 8)).toBe(false);
+    expect(hasExactByteLength(new Uint8Array(0), 0)).toBe(true);
+    expect(hasExactByteLength(u8, -1)).toBe(false);
+    expect(hasExactByteLength(u8, 32.5)).toBe(false);
+    expect(hasExactByteLength(u8, Number.NaN)).toBe(false);
+
+    if (hasExactByteLength(u8, 32)) {
+      const narrowed: WithAspect<Uint8Array, ExactByteLength<32>> = u8;
+      const proof: HasAspect<typeof narrowed, ExactByteLength<32>> = true;
+      expect(proof).toBe(true);
+      expect(narrowed.byteLength).toBe(32);
+    } else {
+      throw new Error('Expected 32-byte Uint8Array to satisfy ExactByteLength<32>');
     }
   });
 });
