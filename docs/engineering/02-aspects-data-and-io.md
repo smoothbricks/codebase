@@ -5,9 +5,10 @@
 Exported boundaries, persistent records, and collection keys reject bare `string`, `number`, raw `Uint8Array`, boolean
 option bags, and unbranded `Map<string, ...>` keys:
 
-- **Layer-1 Aspect authority:** `@smoothbricks/aspects` owns zero-dependency nominal brands and value Aspects
-  (`UniformDistribution`, `Blake3Bytes`, `Blake3Hex`, `Sha256Bytes`, `ByteCount`, `DurationMs`, `NetworkPort`, `Ascii`,
-  `Sorted`, `Pow2Length`, `SemVer`, `JwtToken`).
+- **Layer-1 Aspect authority:** `@smoothbricks/aspects` owns zero-dependency nominal brands, value Aspects, and generic
+  runtime admission guards (`UniformDistribution`, `Blake3Bytes`, `Blake3Hex`, `Sha256Bytes`, `ByteCount`, `DurationMs`,
+  `NetworkPort`, `Ascii`, `Utf8`, `HexLower`, `NoAsciiUpper`, `NoC0Control`, `NoPercentOrPlus`, `NoJsonEscape`,
+  `NonEmpty`, `Sorted`, `Pow2Length`, `SemVer`, `JwtToken`).
 - **Single-boundary ingress & direct uniform keys:** Unvalidated inputs parse once at the boundary; hand-rolled
   narrowing helpers (`isRecord`, `asObj`, `asStr`) and re-hashing or hex-roundtripping already-uniform cryptographic
   digests are banned.
