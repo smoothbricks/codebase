@@ -81,16 +81,10 @@
             "projects": [
               "cowshed"
             ]
-          },
-          {
-            "target": "release-check",
-            "projects": [
-              "cowshed"
-            ]
           }
         ]
       },
-      "gate-sandbox": {
+      "gate": {
         "executor": "nx:noop",
         "dependsOn": [
           {
@@ -111,6 +105,7 @@
               "*"
             ]
           },
+          "host-e2e",
           "cargo-lint-cross",
           {
             "target": "cli-native",
@@ -126,13 +121,6 @@
             ],
             "configuration": "production"
           }
-        ]
-      },
-      "gate": {
-        "executor": "nx:noop",
-        "dependsOn": [
-          "gate-sandbox",
-          "host-e2e"
         ]
       },
       "lint": {

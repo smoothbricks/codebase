@@ -8,23 +8,37 @@
 #
 # 1. Approve <workspace>'s .envrc for direnv only when it is main's approved one, or the operator approved it by hand
 #    (tooling/land-envrc.sh, the rule land-install.sh applies to its build shed as well).
-# 2. Stop <workspace>'s Nx daemon inside the workspace sandbox. Its file map can be stale across a rebase (fseventsd
-#    drops events), and a gate that hashes a tree other than the rebased one proves nothing about it. The gate job
-#    starts no daemon of its own (every job runs with NX_DAEMON_START=never, specs/cowshed/04_sandbox.md), so after the
-#    stop it has no stale map.
-# 3. Gate the rebased tree in two phases, using the workspace's inherited shell directly with no `direnv exec`
-#    re-wrapping so Nx task hashes, the cowshed loopback remote cache (NX_SELF_HOSTED_REMOTE_CACHE_SERVER), and Cargo's
-#    build-script environment stay identical to normal `cowshed exec` runs:
-#    - Phase A (sandbox): `cowshed exec <ws> --class gate --` runs the diff-scoped wiring check, the single parallelized
-#      `nx run-many -t gate-sandbox --parallel=$cores --nx-bail=false` DAG (every project's lint/test/build,
-#      cargo-lint-cross, host production CLI/addon, and any on-demand devenv-tool cross-platform runtimes), and the
-#      dependency-free shipping guard `cowshed:release-check` on the built dist bytes.
-#    - Phase B (host): `cowshed exec <ws> --class gate --host --` runs ONLY `@smoothbricks/codebase:host-e2e`
-#      (real-APFS and host-boundary tests that cannot run inside the sandbox).
-# 4. Each invocation's succeeded results are published through smoo-nx-publish to the accepted Nx store in one batched
-#    sandbox call before the gate states its verdict, red or green (05_gateway.md, "Publication"); a task that failed
-#    never is. Hashes are captured before the next invocation overwrites its summary. Sheds stay read-only.
+# 2. Stop <workspace>'s Nx daemon. Its file map can be stale across a rebase (fseventsd drops events), and a gate
+#    that hashes a tree other than the rebased one proves nothing about it. The gate job starts no daemon of its own
+#    (every job runs with NX_DAEMON_START=never, specs/cowshed/04_sandbox.md), so after the stop it has no stale map.
+# 3. Gate the rebased tree on the host: `nx run-many -t gate --nx-bail=false`. The root Nx graph owns
+#    every project's lint/test/build and the host-e2e aggregate. Cached tasks replay unless their inputs changed.
+#    The host, unlike the land sandbox, can run the real-APFS tests. Any nonzero gate exit is this script's exit.
+#    Before the gate, the wiring check refuses what the rebased tree adds since the commit it was rebased onto that no
+#    production code reaches (AGENTS.md rule 7); a refusal is this script's exit.
+#    A failure summary keeps unique tasks and exact diagnostics; the complete failed output is retained. The reporter
+#    is main's native build of @smoothbricks/failure-summary (dist/bin/<platform>/smoo-nx-failures), which the
+#    declared after-land build keeps current.
+#    The gate runs as a cowshed gate job (`cowshed exec --class gate --host`): it is never CPU-capped, and its class's
+#    priority outranks background execs, not every class (05_gateway.md, "Host scheduling", "Classes").
+#    A red names, for each task the gate failed, the commits of the land that change a file Nx hashes for it or for a
+#    task it waits for (tooling/land-attribution.ts); naming never changes the verdict. A red land's next attempt gates
+#    whole again, and Nx's cache replays every task whose inputs did not move.
+#    The gate's graph also cross-lints the same tree for Linux (cargo-lint-cross, which the root gate target depends
+#    on): the pre-push hook refuses a tree whose Linux cross check is not cached, so a land that skipped it would leave
+#    main unpushable. It builds this host's production CLI and addon as well: the root gate target depends on
+#    cowshed:cli-native and cowshed:napi-native in their production configuration. Both run beside the rest of the gate
+#    and replay when their inputs did not move. After the gate, the shipping guard runs cowshed:release-check on those
+#    dist bytes. It is dependency-free, cached on a digest of the bytes it judges, reports its wall time and refuses a
+#    red land.
+#    Each invocation's succeeded results are published through smoo-nx-publish to the accepted Nx store before the
+#    gate states its verdict, red or green (05_gateway.md, "Publication"); a task that failed never is.
+#    Hashes are captured before the next invocation overwrites its summary. Sheds stay read-only.
 #    The cache never blocks a land: unreadable task hashes or a failed publish are said, and the land goes on.
+#
+# The gate builds on the workspace's own build volume. Choosing between it and a clone of main's latest seed
+# (16_build_volumes.md, "Picking a land's build volume") is to move into `cowshed land`; until it does, a land whose
+# own volume is far from the seed compiles more Cargo units than the pick would have left it.
 set -eu
 
 here=$(cd "$(dirname "$0")" && pwd)
@@ -58,24 +72,14 @@ base=$(GIT_ALTERNATE_OBJECT_DIRECTORIES="$(git -C "$main" rev-parse --absolute-g
 started=$(date +%s)
 publisher="$here/../packages/4-devtools/nx-plugin/dist/bin/smoo-nx-publish.js"
 
+
 say() {
   echo "land-host: $*" >&2
 }
 
-# <command...> as a gate job inside <workspace>'s cowshed sandbox, inheriting its shell directly (no `direnv exec`
-# re-wrapping) so Nx task hashes, loopback remote cache, and Cargo CC_* env match normal `cowshed exec` runs.
-gate_sandbox_job() {
-  cowshed exec "$workspace" --class gate -- "$@" </dev/null
-}
-
-# <command...> as a host gate job of <workspace>, reserved exclusively for host-boundary tests (`host-e2e`).
-gate_host_job() {
-  cowshed exec "$workspace" --class gate --host -- "$@" </dev/null
-}
-
-# `nx <args>` in <workspace>'s sandboxed shell.
+# `nx <args>` in <workspace>'s own devenv. A gate takes no input, and a task that reads stdin must not eat the caller's.
 workspace_nx() {
-  gate_sandbox_job nx "$@"
+  (cd "$checkout" && direnv exec "$checkout" nx "$@" </dev/null)
 }
 
 # Replay only the final 64 KiB under a 10-second bound; a blocked reader never authorizes a land.
@@ -86,11 +90,17 @@ replay_gate_output() {
   }
 }
 
+# <command...> as a gate job of <workspace>, at its root and in its own devenv, taking no input.
+gate_job() {
+  cowshed exec "$workspace" --class gate --host -- direnv exec "$checkout" "$@" </dev/null
+}
+
 # Names, for each task the gate failed, the commits of $base..$head that change a file Nx hashes for it or for a task
-# it waits for. Reporting only: a step that fails is said, and the verdict stands.
+# it waits for. tooling/land-attribution.ts reads the failed tasks from the run summary the gate's Nx wrote (as a gate
+# job, which names Nx's cache directory) and names the commits; the workspace's own tooling/land-inputs.mts lists the
+# files, under node, from the Nx the gate ran. Reporting only: a step that fails is said, and the verdict stands.
 attribute_failures() {
-  attr_target=${1:-gate-sandbox}
-  failed=$(gate_sandbox_job bun "$here/land-attribution.ts" failed --since "$began") || {
+  failed=$(gate_job bun "$here/land-attribution.ts" failed --since "$began") || {
     say "could not read which tasks the gate failed (status $?), so no commit is named"
     return 0
   }
@@ -104,7 +114,7 @@ attribute_failures() {
   }
   # Task ids hold no whitespace, so each failed one is one argument: the split is intended.
   # shellcheck disable=SC2086
-  if gate_sandbox_job node "$checkout/tooling/land-inputs.mts" "$attr_target" $failed >"$inputs" &&
+  if gate_job node "$checkout/tooling/land-inputs.mts" gate $failed >"$inputs" &&
     attribution=$(printf '%s\n' "$failed" | (cd "$checkout" && bun "$here/land-attribution.ts" attribute --base "$base" --head "$head" --inputs "$inputs")); then
     printf '%s\n' "$attribution" | while IFS= read -r line; do say "$line"; done
   else
@@ -137,18 +147,22 @@ capture_hashes() {
   }
   cp "$summary" "$hashes_dir/.read-summary" || say "could not keep the run summary $capture_subject capture read (status $?)"
 }
-
 # Gates exactly the rebased tree. Reporting never changes Nx's status or grants permission to land.
 gate_workspace() {
-  say "gating $head (rebased onto $base) in the sandbox, with host-e2e on the host"
+  say "gating $head (rebased onto $base) on the host"
   workspace_nx daemon --stop >&2 || {
     say "could not stop $workspace's Nx daemon; a stale file map could gate a tree other than $head"
     exit 1
   }
-  # Compare the shed's Cargo build-script records against the sandbox gate shell (no direnv re-wrapping).
-  gate_sandbox_job bun "$here/land-cargo-env.ts" "$checkout" >&2 ||
+  # The shed's Cargo build-script records against the gate's shell, the shell main's seed is built in (the declared
+  # after-land build): a variable they disagree on is one the shed's own shells carried, and this gate reruns every
+  # build script that read it and rebuilds what depends on them (16_build_volumes.md, "One Cargo environment on every
+  # path"). Said, never a reason to stop: drift costs the gate time, not correctness.
+  (cd "$checkout" && direnv exec "$checkout" bun "$here/land-cargo-env.ts" "$checkout") >&2 ||
     say "comparing $workspace's Cargo build-script environment with the land shell failed (status $?); the land goes on"
-
+  # Done means the production path calls what the change adds (AGENTS.md rule 7): the wiring check refuses each item
+  # the rebased tree adds since $base that no production code reaches, by name and file:line. It runs before the gate
+  # it would otherwise wait behind, as a gate job like the gate; a tree it already judged is a cache hit.
   hashes_dir=$(mktemp -d "${TMPDIR:-/tmp}/land-hashes.XXXXXX") || {
     say "could not allocate Nx publication lists (status $?); the land goes on without publishing: the cache never blocks a land"
     hashes_dir=
@@ -156,48 +170,50 @@ gate_workspace() {
   if [ -n "$hashes_dir" ]; then
     trap 'if ! rm -r "$hashes_dir"; then say "could not release Nx publication lists in $hashes_dir"; fi' EXIT
   fi
-
   say "checking that $head wires what it adds since $base"
   wiring_began=$(date +%s)
   wiring_status=0
-  gate_sandbox_job nx run @smoothbricks/codebase:wiring "--args=--base $base" --outputStyle=static-failures-only >&2 || wiring_status=$?
+  gate_job nx run @smoothbricks/codebase:wiring "--args=--base $base" --outputStyle=static-failures-only >&2 || wiring_status=$?
   capture_hashes 00-wiring.json "$wiring_began" "the wiring check's"
   if [ "$wiring_status" -ne 0 ]; then
     say "the wiring check exited $wiring_status; the land stops: wire or delete each item it names"
     publish_hashes
     exit "$wiring_status"
   fi
-
+  output=$(mktemp "${TMPDIR:-/tmp}/land-gate.XXXXXX")
+  gate_status=0
+  began=$(date +%s)
+  # The landing gate is never CPU-capped: it is the run that moves main. It runs as a gate job, whose class's priority
+  # outranks background execs. Its Nx run serves its own CPU pool, so its tasks' runners together stay within its
+  # cores. Nothing here caps a width. Its width is the CPUs this job may use, as Bun's availableParallelism counts them:
+  # the process's CPU affinity, which a cgroup cpuset narrows on Linux. `getconf _NPROCESSORS_ONLN` counts every CPU
+  # the host has online, 32 on a CI runner whose job may use 8.
   cores=$(bun -e 'process.stdout.write(String(require("node:os").availableParallelism()))') || {
     cores_status=$?
     say "could not read how many CPUs this job may use (bun exited $cores_status); the land stops"
     exit "$cores_status"
   }
-
-  # Phase A: single parallelized Nx gate inside the workspace sandbox.
-  output=$(mktemp "${TMPDIR:-/tmp}/land-gate.XXXXXX")
-  gate_status=0
-  began=$(date +%s)
-  gate_sandbox_job nx run-many -t gate-sandbox --parallel="$cores" --nx-bail=false --outputStyle=static-failures-only >"$output" 2>&1 || gate_status=$?
-  capture_hashes 01-gate-sandbox.json "$began" "the sandbox gate's"
+  gate_job nx run-many -t gate --parallel="$cores" --nx-bail=false --outputStyle=static-failures-only >"$output" 2>&1 || gate_status=$?
+  # The gate's task hashes are read now, straight after the gate, red or green, from the run summary the gate's own Nx
+  # began (one an earlier invocation began is refused). The cache never blocks a land (05_gateway.md, "Publication"):
+  # hashes that cannot be read are said, and the land goes on unpublished.
+  capture_hashes 01-gate.json "$began" "the gate's"
   if [ "$gate_status" -ne 0 ]; then
     "$failure_summary" "$output" >&2 || {
       say "failure summary unavailable; complete gate output: $output"
       replay_gate_output "$output"
     }
-    attribute_failures gate-sandbox
+    attribute_failures
     say "gate exited $gate_status; the land stops; complete output: $output"
     publish_hashes
     exit "$gate_status"
   fi
   replay_gate_output "$output"
   rm "$output"
-
-  # Shipping guard: dependency-free check on the dist bytes Phase A built.
   shipping_check_began=$(date +%s)
   say "checking the shipping CLI and addon bytes the gate built with cowshed:release-check"
   shipping_status=0
-  gate_sandbox_job nx run cowshed:release-check --outputStyle=static-failures-only >&2 || shipping_status=$?
+  gate_job nx run cowshed:release-check --outputStyle=static-failures-only >&2 || shipping_status=$?
   capture_hashes 02-shipping-check.json "$shipping_check_began" "the shipping guard's"
   if [ "$shipping_status" -ne 0 ]; then
     say "shipping release-check exited $shipping_status after $(($(date +%s) - shipping_check_began))s; the land stops"
@@ -205,49 +221,18 @@ gate_workspace() {
     exit "$shipping_status"
   fi
   say "shipping verification: release-check $(($(date +%s) - shipping_check_began))s"
-
-  # Phase B: host-only tests (`host-e2e`) run on the host.
-  host_output=$(mktemp "${TMPDIR:-/tmp}/land-host-e2e.XXXXXX")
-  host_status=0
-  began=$(date +%s)
-  say "running host-boundary tests (@smoothbricks/codebase:host-e2e) on the host"
-  gate_host_job nx run @smoothbricks/codebase:host-e2e --parallel="$cores" --nx-bail=false --outputStyle=static-failures-only >"$host_output" 2>&1 || host_status=$?
-  capture_hashes 03-host-e2e.json "$began" "the host-e2e gate's"
-  if [ "$host_status" -ne 0 ]; then
-    "$failure_summary" "$host_output" >&2 || {
-      say "failure summary unavailable; complete gate output: $host_output"
-      replay_gate_output "$host_output"
-    }
-    attribute_failures host-e2e
-    say "host-e2e exited $host_status; the land stops; complete output: $host_output"
-    publish_hashes
-    exit "$host_status"
-  fi
-  replay_gate_output "$host_output"
-  rm "$host_output"
-
   publish_hashes
 }
 
-# Publishes every captured invocation's succeeded results in one batched sandbox call, whatever the gate's verdict:
-# a loud, nonblocking cache optimization (05_gateway.md, "Publication").
+# Publishes every captured invocation's succeeded results, whatever the gate's verdict: a loud, nonblocking cache
+# optimization (05_gateway.md, "Publication").
 publish_hashes() {
   [ -n "$hashes_dir" ] || return 0
-  set -- "$hashes_dir"/*.json
-  [ -f "$1" ] || return 0
-  gate_sandbox_job sh -c '
-    publisher=$1
-    checkout=$2
-    shift 2
-    rc=0
-    for list in "$@"; do
-      [ -f "$list" ] || continue
-      "$publisher" publish "$checkout" "$list" || rc=$?
-    done
-    exit "$rc"
-  ' _ "$publisher" "$checkout" "$@" >&2 || say "publishing Nx results failed (status $?); the land goes on: the cache never blocks a land"
+  for list in "$hashes_dir"/*.json; do
+    [ -f "$list" ] || continue
+    gate_job "$publisher" publish "$checkout" "$list" >&2 || say "publishing Nx results failed (status $?); the land goes on: the cache never blocks a land"
+  done
 }
-
 allow_envrc "$main" "$checkout" || {
   say "$envrc_refusal"
   exit 1

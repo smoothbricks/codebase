@@ -1841,7 +1841,7 @@ function devenvScriptcRuntimeTargets(
       ? {
           executor: '@smoothbricks/nx-plugin:devenv-tool',
           cache: true,
-          inputs: [`{workspaceRoot}/${devenvScriptc.lockFileRel}`, { runtime: 'uname -sm' }],
+          inputs: [`{workspaceRoot}/${devenvScriptc.lockFileRel}`, runtimeInput('uname -sm')],
           outputs: [`{workspaceRoot}/.cache/devenv-tools/scriptc-runtime-${runtimeTarget}`],
           options: {
             input: 'scriptc',
@@ -1855,7 +1855,7 @@ function devenvScriptcRuntimeTargets(
       : {
           executor: 'nx:run-commands',
           cache: true,
-          inputs: [`{workspaceRoot}/${devenvScriptc.lockFileRel}`, { runtime: 'uname -sm' }],
+          inputs: [`{workspaceRoot}/${devenvScriptc.lockFileRel}`, runtimeInput('uname -sm')],
           outputs: [`{workspaceRoot}/.cache/devenv-tools/scriptc-runtime-${runtimeTarget}`],
           options: {
             command: [

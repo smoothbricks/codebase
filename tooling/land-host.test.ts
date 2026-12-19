@@ -43,25 +43,9 @@ const TASK = 'cowshed:cargo-test-cowshed-core-shard1';
 // rather than carrying a constant. The bun stub records what availableParallelism() returned during
 // the gate call and fake-nx resolves <CORES> against that exact live reading (avoiding races when
 // a container cpuset shifts between module load and child invocation).
-const GATE = [
-  'run-many',
-  '-t',
-  'gate-sandbox',
-  '--parallel=<CORES>',
-  '--nx-bail=false',
-  '--outputStyle=static-failures-only',
-];
+const GATE = ['run-many', '-t', 'gate', '--parallel=<CORES>', '--nx-bail=false', '--outputStyle=static-failures-only'];
 const gateCommand = (cores: string): string =>
-  `run-many -t gate-sandbox --parallel=${cores} --nx-bail=false --outputStyle=static-failures-only`;
-const HOST_E2E = [
-  'run',
-  '@smoothbricks/codebase:host-e2e',
-  '--parallel=<CORES>',
-  '--nx-bail=false',
-  '--outputStyle=static-failures-only',
-];
-const hostE2eCommand = (cores: string): string =>
-  `run @smoothbricks/codebase:host-e2e --parallel=${cores} --nx-bail=false --outputStyle=static-failures-only`;
+  `run-many -t gate --parallel=${cores} --nx-bail=false --outputStyle=static-failures-only`;
 const DAEMON_STOP: Call = { args: ['daemon', '--stop'], exit: 0 };
 const passingRun = (args: readonly string[]): Call => ({ args, exit: 0 });
 /** The shipping guard checks only the bytes the gate's own graph produced: it runs nothing else. */
@@ -70,12 +54,8 @@ const SHIPPING_CHECK_PASSED: Call = {
   ...passingRun(SHIPPING_CHECK),
   run: [{ taskId: 'cowshed:release-check', hash: 'shipping-check-hash', status: 0 }],
 };
-const HOST_E2E_PASSED: Call = {
-  ...passingRun(HOST_E2E),
-  run: [{ taskId: '@smoothbricks/codebase:host-e2e', hash: 'host-e2e-hash', status: 0 }],
-};
-const SHIPPING = [SHIPPING_CHECK_PASSED, HOST_E2E_PASSED];
-const SHIPPING_NX = (cores: string): string[] => [SHIPPING_CHECK.join(' '), hostE2eCommand(cores)];
+const SHIPPING = [SHIPPING_CHECK_PASSED];
+const SHIPPING_NX = SHIPPING.map((call) => call.args.join(' '));
 
 /**
  * A whole gate that passed: its run summary carries the root aggregate's row, the host production CLI and addon and
@@ -170,14 +150,8 @@ shift
 case $cmd in
 path) if [ "$1" = main ]; then echo "$FIX_MAIN"; else echo "$FIX_WS"; fi ;;
 exec)
-  [ -n "$1" ] && [ "$2" = --class ] && [ "$3" = gate ] || exit 64
-  if [ "$4" = --host ] && [ "$5" = -- ]; then
-    shift 5
-  elif [ "$4" = -- ]; then
-    shift 4
-  else
-    exit 64
-  fi
+  [ -n "$1" ] && [ "$2" = --class ] && [ "$3" = gate ] && [ "$4" = --host ] && [ "$5" = -- ] || exit 64
+  shift 5
   # The job names the directory its Nx writes the run summary into, as the workspace supervisor does.
   export NX_CACHE_DIRECTORY="$FIX_WS/.nx/cache"
   cd "$FIX_WS" && exec "$@"
@@ -373,12 +347,7 @@ describe('land-host.sh --gate', () => {
     ]);
     expect(run.status, run.log).toBe(0);
     expect(run.log).toContain('gating');
-    expect(run.nx).toEqual([
-      'daemon --stop',
-      WIRING(base).join(' '),
-      gateCommand(run.cores),
-      ...SHIPPING_NX(run.cores),
-    ]);
+    expect(run.nx).toEqual(['daemon --stop', WIRING(base).join(' '), gateCommand(run.cores), ...SHIPPING_NX]);
     expect(new Set(run.cowshed.map((call) => call.split(' ')[0]))).toEqual(new Set(['path', 'exec']));
     expect(run.log).not.toContain('capture-prefix');
     expect(run.log).toContain('capture-suffix');
@@ -397,12 +366,7 @@ describe('land-host.sh --gate', () => {
     git(gate.main, 'commit', '-q', '-m', 'docs: a doc commit lands');
     const run = gate.gate([DAEMON_STOP, passingRun(WIRING(base)), passingRun(GATE), ...SHIPPING]);
     expect(run.status, run.log).toBe(0);
-    expect(run.nx).toEqual([
-      'daemon --stop',
-      WIRING(base).join(' '),
-      gateCommand(run.cores),
-      ...SHIPPING_NX(run.cores),
-    ]);
+    expect(run.nx).toEqual(['daemon --stop', WIRING(base).join(' '), gateCommand(run.cores), ...SHIPPING_NX]);
   });
 
   it('names the build-script environment the shed recorded and the gate shell does not give, and passes anyway', () => {
@@ -419,12 +383,7 @@ describe('land-host.sh --gate', () => {
     expect(run.log).toContain(
       'cargo-build-script-env: SMOO_LAND_PROBE: 1 build-script run(s) of ring recorded "/usr/bin/clang"; Cargo now sees unset',
     );
-    expect(run.nx).toEqual([
-      'daemon --stop',
-      WIRING(base).join(' '),
-      gateCommand(run.cores),
-      ...SHIPPING_NX(run.cores),
-    ]);
+    expect(run.nx).toEqual(['daemon --stop', WIRING(base).join(' '), gateCommand(run.cores), ...SHIPPING_NX]);
   });
 
   // Which diagnostics the summary keeps is the failure-summary package's; this gate proves what the script does with them.
@@ -561,7 +520,7 @@ describe('land-host.sh --gate', () => {
     const program = `${readFileSync(join(bridge, 'cache_adapter.js'), 'utf8')}\n${readFileSync(join(bridge, 'nx_publish.js'), 'utf8')}`;
     expect(readFileSync(join(gate.state, 'publish.program'), 'utf8')).toBe(program);
     expect(readFileSync(join(gate.state, 'publish.args'), 'utf8')).toBe(
-      `-\n${gate.ws}\n["wiring-hash"]\n-\n${gate.ws}\n["gate-hash","shipping-producer-hash","shipping-addon-hash","cross-hash"]\n-\n${gate.ws}\n["shipping-check-hash"]\n-\n${gate.ws}\n["host-e2e-hash"]\n`,
+      `-\n${gate.ws}\n["wiring-hash"]\n-\n${gate.ws}\n["gate-hash","shipping-producer-hash","shipping-addon-hash","cross-hash"]\n-\n${gate.ws}\n["shipping-check-hash"]\n`,
     );
   });
 
@@ -577,11 +536,9 @@ describe('land-host.sh --gate', () => {
     const gate = fixture();
     const run = gate.gate([DAEMON_STOP, passingRun(WIRING('*')), passingRun(GATE), ...SHIPPING]);
     expect(run.status, run.log).toBe(0);
-    expect(run.log).toContain("could not read the sandbox gate's task hashes");
+    expect(run.log).toContain("could not read the gate's task hashes");
     expect(run.log).toContain('the land goes on without publishing: the cache never blocks a land');
-    expect(readFileSync(join(gate.state, 'publish.args'), 'utf8')).toBe(
-      `-\n${gate.ws}\n["shipping-check-hash"]\n-\n${gate.ws}\n["host-e2e-hash"]\n`,
-    );
+    expect(readFileSync(join(gate.state, 'publish.args'), 'utf8')).toBe(`-\n${gate.ws}\n["shipping-check-hash"]\n`);
     expect(readdirSync(join(gate.state, 'tmp')).filter((name) => name.startsWith('land-'))).toEqual([]);
   });
 
@@ -613,7 +570,7 @@ describe('land-host.sh --gate', () => {
     );
     // Nx is asked for the input files of the failed tasks alone, by the workspace's own land-inputs.mts.
     expect(readFileSync(join(gate.state, 'inputs.args'), 'utf8')).toBe(
-      `${join(gate.ws, 'tooling/land-inputs.mts')}\ngate-sandbox\nlib:lint\nlib:test\n`,
+      `${join(gate.ws, 'tooling/land-inputs.mts')}\ngate\nlib:lint\nlib:test\n`,
     );
   });
 
@@ -633,9 +590,7 @@ describe('land-host.sh --gate', () => {
       'the run summary is of an invocation that began at 2026-01-01T00:00:00.000Z, before this gate',
     );
     expect(run.log).toContain('the land goes on without publishing: the cache never blocks a land');
-    expect(readFileSync(join(gate.state, 'publish.args'), 'utf8')).toBe(
-      `-\n${gate.ws}\n["shipping-check-hash"]\n-\n${gate.ws}\n["host-e2e-hash"]\n`,
-    );
+    expect(readFileSync(join(gate.state, 'publish.args'), 'utf8')).toBe(`-\n${gate.ws}\n["shipping-check-hash"]\n`);
   });
 
   it('names no commit from a run summary an earlier invocation wrote', () => {
