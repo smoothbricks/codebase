@@ -1658,6 +1658,9 @@ describe('@smoothbricks/nx-plugin inferred targets', () => {
       const targets = await inferProjectTargets(workspace, 'packages/platform/package.json');
 
       expect(targets.build).toBeUndefined();
+      expect(targets['bundle-ios']?.metadata).toMatchObject({ platform: 'darwin-any' });
+      expect(targets['bundle-macos']?.metadata).toMatchObject({ platform: 'darwin-any' });
+      expect(targets['bundle-linux']?.metadata).toMatchObject({ platform: 'linux-any' });
       // A platform suffix is not an output family, so `bundle-ios`/`-macos`/`-linux`
       // give this project nothing for `build` to aggregate.
     } finally {
@@ -2159,7 +2162,7 @@ describe('@smoothbricks/nx-plugin inferred targets', () => {
       const [, infer] = createNodesV2ForPlatform('darwin', 'arm64');
       const results = await inferFixture(infer, ['app/package.json'], undefined, workspace.context);
       expect(
-        results.find(([file]) => file === 'app/package.json')?.[1].projects?.app?.targets?.['cli-x64-linux'],
+        results.find(([file]) => file === 'app/package.json')?.[1].projects?.app?.targets?.['cli-x64-linux']?.dependsOn,
       ).toBeUndefined();
     } finally {
       await workspace.cleanup();
@@ -4993,6 +4996,8 @@ describe('@smoothbricks/nx-plugin inferred targets', () => {
       const runAgg = targets['cargo-cross-test-aarch64-apple-darwin'];
       const archive = targets['cargo-cross-test-crate-archive-ferris-core-aarch64-apple-darwin'];
       const run = targets['cargo-cross-test-crate-ferris-core-aarch64-apple-darwin'];
+      expect(run?.metadata).toMatchObject({ platform: 'darwin-arm64' });
+      expect(archive?.metadata).toMatchObject({ cargoProducer: true, targetTriple: 'aarch64-apple-darwin' });
 
       // Aggregates are lightweight nx:noop targets fanning out to per-crate leaves so
       // every cached archive stays well below the 100 MB remote-cache payload ceiling.

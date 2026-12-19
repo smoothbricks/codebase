@@ -75,6 +75,8 @@ export {
   LINUX_PLATFORM_TARGET_GLOBS,
   MACOS_PLATFORM_TARGET_GLOBS,
   PLATFORM_TARGET_GLOBS,
+  resolveTargetPlatform,
+  archiveRunnerPlatform,
   RELEASE_CONFIGURATION,
 } from './platform-targets.js';
 export { RUNTIME_INPUT_SCRIPT, runtimeInput, scriptcVersionInput, shellWord } from './runtime-input.js';
@@ -400,6 +402,8 @@ export interface UngatedTargetMetadata {
 }
 
 export interface InferredTargetMetadata {
+  platform?: string;
+  targetTriple?: string;
   description?: string;
   cargoProducer?: boolean;
   smooTaskKind?: TaskKind;
@@ -679,6 +683,7 @@ export interface DeclaredTargetOptionFacts {
 }
 
 export interface DeclaredTargetFacts {
+  readonly platform?: string;
   readonly executor?: string;
   readonly command?: string;
   readonly dependsOn?: readonly TaskDependencySpec[];
@@ -715,6 +720,7 @@ export interface ProjectNamedInputsFacts {
 }
 
 export interface FinalizeProjectInferenceFacts {
+  readonly platforms?: readonly string[];
   readonly projectName: string;
   readonly projectRoot: string;
   readonly packageName?: string;
