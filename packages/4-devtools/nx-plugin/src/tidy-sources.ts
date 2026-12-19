@@ -114,12 +114,16 @@ export function matchesTidyPatterns(workspaceRelativePath: string, patterns: rea
  * index (.gitignore and .nxignore applied) filtered by `.git-format-staged.yml`'s `tidy` patterns. Returns `null`
  * when the workspace has no `formatters.tidy.patterns` declaration (caller falls back to checking `projectRoot`).
  */
-export function freshTidySources(workspaceRoot: string, projectRoot: string): readonly string[] | null {
+export function freshTidySources(
+  workspaceRoot: string,
+  projectRoot: string,
+  globFiles?: (globs: string[]) => string[],
+): readonly string[] | null {
   const patterns = readTidyHookPatterns(workspaceRoot);
   if (patterns === null) return null;
   const normalizedRoot = projectRoot === '.' ? '' : posix.normalize(projectRoot).replace(/\/+$/, '');
   const glob = normalizedRoot === '' ? '**/*' : `${normalizedRoot}/**/*`;
-  const indexed = freshIndexedFiles(workspaceRoot, [glob]);
+  const indexed = globFiles ? globFiles([glob]) : freshIndexedFiles(workspaceRoot, [glob]);
   const prefix = normalizedRoot === '' ? '' : `${normalizedRoot}/`;
   return indexed
     .filter((file) => (prefix === '' || file.startsWith(prefix)) && matchesTidyPatterns(file, patterns))

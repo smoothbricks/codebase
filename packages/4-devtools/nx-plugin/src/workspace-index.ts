@@ -108,9 +108,18 @@ export function globIndexedFilesSync(workspaceRoot: string, globs: string[]): st
  * it, so one the watcher missed leaves a deleted file listed and an added one unlisted until that process ends. What
  * runs on the files as they are asks here; what describes a graph asks {@link globIndexedFiles}.
  */
-export function freshIndexedFiles(workspaceRoot: string, globs: string[]): string[] {
+/**
+ * Create a fresh native WorkspaceContext globber so callers issuing multiple globs in one step
+ * (such as all-verdicts resolving both ESLint and tidy sources) walk and lock the workspace once.
+ */
+export function createFreshWorkspaceGlobber(workspaceRoot: string): (globs: string[]) => string[] {
   const native = loadWorkspaceNx(workspaceRoot, 'nx/src/native');
-  return new native.WorkspaceContext(workspaceRoot, indexDataDirectory(workspaceRoot)).glob(globs);
+  const context = new native.WorkspaceContext(workspaceRoot, indexDataDirectory(workspaceRoot));
+  return (globs: string[]) => context.glob(globs);
+}
+
+export function freshIndexedFiles(workspaceRoot: string, globs: string[]): string[] {
+  return createFreshWorkspaceGlobber(workspaceRoot)(globs);
 }
 
 /**

@@ -222,8 +222,13 @@ export function eslintSources(
 }
 
 /** What ESLint lints for `projectRoot` as the filesystem holds it now, through a fresh workspace file index. */
-export function freshEslintSources(workspaceRoot: string, projectRoot: string): EslintSources {
-  return eslintSources(workspaceRoot, projectRoot, new Set(freshIndexedFiles(workspaceRoot, [ESLINT_SOURCES_GLOB])));
+export function freshEslintSources(
+  workspaceRoot: string,
+  projectRoot: string,
+  globFiles?: (globs: string[]) => string[],
+): EslintSources {
+  const files = globFiles ? globFiles([ESLINT_SOURCES_GLOB]) : freshIndexedFiles(workspaceRoot, [ESLINT_SOURCES_GLOB]);
+  return eslintSources(workspaceRoot, projectRoot, new Set(files));
 }
 
 /** `command` with each {@link ESLINT_SOURCES_TOKEN} replaced by the shell words of `files`. */

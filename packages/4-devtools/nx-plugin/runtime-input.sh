@@ -72,10 +72,20 @@ case $both in
 esac
 length=${both##*;}
 both=${both%;*}
-tail=
-while [ "${#tail}" -lt "$length" ]; do
-  tail="$tail?"
-done
+if [ "$length" -eq 2 ]; then
+  tail='??'
+else
+  tail=
+  q='?'
+  n=$length
+  while [ "$n" -gt 0 ]; do
+    if [ $((n % 2)) -eq 1 ]; then
+      tail="$tail$q"
+    fi
+    n=$((n / 2))
+    [ "$n" -gt 0 ] && q="$q$q"
+  done
+fi
 stdout=${both%$tail}
 ran=${both#"$stdout"}
 status=${ran##*:}

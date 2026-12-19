@@ -131,6 +131,12 @@ async function planCommands(options: AllVerdictsOptions, root: string): Promise<
     return options.commands.map((command) => ({ command }));
   }
 
+  let sharedGlobber: ((globs: string[]) => string[]) | undefined;
+  if (needsEslint && needsTidy) {
+    const workspaceIndex = await import('../../workspace-index.js');
+    sharedGlobber = workspaceIndex.createFreshWorkspaceGlobber(root);
+  }
+
   let eslintFiles: readonly string[] | undefined;
   let expandEslint: ((command: string, files: readonly string[]) => string) | undefined;
   if (needsEslint) {
@@ -141,7 +147,7 @@ async function planCommands(options: AllVerdictsOptions, root: string): Promise<
       );
     }
     const eslintSources = await import('../../eslint-sources.js');
-    eslintFiles = eslintSources.freshEslintSources(root, projectRoot).files;
+    eslintFiles = eslintSources.freshEslintSources(root, projectRoot, sharedGlobber).files;
     expandEslint = eslintSources.expandEslintSources;
   }
 
@@ -155,7 +161,7 @@ async function planCommands(options: AllVerdictsOptions, root: string): Promise<
       );
     }
     const tidySources = await import('../../tidy-sources.js');
-    tidyFiles = tidySources.freshTidySources(root, projectRoot);
+    tidyFiles = tidySources.freshTidySources(root, projectRoot, sharedGlobber);
     expandTidy = tidySources.expandTidySources;
   }
 
