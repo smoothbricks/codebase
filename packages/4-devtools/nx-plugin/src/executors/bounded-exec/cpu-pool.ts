@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
-import { closeSync, constants, mkdirSync, openSync, readSync, writeSync } from 'node:fs';
+import { closeSync, constants, mkdirSync, openSync, readSync, rmSync, writeSync } from 'node:fs';
 import { chmod, rm } from 'node:fs/promises';
 import { connect, createServer, type Server, Socket } from 'node:net';
 import { join } from 'node:path';
@@ -2070,6 +2070,26 @@ export async function createCpuPool(
 
   const server: Server = createServer(serve);
 
+  const closeSocketNow = (): Promise<void> | null => {
+    if (!listening) return null;
+    listening = false;
+    // eslint-disable-next-line deadline/no-unbounded-wait -- WHY unbounded: resolves as soon as all already-accepted sockets close at the end of drain below
+    const closed = new Promise<void>((done) => {
+      server.close((error) => {
+        if (error) {
+          failures.push(`its socket did not close: ${error.message}`);
+        }
+        done();
+      });
+    });
+    try {
+      rmSync(socketPath, { force: true });
+    } catch {
+      // Unlink races during shutdown are non-fatal; server.close() already stopped accepting.
+    }
+    return closed;
+  };
+
   const shutdown = (): Promise<CloseOutcome> => {
     shut ??= (async (): Promise<CloseOutcome> => {
       // Stop admitting new connections/grants while draining any active in-flight compilations to
@@ -2078,23 +2098,13 @@ export async function createCpuPool(
       clearTimeout(settle);
       idle.observe(lending.now(), 0, false);
       stopWatching();
+      // Stop accepting new connections synchronously before yielding on `await started` when the
+      // listener is already bound, so an immediate post-`close()` caller observes pool absence
+      // (`ENOENT`) cleanly rather than an accept-then-refuse shutting-down error (`05_gateway.md`).
+      let serverClosed = closeSocketNow();
       await started;
-      // Stop accepting new connections immediately while keeping already-connected flight/reader
-      // sockets open until they drain (`05_gateway.md`): unlinking `socketPath` ensures any post-
-      // precompile caller asking for a new CPU grant observes pool absence (`ENOENT`) cleanly rather
-      // than an accept-then-destroy transport error!
-      let serverClosed: Promise<void> | null = null;
-      if (listening) {
-        // eslint-disable-next-line deadline/no-unbounded-wait -- WHY unbounded: resolves as soon as all already-accepted sockets close at the end of drain below
-        serverClosed = new Promise<void>((done) => {
-          server.close((error) => {
-            if (error) {
-              failures.push(`its socket did not close: ${error.message}`);
-            }
-            done();
-          });
-        });
-        await rm(socketPath, { force: true }).catch(() => {});
+      if (serverClosed === null) {
+        serverClosed = closeSocketNow();
       }
       // Settle every in-flight retirement deterministically on shutdown so shutdown NEVER hangs.
       for (const holder of [...activeRetirements.keys()]) {
