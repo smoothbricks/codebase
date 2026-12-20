@@ -16,7 +16,7 @@ export type CAdtTy = { k: 'adt'; name: string; args: CTy[] };
 export type CTy = { k: 'nat' } | { k: 'u32' } | { k: 'bool' } | { k: 'list'; el: CTy } | CAdtTy;
 export type CRel = '==' | '!=' | '<=' | '<' | '>=' | '>';
 export type CNatBinOp =
-  'add' | 'sub' | 'mul' | 'div' | 'mod' | 'min' | 'max' | 'bit_and' | 'bit_or' | 'bit_xor' | 'shl' | 'shr';
+  'add' | 'sub' | 'mul' | 'div' | 'mod' | 'min' | 'max' | 'bit_and' | 'bit_or' | 'bit_xor' | 'shl' | 'shr' | 'pow';
 export type CNatUnOp = 'double' | 'tri' | 'popcount' | 'ctz_z0' | 'ctz_z64';
 export type CU32BinOp = 'add' | 'sub' | 'mul' | 'div' | 'mod' | 'bit_and' | 'bit_or' | 'bit_xor' | 'min' | 'max';
 export type CU32UnOp = 'inc' | 'not' | 'shl1' | 'shr1';
@@ -432,6 +432,11 @@ function cNatHelpers(ops: ReadonlySet<CNatBinOp | CNatUnOp>): string {
   if (ops.has('shr')) {
     parts.push(
       'static inline uint64_t bend_nat_shr(uint64_t a, uint64_t b) {\n  return b >= UINT64_C(48) ? UINT64_C(0) : (a >> b);\n}',
+    );
+  }
+  if (ops.has('pow')) {
+    parts.push(
+      'static inline uint64_t bend_nat_pow(uint64_t a, uint64_t b) {\n  if (b == UINT64_C(0) || a == UINT64_C(1)) return UINT64_C(1);\n  if (a == UINT64_C(0)) return UINT64_C(0);\n  uint64_t res = UINT64_C(1), base = a, exp = b;\n  while (exp > UINT64_C(0)) {\n    if ((exp & UINT64_C(1)) != UINT64_C(0)) res *= base;\n    exp >>= 1;\n    if (exp > UINT64_C(0)) base *= base;\n  }\n  return res;\n}',
     );
   }
   if (ops.has('popcount')) {

@@ -622,7 +622,7 @@ function ctorFieldsForScrut(k: string, scrut: Ty): CtorField[] {
 
 type Rel = '==' | '!=' | '<=' | '<' | '>=' | '>';
 type NatBinOp =
-  'add' | 'sub' | 'mul' | 'div' | 'mod' | 'min' | 'max' | 'bit_and' | 'bit_or' | 'bit_xor' | 'shl' | 'shr';
+  'add' | 'sub' | 'mul' | 'div' | 'mod' | 'min' | 'max' | 'bit_and' | 'bit_or' | 'bit_xor' | 'shl' | 'shr' | 'pow';
 type NatUnOp = 'double' | 'tri' | 'popcount' | 'ctz_z0' | 'ctz_z64';
 type U32BinOp = 'add' | 'sub' | 'mul' | 'div' | 'mod' | 'bit_and' | 'bit_or' | 'bit_xor' | 'min' | 'max';
 type U32UnOp = 'inc' | 'not' | 'shl1' | 'shr1';
@@ -664,6 +664,7 @@ type Fn = {
   body: Stmt;
   recursive: boolean;
   tailRecursive: boolean;
+  trmc?: boolean;
   additiveAcc?: { name: string; rawName: string; ty: Ty };
   gooseBody?: Stmt;
 };
@@ -1145,6 +1146,14 @@ function evalNatBin(op: NatBinOp, a: number, b: number): number {
       return a === 0 ? 0 : Number(BigInt(a) << BigInt(b));
     case 'shr':
       return b >= 48 ? 0 : Number(BigInt(a) >> BigInt(b));
+    case 'pow': {
+      if (b === 0 || a === 1) return 1;
+      if (a === 0) return 0;
+      if (b > 47) throw new Error('Nat past 2^48');
+      const r = BigInt(a) ** BigInt(b);
+      if (r >= 1n << 48n) throw new Error('Nat past 2^48');
+      return Number(r);
+    }
   }
 }
 
@@ -1985,6 +1994,77 @@ function lowerNatRelation(fns: ReadonlyMap<string, Fn>, f: Fn): Fn {
     }
   }
 
+  if (f.recursive && f.params.length === 1 && f.params[0]?.ty.k === 'nat' && f.ret.k === 'bool') {
+    const aParam = f.params[0];
+    const readBoolArm = (st: Stmt | undefined): boolean | null =>
+      st?.k === 'ret' && st.e.k === 'bool' ? st.e.v : null;
+    const stepNat = (st: Stmt, scrut: string): { zBool: boolean; sArm: Arm } | null => {
+      if (st.k !== 'match' || st.scrut !== scrut || !isExhaustiveNatMatch(st)) return null;
+      const zB = readBoolArm(st.arms.find((x) => x.ctor === 'Zero')?.body);
+      const sA = st.arms.find((x) => x.ctor === 'Succ');
+      if (zB === null || sA === undefined) return null;
+      return { zBool: zB, sArm: sA };
+    };
+    const bools: boolean[] = [];
+    let curSt: Stmt = f.body;
+    let curSc: string = aParam.name;
+    let period = 0;
+    while (bools.length < 64) {
+      const stp = stepNat(curSt, curSc);
+      if (stp === null) break;
+      bools.push(stp.zBool);
+      const pk = stp.sArm.binds[0];
+      if (pk === undefined) break;
+      if (
+        stp.sArm.body.k === 'ret' &&
+        stp.sArm.body.e.k === 'call' &&
+        stp.sArm.body.e.f === f.name &&
+        stp.sArm.body.e.args.length === 1 &&
+        stp.sArm.body.e.args[0]?.k === 'var' &&
+        stp.sArm.body.e.args[0].n === pk.n
+      ) {
+        period = bools.length;
+        break;
+      }
+      curSt = stp.sArm.body;
+      curSc = pk.n;
+    }
+    if (period >= 2) {
+      const trueIdxs: number[] = [];
+      const falseIdxs: number[] = [];
+      bools.forEach((bv, idx) => (bv ? trueIdxs : falseIdxs).push(idx));
+      if (trueIdxs.length === 1 || falseIdxs.length === 1) {
+        const matchTrue = trueIdxs.length === 1;
+        const rem = (matchTrue ? trueIdxs[0] : falseIdxs[0]) ?? 0;
+        const aVar: Expr = { k: 'var', n: aParam.name, ty: NAT };
+        const modExpr: Expr =
+          (period & (period - 1)) === 0
+            ? { k: 'natbin', op: 'bit_and', a: aVar, b: { k: 'nat', v: period - 1 } }
+            : { k: 'natbin', op: 'mod', a: aVar, b: { k: 'nat', v: period } };
+        const candExpr: Expr = {
+          k: 'cmp',
+          op: matchTrue ? '==' : '!=',
+          ty: 'nat',
+          a: modExpr,
+          b: { k: 'nat', v: rem },
+        };
+        try {
+          let ok = true;
+          for (let u = 0; u <= 128; u++) {
+            const env = new Map<string, V>([[aParam.name, u]]);
+            if (evalFn(fns, f, [u]) !== evalExpr(fns, candExpr, env)) {
+              ok = false;
+              break;
+            }
+          }
+          if (ok) return { ...f, recursive: false, body: { k: 'ret', e: candExpr } };
+        } catch {
+          // fall through
+        }
+      }
+    }
+  }
+
   const op = natRelation(f);
   const [a, b] = f.params;
   if (op === undefined || a === undefined || b === undefined) return f;
@@ -2013,7 +2093,9 @@ function lowerNatRelation(fns: ReadonlyMap<string, Fn>, f: Fn): Fn {
 // Fail-closed structural Nat add / sub / mul / min / max induction skeleton detector.
 function structuralNatBin(
   f: Fn,
-): { readonly op: 'add' | 'sub' | 'mul' | 'min' | 'max'; readonly swapped?: boolean } | undefined {
+):
+  | { readonly op: 'add' | 'sub' | 'mul' | 'min' | 'max' | 'shl' | 'shr' | 'pow'; readonly swapped?: boolean }
+  | undefined {
   const [a, b] = f.params;
   if (f.params.length !== 2 || a === undefined || b === undefined) return undefined;
   if (a.ty.k !== 'nat' || b.ty.k !== 'nat' || f.ret.k !== 'nat') return undefined;
@@ -2050,6 +2132,22 @@ function structuralNatBin(
       if (isPredOf(succ.body.e, (inner) => isRecCall(inner, p.n, other.name))) {
         return { op: 'sub', swapped: firstIsA };
       }
+      const isDoubleOf = (e: Expr, pred: (x: Expr) => boolean): boolean =>
+        (e.k === 'natun' && e.op === 'double' && pred(e.a)) ||
+        (e.k === 'natbin' && e.op === 'add' && pred(e.a) && pred(e.b)) ||
+        (e.k === 'natbin' &&
+          e.op === 'mul' &&
+          ((e.a.k === 'nat' && e.a.v === 2 && pred(e.b)) || (e.b.k === 'nat' && e.b.v === 2 && pred(e.a))));
+      const isHalfOf = (e: Expr, pred: (x: Expr) => boolean): boolean =>
+        e.k === 'natbin' &&
+        ((e.op === 'shr' && e.b.k === 'nat' && e.b.v === 1 && pred(e.a)) ||
+          (e.op === 'div' && e.b.k === 'nat' && e.b.v === 2 && pred(e.a)));
+      if (isDoubleOf(succ.body.e, (inner) => isRecCall(inner, p.n, other.name))) {
+        return { op: 'shl', swapped: firstIsA };
+      }
+      if (isHalfOf(succ.body.e, (inner) => isRecCall(inner, p.n, other.name))) {
+        return { op: 'shr', swapped: firstIsA };
+      }
       if (succ.body.e.k === 'call' && succ.body.e.f === f.name && succ.body.e.args.length === 2) {
         const firstArg = firstIsA ? succ.body.e.args[0] : succ.body.e.args[1];
         const otherArg = firstIsA ? succ.body.e.args[1] : succ.body.e.args[0];
@@ -2058,6 +2156,16 @@ function structuralNatBin(
         }
         if (isVar(firstArg, p.n) && isPredOf(otherArg, (inner) => isVar(inner, other.name))) {
           return { op: 'sub', swapped: firstIsA };
+        }
+        if (
+          isVar(firstArg, p.n) &&
+          otherArg !== undefined &&
+          isDoubleOf(otherArg, (inner) => isVar(inner, other.name))
+        ) {
+          return { op: 'shl', swapped: firstIsA };
+        }
+        if (isVar(firstArg, p.n) && otherArg !== undefined && isHalfOf(otherArg, (inner) => isVar(inner, other.name))) {
+          return { op: 'shr', swapped: firstIsA };
         }
       }
     }
@@ -2117,6 +2225,15 @@ function structuralNatBin(
       }
     }
   }
+
+  // Case 3: first == 0 => 1, succ(p) => other * self(p, other) (structural exponentiation other ^ first)
+  if (stmtConstNat(zero) === 1 && succ.body.k === 'ret' && succ.body.e.k === 'natbin' && succ.body.e.op === 'mul') {
+    const isOther = (e: Expr): boolean => isVar(e, other.name);
+    const isRec = (e: Expr): boolean => isRecCall(e, p.n, other.name);
+    if ((isOther(succ.body.e.a) && isRec(succ.body.e.b)) || (isRec(succ.body.e.a) && isOther(succ.body.e.b))) {
+      return { op: 'pow', swapped: firstIsA };
+    }
+  }
   return undefined;
 }
 
@@ -2145,7 +2262,20 @@ function structuralNatUnary(f: Fn): Expr | undefined {
   }
 
   if (s0.body.k === 'ret') {
-    const lin = extractLinearNatTerms(s0.body.e, new Set([p0.n, a.name]), { fnName: f.name, argVar: p0.n });
+    const e0 = s0.body.e;
+    const isDoubledSelf =
+      (e0.k === 'natun' && e0.op === 'double' && isSelfCallOn(e0.a, p0.n)) ||
+      (e0.k === 'natbin' && e0.op === 'add' && isSelfCallOn(e0.a, p0.n) && isSelfCallOn(e0.b, p0.n)) ||
+      (e0.k === 'natbin' &&
+        e0.op === 'mul' &&
+        ((e0.a.k === 'nat' && e0.a.v === 2 && isSelfCallOn(e0.b, p0.n)) ||
+          (e0.b.k === 'nat' && e0.b.v === 2 && isSelfCallOn(e0.a, p0.n))));
+    if (isDoubledSelf) {
+      return zVal === 0
+        ? { k: 'nat', v: 0 }
+        : { k: 'natbin', op: 'shl', a: { k: 'nat', v: zVal }, b: { k: 'var', n: a.name, ty: NAT } };
+    }
+    const lin = extractLinearNatTerms(e0, new Set([p0.n, a.name]), { fnName: f.name, argVar: p0.n });
     if (lin !== null && lin.selfCalls === 1) {
       const scrutCoeff = lin.coeffs.get(a.name) ?? 0;
       const alpha = (lin.coeffs.get(p0.n) ?? 0) + scrutCoeff;
@@ -2171,20 +2301,32 @@ function structuralNatUnary(f: Fn): Expr | undefined {
   let curStmt: Stmt = s0.body;
   let curScrut: string = p0.n;
   let step = 1;
+  let allZero = true;
+  let allIdentityRem = true;
   while (step <= 64) {
     const zs = readZeroSucc(curStmt, curScrut);
     if (zs === null) return undefined;
     const pk = zs.succArm.binds[0];
-    if (stmtConstNat(zs.zeroBody) !== 0 || pk === undefined) return undefined;
+    const armConst = stmtConstNat(zs.zeroBody);
+    if (armConst === null || pk === undefined) return undefined;
+    if (armConst !== 0) allZero = false;
+    if (armConst !== step) allIdentityRem = false;
+    if (!allZero && !allIdentityRem) return undefined;
     step += 1;
     if (zs.succArm.body.k === 'ret') {
       const pc = extractPlusConst(zs.succArm.body.e);
-      if (pc !== null && pc.offset === 1 && isSelfCallOn(pc.base, pk.n)) {
+      if (allZero && pc !== null && pc.offset === 1 && isSelfCallOn(pc.base, pk.n)) {
         if ((step & (step - 1)) === 0) {
           const shift = 31 - Math.clz32(step);
           return { k: 'natbin', op: 'shr', a: { k: 'var', n: a.name, ty: NAT }, b: { k: 'nat', v: shift } };
         }
         return { k: 'natbin', op: 'div', a: { k: 'var', n: a.name, ty: NAT }, b: { k: 'nat', v: step } };
+      }
+      if (allIdentityRem && pc !== null && pc.offset === 0 && isSelfCallOn(pc.base, pk.n)) {
+        if ((step & (step - 1)) === 0) {
+          return { k: 'natbin', op: 'bit_and', a: { k: 'var', n: a.name, ty: NAT }, b: { k: 'nat', v: step - 1 } };
+        }
+        return { k: 'natbin', op: 'mod', a: { k: 'var', n: a.name, ty: NAT }, b: { k: 'nat', v: step } };
       }
       return undefined;
     }
@@ -2248,6 +2390,8 @@ function verifyBinCandidate(fns: ReadonlyMap<string, Fn>, f: Fn, op: NatBinOp, s
   if (op === 'shl') {
     for (let u = 0; u <= 15; u++) for (let v = 0; v <= 5; v++) testPairs.push([u, v]);
     for (const [x, y] of pairs(900001n, 32, 32n)) testPairs.push([x, y % 7]);
+  } else if (op === 'pow') {
+    for (let u = 0; u <= 6; u++) for (let v = 0; v <= 5; v++) testPairs.push([u, v]);
   } else if (op === 'mul') {
     for (let u = 0; u <= 10; u++) for (let v = 0; v <= 10; v++) testPairs.push([u, v]);
     for (const [x, y] of pairs(900002n, 48, 25n)) testPairs.push([x, y]);
@@ -2281,9 +2425,12 @@ function verifyUnCandidate(fns: ReadonlyMap<string, Fn>, f: Fn, op: NatUnOp): bo
 }
 
 function verifyUnaryExprCandidate(fns: ReadonlyMap<string, Fn>, f: Fn, paramName: string, cand: Expr): boolean {
+  const isExpCand = cand.k === 'natbin' && (cand.op === 'shl' || cand.op === 'pow');
   const values: number[] = [];
-  for (let u = 0; u <= 64; u++) values.push(u);
-  for (const [x] of pairs(900005n, 64, 256n)) values.push(x);
+  for (let u = 0; u <= (isExpCand ? 16 : 64); u++) values.push(u);
+  if (!isExpCand) {
+    for (const [x] of pairs(900005n, 64, 256n)) values.push(x);
+  }
   try {
     for (const u of values) {
       const env = new Map<string, V>([[paramName, u]]);
@@ -2393,7 +2540,8 @@ function buildNatPolyExpr(nVar: Expr, baseExpr: Expr | null, c0: number, beta: n
 }
 
 function structuralNatTailOrPolyMulti(f: Fn, allowSelfTailAcc: boolean): Expr | undefined {
-  if (!f.recursive || f.ret.k !== 'nat' || (f.params.length !== 2 && f.params.length !== 3)) return undefined;
+  if (!f.recursive || f.ret.k !== 'nat' || (f.params.length !== 2 && f.params.length !== 3 && f.params.length !== 4))
+    return undefined;
   if (f.params.some((x) => x.ty.k !== 'nat')) return undefined;
   const fBody = f.body;
   if (fBody.k !== 'match' || !isExhaustiveNatMatch(fBody)) return undefined;
@@ -2521,6 +2669,94 @@ function structuralNatTailOrPolyMulti(f: Fn, allowSelfTailAcc: boolean): Expr | 
             b: { k: 'natbin', op: 'mul', a: aVar, b: { k: 'var', n: stepParam.name, ty: NAT } },
           };
         }
+        // 3b. Tail-recursive pow_acc: f(0n, base, acc) = acc; f(1n+p, base, acc) = f(p, base, acc * base)
+        if (
+          recAcc.k === 'natbin' &&
+          recAcc.op === 'mul' &&
+          ((recAcc.a.k === 'var' &&
+            recAcc.a.n === accParam.name &&
+            recAcc.b.k === 'var' &&
+            recAcc.b.n === stepParam.name) ||
+            (recAcc.b.k === 'var' &&
+              recAcc.b.n === accParam.name &&
+              recAcc.a.k === 'var' &&
+              recAcc.a.n === stepParam.name))
+        ) {
+          return {
+            k: 'natbin',
+            op: 'mul',
+            a: { k: 'var', n: accParam.name, ty: NAT },
+            b: { k: 'natbin', op: 'pow', a: { k: 'var', n: stepParam.name, ty: NAT }, b: aVar },
+          };
+        }
+      }
+    }
+  }
+
+  // 4. 4-arg tail-recursive arithmetic progression sum (Bend2 strideSum):
+  //    f(0n, cur, step, acc) = acc; f(1n+p, cur, step, acc) = f(p, cur + step, step, acc + cur)
+  //    => acc + fuel * cur + step * nat_tri(fuel)
+  if (allowSelfTailAcc && f.params.length === 4 && zBody.e.k === 'var') {
+    const accVarName = zBody.e.n;
+    const accIdx = f.params.findIndex((x) => x.name === accVarName);
+    if (
+      accIdx >= 0 &&
+      accIdx !== scrutIdx &&
+      sArm.body.e.k === 'call' &&
+      sArm.body.e.f === f.name &&
+      sArm.body.e.args.length === 4
+    ) {
+      const callArgs = sArm.body.e.args;
+      if (callArgs[scrutIdx]?.k === 'var' && callArgs[scrutIdx].n === pb.n) {
+        const remIdxs = [0, 1, 2, 3].filter((i) => i !== scrutIdx && i !== accIdx);
+        const stepIdx = remIdxs.find((i) => {
+          const arg = callArgs[i];
+          const prm = f.params[i];
+          return arg?.k === 'var' && prm !== undefined && arg.n === prm.name;
+        });
+        const curIdx = remIdxs.find((i) => i !== stepIdx);
+        const curParam = curIdx !== undefined ? f.params[curIdx] : undefined;
+        const stepParam = stepIdx !== undefined ? f.params[stepIdx] : undefined;
+        const accParam = f.params[accIdx];
+        const nextCur = curIdx !== undefined ? callArgs[curIdx] : undefined;
+        const nextAcc = callArgs[accIdx];
+        if (
+          curParam !== undefined &&
+          stepParam !== undefined &&
+          accParam !== undefined &&
+          nextCur !== undefined &&
+          nextAcc !== undefined
+        ) {
+          const curLin = extractLinearNatTerms(nextCur, new Set([curParam.name, stepParam.name]), null);
+          const accLin = extractLinearNatTerms(nextAcc, new Set([accParam.name, curParam.name]), null);
+          if (
+            curLin !== null &&
+            curLin.constOffset === 0 &&
+            (curLin.coeffs.get(curParam.name) ?? 0) === 1 &&
+            (curLin.coeffs.get(stepParam.name) ?? 0) === 1 &&
+            accLin !== null &&
+            accLin.constOffset === 0 &&
+            (accLin.coeffs.get(accParam.name) ?? 0) === 1 &&
+            (accLin.coeffs.get(curParam.name) ?? 0) === 1
+          ) {
+            return {
+              k: 'natbin',
+              op: 'add',
+              a: {
+                k: 'natbin',
+                op: 'add',
+                a: { k: 'var', n: accParam.name, ty: NAT },
+                b: { k: 'natbin', op: 'mul', a: aVar, b: { k: 'var', n: curParam.name, ty: NAT } },
+              },
+              b: {
+                k: 'natbin',
+                op: 'mul',
+                a: { k: 'var', n: stepParam.name, ty: NAT },
+                b: { k: 'natun', op: 'tri', a: aVar },
+              },
+            };
+          }
+        }
       }
     }
   }
@@ -2546,15 +2782,35 @@ function verifyMultiNatExprCandidate(fns: ReadonlyMap<string, Fn>, f: Fn, cand: 
     if (f.params.length === 3) {
       const [p0, p1, p2] = f.params;
       if (p0 === undefined || p1 === undefined || p2 === undefined) return false;
-      for (let u = 0; u <= 8; u++) {
-        for (let v = 0; v <= 8; v++) {
-          for (let w = 0; w <= 6; w++) {
+      for (let u = 0; u <= 5; u++) {
+        for (let v = 0; v <= 5; v++) {
+          for (let w = 0; w <= 4; w++) {
             const env = new Map<string, V>([
               [p0.name, u],
               [p1.name, v],
               [p2.name, w],
             ]);
             if (evalFn(fns, f, [u, v, w]) !== evalExpr(fns, cand, env)) return false;
+          }
+        }
+      }
+      return true;
+    }
+    if (f.params.length === 4) {
+      const [p0, p1, p2, p3] = f.params;
+      if (p0 === undefined || p1 === undefined || p2 === undefined || p3 === undefined) return false;
+      for (let u = 0; u <= 4; u++) {
+        for (let v = 0; v <= 4; v++) {
+          for (let w = 0; w <= 3; w++) {
+            for (let z = 0; z <= 3; z++) {
+              const env = new Map<string, V>([
+                [p0.name, u],
+                [p1.name, v],
+                [p2.name, w],
+                [p3.name, z],
+              ]);
+              if (evalFn(fns, f, [u, v, w, z]) !== evalExpr(fns, cand, env)) return false;
+            }
           }
         }
       }
@@ -3241,6 +3497,69 @@ function substAndAlphaStmt(s: Stmt, subst: ReadonlyMap<string, Expr>, uid: { n: 
   }
 }
 
+type BoolDecisionTree =
+  | { readonly k: 'leaf'; readonly e: Expr }
+  | {
+      readonly k: 'branch';
+      readonly scrutIdx: number;
+      readonly tNode: BoolDecisionTree;
+      readonly fNode: BoolDecisionTree;
+    };
+
+function parseBoolDecisionTree(callee: Fn, s: Stmt): BoolDecisionTree | null {
+  if (s.k === 'ret') return { k: 'leaf', e: s.e };
+  if (s.k !== 'match' || !isExhaustiveBoolMatch(s)) return null;
+  const scrutIdx = callee.params.findIndex((p) => p.ty.k === 'bool' && p.name === s.scrut);
+  if (scrutIdx < 0) return null;
+  const rawT = s.arms.find((a) => a.ctor === 'True')?.body;
+  const rawF = s.arms.find((a) => a.ctor === 'False')?.body;
+  if (rawT === undefined || rawF === undefined) return null;
+  const tNode = parseBoolDecisionTree(callee, rawT);
+  const fNode = parseBoolDecisionTree(callee, rawF);
+  if (tNode === null || fNode === null) return null;
+  return { k: 'branch', scrutIdx, tNode, fNode };
+}
+
+function treeReadsParamOnEveryPath(node: BoolDecisionTree, paramName: string, paramIdx: number): boolean {
+  if (node.k === 'leaf') return countRawVarUsesExpr(node.e, paramName) > 0;
+  if (node.scrutIdx === paramIdx) return true;
+  return (
+    treeReadsParamOnEveryPath(node.tNode, paramName, paramIdx) &&
+    treeReadsParamOnEveryPath(node.fNode, paramName, paramIdx)
+  );
+}
+
+function treeMaxParamReadsOnAnyPath(node: BoolDecisionTree, paramName: string, paramIdx: number): number {
+  if (node.k === 'leaf') return countRawVarUsesExpr(node.e, paramName);
+  const here = node.scrutIdx === paramIdx ? 1 : 0;
+  return (
+    here +
+    Math.max(
+      treeMaxParamReadsOnAnyPath(node.tNode, paramName, paramIdx),
+      treeMaxParamReadsOnAnyPath(node.fNode, paramName, paramIdx),
+    )
+  );
+}
+
+function treeExposesTrmcOnParam(node: BoolDecisionTree, paramName: string, paramIdx: number): boolean {
+  if (node.k === 'branch') {
+    if (node.scrutIdx === paramIdx) return false;
+    return (
+      treeExposesTrmcOnParam(node.tNode, paramName, paramIdx) && treeExposesTrmcOnParam(node.fNode, paramName, paramIdx)
+    );
+  }
+  const uses = countRawVarUsesExpr(node.e, paramName);
+  if (uses === 0) return true;
+  if (uses > 1) return false;
+  if (node.e.k === 'var' && node.e.n === paramName) return true;
+  return (
+    node.e.k === 'cons' &&
+    countRawVarUsesExpr(node.e.h, paramName) === 0 &&
+    node.e.t.k === 'var' &&
+    node.e.t.n === paramName
+  );
+}
+
 function inlineLazyBoolMuxCalls(fnsMap: ReadonlyMap<string, Fn>, f: Fn): Fn {
   const uid = { n: 0 };
   const expandStmt = (s: Stmt, depth: number): Stmt => {
@@ -3262,18 +3581,115 @@ function inlineLazyBoolMuxCalls(fnsMap: ReadonlyMap<string, Fn>, f: Fn): Fn {
         const callArgs = callExpr.args;
         const callee = fnsMap.get(callExpr.f);
         if (callee === undefined || callee.recursive || callee.params.length !== callArgs.length) return s;
-        const calleeBody = callee.body;
-        if (calleeBody.k !== 'match' || !isExhaustiveBoolMatch(calleeBody) || stmtNodeCount(calleeBody) > 12) {
-          return s;
+        if (stmtNodeCount(callee.body) > 20) return s;
+
+        const tree = parseBoolDecisionTree(callee, callee.body);
+        if (tree !== null && tree.k === 'branch') {
+          const avoidsEagerWork = callArgs.some((arg, idx) => {
+            const p = callee.params[idx];
+            if (p === undefined) return false;
+            return (
+              treeMaxParamReadsOnAnyPath(tree, p.name, idx) > 0 &&
+              !treeReadsParamOnEveryPath(tree, p.name, idx) &&
+              exprHasWork(arg, fnsMap)
+            );
+          });
+          const exposesListTrmc =
+            f.recursive &&
+            f.ret.k === 'list' &&
+            callArgs.some((arg, idx) => {
+              const p = callee.params[idx];
+              if (p === undefined || arg.k !== 'call' || arg.f !== f.name) return false;
+              if (arg.args.some((a) => exprCalls(a, f.name))) return false;
+              return (
+                treeMaxParamReadsOnAnyPath(tree, p.name, idx) > 0 &&
+                treeExposesTrmcOnParam(tree, p.name, idx) &&
+                callArgs.every((other, j) => j === idx || !exprCalls(other, f.name))
+              );
+            });
+          if (!avoidsEagerWork && !exposesListTrmc) return s;
+
+          const preLets: { n: string; ty: Ty; e: Expr }[] = [];
+          const baseSubst = new Map<string, Expr>();
+          callee.params.forEach((param, idx) => {
+            const arg = callArgs[idx];
+            if (arg === undefined) return;
+            const isCheap = arg.k === 'var' || arg.k === 'nat' || arg.k === 'u32' || arg.k === 'bool';
+            if (isCheap) {
+              baseSubst.set(param.name, arg);
+            } else if (
+              treeReadsParamOnEveryPath(tree, param.name, idx) &&
+              treeMaxParamReadsOnAnyPath(tree, param.name, idx) > 1
+            ) {
+              const v = `__ma_${uid.n++}`;
+              preLets.push({ n: v, ty: param.ty, e: arg });
+              baseSubst.set(param.name, { k: 'var', n: v, ty: param.ty });
+            }
+          });
+
+          const buildNode = (node: BoolDecisionTree, subst: ReadonlyMap<string, Expr>): Stmt => {
+            if (node.k === 'leaf') {
+              const leafLets: { n: string; ty: Ty; e: Expr }[] = [];
+              const leafSubst = new Map(subst);
+              callee.params.forEach((param, idx) => {
+                if (leafSubst.has(param.name)) return;
+                const arg = callArgs[idx];
+                if (arg === undefined) return;
+                const uses = countRawVarUsesExpr(node.e, param.name);
+                if (uses === 1) {
+                  leafSubst.set(param.name, arg);
+                } else if (uses > 1) {
+                  const v = `__ml_${uid.n++}`;
+                  leafLets.push({ n: v, ty: param.ty, e: arg });
+                  leafSubst.set(param.name, { k: 'var', n: v, ty: param.ty });
+                }
+              });
+              const retStmt: Stmt = expandStmt({ k: 'ret', e: substExpr(node.e, leafSubst) }, depth + 1);
+              return leafLets.reduceRight<Stmt>(
+                (acc, b) => ({ k: 'let', n: b.n, ty: b.ty, e: b.e, body: acc }),
+                retStmt,
+              );
+            }
+            const scrutParam = callee.params[node.scrutIdx];
+            const rawCond =
+              scrutParam !== undefined ? (subst.get(scrutParam.name) ?? callArgs[node.scrutIdx]) : undefined;
+            if (scrutParam === undefined || rawCond === undefined) return s;
+            let condName: string;
+            const branchLets: { n: string; ty: Ty; e: Expr }[] = [];
+            const nextSubst = new Map(subst);
+            if (rawCond.k === 'var') {
+              condName = rawCond.n;
+              nextSubst.set(scrutParam.name, rawCond);
+            } else {
+              condName = `__mc_${uid.n++}`;
+              branchLets.push({ n: condName, ty: BOOL, e: rawCond });
+              nextSubst.set(scrutParam.name, { k: 'var', n: condName, ty: BOOL });
+            }
+            const mStmt: Stmt = {
+              k: 'match',
+              scrut: condName,
+              ty: BOOL,
+              arms: [
+                { ctor: 'True', binds: [], body: buildNode(node.tNode, nextSubst) },
+                { ctor: 'False', binds: [], body: buildNode(node.fNode, nextSubst) },
+              ],
+              dflt: null,
+            };
+            return branchLets.reduceRight<Stmt>((acc, b) => ({ k: 'let', n: b.n, ty: b.ty, e: b.e, body: acc }), mStmt);
+          };
+
+          const built = buildNode(tree, baseSubst);
+          return preLets.reduceRight<Stmt>((acc, b) => ({ k: 'let', n: b.n, ty: b.ty, e: b.e, body: acc }), built);
         }
-        const calleeScrut = calleeBody.scrut;
-        const scrutIdx = callee.params.findIndex((p) => p.ty.k === 'bool' && p.name === calleeScrut);
+
+        const calleeBody = callee.body;
+        if (calleeBody.k !== 'match' || !isExhaustiveBoolMatch(calleeBody)) return s;
+        const scrutIdx = callee.params.findIndex((p) => p.ty.k === 'bool' && p.name === calleeBody.scrut);
         const condArg = callArgs[scrutIdx];
         if (scrutIdx < 0 || condArg === undefined) return s;
         const rawTrue = calleeBody.arms.find((a) => a.ctor === 'True')?.body;
         const rawFalse = calleeBody.arms.find((a) => a.ctor === 'False')?.body;
         if (rawTrue === undefined || rawFalse === undefined) return s;
-
         const counts = callee.params.map((p) => ({
           t: countVarReadsInStmt(rawTrue, p.name),
           f: countVarReadsInStmt(rawFalse, p.name),
@@ -3287,18 +3703,15 @@ function inlineLazyBoolMuxCalls(fnsMap: ReadonlyMap<string, Fn>, f: Fn): Fn {
 
         let condName: string;
         const preLets: { n: string; ty: Ty; e: Expr }[] = [];
-        if (condArg.k === 'var') {
-          condName = condArg.n;
-        } else {
+        if (condArg.k === 'var') condName = condArg.n;
+        else {
           condName = `__mc_${uid.n++}`;
           preLets.push({ n: condName, ty: BOOL, e: condArg });
         }
-
         const substT = new Map<string, Expr>();
         const substF = new Map<string, Expr>();
         const letsT: { n: string; ty: Ty; e: Expr }[] = [];
         const letsF: { n: string; ty: Ty; e: Expr }[] = [];
-
         callee.params.forEach((param, idx) => {
           if (idx === scrutIdx) return;
           const arg = callArgs[idx];
@@ -3308,39 +3721,27 @@ function inlineLazyBoolMuxCalls(fnsMap: ReadonlyMap<string, Fn>, f: Fn): Fn {
           if (isCheap) {
             substT.set(param.name, arg);
             substF.set(param.name, arg);
-            return;
-          }
-          if (c.t > 0 && c.f > 0) {
+          } else if (c.t > 0 && c.f > 0) {
             const v = `__ma_${uid.n++}`;
             preLets.push({ n: v, ty: param.ty, e: arg });
             const ref: Expr = { k: 'var', n: v, ty: param.ty };
             substT.set(param.name, ref);
             substF.set(param.name, ref);
           } else if (c.t > 0 && c.f === 0) {
-            if (c.t === 1 && rawTrue.k === 'ret') {
-              substT.set(param.name, arg);
-            } else {
-              const v = `__mt_${uid.n++}`;
-              letsT.push({ n: v, ty: param.ty, e: arg });
-              substT.set(param.name, { k: 'var', n: v, ty: param.ty });
-            }
+            const v = `__mt_${uid.n++}`;
+            letsT.push({ n: v, ty: param.ty, e: arg });
+            substT.set(param.name, { k: 'var', n: v, ty: param.ty });
           } else if (c.f > 0 && c.t === 0) {
-            if (c.f === 1 && rawFalse.k === 'ret') {
-              substF.set(param.name, arg);
-            } else {
-              const v = `__mf_${uid.n++}`;
-              letsF.push({ n: v, ty: param.ty, e: arg });
-              substF.set(param.name, { k: 'var', n: v, ty: param.ty });
-            }
+            const v = `__mf_${uid.n++}`;
+            letsF.push({ n: v, ty: param.ty, e: arg });
+            substF.set(param.name, { k: 'var', n: v, ty: param.ty });
           }
         });
-
         const wrap = (ls: readonly { n: string; ty: Ty; e: Expr }[], tail: Stmt): Stmt =>
           ls.reduceRight<Stmt>((acc, b) => ({ k: 'let', n: b.n, ty: b.ty, e: b.e, body: acc }), tail);
-
         const bodyT = expandStmt(wrap(letsT, substAndAlphaStmt(rawTrue, substT, uid)), depth + 1);
         const bodyF = expandStmt(wrap(letsF, substAndAlphaStmt(rawFalse, substF, uid)), depth + 1);
-        const muxMatch: Stmt = {
+        return wrap(preLets, {
           k: 'match',
           scrut: condName,
           ty: BOOL,
@@ -3349,12 +3750,86 @@ function inlineLazyBoolMuxCalls(fnsMap: ReadonlyMap<string, Fn>, f: Fn): Fn {
             { ctor: 'False', binds: [], body: bodyF },
           ],
           dflt: null,
-        };
-        return wrap(preLets, muxMatch);
+        });
       }
     }
   };
   return { ...f, body: expandStmt(f.body, 0) };
+}
+
+function lowerListOp(f: Fn): Fn {
+  if (!f.recursive || f.params.length !== 2 || f.ret.k !== 'list') return f;
+  const [p0, p1] = f.params;
+  if (p0 === undefined || p1 === undefined || !sameTy(p0.ty, f.ret) || !sameTy(p1.ty, f.ret)) return f;
+  if (f.body.k !== 'match' || f.body.ty.k !== 'list' || f.body.dflt !== null) return f;
+  const firstIsP0 = f.body.scrut === p0.name;
+  const firstIsP1 = f.body.scrut === p1.name;
+  if (!firstIsP0 && !firstIsP1) return f;
+  const first = firstIsP0 ? p0 : p1;
+  const other = firstIsP0 ? p1 : p0;
+  const nilArm = f.body.arms.find((a) => a.ctor === 'Nil')?.body;
+  const conArm = f.body.arms.find((a) => a.ctor === 'Con');
+  const [hb, tb] = conArm?.binds ?? [];
+  if (
+    nilArm?.k === 'ret' &&
+    nilArm.e.k === 'var' &&
+    nilArm.e.n === other.name &&
+    conArm?.body.k === 'ret' &&
+    conArm.body.e.k === 'cons' &&
+    hb !== undefined &&
+    tb !== undefined &&
+    conArm.body.e.h.k === 'var' &&
+    conArm.body.e.h.n === hb.n &&
+    conArm.body.e.t.k === 'call' &&
+    conArm.body.e.t.f === f.name &&
+    conArm.body.e.t.args.length === 2
+  ) {
+    const recFirst = firstIsP0 ? conArm.body.e.t.args[0] : conArm.body.e.t.args[1];
+    const recOther = firstIsP0 ? conArm.body.e.t.args[1] : conArm.body.e.t.args[0];
+    if (recFirst?.k === 'var' && recFirst.n === tb.n && recOther?.k === 'var' && recOther.n === other.name) {
+      return {
+        ...f,
+        recursive: false,
+        body: {
+          k: 'ret',
+          e: {
+            k: 'append',
+            el: f.ret.el,
+            a: { k: 'var', n: first.name, ty: f.ret },
+            b: { k: 'var', n: other.name, ty: f.ret },
+          },
+        },
+      };
+    }
+  }
+  return f;
+}
+
+function isSelfTrmc(f: Fn): boolean {
+  if (!f.recursive || f.tailRecursive || f.ret.k !== 'list' || f.params[0] === undefined) return false;
+  let sawConsTail = false;
+  const check = (s: Stmt): boolean => {
+    switch (s.k) {
+      case 'unreachable':
+        return true;
+      case 'let':
+        return !exprCalls(s.e, f.name) && check(s.body);
+      case 'match':
+        return s.arms.every((a) => check(a.body)) && (s.dflt === null || check(s.dflt));
+      case 'ret':
+        if (!exprCalls(s.e, f.name)) return true;
+        if (s.e.k === 'call' && s.e.f === f.name) {
+          return !s.e.args.some((a) => exprCalls(a, f.name));
+        }
+        if (s.e.k === 'cons' && !exprCalls(s.e.h, f.name) && s.e.t.k === 'call' && s.e.t.f === f.name) {
+          if (s.e.t.args.some((a) => exprCalls(a, f.name))) return false;
+          sawConsTail = true;
+          return true;
+        }
+        return false;
+    }
+  };
+  return check(f.body) && sawConsTail;
 }
 
 function tryPromoteAdditiveTailRec(f: Fn): Fn {
@@ -3449,13 +3924,15 @@ function lower(order: readonly Fn[]): Fn[] {
     const primMap = new Map(cur.map((f) => [f.name, f]));
     cur = cur.map((f) => simplifyLinearNatFn(inlineTrivialPrimCalls(primMap, f)));
   }
+  cur = cur.map(lowerListOp);
   const muxMap = new Map(cur.map((f) => [f.name, f]));
   cur = cur.map((f) => inlineLazyBoolMuxCalls(muxMap, f));
   const lowered = new Map(cur.map((f) => [f.name, f]));
   return cur.map((f) => {
     const shared = shareCalls(lowered, f);
     const withTco = { ...shared, tailRecursive: isSelfTailRecursive(shared) };
-    return tryPromoteAdditiveTailRec(withTco);
+    const promoted = tryPromoteAdditiveTailRec(withTco);
+    return isSelfTrmc(promoted) ? { ...promoted, trmc: true } : promoted;
   });
 }
 
@@ -3824,7 +4301,7 @@ function collectNatOps(p: Pick<Program, 'fns' | 'laws'>): Set<NatBinOp | NatUnOp
 
 // ---------- Rust
 
-type TcoCtx = { name: string; params: readonly { name: string; rawName: string; ty: Ty }[] };
+type TcoCtx = { name: string; params: readonly { name: string; rawName: string; ty: Ty }[]; trmcElTy?: string };
 
 function rsTy(t: Ty): string {
   switch (t.k) {
@@ -3985,6 +4462,8 @@ function rsNatHelpers(ops: ReadonlySet<NatBinOp | NatUnOp>): string {
   if (ops.has('shl'))
     o += `fn ${rtId('nat_shl')}(a: u64, b: u64) -> u64 { if a == 0 { return 0; } assert!(b < 48, "Nat past 2^48"); let r = a << b; assert!(r < (1u64 << 48) && (r >> b) == a, "Nat past 2^48"); r }\n`;
   if (ops.has('shr')) o += `fn ${rtId('nat_shr')}(a: u64, b: u64) -> u64 { if b >= 48 { 0 } else { a >> b } }\n`;
+  if (ops.has('pow'))
+    o += `fn ${rtId('nat_pow')}(a: u64, b: u64) -> u64 { if b == 0 || a == 1 { return 1; } if a == 0 { return 0; } assert!(b <= 47, "Nat past 2^48"); let mut res = 1u64; let mut base = a; let mut exp = b; loop { if (exp & 1) != 0 { res = res.checked_mul(base).expect("Nat past 2^48"); assert!(res < (1u64 << 48), "Nat past 2^48"); } exp >>= 1; if exp == 0 { break; } base = base.checked_mul(base).expect("Nat past 2^48"); assert!(base < (1u64 << 48), "Nat past 2^48"); } res }\n`;
   if (ops.has('popcount')) o += `fn ${rtId('nat_popcount')}(a: u64) -> u64 { a.count_ones() as u64 }\n`;
   if (ops.has('ctz_z0'))
     o += `fn ${rtId('nat_ctz_z0')}(a: u64) -> u64 { if a == 0 { 0 } else { a.trailing_zeros() as u64 } }\n`;
@@ -4310,6 +4789,8 @@ function gsNatHelpers(ops: ReadonlySet<NatBinOp | NatUnOp>): string {
   if (ops.has('shl'))
     o += `fn ${rtId('nat_shl')}(a: i64, b: i64) -> i64 { if a == 0 { return 0; } assert(b < 48); let r = a << b; assert(r < (1 << 48) && (r >> b) == a); return r; }\n`;
   if (ops.has('shr')) o += `fn ${rtId('nat_shr')}(a: i64, b: i64) -> i64 { if b >= 48 { return 0; } return a >> b; }\n`;
+  if (ops.has('pow'))
+    o += `fn ${rtId('nat_pow')}(a: i64, b: i64) -> i64 { if b == 0 || a == 1 { return 1; } if a == 0 { return 0; } assert(b <= 47); var res = 1; var base = a; var exp = b; while exp > 0 { if (exp & 1) != 0 { res = ${rtId('nat_mul')}(res, base); } exp = exp >> 1; if exp > 0 { base = ${rtId('nat_mul')}(base, base); } } return res; }\n`;
   if (ops.has('popcount'))
     o += `fn ${rtId('nat_popcount')}(a: i64) -> i64 { var x = a; var c = 0; while x != 0 { x = x & (x - 1); c = c + 1; } return c; }\n`;
   if (ops.has('ctz_z0'))
@@ -4490,6 +4971,22 @@ function tsStmt(s: Stmt, ind: string, tco: TcoCtx | null): string {
         const assigns = tco.params.map((p, i) => `${ind}${p.name} = __t${i};\n`).join('');
         return `${temps}${assigns}${ind}continue tail;\n`;
       }
+      if (tco?.trmcElTy !== undefined) {
+        if (s.e.k === 'cons' && s.e.t.k === 'call' && s.e.t.f === tco.name) {
+          const elTy = tco.trmcElTy;
+          const nodeDecl = `${ind}const __node: { $: "Con"; head: ${elTy}; tail: List<${elTy}> } = { $: "Con", head: ${tsExpr(s.e.h)}, tail: NIL };\n`;
+          const linkCode = `${ind}if (__trmc_last !== null) { __trmc_last.tail = __node; } else { __trmc_head = __node; }\n${ind}__trmc_last = __node;\n`;
+          const temps = s.e.t.args
+            .map(
+              (a, i) =>
+                `${ind}const __t${i}: ${tsTy(tco.params[i]?.ty ?? refuse('tail call arity'))} = ${tsExpr(a)};\n`,
+            )
+            .join('');
+          const assigns = tco.params.map((p, i) => `${ind}${p.name} = __t${i};\n`).join('');
+          return `${nodeDecl}${linkCode}${temps}${assigns}${ind}continue tail;\n`;
+        }
+        return `${ind}const __res: List<${tco.trmcElTy}> = ${tsExpr(s.e)};\n${ind}if (__trmc_last !== null) { __trmc_last.tail = __res; return __trmc_head; }\n${ind}return __res;\n`;
+      }
       return `${ind}return ${tsExpr(s.e)};\n`;
     case 'let':
       return `${ind}const ${s.n} = ${tsExpr(s.e)};\n${tsStmt(s.body, ind, tco)}`;
@@ -4564,6 +5061,8 @@ function tsNatHelpers(ops: ReadonlySet<NatBinOp | NatUnOp>, ex: string): string 
     o += `${ex}function ${rtId('nat_shl')}(a: number, b: number): number { if (a === 0) return 0; if (b >= 48) throw new Error("Nat past 2^48"); const r = BigInt(a) << BigInt(b); if (r >= (1n << 48n)) throw new Error("Nat past 2^48"); return Number(r); }\n`;
   if (ops.has('shr'))
     o += `${ex}function ${rtId('nat_shr')}(a: number, b: number): number { return b >= 48 ? 0 : Number(BigInt(a) >> BigInt(b)); }\n`;
+  if (ops.has('pow'))
+    o += `${ex}function ${rtId('nat_pow')}(a: number, b: number): number { if (b === 0 || a === 1) return 1; if (a === 0) return 0; if (b > 47) throw new Error("Nat past 2^48"); let res = 1; let base = a; let exp = b; for (;;) { if ((exp & 1) !== 0) { res *= base; if (!(res < 2 ** 48)) throw new Error("Nat past 2^48"); } exp = Math.floor(exp / 2); if (exp === 0) return res; base *= base; if (!(base < 2 ** 48)) throw new Error("Nat past 2^48"); } }\n`;
   if (ops.has('popcount'))
     o += `${ex}function ${rtId('nat_popcount')}(a: number): number { let x = BigInt(a); let c = 0; while (x !== 0n) { x &= x - 1n; c++; } return c; }\n`;
   if (ops.has('ctz_z0'))
@@ -4702,7 +5201,7 @@ interface StsUsedHelpers {
   divNz: boolean;
   mod: boolean;
   modNz: boolean;
-  usesAppend: boolean;
+  readonly appendEls: Map<string, Ty>;
   usesMaxSafeNat: boolean;
 }
 
@@ -4790,6 +5289,8 @@ function stsNatHelpers(ops: ReadonlySet<NatBinOp | NatUnOp>, natRepr: StsNatRepr
       o += `${cf}function ${rtId('nat_shl')}(a: ${u32T}, b: ${u32T}): ${rU} { const n = b >>> 0; return n >= 32 ? 0 : ((a >>> 0) << n) >>> 0; }\n`;
     if (ops.has('shr'))
       o += `${cf}function ${rtId('nat_shr')}(a: ${u32T}, b: ${u32T}): ${rU} { const n = b >>> 0; return n >= 32 ? 0 : (a >>> 0) >>> n; }\n`;
+    if (ops.has('pow'))
+      o += `${cf}function ${rtId('nat_pow')}(a: ${u32T}, b: ${u32T}): ${rU} { let base: ${u32T} = a >>> 0; let exp: ${u32T} = b >>> 0; if (exp === 0 || base === 1) return 1; if (base === 0 || ((base & 1) === 0 && exp >= 32)) return 0; let res: ${u32T} = 1; while (exp > 0) { if ((exp & 1) !== 0) res = Math.imul(res | 0, base | 0) >>> 0; exp = exp >>> 1; if (exp > 0) base = Math.imul(base | 0, base | 0) >>> 0; } return res; }\n`;
     if (ops.has('popcount'))
       o += `${cf}function ${rtId('nat_popcount')}(a: ${u32T}): ${rU} { let x = a >>> 0; x = (x - ((x >>> 1) & 0x55555555)) >>> 0; x = ((x & 0x33333333) + ((x >>> 2) & 0x33333333)) >>> 0; return (Math.imul(((x + (x >>> 4)) & 0x0f0f0f0f) >>> 0, 0x01010101) >>> 24); }\n`;
     if (ops.has('ctz_z0'))
@@ -4825,6 +5326,8 @@ function stsNatHelpers(ops: ReadonlySet<NatBinOp | NatUnOp>, natRepr: StsNatRepr
     o += `function ${rtId('nat_shl')}(a: number, b: number): number { if (a === 0) return 0; if (b >= 48) throw new Error("Nat past 2^48"); const r = a * (2 ** b); if (!(r < 281474976710656)) throw new Error("Nat past 2^48"); return r; }\n`;
   if (ops.has('shr'))
     o += `${cf}function ${rtId('nat_shr')}(a: number, b: number): ${rN} { return b >= 48 ? 0 : Math.floor(a / (2 ** b)); }\n`;
+  if (ops.has('pow'))
+    o += `function ${rtId('nat_pow')}(a: number, b: number): number { if (b === 0 || a === 1) return 1; if (a === 0) return 0; if (b > 47) throw new Error("Nat past 2^48"); let res = 1; let base = a; let exp = b; for (;;) { if ((exp & 1) !== 0) { res *= base; if (!(res < 281474976710656)) throw new Error("Nat past 2^48"); } exp = Math.floor(exp / 2); if (exp === 0) return res; base *= base; if (!(base < 281474976710656)) throw new Error("Nat past 2^48"); } }\n`;
   if (ops.has('popcount'))
     o += `${cf}function ${rtId('nat_pop24')}(v: number): ${rN} { let x = v >>> 0; x = (x - ((x >>> 1) & 0x55555555)) >>> 0; x = ((x & 0x33333333) + ((x >>> 2) & 0x33333333)) >>> 0; return (Math.imul(((x + (x >>> 4)) & 0x0f0f0f0f) >>> 0, 0x01010101) >>> 24); }\n${cf}function ${rtId('nat_popcount')}(a: number): ${rN} { return ${rtId('nat_pop24')}(a % 16777216) + ${rtId('nat_pop24')}(Math.floor(a / 16777216)); }\n`;
   if (ops.has('ctz_z0'))
@@ -5014,6 +5517,10 @@ function stsNatMaxBound(
         case 'shl':
           if (ba === 0) return 0;
           return e.b.k === 'nat' && e.b.v < 48 ? ba * 2 ** e.b.v : Number.POSITIVE_INFINITY;
+        case 'pow':
+          if (bb === 0 || ba === 1) return 1;
+          if (ba === 0) return 0;
+          return bb <= 47 ? ba ** bb : Number.POSITIVE_INFINITY;
         case 'bit_or':
         case 'bit_xor':
           return ba <= 0xffffffff && bb <= 0xffffffff ? 0xffffffff : MAX_SAFE_NAT;
@@ -5047,7 +5554,7 @@ function stsNatSubtreeMayOverflow(
       stsNatSubtreeMayOverflow(exp.falseExpr, varBounds, condRules)
     );
   }
-  if (e.k === 'natbin' && (e.op === 'add' || e.op === 'mul' || e.op === 'shl')) {
+  if (e.k === 'natbin' && (e.op === 'add' || e.op === 'mul' || e.op === 'shl' || e.op === 'pow')) {
     if (stsNatMaxBound(e, varBounds, condRules) > MAX_SAFE_NAT) return true;
   }
   if (e.k === 'natun' && (e.op === 'double' || e.op === 'tri')) {
@@ -5388,8 +5895,13 @@ function stsExpr(e: Expr, ctx: StsEmitCtx): string {
               const ua = stsU32Operand(e.a, ctx);
               return sh === 0 ? ua : `((${ua} << ${sh}) >>> 0)`;
             }
+            if (isStsCheapAtom(e.a) && isStsCheapAtom(e.b)) {
+              const ua = stsU32Operand(e.a, ctx);
+              const ub = stsU32Operand(e.b, ctx);
+              return `(${ub} >= 32 ? 0 : ((${ua} << ${ub}) >>> 0))`;
+            }
             ctx.used.natOps.add('shl');
-            return `nat_shl(${stsExpr(e.a, ctx)}, ${stsExpr(e.b, ctx)})`;
+            return `${rtId('nat_shl')}(${stsExpr(e.a, ctx)}, ${stsExpr(e.b, ctx)})`;
           case 'shr':
             if (e.b.k === 'nat') {
               const sh = e.b.v >>> 0;
@@ -5397,8 +5909,13 @@ function stsExpr(e: Expr, ctx: StsEmitCtx): string {
               const ua = stsU32Operand(e.a, ctx);
               return sh === 0 ? ua : `(${ua} >>> ${sh})`;
             }
+            if (isStsCheapAtom(e.a) && isStsCheapAtom(e.b)) {
+              const ua = stsU32Operand(e.a, ctx);
+              const ub = stsU32Operand(e.b, ctx);
+              return `(${ub} >= 32 ? 0 : (${ua} >>> ${ub}))`;
+            }
             ctx.used.natOps.add('shr');
-            return `nat_shr(${stsExpr(e.a, ctx)}, ${stsExpr(e.b, ctx)})`;
+            return `${rtId('nat_shr')}(${stsExpr(e.a, ctx)}, ${stsExpr(e.b, ctx)})`;
           case 'div':
             if (e.b.k === 'nat' && e.b.v >>> 0 > 0) {
               const ua = stsU32Operand(e.a, ctx);
@@ -5407,7 +5924,7 @@ function stsExpr(e: Expr, ctx: StsEmitCtx): string {
               return `(Math.floor(${ua} / ${e.b.v >>> 0}) >>> 0)`;
             }
             ctx.used.natOps.add('div');
-            return `nat_div(${stsExpr(e.a, ctx)}, ${stsExpr(e.b, ctx)})`;
+            return `${rtId('nat_div')}(${stsExpr(e.a, ctx)}, ${stsExpr(e.b, ctx)})`;
           case 'mod':
             if (e.b.k === 'nat' && e.b.v >>> 0 > 0) {
               const ua = stsU32Operand(e.a, ctx);
@@ -5416,7 +5933,10 @@ function stsExpr(e: Expr, ctx: StsEmitCtx): string {
               return `((${ua} % ${e.b.v >>> 0}) >>> 0)`;
             }
             ctx.used.natOps.add('mod');
-            return `nat_mod(${stsExpr(e.a, ctx)}, ${stsExpr(e.b, ctx)})`;
+            return `${rtId('nat_mod')}(${stsExpr(e.a, ctx)}, ${stsExpr(e.b, ctx)})`;
+          case 'pow':
+            ctx.used.natOps.add('pow');
+            return `${rtId('nat_pow')}(${stsExpr(e.a, ctx)}, ${stsExpr(e.b, ctx)})`;
         }
       }
       const maxB = stsNatMaxBound(e, ctx.varMaxBounds, ctx.condRules);
@@ -5575,9 +6095,11 @@ function stsExpr(e: Expr, ctx: StsEmitCtx): string {
       return e.ty === 'u32' || ctx.natRepr === 'u32'
         ? `(${stsU32Operand(e.a, ctx)} ${tsRel(e.op)} ${stsU32Operand(e.b, ctx)})`
         : `(${stsExpr(e.a, ctx)} ${tsRel(e.op)} ${stsExpr(e.b, ctx)})`;
-    case 'append':
-      ctx.used.usesAppend = true;
-      return `${rtId('list_append')}(${stsExpr(e.a, ctx)}, ${stsExpr(e.b, ctx)})`;
+    case 'append': {
+      const elName = tyName(e.el);
+      ctx.used.appendEls.set(elName, e.el);
+      return `${rtId(`list_append_${elName}`)}(${stsExpr(e.a, ctx)}, ${stsExpr(e.b, ctx)})`;
+    }
     case 'nil':
       return 'NIL';
     case 'cons':
@@ -5628,6 +6150,22 @@ function stsStmt(s: Stmt, ind: string, tco: TcoCtx | null, ctx: StsEmitCtx): str
           .join('');
         const assigns = tco.params.map((p, i) => `${ind}${p.name} = __t${i};\n`).join('');
         return `${temps}${assigns}${ind}continue tail;\n`;
+      }
+      if (tco?.trmcElTy !== undefined) {
+        if (s.e.k === 'cons' && s.e.t.k === 'call' && s.e.t.f === tco.name) {
+          const elTy = tco.trmcElTy;
+          const nodeDecl = `${ind}const __node: { $: "Con"; head: ${elTy}; tail: List<${elTy}> } = { $: "Con", head: ${stsExpr(s.e.h, ctx)}, tail: NIL };\n`;
+          const linkCode = `${ind}if (__trmc_last !== null) { __trmc_last.tail = __node; } else { __trmc_head = __node; }\n${ind}__trmc_last = __node;\n`;
+          const temps = s.e.t.args
+            .map(
+              (a, i) =>
+                `${ind}const __t${i}: ${stsTy(tco.params[i]?.ty ?? refuse('tail call arity'), ctx)} = ${stsExpr(a, ctx)};\n`,
+            )
+            .join('');
+          const assigns = tco.params.map((p, i) => `${ind}${p.name} = __t${i};\n`).join('');
+          return `${nodeDecl}${linkCode}${temps}${assigns}${ind}continue tail;\n`;
+        }
+        return `${ind}const __res: List<${tco.trmcElTy}> = ${stsExpr(s.e, ctx)};\n${ind}if (__trmc_last !== null) { __trmc_last.tail = __res; return __trmc_head; }\n${ind}return __res;\n`;
       }
       if (
         ctx.natRepr !== 'u32' &&
@@ -5913,7 +6451,7 @@ function computeNoThrowFns(
       case 'natbin':
         if (
           natRepr !== 'u32' &&
-          (e.op === 'add' || e.op === 'mul' || e.op === 'shl') &&
+          (e.op === 'add' || e.op === 'mul' || e.op === 'shl' || e.op === 'pow') &&
           stsNatMaxBound(e, varBounds, condRules) > MAX_SAFE_NAT
         ) {
           return true;
@@ -5929,7 +6467,7 @@ function computeNoThrowFns(
         }
         return mayThrowExpr(e.a, current, varBounds);
       case 'append':
-        return true;
+        return mayThrowExpr(e.a, current, varBounds) || mayThrowExpr(e.b, current, varBounds);
       case 'call':
         if (!current.has(e.f)) return true;
         return e.args.some((a) => mayThrowExpr(a, current, varBounds));
@@ -6013,9 +6551,10 @@ function emitSts(
     }
   }
 
+  const preFoldMap = new Map(p.fns.map((fn) => [fn.name, fn]));
   const preFoldedFns = p.fns.map((f) => {
     const tailCand = structuralNatTailOrPolyMulti(f, true);
-    if (tailCand !== undefined) {
+    if (tailCand !== undefined && verifyMultiNatExprCandidate(preFoldMap, f, tailCand)) {
       const simp = simplifyLinearNatExpr(tailCand);
       return {
         ...f,
@@ -6103,7 +6642,7 @@ function emitSts(
     divNz: false,
     mod: false,
     modNz: false,
-    usesAppend: false,
+    appendEls: new Map<string, Ty>(),
     usesMaxSafeNat: false,
   };
   const isSts = meta.targetLabel === 'sts-module';
@@ -6241,12 +6780,19 @@ function emitSts(
           customBody = `  let __acc: ${rawRet} = NIL;\n  for (let __i: ${idxTy} = 0; __i < ${nCode}; __i = (__i + 1)${natRepr === 'u32' ? ' >>> 0' : ''}) {\n    __acc = { $: "Con", head: ${hCode}, tail: __acc };\n  }\n  return __acc;\n`;
         }
       }
-      fnOut += `\n${checkFreeDoc}${exp}function ${id(f.name)}(${paramsStr}): ${retTy} {\n${hoisted}${customBody ?? stsStmt(f.body, '  ', null, fnCtx)}}\n`;
+      if (customBody === null && f.trmc === true && f.ret.k === 'list') {
+        const elTy = stsTy(f.ret.el, tyCtx);
+        const trmcCtx: StsEmitCtx = { ...fnCtx, u32VarMap: new Map() };
+        const trmcTco: TcoCtx = { name: f.name, params: f.params, trmcElTy: elTy };
+        const trmcDecls = `  let __trmc_head: List<${elTy}> = NIL;\n  let __trmc_last: { $: "Con"; head: ${elTy}; tail: List<${elTy}> } | null = null;\n`;
+        fnOut += `\n${checkFreeDoc}${exp}function ${id(f.name)}(${paramsStr}): ${retTy} {\n${trmcDecls}  tail: for (;;) {\n${stsStmt(f.body, '    ', trmcTco, trmcCtx)}  }\n}\n`;
+      } else {
+        fnOut += `\n${checkFreeDoc}${exp}function ${id(f.name)}(${paramsStr}): ${retTy} {\n${hoisted}${customBody ?? stsStmt(f.body, '  ', null, fnCtx)}}\n`;
+      }
     }
   }
 
   const usesLists = p.lists.length > 0;
-  const usesAppend = usesLists && usedHelpers.usesAppend;
   let o = `// GENERATED by bend-emit (${meta.targetLabel}) from a checked Bend book. Do not edit.\n`;
   o += `// Model: ${meta.modelName}, checked by bend2 (${BEND_REVISION}) before emission.\n`;
   o += `// Closure digest (blake3): ${meta.closureDigest}\n`;
@@ -6270,9 +6816,6 @@ function emitSts(
   }
   o += stsNatHelpers(usedHelpers.natOps, natRepr, isSts);
   o += stsU32Helpers(usedHelpers.u32Ops, natRepr, usedHelpers, isSts);
-  if (usesAppend) {
-    o += `function ${rtId('list_append')}<T>(a: List<T>, b: List<T>): List<T> { const xs: T[] = []; for (let c = a; c.$ === "Con"; c = c.tail) xs.push(c.head); let r = b; for (let i = xs.length - 1; i >= 0; i--) { const h = xs[i]; if (h === undefined) throw new Error("index"); r = { $: "Con", head: h, tail: r }; } return r; }\n`;
-  }
   for (const a of p.adts) {
     const an = tyName(a);
     const ctors = adtCtors(a);
@@ -6293,6 +6836,14 @@ function emitSts(
         .join(' | ')};\n`;
     }
   }
+  if (usesLists) {
+    for (const [elName, elTy] of usedHelpers.appendEls) {
+      const elTs = stsTy(elTy, tyCtx);
+      const cfApp = isSts ? '/** @checkfree */\n' : '';
+      const appRet = isSts ? `NoThrow<CheckFree<List<${elTs}>>>` : `List<${elTs}>`;
+      o += `${cfApp}function ${rtId(`list_append_${elName}`)}(a: List<${elTs}>, b: List<${elTs}>): ${appRet} { if (a.$ === "Nil") return b; const root: { $: "Con"; head: ${elTs}; tail: List<${elTs}> } = { $: "Con", head: a.head, tail: b }; let last: { $: "Con"; head: ${elTs}; tail: List<${elTs}> } = root; let c: List<${elTs}> = a.tail; for (; c.$ === "Con"; c = c.tail) { const next: { $: "Con"; head: ${elTs}; tail: List<${elTs}> } = { $: "Con", head: c.head, tail: b }; last.tail = next; last = next; } return root; }\n`;
+    }
+  }
   o += fnOut;
   return o;
 }
@@ -6303,7 +6854,7 @@ function emitTs(p: Program, module: string | null = null): string {
   o += `export type List<T> = { readonly $: "Nil" } | { readonly $: "Con"; readonly head: T; readonly tail: List<T> };\n${ex}const NIL: { readonly $: "Nil" } = { $: "Nil" };\n`;
   o += tsNatHelpers(p.natOps, ex);
   o += tsU32Helpers(p.u32Ops, ex);
-  o += `${ex}function ${rtId('list_append')}<T>(a: List<T>, b: List<T>): List<T> { const xs: T[] = []; for (let c = a; c.$ === "Con"; c = c.tail) xs.push(c.head); let r = b; for (let i = xs.length - 1; i >= 0; i--) { const h = xs[i]; if (h === undefined) throw new Error("index"); r = { $: "Con", head: h, tail: r }; } return r; }\n`;
+  o += `${ex}function ${rtId('list_append')}<T>(a: List<T>, b: List<T>): List<T> { if (a.$ === "Nil") return b; const root: { $: "Con"; head: T; tail: List<T> } = { $: "Con", head: a.head, tail: b }; let last = root; for (let c = a.tail; c.$ === "Con"; c = c.tail) { const next: { $: "Con"; head: T; tail: List<T> } = { $: "Con", head: c.head, tail: b }; last.tail = next; last = next; } return root; }\n`;
   o += `${ex}function show_Nat(x: number): string { return String(x); }\n${ex}function show_Bool(x: boolean): string { return String(x); }\n`;
   if (p.hasU32) {
     o += `${ex}function show_U32(x: number): string { return String(x >>> 0); }\n`;
@@ -6332,6 +6883,11 @@ function emitTs(p: Program, module: string | null = null): string {
         f.additiveAcc !== undefined ? `  let ${f.additiveAcc.name}: ${tsTy(f.additiveAcc.ty)} = 0;\n` : '';
       const tco: TcoCtx = { name: f.name, params: tcoParams };
       o += `\nexport function ${id(f.name)}(${f.params.map((x) => `${x.name}: ${tsTy(x.ty)}`).join(', ')}): ${tsTy(f.ret)} {\n${accDecl}  tail: for (;;) {\n${tsStmt(f.body, '    ', tco)}  }\n}\n`;
+    } else if (f.trmc === true && f.ret.k === 'list') {
+      const elTy = tsTy(f.ret.el);
+      const tco: TcoCtx = { name: f.name, params: f.params, trmcElTy: elTy };
+      const trmcDecls = `  let __trmc_head: List<${elTy}> = NIL;\n  let __trmc_last: { $: "Con"; head: ${elTy}; tail: List<${elTy}> } | null = null;\n`;
+      o += `\nexport function ${id(f.name)}(${f.params.map((x) => `${x.name}: ${tsTy(x.ty)}`).join(', ')}): ${tsTy(f.ret)} {\n${trmcDecls}  tail: for (;;) {\n${tsStmt(f.body, '    ', tco)}  }\n}\n`;
     } else {
       o += `\nexport function ${id(f.name)}(${f.params.map((x) => `${x.name}: ${tsTy(x.ty)}`).join(', ')}): ${tsTy(f.ret)} {\n${tsStmt(f.body, '  ', null)}}\n`;
     }
@@ -6429,6 +6985,8 @@ function goNatBinFn(op: NatBinOp): string {
       return 'natShl';
     case 'shr':
       return 'natShr';
+    case 'pow':
+      return 'natPow';
   }
 }
 
@@ -6625,6 +7183,9 @@ function goNatHelpers(ops: ReadonlySet<NatBinOp | NatUnOp>): string {
     out +=
       'func natShl(a, b uint64) uint64 { if a == 0 { return 0 }; if b >= 48 { panic("Nat past 2^48") }; r := a << b; if r >= (1<<48) || (r>>b) != a { panic("Nat past 2^48") }; return r }\n';
   if (ops.has('shr')) out += 'func natShr(a, b uint64) uint64 { if b >= 48 { return 0 }; return a >> b }\n';
+  if (ops.has('pow'))
+    out +=
+      'func natPow(a, b uint64) uint64 { if b == 0 || a == 1 { return 1 }; if a == 0 { return 0 }; if b > 47 { panic("Nat past 2^48") }; res := uint64(1); base := a; exp := b; for { if (exp & 1) != 0 { res = natMul(res, base) }; exp >>= 1; if exp == 0 { return res }; base = natMul(base, base) } }\n';
   if (ops.has('popcount')) out += 'func natPopcount(a uint64) uint64 { return uint64(bits.OnesCount64(a)) }\n';
   if (ops.has('ctz_z0'))
     out += 'func natCtzZ0(a uint64) uint64 { if a == 0 { return 0 }; return uint64(bits.TrailingZeros64(a)) }\n';

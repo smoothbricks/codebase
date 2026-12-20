@@ -1989,7 +1989,7 @@ test('10^6x collapse: Gauss/quadratic/tail-accumulator Peano recurrences, lazy b
         '    case False{}:',
         '      1n+rest_idx',
         '',
-        'def find_idx(+target: Nat, xs: List<Nat>) -> Nat:',
+        'def find_idx(+target: Nat, +xs: +List<Nat>) -> Nat:',
         '  match xs:',
         '    case []:',
         '      0n',
@@ -2184,5 +2184,478 @@ test('prelude runtime helpers never collide with user defs named nat_min, nat_su
     expect(getExportFn(kerMod, 'nat_min')(900_000, 300_000)).toBe(300_000);
     expect(getExportFn(kerMod, 'nat_add')(900_000, 300_000)).toBe(1_200_000);
     expect(getExportFn(kerMod, 'nat_sub')(900_000, 300_000)).toBe(600_000);
+  });
+});
+
+test('exponential, periodic, and stride-sum Peano recurrences fold to O(1) closed forms with scriptc static-only CheckFree UInt32 and fail-closed mutant guards', async () => {
+  await withTempDir(async (dir) => {
+    const bendPath = join(dir, 'exp_periodic.bend');
+    const safePath = join(dir, 'exp_periodic.safe.ts');
+    const u32Path = join(dir, 'exp_periodic.u32.ts');
+    writeFileSync(
+      bendPath,
+      [
+        'import Base',
+        '',
+        'def add_n(+a: Nat, +b: Nat) -> Nat:',
+        '  match a:',
+        '    case 0n:',
+        '      b',
+        '    case 1n+p:',
+        '      1n+add_n(p, b)',
+        '',
+        'def mul_n(+a: Nat, +b: Nat) -> Nat:',
+        '  match a:',
+        '    case 0n:',
+        '      0n',
+        '    case 1n+p:',
+        '      add_n(b, mul_n(p, b))',
+        '',
+        'def half_n(+n: Nat) -> Nat:',
+        '  match n:',
+        '    case 0n:',
+        '      0n',
+        '    case 1n:',
+        '      0n',
+        '    case 2n+r:',
+        '      1n+half_n(r)',
+        '',
+        'def pow2(+n: Nat) -> Nat:',
+        '  match n:',
+        '    case 0n:',
+        '      1n',
+        '    case 1n+p:',
+        '      add_n(pow2(p), pow2(p))',
+        '',
+        'def shl_dyn(+n: Nat, +x: Nat) -> Nat:',
+        '  match n:',
+        '    case 0n:',
+        '      x',
+        '    case 1n+p:',
+        '      shl_dyn(p, add_n(x, x))',
+        '',
+        'def shr_dyn(+n: Nat, +x: Nat) -> Nat:',
+        '  match n:',
+        '    case 0n:',
+        '      x',
+        '    case 1n+p:',
+        '      shr_dyn(p, half_n(x))',
+        '',
+        'def pow_n(+b: Nat, +n: Nat) -> Nat:',
+        '  match n:',
+        '    case 0n:',
+        '      1n',
+        '    case 1n+p:',
+        '      mul_n(b, pow_n(b, p))',
+        '',
+        'def pow_acc(+n: Nat, +acc: Nat, +b: Nat) -> Nat:',
+        '  match n:',
+        '    case 0n:',
+        '      acc',
+        '    case 1n+p:',
+        '      pow_acc(p, mul_n(acc, b), b)',
+        '',
+        'def mod4(+n: Nat) -> Nat:',
+        '  match n:',
+        '    case 0n:',
+        '      0n',
+        '    case 1n:',
+        '      1n',
+        '    case 2n:',
+        '      2n',
+        '    case 3n:',
+        '      3n',
+        '    case 4n+r:',
+        '      mod4(r)',
+        '',
+        'def mod3(+n: Nat) -> Nat:',
+        '  match n:',
+        '    case 0n:',
+        '      0n',
+        '    case 1n:',
+        '      1n',
+        '    case 2n:',
+        '      2n',
+        '    case 3n+r:',
+        '      mod3(r)',
+        '',
+        'def is_even(+n: Nat) -> Bool:',
+        '  match n:',
+        '    case 0n:',
+        '      True{}',
+        '    case 1n:',
+        '      False{}',
+        '    case 2n+r:',
+        '      is_even(r)',
+        '',
+        'def div3(+n: Nat) -> Bool:',
+        '  match n:',
+        '    case 0n:',
+        '      True{}',
+        '    case 1n:',
+        '      False{}',
+        '    case 2n:',
+        '      False{}',
+        '    case 3n+r:',
+        '      div3(r)',
+        '',
+        'def stride_sum(+fuel: Nat, +cur: Nat, +step: Nat, +acc: Nat) -> Nat:',
+        '  match fuel:',
+        '    case 0n:',
+        '      acc',
+        '    case 1n+p:',
+        '      stride_sum(p, add_n(cur, step), step, add_n(acc, cur))',
+        '',
+        'def pow2_mutant(+n: Nat) -> Nat:',
+        '  match n:',
+        '    case 0n:',
+        '      1n',
+        '    case 1n+p:',
+        '      1n+add_n(pow2_mutant(p), pow2_mutant(p))',
+        '',
+        'def mod4_mutant(+n: Nat) -> Nat:',
+        '  match n:',
+        '    case 0n:',
+        '      0n',
+        '    case 1n:',
+        '      1n',
+        '    case 2n:',
+        '      3n',
+        '    case 3n:',
+        '      3n',
+        '    case 4n+r:',
+        '      mod4_mutant(r)',
+        '',
+        'law exp_periodic_sanity:',
+        '  {add_n(pow2(3n), add_n(shl_dyn(2n, 3n), add_n(shr_dyn(1n, 6n), add_n(pow_n(3n, 2n), add_n(pow_acc(2n, 5n, 2n), add_n(mod4(7n), add_n(mod3(5n), add_n(stride_sum(4n, 1n, 2n, 0n), add_n(pow2_mutant(2n), mod4_mutant(2n)))))))))) == 83n : Nat}',
+        '',
+        'def exp_periodic_sanity():',
+        '  {==}',
+        '',
+        'law periodic_even_sanity:',
+        '  {is_even(4n) == True{} : Bool}',
+        '',
+        'def periodic_even_sanity():',
+        '  {==}',
+        '',
+        'law periodic_div3_sanity:',
+        '  {div3(6n) == True{} : Bool}',
+        '',
+        'def periodic_div3_sanity():',
+        '  {==}',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+
+    const fns = 'pow2,shl_dyn,shr_dyn,pow_n,pow_acc,mod4,mod3,is_even,div3,stride_sum,pow2_mutant,mod4_mutant';
+    const laws = 'exp_periodic_sanity,periodic_even_sanity,periodic_div3_sanity';
+    await run([bendPath, '--proven-kernel', '--sts-module', safePath, '--fns', fns, '--laws', laws]);
+    await run([
+      bendPath,
+      '--proven-kernel',
+      '--nat-repr',
+      'u32',
+      '--sts-module',
+      u32Path,
+      '--fns',
+      fns,
+      '--laws',
+      laws,
+    ]);
+
+    const safeSrc = readFileSync(safePath, 'utf8');
+    const u32Src = readFileSync(u32Path, 'utf8');
+
+    for (const fnName of [
+      'pow2',
+      'shl_dyn',
+      'shr_dyn',
+      'pow_n',
+      'pow_acc',
+      'mod4',
+      'mod3',
+      'is_even',
+      'div3',
+      'stride_sum',
+    ]) {
+      const safeBody = safeSrc.split(`export function ${fnName}(`)[1]?.split('\n}\n')[0] ?? '';
+      expect(safeBody).not.toContain(`${fnName}(`);
+      const u32Body = u32Src.split(`export function ${fnName}(`)[1]?.split('\n}\n')[0] ?? '';
+      expect(u32Body).not.toContain(`${fnName}(`);
+      expect(u32Src).toContain(`export function ${fnName}(`);
+    }
+    expect(u32Src).not.toContain('RangeError');
+
+    const safeMod: unknown = await import(safePath);
+    const u32Mod: unknown = await import(u32Path);
+
+    for (let n = 0; n <= 16; n++) {
+      expect(getExportFn(safeMod, 'pow2')(n)).toBe(2 ** n);
+      expect(getExportFn(u32Mod, 'pow2')(n)).toBe((2 ** n) >>> 0);
+      expect(getExportFn(safeMod, 'shl_dyn')(n, 5)).toBe(5 * 2 ** n);
+      expect(getExportFn(u32Mod, 'shl_dyn')(n, 5)).toBe((5 * 2 ** n) >>> 0);
+      expect(getExportFn(safeMod, 'shr_dyn')(n, 65_535)).toBe(Math.floor(65_535 / 2 ** n));
+      expect(getExportFn(u32Mod, 'shr_dyn')(n, 65_535)).toBe(65_535 >>> n);
+      expect(getExportFn(safeMod, 'pow_n')(3, n)).toBe(3 ** n);
+      expect(getExportFn(u32Mod, 'pow_n')(3, n)).toBe((3 ** n) >>> 0);
+      expect(getExportFn(safeMod, 'pow_acc')(n, 7, 2)).toBe(7 * 2 ** n);
+      expect(getExportFn(u32Mod, 'pow_acc')(n, 7, 2)).toBe((7 * 2 ** n) >>> 0);
+      expect(getExportFn(safeMod, 'mod4')(n)).toBe(n % 4);
+      expect(getExportFn(u32Mod, 'mod4')(n)).toBe(n & 3);
+      expect(getExportFn(safeMod, 'mod3')(n)).toBe(n % 3);
+      expect(getExportFn(u32Mod, 'mod3')(n)).toBe(n % 3);
+      expect(getExportFn(safeMod, 'is_even')(n)).toBe(n % 2 === 0);
+      expect(getExportFn(u32Mod, 'is_even')(n)).toBe(n % 2 === 0);
+      expect(getExportFn(safeMod, 'div3')(n)).toBe(n % 3 === 0);
+      expect(getExportFn(u32Mod, 'div3')(n)).toBe(n % 3 === 0);
+      expect(getExportFn(safeMod, 'stride_sum')(n, 3, 5, 11)).toBe(11 + n * 3 + (5 * n * (n - 1)) / 2);
+      expect(getExportFn(u32Mod, 'stride_sum')(n, 3, 5, 11)).toBe((11 + n * 3 + (5 * n * (n - 1)) / 2) >>> 0);
+    }
+
+    expect(getExportFn(safeMod, 'pow2')(30)).toBe(1_073_741_824);
+    expect(getExportFn(safeMod, 'pow2')(47)).toBe(2 ** 47);
+    expect(() => getExportFn(safeMod, 'pow2')(48)).toThrow(/Nat past 2\^48/);
+    expect(getExportFn(safeMod, 'pow_n')(1, 1_000_000)).toBe(1);
+    expect(getExportFn(safeMod, 'pow_n')(0, 1_000_000)).toBe(0);
+    expect(() => getExportFn(safeMod, 'pow_n')(3, 31)).toThrow(/Nat past 2\^48/);
+    expect(getExportFn(safeMod, 'shr_dyn')(1_000_000, 1_000_000)).toBe(0);
+    expect(getExportFn(safeMod, 'mod4')(1_000_003)).toBe(3);
+    expect(getExportFn(safeMod, 'mod3')(1_000_001)).toBe(2);
+    expect(getExportFn(safeMod, 'is_even')(1_000_000)).toBe(true);
+    expect(getExportFn(safeMod, 'div3')(999_999)).toBe(true);
+    expect(getExportFn(safeMod, 'stride_sum')(100_000, 2, 3, 10)).toBe(10 + 100_000 * 2 + (3 * 100_000 * 99_999) / 2);
+
+    expect(getExportFn(u32Mod, 'pow2')(31)).toBe(0x8000_0000);
+    expect(getExportFn(u32Mod, 'pow2')(32)).toBe(0);
+    expect(getExportFn(u32Mod, 'shr_dyn')(32, 0xffff_ffff)).toBe(0);
+    expect(getExportFn(u32Mod, 'pow_n')(3, 1_000_000)).toBe(Number((3n ** 1_000_000n) & 0xffff_ffffn));
+
+    for (let n = 0; n <= 8; n++) {
+      expect(getExportFn(safeMod, 'pow2_mutant')(n)).toBe(2 ** (n + 1) - 1);
+    }
+    expect(getExportFn(safeMod, 'mod4_mutant')(2)).toBe(3);
+    expect(getExportFn(safeMod, 'mod4_mutant')(6)).toBe(3);
+
+    const loaded = await checkBendFile(bendPath);
+    const allEm = loaded.emit({
+      target: { kind: 'all', stem: 'exp_periodic' },
+      functions: ['pow2', 'pow_n', 'mod4', 'stride_sum'],
+      laws: ['exp_periodic_sanity'],
+    });
+    if (allEm.kind !== 'all') throw new Error('expected all emission');
+    expect(allEm.rust).toContain('nat_pow(');
+    expect(allEm.goose).toContain('nat_pow(');
+
+    const cEm = loaded.emit({
+      target: { kind: 'c-module', modelName: 'exp_periodic.bend', flags: [], prefix: 'exp_p' },
+      functions: ['pow2', 'pow_n', 'mod4', 'stride_sum'],
+      laws: ['exp_periodic_sanity'],
+    });
+    if (cEm.kind !== 'c-module') throw new Error('expected c-module emission');
+    expect(cEm.source).toContain('bend_nat_pow(');
+
+    const scriptc = findTool('scriptc');
+    if (scriptc !== null) {
+      const llPath = join(dir, 'exp_periodic.u32.ll');
+      const sc = spawnSync(
+        scriptc,
+        ['build', u32Path, '--tier', 'static-only', '--keep-exports', '--emit=llvm', '-o', llPath],
+        { encoding: 'utf8' },
+      );
+      expect(sc.status).toBe(0);
+      expect(sc.stderr).not.toContain('SC6101');
+      expect(sc.stderr).not.toContain('SC6001');
+    }
+  });
+});
+
+test('k-Bool decision-tree lazy-mux inlining, universal list_append lowering, and destination-passing TRMC eliminate O(N) eager traversals and stack frames', async () => {
+  await withTempDir(async (dir) => {
+    const bendPath = join(dir, 'bitmosaic_lanes.bend');
+    const stsPath = join(dir, 'bitmosaic_lanes.sts.ts');
+    writeFileSync(
+      bendPath,
+      [
+        'import Base',
+        '',
+        'def eq_n(+a: Nat, +b: Nat) -> Bool:',
+        '  match a b:',
+        '    case 0n 0n:',
+        '      True{}',
+        '    case 0n 1n+_:',
+        '      False{}',
+        '    case 1n+_ 0n:',
+        '      False{}',
+        '    case 1n+p 1n+q:',
+        '      eq_n(p, q)',
+        '',
+        'def lt_n(+a: Nat, +b: Nat) -> Bool:',
+        '  match a b:',
+        '    case _ 0n:',
+        '      False{}',
+        '    case 0n 1n+_:',
+        '      True{}',
+        '    case 1n+p 1n+q:',
+        '      lt_n(p, q)',
+        '',
+        'def contains_step(+eq: Bool, +past: Bool, +rest: Bool) -> Bool:',
+        '  match eq:',
+        '    case True{}:',
+        '      True{}',
+        '    case False{}:',
+        '      match past:',
+        '        case True{}:',
+        '          False{}',
+        '        case False{}:',
+        '          rest',
+        '',
+        'def contains_asc(+xs: +List<Nat>, +target: Nat) -> Bool:',
+        '  match xs:',
+        '    case []:',
+        '      False{}',
+        '    case +h<>+t:',
+        '      contains_step(eq_n(h, target), lt_n(target, h), contains_asc(t, target))',
+        '',
+        'def insert_at(+v: Nat, +h: Nat, +t: +List<Nat>, +lt: Bool, +eq: Bool, rec: +List<Nat>) -> +List<Nat>:',
+        '  match lt:',
+        '    case True{}:',
+        '      v<>h<>t',
+        '    case False{}:',
+        '      match eq:',
+        '        case True{}:',
+        '          h<>t',
+        '        case False{}:',
+        '          h<>rec',
+        '',
+        'def insert_sorted(+xs: +List<Nat>, +v: Nat) -> +List<Nat>:',
+        '  match xs:',
+        '    case []:',
+        '      [v]',
+        '    case +h<>+t:',
+        '      insert_at(v, h, t, lt_n(v, h), eq_n(v, h), insert_sorted(t, v))',
+        '',
+        'def remove_at(+h: Nat, +eq: Bool, rec: +List<Nat>) -> +List<Nat>:',
+        '  match eq:',
+        '    case True{}:',
+        '      rec',
+        '    case False{}:',
+        '      h<>rec',
+        '',
+        'def remove_all(+xs: +List<Nat>, +v: Nat) -> +List<Nat>:',
+        '  match xs:',
+        '    case []:',
+        '      []',
+        '    case +h<>+t:',
+        '      remove_at(h, eq_n(h, v), remove_all(t, v))',
+        '',
+        'def app(+a: +List<Nat>, +b: +List<Nat>) -> +List<Nat>:',
+        '  match a:',
+        '    case []:',
+        '      b',
+        '    case +h<>+t:',
+        '      h<>app(t, b)',
+        '',
+        'law lanes_sanity:',
+        '  {contains_asc(remove_all(insert_sorted(app([1n], [3n]), 2n), 9n), 2n) == True{} : Bool}',
+        '',
+        'def lanes_sanity():',
+        '  {==}',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+
+    await run([
+      bendPath,
+      '--proven-kernel',
+      '--nat-repr',
+      'u32',
+      '--sts-module',
+      stsPath,
+      '--fns',
+      'contains_asc,insert_sorted,remove_all,app',
+      '--laws',
+      'lanes_sanity',
+    ]);
+
+    const stsSrc = readFileSync(stsPath, 'utf8');
+    const containsBody = stsSrc.split('export function contains_asc(')[1]?.split('\n}\n')[0] ?? '';
+    expect(containsBody).toContain('tail: for (;;)');
+    expect(containsBody).not.toContain('contains_asc(');
+    expect(containsBody).not.toContain('contains_step(');
+
+    const insertBody = stsSrc.split('export function insert_sorted(')[1]?.split('\n}\n')[0] ?? '';
+    expect(insertBody).toContain('__trmc_head');
+    expect(insertBody).not.toContain('insert_sorted(');
+    const removeBody = stsSrc.split('export function remove_all(')[1]?.split('\n}\n')[0] ?? '';
+    expect(removeBody).toContain('__trmc_head');
+    expect(removeBody).not.toContain('remove_all(');
+
+    const appBody = stsSrc.split('export function app(')[1]?.split('\n}\n')[0] ?? '';
+    expect(appBody).toContain('return list_append_');
+    expect(stsSrc).not.toContain('const heads:');
+
+    const mod: unknown = await import(stsPath);
+    const containsAsc = getExportFn(mod, 'contains_asc');
+    const insertSorted = getExportFn(mod, 'insert_sorted');
+    const removeAll = getExportFn(mod, 'remove_all');
+    const appFn = getExportFn(mod, 'app');
+
+    interface NatCons {
+      readonly $: 'Con';
+      readonly head: number;
+      readonly tail: NatList;
+    }
+    type NatList = { readonly $: 'Nil' } | NatCons;
+    let bigAsc: NatList = { $: 'Nil' };
+    for (let i = 50_000; i >= 1; i--) {
+      bigAsc = { $: 'Con', head: i * 2, tail: bigAsc };
+    }
+
+    expect(containsAsc(bigAsc, 2)).toBe(true);
+    expect(containsAsc(bigAsc, 1)).toBe(false);
+    expect(containsAsc(bigAsc, 100_000)).toBe(true);
+    expect(containsAsc(bigAsc, 100_001)).toBe(false);
+
+    const headInserted = insertSorted(bigAsc, 1);
+    if (typeof headInserted !== 'object' || headInserted === null || Reflect.get(headInserted, '$') !== 'Con') {
+      throw new Error('expected Cons');
+    }
+    expect(Reflect.get(headInserted, 'head')).toBe(1);
+    const nextNode: unknown = Reflect.get(headInserted, 'tail');
+    if (typeof nextNode !== 'object' || nextNode === null) throw new Error('expected next Con');
+    expect(Reflect.get(nextNode, 'head')).toBe(2);
+    if (bigAsc.$ !== 'Con') throw new Error('expected bigAsc Con');
+    expect(Reflect.get(nextNode, 'tail')).toBe(bigAsc.tail);
+
+    const tailInserted = insertSorted(bigAsc, 100_002);
+    expect(containsAsc(tailInserted, 100_002)).toBe(true);
+
+    const afterRemove = removeAll(tailInserted, 100_002);
+    expect(containsAsc(afterRemove, 100_002)).toBe(false);
+    expect(containsAsc(afterRemove, 100_000)).toBe(true);
+
+    expect(appFn({ $: 'Nil' }, bigAsc)).toBe(bigAsc);
+    const smallPrefix: NatList = { $: 'Con', head: 0, tail: { $: 'Nil' } };
+    const appended = appFn(smallPrefix, bigAsc);
+    if (typeof appended !== 'object' || appended === null || Reflect.get(appended, '$') !== 'Con') {
+      throw new Error('expected Cons');
+    }
+    expect(Reflect.get(appended, 'head')).toBe(0);
+    expect(Reflect.get(appended, 'tail')).toBe(bigAsc);
+
+    const scriptc = findTool('scriptc');
+    if (scriptc !== null) {
+      const llPath = join(dir, 'bitmosaic_lanes.ll');
+      const sc = spawnSync(
+        scriptc,
+        ['build', stsPath, '--tier', 'static-only', '--keep-exports', '--emit=llvm', '-o', llPath],
+        { encoding: 'utf8' },
+      );
+      expect(sc.status).toBe(0);
+      expect(sc.stderr).not.toContain('SC6101');
+      expect(sc.stderr).not.toContain('SC6001');
+    }
   });
 });
