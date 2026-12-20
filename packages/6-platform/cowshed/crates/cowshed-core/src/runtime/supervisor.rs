@@ -3051,6 +3051,13 @@ impl SpawnSink for SystemSpawnSink {
                         sandbox: sandbox.clone(),
                         read_only: sandbox.mode == crate::sandbox::RunSandboxMode::ReadOnly,
                         workspace_mount: sandbox.workspace_mount.clone(),
+                        repo_shell_record: Some(
+                            sandbox
+                                .store_root
+                                .join("workspace-shell")
+                                .join(request.authority.repo_id.as_str())
+                                .join(super::shell_inherit::RECORD_FILE),
+                        ),
                         envrc_directory: shell_directory(sandbox),
                         environment,
                         caller: &request.env,

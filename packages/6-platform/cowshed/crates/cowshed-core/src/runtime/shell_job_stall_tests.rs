@@ -89,6 +89,7 @@ impl Workspace {
         Arc::new(HostActivator {
             program: ShellHostProgram::dedicated("/bin/sh").expect("/bin/sh"),
             workspace_mount: self.0.clone(),
+            repo_shell_record: None,
             profile: crate::runtime::supervisor::ChildProfile::unbound(
                 "",
                 &self.0.join("profiles"),

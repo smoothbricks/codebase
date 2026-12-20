@@ -879,7 +879,8 @@ const NX_BUNDLE = (install: Install): string =>
 
 /** What the install asks the installed cowshed, in the order a build in the shed asks it. */
 function cowshedCalls(install: Install) {
-  const hostExec = `exec ${install.shed} --host -- direnv exec . nx run`;
+  const build = (target: string) =>
+    `exec ${install.shed} --host -- sh -c if command -v nx >/dev/null 2>&1; then nx run nx-cache-server:bundle --outputStyle=static-failures-only && nx run "cowshed:$1:production" --outputStyle=static-failures-only; else direnv exec . sh -c "nx run nx-cache-server:bundle --outputStyle=static-failures-only && nx run "cowshed:$1:production" --outputStyle=static-failures-only"; fi _ ${target}`;
   const lock = join(install.main, '.cache', 'cowshed-release.lock');
   return {
     status: 'gateway status [cwd /]',
@@ -887,8 +888,8 @@ function cowshedCalls(install: Install) {
     fork: `fork ${install.shed} --ref ${install.head}`,
     repoint: (head: string) => `rebase ${install.shed} --onto ${head}`,
     path: `path ${install.shed}`,
-    bundle: `${hostExec} nx-cache-server:bundle --outputStyle=static-failures-only`,
-    production: `${hostExec} cowshed:cli-record-arm64-macos:production --outputStyle=static-failures-only`,
+    build,
+    productionBuild: build('cli-record-arm64-macos'),
     held: `lock ${lock} held`,
     queued: `lock ${lock} queued`,
     lock: (stages: string) => `lock ${lock} [stages ${stages}]`,
@@ -968,8 +969,7 @@ describe('land-install.sh', () => {
       calls.probe,
       calls.fork,
       calls.path,
-      calls.bundle,
-      calls.production,
+      calls.productionBuild,
       calls.lock('0 -> 1'),
     ]);
     // Setup runs under the land turns' fence, which the staged build waits for in the install's order.
@@ -1000,8 +1000,6 @@ describe('land-install.sh', () => {
     expect(install.log('direnv.log')).toEqual([
       `exec ${install.main} nx show projects --affected --base=${install.before} --head=${install.head} --json`,
       `allow ${join(install.sheds, install.shed)}`,
-      'exec . nx run nx-cache-server:bundle --outputStyle=static-failures-only',
-      'exec . nx run cowshed:cli-record-arm64-macos:production --outputStyle=static-failures-only',
       `exec ${install.main} ${binary} gateway await-turns -- ${binary} --json setup`,
     ]);
   });
@@ -1025,9 +1023,7 @@ describe('land-install.sh', () => {
     expect(install.log('nx.log')[2]).toBe(
       `run cowshed:cli-record-x64-macos:production --outputStyle=static-failures-only [cwd ${install.shed}]`,
     );
-    expect(install.log('cowshed.log')).toContain(
-      `exec ${install.shed} --host -- direnv exec . nx run cowshed:cli-record-x64-macos:production --outputStyle=static-failures-only`,
-    );
+    expect(install.log('cowshed.log')).toContain(cowshedCalls(install).build('cli-record-x64-macos'));
     expect(existsSync(join(install.stage, 'dist/bin/darwin-x64/cowshed'))).toBe(true);
   });
 
@@ -1306,8 +1302,7 @@ describe('land-install.sh', () => {
       calls.probe,
       calls.fork,
       calls.path,
-      calls.bundle,
-      calls.production,
+      calls.productionBuild,
       calls.lock('0 -> 0'),
     ]);
     expect(readdirSync(install.sheds)).toEqual([install.shed]);
@@ -1327,7 +1322,7 @@ describe('land-install.sh', () => {
       calls.probe,
       calls.fork,
       calls.path,
-      calls.bundle,
+      calls.productionBuild,
       calls.lock('0 -> 0'),
     ]);
     expect(readdirSync(install.sheds)).toEqual([install.shed]);
@@ -1374,8 +1369,7 @@ describe('land-install.sh', () => {
       calls.probe,
       calls.repoint(second),
       calls.path,
-      calls.bundle,
-      calls.production,
+      calls.productionBuild,
       calls.lock('1 -> 2'),
     ]);
     expect(git(shed, 'rev-parse', 'HEAD')).toBe(second);
@@ -1467,8 +1461,6 @@ describe('land-install.sh', () => {
     expect(install.log('direnv.log').slice(asked)).toEqual([
       `exec ${install.main} nx show projects --affected --base=${install.head} --head=${second} --json`,
       `allow ${shed}`,
-      'exec . nx run nx-cache-server:bundle --outputStyle=static-failures-only',
-      'exec . nx run cowshed:cli-record-arm64-macos:production --outputStyle=static-failures-only',
       `exec ${install.main} ${binary} gateway await-turns -- ${binary} --json setup`,
     ]);
   });
@@ -1520,8 +1512,6 @@ describe('land-install.sh', () => {
     expect(install.log('direnv.log').slice(asked)).toEqual([
       `exec ${install.main} nx show projects --affected --base=${install.head} --head=${second} --json`,
       'status',
-      'exec . nx run nx-cache-server:bundle --outputStyle=static-failures-only',
-      'exec . nx run cowshed:cli-record-arm64-macos:production --outputStyle=static-failures-only',
       `exec ${install.main} ${binary} gateway await-turns -- ${binary} --json setup`,
     ]);
   });
@@ -1560,8 +1550,7 @@ describe('land-install.sh', () => {
       calls.probe,
       calls.fork,
       calls.path,
-      calls.bundle,
-      calls.production,
+      calls.productionBuild,
       calls.status,
       calls.queued,
       calls.lock('0 -> 1'),
@@ -1569,8 +1558,7 @@ describe('land-install.sh', () => {
       calls.probe,
       calls.repoint(second),
       calls.path,
-      calls.bundle,
-      calls.production,
+      calls.productionBuild,
       calls.lock('1 -> 2'),
     ]);
     expect(git(join(install.sheds, install.shed), 'rev-parse', 'HEAD')).toBe(second);

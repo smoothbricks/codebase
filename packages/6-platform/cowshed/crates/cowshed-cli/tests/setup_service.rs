@@ -42,6 +42,7 @@ struct FakeHost {
     uninstall_report: UninstallReport,
     census: WorkspaceCensus,
     removals: Vec<HostArtifactRemoval>,
+    zfs_helper: Option<CowshedError>,
     /// Which projects have no mounted main, for the readiness sentence.
     mains: MainMounts,
     /// What probing each adopted checkout's git identity found, so the gap lines are provable
@@ -135,6 +136,7 @@ impl Default for FakeHost {
             uninstall_report: uninstall_report(UninstallFstabOutcome::AlreadyClean),
             census: empty_census(),
             removals: Vec::new(),
+            zfs_helper: None,
             mains: MainMounts::Checked(Vec::new()),
             identity: GitIdentity::Checked(Vec::new()),
             legacy: Vec::new(),
@@ -155,6 +157,10 @@ impl Default for FakeHost {
 
 #[async_trait]
 impl HostSetup for FakeHost {
+    async fn zfs_helper(&mut self) -> Result<Option<CowshedError>> {
+        Ok(self.zfs_helper.clone())
+    }
+
     async fn plan(&mut self, caches_volume: CachesVolume) -> Result<HostSetupPlan> {
         self.caches_volume = Some(caches_volume);
         self.events.push(String::from("plan"));
@@ -2825,4 +2831,32 @@ async fn a_build_that_cannot_find_its_mbx_flake_changes_nothing() {
     let (_, error) = failing_run(&mut host, REPAIR, false).await;
     assert_eq!(error.code, ErrorCode::EnvironmentMissing, "{error:?}");
     assert_eq!(host.events, Vec::<String>::new(), "setup changed nothing");
+}
+
+#[tokio::test]
+async fn a_helper_refusal_never_claims_success_in_json() {
+    let mut host = FakeHost {
+        cli: Some(CliInstall::Installed {
+            stable: PathBuf::from("/home/dev/.local/share/cowshed/bin/cowshed"),
+            replaced: true,
+            from_installed_copy: false,
+            path_entry: PathEntryOutcome::Repointed {
+                entry: PathBuf::from("/home/dev/.bun/bin/cowshed"),
+                was: PathBuf::from("/home/dev/smoothbricks/packages/cowshed/bin/cowshed"),
+            },
+        }),
+        zfs_helper: Some(CowshedError::environment_missing(
+            "root helper is another build",
+            "reinstall helper",
+        )),
+        ..FakeHost::default()
+    };
+
+    let (streams, error) = failing_run(&mut host, REPAIR, true).await;
+
+    assert_eq!(
+        streams.stdout, "",
+        "a helper refusal must not publish a success JSON body before returning Err"
+    );
+    assert_eq!(error.code, ErrorCode::EnvironmentMissing);
 }

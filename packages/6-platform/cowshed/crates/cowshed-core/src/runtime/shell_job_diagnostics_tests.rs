@@ -190,6 +190,7 @@ fn descriptor_exhaustion_reports_the_diagnostics_clone_failure() {
                 )
                 .expect("the test executable as host program"),
                 workspace_mount: PathBuf::from("/"),
+                repo_shell_record: None,
                 profile: crate::runtime::supervisor::ChildProfile::unbound(
                     "",
                     &std::env::temp_dir().join("cowshed-diagnostics-profiles"),

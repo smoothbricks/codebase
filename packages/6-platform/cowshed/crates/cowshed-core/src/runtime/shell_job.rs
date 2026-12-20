@@ -176,6 +176,8 @@ pub(super) struct PooledSpawn<'a> {
     pub sandbox: crate::sandbox::SandboxConfig,
     pub read_only: bool,
     pub workspace_mount: PathBuf,
+    /// Project-scoped workspace shell activation cache shared across checkouts of the same repo.
+    pub repo_shell_record: Option<PathBuf>,
     /// The `.envrc` a host activates, or `None` for a workspace with no shell configuration.
     pub envrc_directory: Option<PathBuf>,
     pub environment: SandboxEnvironment,
@@ -226,6 +228,7 @@ impl WorkspaceShells {
             sandbox,
             read_only,
             workspace_mount,
+            repo_shell_record,
             envrc_directory,
             environment,
             caller,
@@ -261,6 +264,7 @@ impl WorkspaceShells {
                     Arc::new(HostActivator {
                         program: self.program.clone(),
                         workspace_mount,
+                        repo_shell_record,
                         profile: profile.clone(),
                         scratch: self.scratch.clone().map(|client| (client, sandbox)),
                         read_only,
@@ -1281,6 +1285,7 @@ enum HostActivation {
 pub(super) struct HostActivator {
     program: ShellHostProgram,
     workspace_mount: PathBuf,
+    repo_shell_record: Option<PathBuf>,
     /// Made sure of at each host start: `cowshed gc` may have removed its file since the last.
     profile: super::supervisor::ChildProfile,
     /// Per-supervisor scratch provider and the effective sandbox configuration for validation and
@@ -1296,6 +1301,21 @@ pub(super) struct HostActivator {
     /// environment itself, which no workspace file can make stale.
     envrc_directory: Option<PathBuf>,
     activation: Arc<ActivationGate>,
+}
+
+fn mirror_shell_record(source: &Path, destination: &Path) -> std::io::Result<()> {
+    let bytes = std::fs::read(source)?;
+    let Some(parent) = destination.parent() else {
+        return Ok(());
+    };
+    std::fs::create_dir_all(parent)?;
+    let temp = parent.join(format!("activation.json.mirror.{}", std::process::id()));
+    std::fs::write(&temp, bytes)?;
+    if let Err(error) = std::fs::rename(&temp, destination) {
+        let _ = std::fs::remove_file(&temp);
+        return Err(error);
+    }
+    Ok(())
 }
 
 /// The inherited baseline of a host: its environment and the directory its shell is selected from,
@@ -1482,11 +1502,29 @@ impl HostActivator {
         let mount = self.workspace_mount.clone();
         let baseline = self.keyed_baseline();
         let shared_daemons = self.shared_daemons.clone();
+        let repo_record = (!self.read_only)
+            .then(|| self.repo_shell_record.clone())
+            .flatten();
         let verified = tokio::task::spawn_blocking(move || {
-            shell_inherit::verify(
-                &Placement::of(&mount, &baseline, &shared_daemons),
-                &baseline,
-            )
+            let placement = Placement::of(&mount, &baseline, &shared_daemons);
+            match shell_inherit::verify(&placement, &baseline) {
+                Ok(verified) => Ok(verified),
+                Err(local_miss) => {
+                    let Some(repo_record) = repo_record else {
+                        return Err(local_miss);
+                    };
+                    match shell_inherit::verify_at(&repo_record, &placement, &baseline) {
+                        Ok(verified) => {
+                            let _ = mirror_shell_record(
+                                &repo_record,
+                                &shell_inherit::record_path(&mount),
+                            );
+                            Ok(verified)
+                        }
+                        Err(_) => Err(local_miss),
+                    }
+                }
+            }
         })
         .await;
         let miss = match verified {
@@ -1662,19 +1700,26 @@ impl HostActivator {
         let mount = self.workspace_mount.clone();
         let baseline = self.keyed_baseline();
         let shared_daemons = self.shared_daemons.clone();
+        let repo_record = self.repo_shell_record.clone();
         let written = tokio::task::spawn_blocking(move || {
             let export: BTreeMap<String, Option<String>> = serde_json::from_slice(&export)
                 .map_err(|error| {
                     format!("the activation's export is not an environment diff: {error}")
                 })?;
-            shell_inherit::write_record(
-                &Placement::of(&mount, &baseline, &shared_daemons),
-                &baseline,
-                &entries,
-                &contents,
-                &export,
-            )
-            .map_err(|error| error.to_string())
+            let placement = Placement::of(&mount, &baseline, &shared_daemons);
+            shell_inherit::write_record(&placement, &baseline, &entries, &contents, &export)
+                .map_err(|error| error.to_string())?;
+            if let Some(repo_record) = repo_record {
+                let _ = shell_inherit::write_record_at(
+                    &repo_record,
+                    &placement,
+                    &baseline,
+                    &entries,
+                    &contents,
+                    &export,
+                );
+            }
+            Ok(())
         })
         .await
         .map_err(|error| error.to_string())

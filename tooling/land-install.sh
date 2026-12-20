@@ -68,9 +68,13 @@ say() {
   echo "land-install: $*" >&2
 }
 
-# Runs a command in main's devenv.
+# Runs a command in main's devenv, reusing the active shell when already inside main's devenv.
 devenv() {
-  direnv exec "$main" "$@"
+  if [ "${DEVENV_ROOT:-}" = "$main" ] && command -v nx >/dev/null 2>&1 && command -v cargo >/dev/null 2>&1; then
+    "$@"
+  else
+    direnv exec "$main" "$@"
+  fi
 }
 
 # cowshed for main's project, whatever directory this runs from: a rerun starts wherever its operator is.
@@ -172,8 +176,7 @@ build_in_shed() {
   say "building the production CLI ($target) and the Nx cache server bundle for $head in $shed"
   build_status=0
   {
-    cs exec "$ws" --host -- direnv exec . nx run nx-cache-server:bundle --outputStyle=static-failures-only </dev/null &&
-      cs exec "$ws" --host -- direnv exec . nx run "cowshed:$target:production" --outputStyle=static-failures-only </dev/null
+    cs exec "$ws" --host -- sh -c 'if command -v nx >/dev/null 2>&1; then nx run nx-cache-server:bundle --outputStyle=static-failures-only && nx run "cowshed:$1:production" --outputStyle=static-failures-only; else direnv exec . sh -c "nx run nx-cache-server:bundle --outputStyle=static-failures-only && nx run "cowshed:$1:production" --outputStyle=static-failures-only"; fi' _ "$target" </dev/null
   } >&2 || build_status=$?
   if [ "$build_status" -ne 0 ]; then
     record failed "the production build of cowshed:$target exited $build_status"

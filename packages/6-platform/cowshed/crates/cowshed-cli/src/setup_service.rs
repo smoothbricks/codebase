@@ -990,21 +990,27 @@ where
     if retirement.is_none() && failure.is_none() && !retire {
         retirement = setup.retire_caches_volume().await?;
     }
+    let deferred_failure = helper.is_some()
+        || mbx.as_ref().and_then(MbxInstall::failure).is_some()
+        || (retire_requested
+            && !retire
+            && retirement
+                .as_ref()
+                .is_some_and(|report| !report.leftovers.is_empty()));
     if json {
         // The frozen envelope has no partial state, so a failed run answers `ok:false` and the
         // per-action detail goes to stderr — where progress belongs with `--json` anyway. Silently
         // answering `ok:true` over a failure is the one thing this must not do.
-        match (&failure, &build_failure) {
-            (None, None) => {
-                output.success(report).map_err(output_error)?;
-                // On stderr, so the frozen stdout envelope stays frozen and a conflict a person
-                // has to resolve still reaches them in a scripted run.
-                emit_legacy_sccache(&legacy, output)?;
-                emit_mbx_install(mbx.as_ref(), output)?;
-                emit_mbx_targets(mbx_targets.as_ref(), output)?;
-                emit_build_state(&build_state, output)?;
-            }
-            _ => render_repair(
+        if failure.is_none() && build_failure.is_none() && !deferred_failure {
+            // On stderr, so the frozen stdout envelope stays frozen and a conflict a person
+            // has to resolve still reaches them in a scripted run. The stdout `ok:true` envelope
+            // is written last, once every trailing check has passed.
+            emit_legacy_sccache(&legacy, output)?;
+            emit_mbx_install(mbx.as_ref(), output)?;
+            emit_mbx_targets(mbx_targets.as_ref(), output)?;
+            emit_build_state(&build_state, output)?;
+        } else {
+            render_repair(
                 &plan,
                 &report,
                 &readiness,
@@ -1012,7 +1018,7 @@ where
                 mbx.as_ref(),
                 mbx_targets.as_ref(),
                 output,
-            )?,
+            )?;
         }
     } else {
         render_repair(
@@ -1070,6 +1076,9 @@ where
             "cowshed setup --retire-caches-volume cannot run until every directory left on the caches volume is placed",
             "place or remove each directory named above, then cowshed setup --retire-caches-volume",
         ));
+    }
+    if json {
+        output.success(report).map_err(output_error)?;
     }
     Ok(0)
 }
