@@ -103,6 +103,7 @@ import {
   PLUGIN_PACKAGE,
   type ProjectNamedInputsFacts,
   resolveTargetPlatform,
+  type RunCommandsOptions,
   runsFrozenCargo,
   runtimeInput,
   SCRIPTC_NATIVE_EXECUTOR,
@@ -901,6 +902,10 @@ export function inferCargoWorkspaceTargets(input: CargoMemberTargetInferenceInpu
         ),
       };
     } else if (rootOwnedCount === 0) {
+      const rootLintOptions: RunCommandsOptions = {
+        commands: ['cargo fmt --all --check', CARGO_LINT_CLIPPY_COMMAND],
+        cwd: cargoWorkspaceRoot,
+      };
       targets['cargo-lint'] = {
         executor: 'nx:run-commands',
         metadata: CARGO_PRODUCER_METADATA,
@@ -908,10 +913,7 @@ export function inferCargoWorkspaceTargets(input: CargoMemberTargetInferenceInpu
         inputs: [...readPlan.workspaceCargoReads.inputs],
         outputs: [],
         ...workspaceDeps,
-        options: {
-          commands: ['cargo fmt --all --check', CARGO_LINT_CLIPPY_COMMAND],
-          cwd: cargoWorkspaceRoot,
-        },
+        options: rootLintOptions,
       };
       validationTargets.push('cargo-lint');
     }
@@ -997,6 +999,10 @@ export function inferCargoWorkspaceTargets(input: CargoMemberTargetInferenceInpu
     const singleWorkspaceScope = isCargoWorkspaceRoot && ownedPackages.length === readPlan.packages.length;
     const fmtCmd = singleWorkspaceScope ? 'cargo fmt --all --check' : cargoLintFmtCommand(ownedNames);
     const clippyCmd = singleWorkspaceScope ? CARGO_LINT_CLIPPY_COMMAND : cargoLintClippyCommand(ownedNames);
+    const ownedLintOptions: RunCommandsOptions = {
+      commands: [fmtCmd, clippyCmd],
+      cwd: cargoWorkspaceRoot,
+    };
     targets['cargo-lint'] = {
       executor: 'nx:run-commands',
       metadata: CARGO_PRODUCER_METADATA,
@@ -1004,10 +1010,7 @@ export function inferCargoWorkspaceTargets(input: CargoMemberTargetInferenceInpu
       inputs: lintInputs,
       outputs: [],
       ...(lintDeps.length > 0 ? { dependsOn: lintDeps } : {}),
-      options: {
-        commands: [fmtCmd, clippyCmd],
-        cwd: cargoWorkspaceRoot,
-      },
+      options: ownedLintOptions,
     };
     validationTargets.push('cargo-lint');
   }
@@ -1025,15 +1028,16 @@ export function inferCargoWorkspaceTargets(input: CargoMemberTargetInferenceInpu
 
 export function inferCargoFetchTarget(input: CargoFetchTargetInferenceInput): InferredTargetConfig {
   const sortedManifests = [...input.manifests].sort();
+  const options: RunCommandsOptions = {
+    commands: sortedManifests.map(cargoFetchCommand),
+    cwd: input.projectRoot,
+  };
   return {
     executor: 'nx:run-commands',
     cache: true,
     inputs: [...cargoFetchInputs(input.projectRoot), input.fetchedRuntimeInput],
     outputs: [],
-    options: {
-      commands: sortedManifests.map(cargoFetchCommand),
-      cwd: input.projectRoot,
-    },
+    options,
   };
 }
 
@@ -2072,7 +2076,7 @@ export function wireProcinfoAddonConsumers(
 ): void {
   if (procinfoDependsOn.length === 0) return;
   const isProcinfoProject = procinfoDependsOn.some((dep) => {
-    if (typeof dep !== 'object' || dep === null || !('projects' in dep)) return false;
+    if (typeof dep !== 'object' || dep === null) return false;
     const projects = dep.projects;
     return Array.isArray(projects) ? projects.includes(projectName) : projects === projectName;
   });
