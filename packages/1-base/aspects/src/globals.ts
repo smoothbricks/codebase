@@ -34,6 +34,12 @@ type SlicePreservedAspect =
 type FilterPreservedAspect =
   SortedAsc | SortedDesc | StrictlySorted<'asc'> | UniqueKeys | 'Int32' | 'Uint32' | 'Uint8' | 'Finite';
 
+type ReversedAspect<A extends string> = A extends SortedAsc
+  ? SortedDesc
+  : A extends SortedDesc
+    ? SortedAsc
+    : Extract<A, UniqueKeys | 'Int32' | 'Uint32' | 'Uint8' | 'Finite'>;
+
 declare global {
   interface String {
     /** Maps every ASCII uppercase letter `A-Z` to `a-z`; preserves `Ascii`. */
@@ -108,6 +114,8 @@ declare global {
       predicate: (value: T, index: number, array: readonly T[]) => unknown,
       thisArg?: unknown,
     ): Aspect<T[], Extract<A, FilterPreservedAspect>>;
+    /** Reversing an array flips `SortedAsc <-> SortedDesc` while preserving `UniqueKeys` and element-domain aspects. */
+    toReversed<A extends string>(this: Aspect<readonly T[], A>): Aspect<T[], ReversedAspect<A>>;
   }
 
   interface Array<T> {
@@ -123,6 +131,8 @@ declare global {
       predicate: (value: T, index: number, array: readonly T[]) => unknown,
       thisArg?: unknown,
     ): Aspect<T[], Extract<A, FilterPreservedAspect>>;
+    /** Reversing an array flips `SortedAsc <-> SortedDesc` while preserving `UniqueKeys` and element-domain aspects. */
+    toReversed<A extends string>(this: Aspect<readonly T[], A>): Aspect<T[], ReversedAspect<A>>;
   }
 
   interface Int32Array {

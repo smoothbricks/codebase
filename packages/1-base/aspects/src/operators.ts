@@ -46,6 +46,47 @@ export type SomeOp = 'SomeOp';
 /** Operator orders elements according to a comparator. */
 export type SortOp = 'SortOp';
 
+/** Operator skips up to the first `k` elements of an input sequence. */
+export type DropOp = 'DropOp';
+
+/** Operator reverses element traversal order lazily or without mutating input. */
+export type RetroOp = 'RetroOp';
+
+/** Operator samples every `k`-th element (`k >= 1`) of an input sequence. */
+export type StrideOp = 'StrideOp';
+
+/** Operator coalesces consecutive or global duplicate elements. */
+export type DedupOp = 'DedupOp';
+
+/** Operator yields the longest prefix of elements satisfying a predicate. */
+export type TakeWhileOp = 'TakeWhileOp';
+
+/** Operator pairs elements lockstep across two input sequences. */
+export type ZipOp = 'ZipOp';
+
+/** Operator concatenates two input sequences sequentially. */
+export type ChainOp = 'ChainOp';
+
+/** Operator pairs each element with its 0-based traversal index. */
+export type EnumerateOp = 'EnumerateOp';
+
+// ── Alexandrescu DLang Range Capability Aspect Tags ──────────────────────────
+
+/** Single-pass pull cursor (`empty` / `front` / `popFront`). */
+export type InputRangeAspect = 'InputRange';
+
+/** Multi-pass range supporting `O(1)` state checkpointing (`save()`). */
+export type ForwardRangeAspect = 'ForwardRange';
+
+/** Forward range additionally supporting `O(1)` reverse traversal (`back` / `popBack`). */
+export type BidirectionalRangeAspect = 'BidirectionalRange';
+
+/** Bidirectional range supporting `O(1)` indexed lookup (`at(i)`) and `length`. */
+export type RandomAccessRangeAspect = 'RandomAccessRange';
+
+/** Random-access range backed by dense contiguous flat storage (e.g. `TypedArray` / dense array slice). */
+export type ContiguousRangeAspect = 'ContiguousRange';
+
 // ── Behavioral & Algebraic Property Aspect Tags ──────────────────────────────
 
 /** Function returns a JS generator / iterator protocol object (`function*`). */
@@ -88,6 +129,110 @@ export type PureIncludesOp = IncludesOp | Pure;
 
 /** Pure index lookup operator. */
 export type PureIndexOfOp = IndexOfOp | Pure;
+
+/** Emitted elements appear in the exact reverse order of the input sequence. */
+export type ReverseOrder = 'ReverseOrder';
+
+/** Pure prefix take operator (`take(k)`). */
+export type PureTakeOp = TakeOp | Pure | OrderPreserving | SubsetOfInput | ContiguousSubsequence;
+
+/** Pure prefix drop operator (`drop(k)`). */
+export type PureDropOp = DropOp | Pure | OrderPreserving | SubsetOfInput | ContiguousSubsequence;
+
+/** Pure reverse-traversal operator (`retro` / `toReversed`). */
+export type PureRetroOp = RetroOp | Pure | ReverseOrder | SubsetOfInput;
+
+/** Pure fixed-step stride sampling operator (`stride(k)`, `k >= 1`). */
+export type PureStrideOp = StrideOp | Pure | OrderPreserving | SubsetOfInput;
+
+/** Pure duplicate-elimination operator (`dedup`). */
+export type PureDedupOp = DedupOp | Pure | OrderPreserving | SubsetOfInput;
+
+/** Pure predicate-prefix operator (`takeWhile`). */
+export type PureTakeWhileOp = TakeWhileOp | Pure | OrderPreserving | SubsetOfInput | ContiguousSubsequence;
+
+// ── Alexandrescu Range Capability Bitmask Algebra (Closed-Form UInt32) ───────
+
+export const ASPECT_INPUT = 1 << 0;
+export const ASPECT_FORWARD = 1 << 1;
+export const ASPECT_BIDIR = 1 << 2;
+export const ASPECT_RANDOM_ACCESS = 1 << 3;
+export const ASPECT_FINITE = 1 << 4;
+export const ASPECT_SORTED_ASC = 1 << 5;
+export const ASPECT_SORTED_DESC = 1 << 6;
+export const ASPECT_UNIQUE = 1 << 7;
+export const ASPECT_CONTIGUOUS = 1 << 8;
+
+export const ASPECT_RANDOM_FINITE = ASPECT_INPUT | ASPECT_FORWARD | ASPECT_BIDIR | ASPECT_RANDOM_ACCESS | ASPECT_FINITE;
+
+export const ASPECT_ARRAY_DEFAULT = ASPECT_RANDOM_FINITE | ASPECT_CONTIGUOUS;
+
+export const ASPECT_ARRAY_SORTED_ASC = ASPECT_ARRAY_DEFAULT | ASPECT_SORTED_ASC;
+
+export const ASPECT_ARRAY_SORTED_UNIQUE = ASPECT_ARRAY_DEFAULT | ASPECT_SORTED_ASC | ASPECT_UNIQUE;
+
+/** Branchless UInt32 bitmask query: returns `1` when all bits in `required` are present, `0` otherwise. */
+export function aspectMaskMatches(mask: number, required: number): 0 | 1 {
+  return (mask & required) === required ? 1 : 0;
+}
+
+/** Capability propagation under `filter`: drops `Bidir | RandomAccess | Contiguous`, preserves `Forward | Finite | Sorted | Unique`. */
+export function aspectsAfterFilter(mask: number): number {
+  const preserved =
+    ASPECT_INPUT | ASPECT_FORWARD | ASPECT_FINITE | ASPECT_SORTED_ASC | ASPECT_SORTED_DESC | ASPECT_UNIQUE;
+  return ((mask & preserved) | ASPECT_INPUT) >>> 0;
+}
+
+/** Capability propagation under `map`: preserves traversal/finiteness, drops ordering, uniqueness, and contiguity. */
+export function aspectsAfterMap(mask: number): number {
+  const preserved = ASPECT_INPUT | ASPECT_FORWARD | ASPECT_BIDIR | ASPECT_RANDOM_ACCESS | ASPECT_FINITE;
+  return ((mask & preserved) | ASPECT_INPUT) >>> 0;
+}
+
+/** Branchless capability propagation under `retro`: swaps `SortedAsc <-> SortedDesc`, drops `Contiguous`, preserves `Bidir | RandomAccess | Finite | Unique`. */
+export function aspectsAfterRetro(mask: number): number {
+  const base =
+    mask & (ASPECT_INPUT | ASPECT_FORWARD | ASPECT_BIDIR | ASPECT_RANDOM_ACCESS | ASPECT_FINITE | ASPECT_UNIQUE);
+  const swappedSort = ((mask & ASPECT_SORTED_ASC) << 1) | ((mask & ASPECT_SORTED_DESC) >>> 1);
+  return (base | swappedSort | ASPECT_INPUT) >>> 0;
+}
+
+/** Capability propagation under `take(k)`: always `Finite`; preserves `RandomAccess | Bidir` when random-access, drops `Contiguous`. */
+export function aspectsAfterTake(mask: number): number {
+  if ((mask & ASPECT_RANDOM_ACCESS) !== 0) {
+    return ((mask | ASPECT_INPUT | ASPECT_FINITE) & ~ASPECT_CONTIGUOUS) >>> 0;
+  }
+  const preserved = ASPECT_INPUT | ASPECT_FORWARD | ASPECT_SORTED_ASC | ASPECT_SORTED_DESC | ASPECT_UNIQUE;
+  return ((mask & preserved) | ASPECT_INPUT | ASPECT_FINITE) >>> 0;
+}
+
+/** Capability propagation under `drop(k)`: preserves traversal, ordering, uniqueness, and finiteness; drops `Contiguous` on non-contiguous views unless random-access slice-backed. */
+export function aspectsAfterDrop(mask: number): number {
+  return (mask | ASPECT_INPUT) >>> 0;
+}
+
+/** Capability propagation under `stride(step)` (`step >= 1`): preserves `RandomAccess | Bidir | Finite | Sorted | Unique`, drops `Contiguous`. */
+export function aspectsAfterStride(mask: number): number {
+  const preserved =
+    ASPECT_INPUT |
+    ASPECT_FORWARD |
+    ASPECT_BIDIR |
+    ASPECT_RANDOM_ACCESS |
+    ASPECT_FINITE |
+    ASPECT_SORTED_ASC |
+    ASPECT_SORTED_DESC |
+    ASPECT_UNIQUE;
+  return ((mask & preserved) | ASPECT_INPUT) >>> 0;
+}
+
+/** Capability propagation under `dedup`: identity when already `ASPECT_UNIQUE`; otherwise drops `Bidir | RandomAccess | Contiguous` and mints `ASPECT_UNIQUE`. */
+export function aspectsAfterDedup(mask: number): number {
+  if ((mask & ASPECT_UNIQUE) !== 0) {
+    return (mask | ASPECT_INPUT) >>> 0;
+  }
+  const preserved = ASPECT_INPUT | ASPECT_FORWARD | ASPECT_FINITE | ASPECT_SORTED_ASC | ASPECT_SORTED_DESC;
+  return ((mask & preserved) | ASPECT_INPUT | ASPECT_UNIQUE) >>> 0;
+}
 
 // ── Coarsest-Homomorphism & Prefix-Sum Byproduct Aspects ─────────────────────
 
@@ -190,4 +335,63 @@ export function isPrefixSum<T extends readonly number[]>(xs: T): xs is WithAspec
     prev = cur;
   }
   return true;
+}
+
+// ── Closed-Form O(1) Alexandrescu Aspect-Eliminated Sequence Kernels ─────────
+
+/**
+ * Closed-form O(1) Gauss sum over an arithmetic progression `Stride(start, step)`
+ * of `count` elements (`sum_{i=0}^{count-1} (start + i * step)`).
+ * Divides the even factor of `count * (count - 1)` by 2 before multiplying so
+ * intermediate terms never overflow premature of the final safe-integer sum.
+ */
+export function strideSum(start: number, step: number, count: number): number {
+  if (!Number.isSafeInteger(start) || !Number.isSafeInteger(step) || !Number.isSafeInteger(count) || count < 0) {
+    throw new RangeError('strideSum requires safe integer start, step, and non-negative count');
+  }
+  if (count === 0) return 0;
+  if (count === 1) return start;
+  const baseTerm = count * start;
+  const triCount = (count & 1) === 0 ? (count / 2) * (count - 1) : count * ((count - 1) / 2);
+  const stepTerm = step === 0 ? 0 : triCount * step;
+  const total = baseTerm + stepTerm;
+  if (
+    !Number.isSafeInteger(baseTerm) ||
+    !Number.isSafeInteger(triCount) ||
+    !Number.isSafeInteger(stepTerm) ||
+    !Number.isSafeInteger(total)
+  ) {
+    throw new RangeError('strideSum result exceeds Number.MAX_SAFE_INTEGER');
+  }
+  return total;
+}
+
+/**
+ * Closed-form O(1) first-index lookup over an arithmetic progression
+ * `Stride(start, step)` (`step >= 0`) of `count` elements. Returns `-1` if absent.
+ */
+export function strideIndexOf(start: number, step: number, count: number, target: number): number {
+  if (count <= 0 || !Number.isSafeInteger(target)) return -1;
+  if (step === 0) return target === start ? 0 : -1;
+  if (step < 0 || target < start) return -1;
+  const diff = target - start;
+  if (!Number.isSafeInteger(diff) || diff % step !== 0) return -1;
+  const idx = diff / step;
+  return idx < count ? idx : -1;
+}
+
+/**
+ * Closed-form O(1) membership test (`0 | 1`) over `Stride(start, step)` (`step >= 0`).
+ */
+export function strideContains(start: number, step: number, count: number, target: number): 0 | 1 {
+  return strideIndexOf(start, step, count, target) >= 0 ? 1 : 0;
+}
+
+/**
+ * Single-instruction O(1) coarsest-homomorphism constant-bit refutation check:
+ * returns `0` when `target` is provably absent from any 32-bit integer collection
+ * summarized by `quotient`, or `1` when constant bits match.
+ */
+export function bitSummaryMayContain(quotient: BitSummaryQuotient, target: number): 0 | 1 {
+  return ((target | 0) & ~quotient.varyMask) === quotient.constVal ? 1 : 0;
 }
