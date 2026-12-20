@@ -17,6 +17,7 @@
 import type { Aspect } from './brands.js';
 import type {
   Ascii,
+  ConstantValue,
   DenseInterval,
   NoAsciiUpper,
   NoC0Control,
@@ -133,6 +134,8 @@ declare global {
     ): Aspect<T[], Extract<A, FilterPreservedAspect>>;
     /** Reversing an array flips `SortedAsc <-> SortedDesc` while preserving `UniqueKeys` and element-domain aspects. */
     toReversed<A extends string>(this: Aspect<readonly T[], A>): Aspect<T[], ReversedAspect<A>>;
+    /** Full-array 1-argument `fill(value)` populates every slot `0..length-1` with `value`, minting `ConstantValue | SortedAsc | SortedDesc`. */
+    fill(value: T): Aspect<this, ConstantValue | SortedAsc | SortedDesc>;
   }
 
   interface Int32Array {

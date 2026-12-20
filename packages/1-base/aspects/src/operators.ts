@@ -162,6 +162,9 @@ export const ASPECT_SORTED_ASC = 1 << 5;
 export const ASPECT_SORTED_DESC = 1 << 6;
 export const ASPECT_UNIQUE = 1 << 7;
 export const ASPECT_CONTIGUOUS = 1 << 8;
+export const ASPECT_CONSTANT_RUN = 1 << 9;
+export const ASPECT_STRIDE = 1 << 10;
+export const ASPECT_DENSE_INTERVAL = 1 << 11;
 
 export const ASPECT_RANDOM_FINITE = ASPECT_INPUT | ASPECT_FORWARD | ASPECT_BIDIR | ASPECT_RANDOM_ACCESS | ASPECT_FINITE;
 
@@ -169,7 +172,31 @@ export const ASPECT_ARRAY_DEFAULT = ASPECT_RANDOM_FINITE | ASPECT_CONTIGUOUS;
 
 export const ASPECT_ARRAY_SORTED_ASC = ASPECT_ARRAY_DEFAULT | ASPECT_SORTED_ASC;
 
+export const ASPECT_ARRAY_SORTED_DESC = ASPECT_ARRAY_DEFAULT | ASPECT_SORTED_DESC;
+
 export const ASPECT_ARRAY_SORTED_UNIQUE = ASPECT_ARRAY_DEFAULT | ASPECT_SORTED_ASC | ASPECT_UNIQUE;
+
+export const ASPECT_ARRAY_CONSTANT_RUN =
+  ASPECT_ARRAY_DEFAULT | ASPECT_CONSTANT_RUN | ASPECT_SORTED_ASC | ASPECT_SORTED_DESC | ASPECT_STRIDE;
+
+const RUNTIME_ASPECT_MASKS = new WeakMap<object, number>();
+
+/** Reads pre-validated runtime UInt32 aspect capability bits attached to `target` (0 if untagged), without mutating hidden classes. */
+export function getAspectMask(target: object): number {
+  return RUNTIME_ASPECT_MASKS.get(target) ?? 0;
+}
+
+/** Attaches pre-validated runtime UInt32 aspect capability bits to an immutable/verified collection `target` in O(1) without hidden-class transitions. */
+export function tagAspectMask<T extends object>(target: T, mask: number): T {
+  const prev = RUNTIME_ASPECT_MASKS.get(target) ?? 0;
+  RUNTIME_ASPECT_MASKS.set(target, (prev | mask) >>> 0);
+  return target;
+}
+
+/** O(1) runtime bitmask test against pre-validated aspect capability bits attached to `target`. */
+export function hasAspectMask(target: object, required: number): 0 | 1 {
+  return aspectMaskMatches(getAspectMask(target), required);
+}
 
 /** Branchless UInt32 bitmask query: returns `1` when all bits in `required` are present, `0` otherwise. */
 export function aspectMaskMatches(mask: number, required: number): 0 | 1 {
@@ -287,12 +314,16 @@ export function isStride<T extends readonly number[], Start extends number, Step
 export function isConstantRun<T extends readonly number[]>(
   xs: T,
 ): xs is WithAspect<T, ConstantValue | SortedAsc | SortedDesc> {
+  if ((getAspectMask(xs) & ASPECT_CONSTANT_RUN) !== 0) return true;
   const n = xs.length;
   if (n === 0) return true;
   const first = xs[0];
   if (first === undefined || Number.isNaN(first)) return false;
   for (let i = 1; i < n; i++) {
     if (xs[i] !== first) return false;
+  }
+  if (Object.isFrozen(xs)) {
+    tagAspectMask(xs, ASPECT_ARRAY_CONSTANT_RUN);
   }
   return true;
 }
@@ -394,4 +425,79 @@ export function strideContains(start: number, step: number, count: number, targe
  */
 export function bitSummaryMayContain(quotient: BitSummaryQuotient, target: number): 0 | 1 {
   return ((target | 0) & ~quotient.varyMask) === quotient.constVal ? 1 : 0;
+}
+
+/**
+ * Closed-form O(1) LPT makespan for `count` uniform tasks of non-negative safe-integer duration `wall`
+ * scheduled across `threads` lanes (`ceil(count / clamp(threads, 1..count)) * wall`).
+ */
+export function uniformLptMakespan(count: number, wall: number, threads: number): number {
+  if (
+    !Number.isSafeInteger(count) ||
+    count < 0 ||
+    !Number.isSafeInteger(wall) ||
+    wall < 0 ||
+    !Number.isSafeInteger(threads)
+  ) {
+    throw new RangeError(
+      'uniformLptMakespan requires non-negative safe integers count, wall, and safe integer threads',
+    );
+  }
+  if (count === 0 || wall === 0) return 0;
+  const t = Math.min(Math.max(1, threads), count);
+  const perThread = Math.floor((count + t - 1) / t);
+  const total = perThread * wall;
+  if (!Number.isSafeInteger(total)) {
+    throw new RangeError('uniformLptMakespan exceeds Number.MAX_SAFE_INTEGER');
+  }
+  return total;
+}
+
+/**
+ * Closed-form O(1) LPT liveness minimum thread count in `1..min(max(1, want), count)`
+ * for `count` uniform tasks of non-negative safe-integer duration `wall` under `idleMs`.
+ */
+export function uniformLptMinimumThreads(count: number, wall: number, want: number, idleMs: number): number {
+  if (
+    !Number.isSafeInteger(count) ||
+    count < 0 ||
+    !Number.isSafeInteger(wall) ||
+    wall < 0 ||
+    !Number.isSafeInteger(want)
+  ) {
+    throw new RangeError(
+      'uniformLptMinimumThreads requires non-negative safe integers count, wall, and safe integer want',
+    );
+  }
+  if (count === 0) return 1;
+  const cap = Math.min(Math.max(1, want), count);
+  return wall <= idleMs ? 1 : cap;
+}
+
+/**
+ * Closed-form O(1) fewest threads in `1..min(max(1, want), count)` whose uniform-task LPT makespan
+ * meets `targetMs` (or minimizes makespan with smallest-thread tie-breaking when unreachable).
+ */
+export function uniformLptFewestThreadsWithin(count: number, wall: number, want: number, targetMs: number): number {
+  if (
+    !Number.isSafeInteger(count) ||
+    count < 0 ||
+    !Number.isSafeInteger(wall) ||
+    wall < 0 ||
+    !Number.isSafeInteger(want)
+  ) {
+    throw new RangeError(
+      'uniformLptFewestThreadsWithin requires non-negative safe integers count, wall, and safe integer want',
+    );
+  }
+  if (count === 0 || wall === 0) return 1;
+  const cap = Math.min(Math.max(1, want), count);
+  if (count * wall <= targetMs) return 1;
+  const qMax = targetMs >= wall ? Math.floor(targetMs / wall) : 0;
+  if (qMax >= 1) {
+    const needed = Math.floor((count + qMax - 1) / qMax);
+    if (needed <= cap) return Math.max(1, needed);
+  }
+  const bestPerThread = Math.floor((count + cap - 1) / cap);
+  return Math.max(1, Math.floor((count + bestPerThread - 1) / bestPerThread));
 }

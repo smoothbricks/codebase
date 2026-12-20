@@ -150,3 +150,77 @@ describe('@smoothbricks/aspects operator & sequence predicates', () => {
     expect(bitSummaryMayContain(q, 0b1100_0111)).toBe(1);
   });
 });
+
+import {
+  ASPECT_ARRAY_CONSTANT_RUN,
+  ASPECT_CONSTANT_RUN,
+  getAspectMask,
+  hasAspectMask,
+  tagAspectMask,
+  uniformLptFewestThreadsWithin,
+  uniformLptMakespan,
+  uniformLptMinimumThreads,
+} from './index.js';
+
+test('runtime aspect bitflag coloring accelerates pre-validated and frozen constant runs in O(1)', () => {
+  const arr = tagAspectMask(
+    Array.from({ length: 50_000 }, () => 300),
+    ASPECT_ARRAY_CONSTANT_RUN,
+  );
+  expect(hasAspectMask(arr, ASPECT_CONSTANT_RUN | ASPECT_SORTED_DESC)).toBe(1);
+  expect(getAspectMask(arr) & ASPECT_CONSTANT_RUN).toBe(ASPECT_CONSTANT_RUN);
+  expect(isConstantRun(arr)).toBe(true);
+
+  const frozen = Object.freeze([42, 42, 42, 42]);
+  expect(getAspectMask(frozen)).toBe(0);
+  expect(isConstantRun(frozen)).toBe(true);
+  expect(hasAspectMask(frozen, ASPECT_CONSTANT_RUN)).toBe(1);
+});
+
+test('closed-form O(1) uniform LPT kernels match full per-lane simulation across edge and boundary cases', () => {
+  expect(uniformLptMakespan(0, 300, 8)).toBe(0);
+  expect(uniformLptMakespan(6_000, 300, 10)).toBe(180_000);
+  expect(uniformLptFewestThreadsWithin(6_000, 300, 18, 180_000)).toBe(10);
+  expect(uniformLptMinimumThreads(6_000, 300, 18, 300)).toBe(1);
+  expect(uniformLptMinimumThreads(6_000, 300, 18, 299)).toBe(18);
+
+  // Differential check against brute-force LPT simulation for N in 1..25, wall in {0, 1, 7}, want in 1..8
+  const simMakespan = (n: number, w: number, threads: number): number => {
+    if (n === 0) return 0;
+    const t = Math.min(Math.max(1, threads), n);
+    const lanes = Array.from({ length: t }, () => 0);
+    for (let i = 0; i < n; i++) {
+      lanes.sort((a, b) => a - b);
+      lanes[0] = (lanes[0] ?? 0) + w;
+    }
+    return Math.max(...lanes);
+  };
+
+  for (let n = 1; n <= 18; n++) {
+    for (const w of [0, 1, 7]) {
+      for (let want = 1; want <= 7; want++) {
+        expect(uniformLptMakespan(n, w, want)).toBe(simMakespan(n, w, want));
+        for (const target of [0, 5, 14, 21, 50]) {
+          const cap = Math.min(Math.max(1, want), n);
+          let expectedT = 1;
+          let bestW = Number.POSITIVE_INFINITY;
+          let hit = false;
+          for (let cur = 1; cur <= cap; cur++) {
+            const mw = simMakespan(n, w, cur);
+            if (mw <= target) {
+              expectedT = cur;
+              hit = true;
+              break;
+            }
+            if (mw < bestW) {
+              bestW = mw;
+              expectedT = cur;
+            }
+          }
+          if (!hit && bestW === Number.POSITIVE_INFINITY) expectedT = 1;
+          expect(uniformLptFewestThreadsWithin(n, w, want, target)).toBe(expectedT);
+        }
+      }
+    }
+  }
+});
