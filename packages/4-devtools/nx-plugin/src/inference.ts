@@ -39,6 +39,8 @@ import {
   CARGO_TEST_TARGET,
   CARGO_TOOLCHAIN_NAMED_INPUT,
   CARGO_ZIGBUILD_EXECUTOR,
+  cargoCrossLintClippyCommand,
+  cargoCrossLintPackageTargetName,
   cargoCrossTestArchiveFile,
   cargoCrossTestArchiveTargetName,
   cargoCrossTestCrateArchiveTargetName,
@@ -49,6 +51,7 @@ import {
   cargoFrozen,
   cargoLintClippyCommand,
   cargoLintFmtCommand,
+  cargoLintPackageTargetName,
   type CargoMemberTargetInferenceInput,
   type CargoPieceSpec,
   cargoRuntimeInput,
@@ -458,7 +461,8 @@ export function cargoFetchInputs(projectRoot: string): string[] {
  */
 export function cargoRuntimeVersionSuffix(targetName: string, commandText: string): string {
   if (targetName.startsWith('cargo-lint')) {
-    return ` && cargo clippy -V${targetName === CARGO_CROSS_LINT_TARGET ? '' : ' && cargo fmt --version'}`;
+    const isCross = targetName === CARGO_CROSS_LINT_TARGET || targetName.startsWith(`${CARGO_CROSS_LINT_TARGET}-`);
+    return ` && cargo clippy -V${isCross ? '' : ' && cargo fmt --version'}`;
   }
   if (commandText.includes('nextest ')) {
     return ' && cargo nextest --version';
@@ -895,6 +899,7 @@ export function inferCargoWorkspaceTargets(input: CargoMemberTargetInferenceInpu
       targets['cargo-lint'] = {
         executor: 'nx:noop',
         cache: true,
+        inputs: [{ externalDependencies: [] }],
         outputs: [],
         dependsOn: memberLintProjects.map((memberProject) =>
           cargoTargetDependency(projectName, {
@@ -920,18 +925,33 @@ export function inferCargoWorkspaceTargets(input: CargoMemberTargetInferenceInpu
       validationTargets.push('cargo-lint');
     }
 
-    targets[CARGO_CROSS_LINT_TARGET] = {
-      executor: 'nx:run-commands',
-      metadata: CARGO_PRODUCER_METADATA,
-      cache: true,
-      inputs: [...readPlan.workspaceCargoReads.inputs],
-      outputs: [],
-      ...workspaceDeps,
-      options: {
-        command: CARGO_CROSS_LINT_COMMAND,
-        cwd: cargoWorkspaceRoot,
-      },
-    };
+    if (rootOwnedCount === 0 && memberLintProjects.length > 0) {
+      targets[CARGO_CROSS_LINT_TARGET] = {
+        executor: 'nx:noop',
+        cache: true,
+        inputs: [{ externalDependencies: [] }],
+        outputs: [],
+        dependsOn: memberLintProjects.map((memberProject) =>
+          cargoTargetDependency(projectName, {
+            projectName: memberProject,
+            targetName: CARGO_CROSS_LINT_TARGET,
+          }),
+        ),
+      };
+    } else if (rootOwnedCount === 0) {
+      targets[CARGO_CROSS_LINT_TARGET] = {
+        executor: 'nx:run-commands',
+        metadata: CARGO_PRODUCER_METADATA,
+        cache: true,
+        inputs: [...readPlan.workspaceCargoReads.inputs],
+        outputs: [],
+        ...workspaceDeps,
+        options: {
+          command: CARGO_CROSS_LINT_COMMAND,
+          cwd: cargoWorkspaceRoot,
+        },
+      };
+    }
 
     targets.mutation = {
       executor: BOUNDED_EXEC_EXECUTOR,
@@ -971,50 +991,124 @@ export function inferCargoWorkspaceTargets(input: CargoMemberTargetInferenceInpu
     };
   }
   if (ownedPackages.length > 0) {
-    const ownedNameSet = new Set<string>();
-    const seenInputKeys = new Set<string>();
-    const lintInputs: TaskInputSpec[] = [];
-    const seenDepKeys = new Set<string>();
-    const lintDeps: TaskDependencySpec[] = [];
-    const pushInput = (spec: TaskInputSpec): void => {
-      const key = typeof spec === 'string' ? `s:${spec}` : `j:${JSON.stringify(spec)}`;
-      if (seenInputKeys.has(key)) return;
-      seenInputKeys.add(key);
-      lintInputs.push(spec);
-    };
-    for (const plan of ownedPackages) {
-      ownedNameSet.add(plan.packageName);
-      for (const spec of plan.reads.inputs) pushInput(spec);
-      for (const dep of plan.reads.dependsOn ?? []) {
-        const key = typeof dep === 'string' ? `s:${dep}` : `j:${JSON.stringify(dep)}`;
-        if (seenDepKeys.has(key)) continue;
-        seenDepKeys.add(key);
-        lintDeps.push(dep);
-      }
-    }
     const workspaceClippy =
       cargoWorkspaceRoot === '.' ? '{workspaceRoot}/clippy.toml' : `{workspaceRoot}/${cargoWorkspaceRoot}/clippy.toml`;
-    pushInput(workspaceClippy);
-    pushInput('{projectRoot}/**/clippy.toml');
-
-    const ownedNames = Array.from(ownedNameSet).sort();
+    const dedupeInputs = (specs: readonly TaskInputSpec[]): TaskInputSpec[] => {
+      const seen = new Set<string>();
+      const out: TaskInputSpec[] = [];
+      for (const spec of specs) {
+        const key = typeof spec === 'string' ? `s:${spec}` : `j:${JSON.stringify(spec)}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        out.push(spec);
+      }
+      return out;
+    };
+    const dedupeDeps = (deps: readonly TaskDependencySpec[]): TaskDependencySpec[] => {
+      const seen = new Set<string>();
+      const out: TaskDependencySpec[] = [];
+      for (const dep of deps) {
+        const key = typeof dep === 'string' ? `s:${dep}` : `j:${JSON.stringify(dep)}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        out.push(dep);
+      }
+      return out;
+    };
     const singleWorkspaceScope = isCargoWorkspaceRoot && ownedPackages.length === readPlan.packages.length;
-    const fmtCmd = singleWorkspaceScope ? 'cargo fmt --all --check' : cargoLintFmtCommand(ownedNames);
-    const clippyCmd = singleWorkspaceScope ? CARGO_LINT_CLIPPY_COMMAND : cargoLintClippyCommand(ownedNames);
-    const ownedLintOptions: RunCommandsOptions = {
-      commands: [fmtCmd, clippyCmd],
-      cwd: cargoWorkspaceRoot,
-    };
-    targets['cargo-lint'] = {
-      executor: 'nx:run-commands',
-      metadata: CARGO_PRODUCER_METADATA,
-      cache: true,
-      inputs: lintInputs,
-      outputs: [],
-      ...(lintDeps.length > 0 ? { dependsOn: lintDeps } : {}),
-      options: ownedLintOptions,
-    };
-    validationTargets.push('cargo-lint');
+
+    if (singleWorkspaceScope || ownedPackages.length === 1) {
+      const ownedNames = Array.from(new Set(ownedPackages.map((plan) => plan.packageName))).sort();
+      const lintInputs = dedupeInputs([
+        ...ownedPackages.flatMap((plan) => plan.reads.inputs),
+        workspaceClippy,
+        '{projectRoot}/**/clippy.toml',
+      ]);
+      const lintDeps = dedupeDeps(ownedPackages.flatMap((plan) => plan.reads.dependsOn ?? []));
+      const fmtCmd = singleWorkspaceScope ? 'cargo fmt --all --check' : cargoLintFmtCommand(ownedNames);
+      const clippyCmd = singleWorkspaceScope ? CARGO_LINT_CLIPPY_COMMAND : cargoLintClippyCommand(ownedNames);
+      targets['cargo-lint'] = {
+        executor: 'nx:run-commands',
+        metadata: CARGO_PRODUCER_METADATA,
+        cache: true,
+        inputs: lintInputs,
+        outputs: [],
+        ...(lintDeps.length > 0 ? { dependsOn: lintDeps } : {}),
+        options: {
+          commands: [fmtCmd, clippyCmd],
+          cwd: cargoWorkspaceRoot,
+        } satisfies RunCommandsOptions,
+      };
+      const crossCmd = singleWorkspaceScope ? CARGO_CROSS_LINT_COMMAND : cargoCrossLintClippyCommand(ownedNames);
+      const crossInputs = singleWorkspaceScope ? [...readPlan.workspaceCargoReads.inputs] : lintInputs;
+      const crossDeps = singleWorkspaceScope ? (readPlan.workspaceCargoReads.dependsOn ?? []) : lintDeps;
+      targets[CARGO_CROSS_LINT_TARGET] = {
+        executor: 'nx:run-commands',
+        metadata: CARGO_PRODUCER_METADATA,
+        cache: true,
+        inputs: [...crossInputs],
+        outputs: [],
+        ...(crossDeps.length > 0 ? { dependsOn: [...crossDeps] } : {}),
+        options: {
+          command: crossCmd,
+          cwd: cargoWorkspaceRoot,
+        },
+      };
+      validationTargets.push('cargo-lint');
+    } else {
+      // Multi-crate project in a Cargo workspace: emit one fine-grained cacheable lint + cross-lint
+      // target per crate keyed strictly on that crate's closure, with aggregate noop parents.
+      const sortedPlans = [...ownedPackages].sort((a, b) => a.packageName.localeCompare(b.packageName));
+      const crateLintTargets: string[] = [];
+      const crateCrossTargets: string[] = [];
+      for (const plan of sortedPlans) {
+        const crateInputs = dedupeInputs([...plan.reads.inputs, workspaceClippy, '{projectRoot}/**/clippy.toml']);
+        const crateDeps = dedupeDeps(plan.reads.dependsOn ?? []);
+        const lintTargetName = cargoLintPackageTargetName(plan.packageName);
+        const crossTargetName = cargoCrossLintPackageTargetName(plan.packageName);
+        crateLintTargets.push(lintTargetName);
+        crateCrossTargets.push(crossTargetName);
+        targets[lintTargetName] = {
+          executor: 'nx:run-commands',
+          metadata: CARGO_PRODUCER_METADATA,
+          cache: true,
+          inputs: crateInputs,
+          outputs: [],
+          ...(crateDeps.length > 0 ? { dependsOn: crateDeps } : {}),
+          options: {
+            commands: [cargoLintFmtCommand([plan.packageName]), cargoLintClippyCommand([plan.packageName])],
+            cwd: cargoWorkspaceRoot,
+          } satisfies RunCommandsOptions,
+        };
+        targets[crossTargetName] = {
+          executor: 'nx:run-commands',
+          metadata: CARGO_PRODUCER_METADATA,
+          cache: true,
+          inputs: crateInputs,
+          outputs: [],
+          ...(crateDeps.length > 0 ? { dependsOn: crateDeps } : {}),
+          options: {
+            command: cargoCrossLintClippyCommand([plan.packageName]),
+            cwd: cargoWorkspaceRoot,
+          },
+        };
+      }
+      targets['cargo-lint'] = {
+        executor: 'nx:noop',
+        cache: true,
+        inputs: [{ externalDependencies: [] }],
+        outputs: [],
+        dependsOn: crateLintTargets,
+      };
+      targets[CARGO_CROSS_LINT_TARGET] = {
+        executor: 'nx:noop',
+        cache: true,
+        inputs: [{ externalDependencies: [] }],
+        outputs: [],
+        dependsOn: crateCrossTargets,
+      };
+      validationTargets.push('cargo-lint');
+    }
   }
   if (!input.hasExistingTestTarget && !input.hasDeclaredTestTarget && !input.hasTestScript) {
     targets.test = {

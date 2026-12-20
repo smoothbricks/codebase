@@ -372,9 +372,9 @@ describe('@smoothbricks/nx-plugin/model and /inference contracts', () => {
       },
       parallelism: 1,
     });
-    expect(rootPlan.targets[CARGO_CROSS_LINT_TARGET]?.metadata).toEqual(CARGO_PRODUCER_METADATA);
+    expect(rootPlan.targets[CARGO_CROSS_LINT_TARGET]?.executor).toBe('nx:noop');
     expect(rootPlan.targets[CARGO_CROSS_LINT_TARGET]?.dependsOn).toEqual([
-      { projects: ['codegen'], target: 'generate' },
+      { projects: ['core'], target: CARGO_CROSS_LINT_TARGET },
     ]);
     expect(rootPlan.targets['cargo-lint']?.executor).toBe('nx:noop');
     expect(rootPlan.targets['cargo-lint']?.dependsOn).toEqual([{ projects: ['core'], target: 'cargo-lint' }]);
@@ -445,6 +445,15 @@ describe('@smoothbricks/nx-plugin/model and /inference contracts', () => {
       commands: ['cargo fmt --check -p core-crate', expect.stringContaining('clippy -p core-crate --all-targets')],
     });
     expect(memberPlan.targets['cargo-lint']?.dependsOn).toEqual([{ projects: ['codegen'], target: 'generate' }]);
+    expect(memberPlan.targets[CARGO_CROSS_LINT_TARGET]?.executor).toBe('nx:run-commands');
+    expect(memberPlan.targets[CARGO_CROSS_LINT_TARGET]?.metadata).toEqual(CARGO_PRODUCER_METADATA);
+    expect(memberPlan.targets[CARGO_CROSS_LINT_TARGET]?.dependsOn).toEqual([
+      { projects: ['codegen'], target: 'generate' },
+    ]);
+    expect(memberPlan.targets[CARGO_CROSS_LINT_TARGET]?.options).toMatchObject({
+      cwd: '.',
+      command: expect.stringContaining('clippy --frozen -p core-crate --all-targets'),
+    });
     expect(memberPlan.targets.test?.dependsOn).toEqual([CARGO_TEST_TARGET]);
 
     const fetchTarget = inferCargoFetchTarget({
@@ -459,6 +468,8 @@ describe('@smoothbricks/nx-plugin/model and /inference contracts', () => {
     });
     expect(cargoRuntimeVersionSuffix('cargo-lint', '')).toBe(' && cargo clippy -V && cargo fmt --version');
     expect(cargoRuntimeVersionSuffix(CARGO_CROSS_LINT_TARGET, '')).toBe(' && cargo clippy -V');
+    expect(cargoRuntimeVersionSuffix('cargo-lint-core-crate', '')).toBe(' && cargo clippy -V && cargo fmt --version');
+    expect(cargoRuntimeVersionSuffix('cargo-lint-cross-core-crate', '')).toBe(' && cargo clippy -V');
     expect(cargoRuntimeVersionSuffix(CARGO_FETCH_TARGET, 'cargo nextest list')).toBe(' && cargo nextest --version');
   });
 

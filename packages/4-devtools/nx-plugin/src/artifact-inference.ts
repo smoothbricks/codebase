@@ -533,7 +533,7 @@ function isValidationOrLifecycleTarget(name: string): boolean {
   return (
     name === 'lint' ||
     name === 'cargo-lint' ||
-    name === 'cargo-lint-cross' ||
+    name.startsWith('cargo-lint-') ||
     name === 'tidy' ||
     name === 'shard-timings' ||
     name === 'typecheck' ||

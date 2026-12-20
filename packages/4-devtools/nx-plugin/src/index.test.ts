@@ -3259,17 +3259,30 @@ describe('@smoothbricks/nx-plugin inferred targets', () => {
       // stay scoped to each package's crate closure instead of coupling the whole workspace.
       expect(outer['cargo-lint']?.options?.cwd).toBe('.');
       expect(String(outer['cargo-lint']?.options?.commands?.[1])).toContain('clippy -p host-core --all-targets');
-      expect(group['cargo-lint']?.options?.cwd).toBe('.');
-      expect(String(group['cargo-lint']?.options?.commands?.[1])).toContain(
-        'clippy -p alpha-core -p beta-wasm --all-targets',
+      expect(group['cargo-lint']?.executor).toBe('nx:noop');
+      expect(group['cargo-lint']?.dependsOn).toEqual(['cargo-lint-alpha-core', 'cargo-lint-beta-wasm']);
+      expect(group['cargo-lint-alpha-core']?.options?.cwd).toBe('.');
+      expect(String(group['cargo-lint-alpha-core']?.options?.commands?.[1])).toContain(
+        'clippy -p alpha-core --all-targets',
       );
-      expect(group['cargo-lint']?.inputs).toEqual(
-        expect.arrayContaining([
-          '{workspaceRoot}/packages/group/crates/alpha/**/*',
-          '{workspaceRoot}/packages/group/crates/beta/**/*',
-        ]),
+      expect(group['cargo-lint-alpha-core']?.inputs).toContain('{workspaceRoot}/packages/group/crates/alpha/**/*');
+      expect(group['cargo-lint-alpha-core']?.inputs).not.toContain('{workspaceRoot}/packages/group/crates/beta/**/*');
+      expect(group['cargo-lint-alpha-core']?.dependsOn).toContainEqual({
+        projects: ['outer-root'],
+        target: 'cargo-fetch',
+      });
+      expect(group['cargo-lint-cross']?.executor).toBe('nx:noop');
+      expect(group['cargo-lint-cross']?.dependsOn).toEqual([
+        'cargo-lint-cross-alpha-core',
+        'cargo-lint-cross-beta-wasm',
+      ]);
+      expect(String(group['cargo-lint-cross-beta-wasm']?.options?.command)).toContain(
+        'clippy --frozen -p beta-wasm --all-targets',
       );
-      expect(group['cargo-lint']?.dependsOn).toContainEqual({ projects: ['outer-root'], target: 'cargo-fetch' });
+      expect(group['cargo-lint-cross-beta-wasm']?.inputs).toContain('{workspaceRoot}/packages/group/crates/beta/**/*');
+      expect(group['cargo-lint-cross-beta-wasm']?.inputs).not.toContain(
+        '{workspaceRoot}/packages/group/crates/alpha/**/*',
+      );
       expect(group.build?.dependsOn).toEqual(['^build', 'tsc-js']);
       expect(outer['cargo-lint-host-core']).toBeUndefined();
       expect(inner['cargo-lint']?.options).toMatchObject({ cwd: 'nested' });
@@ -3284,10 +3297,10 @@ describe('@smoothbricks/nx-plugin inferred targets', () => {
       expect(leaf['cargo-test-inner-leaf']?.options?.cwd).toBe('nested');
       expect(leaf['cargo-test-inner-leaf']?.dependsOn).toEqual([{ projects: ['inner-root'], target: 'cargo-fetch' }]);
       expect(resolveDeclaredOverInferred(group, declared, 'cargo-lint')).toMatchObject({
-        executor: 'nx:run-commands',
+        executor: 'nx:noop',
         cache: true,
         outputs: [],
-        dependsOn: [{ projects: ['outer-root'], target: 'cargo-fetch' }, 'prepare-check'],
+        dependsOn: ['cargo-lint-alpha-core', 'cargo-lint-beta-wasm', 'prepare-check'],
       });
       expect(resolveDeclaredOverInferred(group, declared, 'lint')?.dependsOn).toEqual(['cargo-lint', 'custom-check']);
     } finally {

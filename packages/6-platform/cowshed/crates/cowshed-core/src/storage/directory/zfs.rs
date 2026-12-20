@@ -18,7 +18,7 @@ use std::io;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use cowshed_helper::name::{Dataset, Root};
 use cowshed_os::deadline::{self, Bound, LatencyClass};
@@ -1166,6 +1166,31 @@ impl ZfsPayloads {
             .map_err(|error| host(&name, error))
     }
 
+    /// O(1) last-write observation for a ZFS dataset payload without walking its filesystem tree.
+    ///
+    /// Returns `(clock, dirty)`: `dirty` is `true` when `written > 0` on the dataset itself
+    /// (bytes written since its latest snapshot, or since creation when it has no snapshots);
+    /// `clock` is the newest snapshot `creation` with `written > 0` (or the dataset's `creation`).
+    pub(super) fn written_clock(
+        &self,
+        directory: &Path,
+    ) -> Result<(SystemTime, bool), ApfsStorageError> {
+        let dataset = self.payload_at(directory)?;
+        let listed = self.zfs(&[
+            "list",
+            "-H",
+            "-p",
+            "-t",
+            "filesystem,snapshot",
+            "-o",
+            "name,creation,written",
+            "-d",
+            "1",
+            dataset.as_str(),
+        ])?;
+        parse_zfs_written_clock(dataset.as_str(), &listed)
+    }
+
     /// Whether a payload's dataset is mounted at `directory`.
     pub(super) fn is_mounted(&self, directory: &Path) -> Result<bool, ApfsStorageError> {
         Ok(self.mounted_at(directory)?.is_some())
@@ -1747,9 +1772,81 @@ impl ZfsPayloads {
 #[cfg(test)]
 mod laws;
 
+fn parse_zfs_written_clock(
+    dataset: &str,
+    listed: &str,
+) -> Result<(SystemTime, bool), ApfsStorageError> {
+    let mut fs_creation: Option<SystemTime> = None;
+    let mut dirty = false;
+    let mut latest_snap: Option<SystemTime> = None;
+    let snap_prefix = format!("{dataset}@");
+
+    for line in listed.lines().filter(|line| !line.is_empty()) {
+        let mut columns = line.split('\t');
+        let (Some(name), Some(creation_raw), Some(written_raw), None) = (
+            columns.next(),
+            columns.next(),
+            columns.next(),
+            columns.next(),
+        ) else {
+            return Err(host("unexpected zfs list output for written clock", line));
+        };
+        let creation_secs = creation_raw.parse::<u64>().map_err(|error| {
+            host(
+                "invalid zfs creation timestamp",
+                format!("{creation_raw}: {error}"),
+            )
+        })?;
+        let written_bytes = written_raw.parse::<u64>().map_err(|error| {
+            host(
+                "invalid zfs written byte count",
+                format!("{written_raw}: {error}"),
+            )
+        })?;
+        let creation = SystemTime::UNIX_EPOCH + Duration::from_secs(creation_secs);
+        if name == dataset {
+            fs_creation = Some(creation);
+            dirty = written_bytes > 0;
+        } else if name.starts_with(&snap_prefix) && written_bytes > 0 {
+            latest_snap = Some(latest_snap.map_or(creation, |prev| prev.max(creation)));
+        }
+    }
+
+    let base = fs_creation.ok_or_else(|| {
+        host(
+            "zfs list omitted dataset when reading written clock",
+            dataset,
+        )
+    })?;
+    Ok((latest_snap.map_or(base, |snap| snap.max(base)), dirty))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parse_zfs_written_clock_reports_dirty_and_latest_written_snapshot() {
+        let dataset = "z/cowshed/projects/o/r/build/abc";
+        let clean = format!(
+            "{dataset}\t1700000000\t0\n{dataset}@cowshed:fork-1\t1700000100\t4096\n{dataset}@cowshed:fork-2\t1700000200\t0\n"
+        );
+        let (clock, dirty) = parse_zfs_written_clock(dataset, &clean).unwrap();
+        assert!(!dirty);
+        assert_eq!(
+            clock,
+            SystemTime::UNIX_EPOCH + Duration::from_secs(1700000100)
+        );
+
+        let dirty_out =
+            format!("{dataset}\t1700000000\t8192\n{dataset}@cowshed:fork-1\t1700000100\t4096\n");
+        let (clock2, dirty2) = parse_zfs_written_clock(dataset, &dirty_out).unwrap();
+        assert!(dirty2);
+        assert_eq!(
+            clock2,
+            SystemTime::UNIX_EPOCH + Duration::from_secs(1700000100)
+        );
+    }
 
     /// A project's main dataset names its cowshed root, and only a main dataset does; a lost
     /// mount is found by the exact mountpoint ZFS holds for it.

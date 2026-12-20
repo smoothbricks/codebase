@@ -505,7 +505,12 @@ impl DirectoryExecutionHost {
         // Runtime owns the named Nx/Cargo exclusions. Other contributed paths and retained
         // guard descriptors must not refuse capture. This controlled test substrate copies a
         // tree; it does not prove the point-in-time atomicity of an APFS image clone.
-        let written = self.build_volume_written(layout, source)?;
+        let zfs_datasets = matches!(self.payloads, super::Payloads::Datasets(_));
+        let pre_written = if zfs_datasets {
+            None
+        } else {
+            Some(self.build_volume_written(layout, source)?)
+        };
         let creating = layout
             .register(destination, registration)
             .map_err(host_error)?;
@@ -513,7 +518,7 @@ impl DirectoryExecutionHost {
             Ok(()) => Ok(CapturedBuildVolume {
                 id: destination.clone(),
                 registration: registration.clone(),
-                written,
+                written: pre_written.unwrap_or_else(SystemTime::now),
                 source_owner: source_record.role.owner().clone(),
                 capture_elapsed: None,
                 creating,
@@ -568,6 +573,39 @@ impl DirectoryExecutionHost {
         let image = layout.image(id);
         self.require_store_image(&image)?;
         let root = observed_payload_root(&image)?;
+        if let super::Payloads::Datasets(datasets) = &self.payloads {
+            let (clock, dirty) = datasets.written_clock(&root)?;
+            if dirty {
+                return Ok(SystemTime::now());
+            }
+            let mark = written_mark_path(&image);
+            match fs::symlink_metadata(&mark) {
+                Ok(mark_metadata) => {
+                    if clock > change_time(&mark_metadata) {
+                        return Ok(clock);
+                    }
+                    let recorded: WrittenMark =
+                        crate::metadata::read_json(&mark).map_err(host_error)?;
+                    if recorded.version != WRITTEN_VERSION || recorded.nanos >= 1_000_000_000 {
+                        return Err(ApfsStorageError::Host(format!(
+                            "build volume written mark {} is not version {WRITTEN_VERSION}",
+                            mark.display()
+                        )));
+                    }
+                    return Ok(
+                        SystemTime::UNIX_EPOCH + Duration::new(recorded.seconds, recorded.nanos)
+                    );
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(clock),
+                Err(error) => {
+                    return Err(io_error(
+                        "inspect a build volume's written mark",
+                        &mark,
+                        error,
+                    ));
+                }
+            }
+        }
         let clock = tree_change_clock(&root)
             .map_err(|error| io_error("read a build volume's last change", &root, error))?;
         let mark = written_mark_path(&image);

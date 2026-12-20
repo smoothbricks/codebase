@@ -171,6 +171,23 @@ export const CARGO_DENY_WARNINGS = `--config 'build.warnings="deny"'`;
  * are distinct anyway, and its own lock keeps the cross check from queueing
  * behind host builds.
  */
+/**
+ * Per-package Linux cross-lint clippy command scoping checks to the given Cargo member packages
+ * (or `--workspace` when empty).
+ */
+export function cargoCrossLintClippyCommand(packages: readonly string[]): string {
+  const scope = packages.length > 0 ? packages.map((pkg) => `-p ${pkg}`).join(' ') : '--workspace';
+  return `${CARGO_CROSS_LINT_GUARD}; ${CARGO_ZIGBUILD_CLIPPY_FROZEN_PREFIX}${scope} --all-targets --target ${CARGO_LINUX_TRIPLE} --target-dir target/cargo-lint-cross ${CARGO_DENY_WARNINGS}`;
+}
+
+export function cargoLintPackageTargetName(packageName: string): string {
+  return `cargo-lint-${packageName}`;
+}
+
+export function cargoCrossLintPackageTargetName(packageName: string): string {
+  return `${CARGO_CROSS_LINT_TARGET}-${packageName}`;
+}
+
 export const CARGO_CROSS_LINT_COMMAND = `${CARGO_CROSS_LINT_GUARD}; ${CARGO_ZIGBUILD_CLIPPY_FROZEN_PREFIX}--workspace --all-targets --target ${CARGO_LINUX_TRIPLE} --target-dir target/cargo-lint-cross ${CARGO_DENY_WARNINGS}`;
 
 /**

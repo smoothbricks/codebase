@@ -28,6 +28,9 @@ export {
 export {
   CARGO_CROSS_LINT_COMMAND,
   CARGO_CROSS_LINT_TARGET,
+  cargoCrossLintClippyCommand,
+  cargoCrossLintPackageTargetName,
+  cargoLintPackageTargetName,
   CARGO_FETCH_TARGET,
   CARGO_FROZEN_PREFIX,
   CARGO_LINT_CLIPPY_COMMAND,
@@ -246,6 +249,7 @@ const buildOutputTargetSuffixes = BUILD_OUTPUT_DEPENDENCIES.map((glob) => glob.s
 const CARGO_CROSS_TEST_NAMESPACE = cargoCrossTestTargetName('');
 
 export function isBuildOutputTargetName(name: string): boolean {
+  if (name.startsWith('cargo-lint-')) return false;
   return buildOutputTargetSuffixes.some((suffix) => name.endsWith(suffix));
 }
 
