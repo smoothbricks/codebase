@@ -134,7 +134,7 @@ describe('architecture policy gates', () => {
             },
           },
           imports: {
-            '#internal': './src/internal.ts',
+            '#internal': 'external-pkg/internal',
           },
           nx: {
             targets: {
@@ -213,6 +213,99 @@ describe('architecture policy gates', () => {
           'packages/2-storage/b/benchmarks/run.bench.ts',
           'packages/2-storage/b/scripts/check.mjs',
         ]);
+      },
+    );
+  });
+
+  it('admits published package #* subpath imports whose targets stay strictly inside ./', () => {
+    withTempWorkspace(
+      {
+        'package.json': JSON.stringify({ name: '@test/root', private: true, workspaces: ['packages/*/*'] }),
+        'packages/1-base/vo/package.json': JSON.stringify({
+          name: '@test/vo',
+          version: '0.1.0',
+          imports: {
+            '#backing-check': {
+              bun: './src/backing-check.ts',
+              node: {
+                types: './dist/ts/backing-check.d.ts',
+                import: './dist/ts/backing-check.js',
+              },
+              default: './dist/ts/backing-check.js',
+            },
+            '#plain': './src/foo..bar.ts',
+            '#pattern/*': './src/internal/*.js',
+          },
+        }),
+      },
+      (root) => {
+        expect(evaluateArchitecturePolicy(root)).toEqual([]);
+      },
+    );
+  });
+
+  it('rejects published package #* subpath imports that escape, target externals, or are empty/invalid', () => {
+    withTempWorkspace(
+      {
+        'package.json': JSON.stringify({ name: '@test/root', private: true, workspaces: ['packages/*/*'] }),
+        'packages/1-base/lib/package.json': JSON.stringify({
+          name: '@test/lib',
+          version: '0.1.0',
+          imports: {
+            '#ok': './src/ok.ts',
+            '#ext': 'other-package/internal',
+            '#node-builtin': 'node:fs',
+            '#parent': '../escape.js',
+            '#dot-parent': './../escape.js',
+            '#cancel-traversal': './src/../internal.js',
+            '#deep-traversal': './src/a/../../escape.js',
+            '#root-dir': './',
+            '#dot-root': './.',
+            '#backslash': './src\\..\\escape.js',
+            '#empty': '',
+            '#empty-obj': {},
+            '#null-target': null,
+            '#nested-leak': {
+              bun: './src/ok.ts',
+              node: {
+                import: './src/ok.js',
+                default: '../escape.js',
+              },
+            },
+            '#nested-null': {
+              bun: './src/ok.ts',
+              browser: null,
+            },
+            '#nested-empty': {
+              node: {},
+            },
+          },
+        }),
+      },
+      (root) => {
+        const findings = evaluateArchitecturePolicy(root).filter((f) => f.code === 'MULTIPLAT-NO-SUBPATH-IMPORTS');
+        expect(findings).toHaveLength(1);
+        const message = findings[0]?.message ?? '';
+        expect(message).not.toContain('#ok');
+        for (const key of [
+          '#ext',
+          '#node-builtin',
+          '#parent',
+          '#dot-parent',
+          '#cancel-traversal',
+          '#deep-traversal',
+          '#root-dir',
+          '#dot-root',
+          '#backslash',
+          '#empty',
+          '#empty-obj',
+          '#null-target',
+          '#nested-leak',
+          '#nested-null',
+          '#nested-empty',
+        ]) {
+          expect(message).toContain(key);
+        }
       },
     );
   });

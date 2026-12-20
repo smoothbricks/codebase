@@ -641,6 +641,52 @@ function nativeDistOutputsFromManifest(pkgJson: PackageJson): DistOutputEntry[] 
   }
   return [...outputsByKey.values()];
 }
+function parseInternalSubpathImportPath(target: string): string | null {
+  if (!target.startsWith('./') || target.includes('\\') || target.includes('\0')) {
+    return null;
+  }
+  const rest = target.slice(2);
+  if (rest.trim() === '') {
+    return null;
+  }
+  // Reject explicit `..` segments even if an earlier segment would cancel them out.
+  if (rest.split('/').includes('..')) {
+    return null;
+  }
+  const normalized = posix.normalize(target);
+  if (
+    normalized === '.' ||
+    normalized === '..' ||
+    normalized.startsWith('../') ||
+    posix.isAbsolute(normalized) ||
+    normalized.split('/').includes('..')
+  ) {
+    return null;
+  }
+  const resolved = posix.resolve('/pkg', normalized);
+  return resolved.startsWith('/pkg/') ? normalized : null;
+}
+
+function findInvalidSubpathImportTarget(value: PackageExports): string | null {
+  if (typeof value === 'string') {
+    return parseInternalSubpathImportPath(value) === null ? JSON.stringify(value) : null;
+  }
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+    return String(value);
+  }
+  const entries = Object.entries(value);
+  if (entries.length === 0) {
+    return '{}';
+  }
+  for (const [cond, nested] of entries) {
+    const invalid = findInvalidSubpathImportTarget(nested);
+    if (invalid !== null) {
+      return `${cond}:${invalid}`;
+    }
+  }
+  return null;
+}
+
 function checkMultiplatformExports(root: string, packages: readonly PackageInfo[]): ArchitectureFinding[] {
   const findings: ArchitectureFinding[] = [];
   for (const pkg of packages) {
@@ -649,16 +695,23 @@ function checkMultiplatformExports(root: string, packages: readonly PackageInfo[
       checkExportConditionMap(pkgPath, '.', pkg.json.exports, findings);
     }
 
-    // No `#*` subpath `imports` in published packages.
+    // `#*` subpath `imports` in published packages must stay strictly inside the package.
     if (!pkg.private) {
       const importsField = pkg.json.imports;
       if (importsField !== undefined) {
-        const hashKeys = Object.keys(importsField).filter((key) => key.startsWith('#'));
-        if (hashKeys.length > 0) {
+        const offending: string[] = [];
+        for (const [key, target] of Object.entries(importsField)) {
+          if (!key.startsWith('#')) continue;
+          const invalid = findInvalidSubpathImportTarget(target);
+          if (invalid !== null) {
+            offending.push(`${key} (${invalid})`);
+          }
+        }
+        if (offending.length > 0) {
           findings.push({
             code: 'MULTIPLAT-NO-SUBPATH-IMPORTS',
             subject: pkgPath,
-            message: `${pkgPath}: published package declares private #* subpath imports (${hashKeys.join(', ')}); use conditional exports instead`,
+            message: `${pkgPath}: published package declares #* subpath imports (${offending.join(', ')}) with targets that are invalid or escape the package; keep targets strictly inside ./ without .. traversal or use conditional exports instead`,
           });
         }
       }
