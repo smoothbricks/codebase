@@ -1668,3 +1668,521 @@ test('fail-closed soundness: non-matching recursive Peano mutants never mis-fold
     }
   });
 });
+
+test('generalized repo Peano idioms fold to O(1) closed form and --proven-kernel --ts-module stays zero-dependency', async () => {
+  await withTempDir(async (dir) => {
+    const bendPath = join(dir, 'repo_idioms.bend');
+    const tsPath = join(dir, 'repo_idioms.ts');
+    const stsPath = join(dir, 'repo_idioms.sts.ts');
+    writeFileSync(
+      bendPath,
+      [
+        'import Base',
+        '',
+        'def add(+a: Nat, +b: Nat) -> Nat:',
+        '  match a:',
+        '    case 0n:',
+        '      b',
+        '    case 1n+p:',
+        '      1n+add(p, b)',
+        '',
+        'def le_b(+a: Nat, +b: Nat) -> Bool:',
+        '  match a b:',
+        '    case 0n _:',
+        '      True{}',
+        '    case 1n+_ 0n:',
+        '      False{}',
+        '    case 1n+p 1n+q:',
+        '      le_b(p, q)',
+        '',
+        'def if_nat(+c: Bool, t: Nat, f: Nat) -> Nat:',
+        '  match c:',
+        '    case True{}:',
+        '      t',
+        '    case False{}:',
+        '      f',
+        '',
+        'def min_mux(+a: Nat, +b: Nat) -> Nat:',
+        '  if_nat(le_b(a, b), a, b)',
+        '',
+        'def pred(+n: Nat) -> Nat:',
+        '  match n:',
+        '    case 0n:',
+        '      0n',
+        '    case 1n+p:',
+        '      p',
+        '',
+        'def pos_nat(+n: Nat) -> Nat:',
+        '  match n:',
+        '    case 0n:',
+        '      1n',
+        '    case 1n+p:',
+        '      add(p, 1n)',
+        '',
+        'def is_zero(+n: Nat) -> Bool:',
+        '  match n:',
+        '    case 0n:',
+        '      True{}',
+        '    case 1n+_:',
+        '      False{}',
+        '',
+        'def gr(+a: Nat, +b: Nat) -> Nat:',
+        '  match a b:',
+        '    case _ 0n:',
+        '      0n',
+        '    case 0n 1n+q:',
+        '      1n+q',
+        '    case 1n+p 1n+q:',
+        '      gr(p, q)',
+        '',
+        'def monus(+b: Nat, +a: Nat) -> Nat:',
+        '  match b:',
+        '    case 0n:',
+        '      a',
+        '    case 1n+q:',
+        '      pred(monus(q, a))',
+        '',
+        'def lt_tt(+p: Nat, +q: Nat, tie: Bool) -> Bool:',
+        '  match p q:',
+        '    case 0n 0n:',
+        '      tie',
+        '    case 0n 1n+_:',
+        '      True{}',
+        '    case 1n+_ 0n:',
+        '      False{}',
+        '    case 1n+p2 1n+q2:',
+        '      lt_tt(p2, q2, tie)',
+        '',
+        'law gr_zero:',
+        '  {add(min_mux(pos_nat(0n), pred(2n)), add(gr(4n, 4n), monus(2n, if_nat(Bool.and(is_zero(0n), lt_tt(1n, 2n, False{})), 2n, 0n)))) == 1n : Nat}',
+        '',
+        'def gr_zero():',
+        '  {==}',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+
+    const fns = 'min_mux,pred,pos_nat,is_zero,gr,monus,lt_tt';
+    await run([bendPath, '--fns', fns, '--laws', 'gr_zero', '--proven-kernel', '--ts-module', tsPath]);
+    await run([
+      bendPath,
+      '--fns',
+      fns,
+      '--laws',
+      'gr_zero',
+      '--proven-kernel',
+      '--nat-repr',
+      'u32',
+      '--sts-module',
+      stsPath,
+    ]);
+
+    const tsSrc = readFileSync(tsPath, 'utf8');
+    expect(tsSrc).not.toContain('@scriptc/types');
+    expect(tsSrc).not.toContain('for (;;)');
+    expect(tsSrc).not.toContain('+ 1');
+    expect(strictTypeErrors(tsPath)).toEqual([]);
+
+    const stsSrc = readFileSync(stsPath, 'utf8');
+    expect(stsSrc).toContain('@scriptc/types');
+    expect(stsSrc).not.toContain('for (;;)');
+    expect(strictTypeErrors(stsPath)).toEqual([]);
+
+    const mod: unknown = await import(tsPath);
+    const minMux = getExportFn(mod, 'min_mux');
+    const predFn = getExportFn(mod, 'pred');
+    const posNat = getExportFn(mod, 'pos_nat');
+    const isZero = getExportFn(mod, 'is_zero');
+    const grFn = getExportFn(mod, 'gr');
+    const monusFn = getExportFn(mod, 'monus');
+    const ltTt = getExportFn(mod, 'lt_tt');
+
+    for (let a = 0; a <= 24; a++) {
+      expect(predFn(a)).toBe(a > 0 ? a - 1 : 0);
+      expect(posNat(a)).toBe(a > 0 ? a : 1);
+      expect(isZero(a)).toBe(a === 0);
+      for (let b = 0; b <= 24; b++) {
+        expect(minMux(a, b)).toBe(Math.min(a, b));
+        expect(grFn(a, b)).toBe(b > a ? b - a : 0);
+        expect(monusFn(a, b)).toBe(b > a ? b - a : 0);
+        expect(ltTt(a, b, false)).toBe(a < b);
+        expect(ltTt(a, b, true)).toBe(a <= b);
+      }
+    }
+    expect(grFn(250_000, 1_000_000)).toBe(750_000);
+    expect(monusFn(250_000, 1_000_000)).toBe(750_000);
+    expect(ltTt(1_000_000, 1_000_000, true)).toBe(true);
+    expect(ltTt(1_000_000, 1_000_000, false)).toBe(false);
+  });
+});
+
+test('contiguous equality-dispatch chains collapse to single unsigned range checks while gapped chains fail closed', async () => {
+  await withTempDir(async (dir) => {
+    const bendPath = join(dir, 'range_chain.bend');
+    const stsPath = join(dir, 'range_chain.sts.ts');
+    writeFileSync(
+      bendPath,
+      [
+        'import Base',
+        '',
+        'def pick_u32(+c: Bool, t: U32, f: U32) -> U32:',
+        '  match c:',
+        '    case True{}:',
+        '      t',
+        '    case False{}:',
+        '      f',
+        '',
+        'def valid_src_u32(+k: U32) -> U32:',
+        '  pick_u32(U32.is_eq(k, 1), 1, pick_u32(U32.is_eq(k, 2), 1, pick_u32(U32.is_eq(k, 3), 1, pick_u32(U32.is_eq(k, 4), 1, pick_u32(U32.is_eq(k, 5), 1, pick_u32(U32.is_eq(k, 6), 1, 0))))))',
+        '',
+        'def admit_term_u32(+k: U32) -> U32:',
+        '  pick_u32(U32.is_eq(k, 1), 1, pick_u32(U32.is_eq(k, 2), 2, pick_u32(U32.is_eq(k, 3), 3, pick_u32(U32.is_eq(k, 4), 4, pick_u32(U32.is_eq(k, 5), 5, 0)))))',
+        '',
+        'def gapped_u32(+k: U32) -> U32:',
+        '  pick_u32(U32.is_eq(k, 1), 1, pick_u32(U32.is_eq(k, 2), 1, pick_u32(U32.is_eq(k, 4), 1, 0)))',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+
+    await run([bendPath, '--fns', 'valid_src_u32,admit_term_u32,gapped_u32', '--code-only', '--sts-module', stsPath]);
+    const stsSrc = readFileSync(stsPath, 'utf8');
+    expect(stsSrc).toContain('<= 5)');
+    expect(stsSrc).toContain('<= 4)');
+    expect(stsSrc).not.toContain('=== 6');
+    expect(stsSrc).toContain('=== 4');
+    expect(strictTypeErrors(stsPath)).toEqual([]);
+
+    const mod: unknown = await import(stsPath);
+    const validSrc = getExportFn(mod, 'valid_src_u32');
+    const admitTerm = getExportFn(mod, 'admit_term_u32');
+    const gapped = getExportFn(mod, 'gapped_u32');
+
+    for (const k of [0, 1, 2, 3, 4, 5, 6, 7, 255, 0xffffffff]) {
+      expect(validSrc(k)).toBe(k >= 1 && k <= 6 ? 1 : 0);
+      expect(admitTerm(k)).toBe(k >= 1 && k <= 5 ? k : 0);
+      expect(gapped(k)).toBe(k === 1 || k === 2 || k === 4 ? 1 : 0);
+    }
+
+    const scriptc = findTool('scriptc');
+    if (scriptc !== null) {
+      const llPath = join(dir, 'range_chain.ll');
+      const sc = spawnSync(
+        scriptc,
+        ['build', stsPath, '--tier', 'static-only', '--keep-exports', '--emit=llvm', '-o', llPath],
+        { encoding: 'utf8' },
+      );
+      expect(sc.status).toBe(0);
+      expect(sc.stderr).not.toContain('SC6101');
+      expect(sc.stderr).not.toContain('SC6001');
+    }
+  });
+});
+
+test('10^6x collapse: Gauss/quadratic/tail-accumulator Peano recurrences, lazy bool-mux short-circuiting, and additive tail-mod-add loops', async () => {
+  await withTempDir(async (dir) => {
+    const bendPath = join(dir, 'super_collapse.bend');
+    const safePath = join(dir, 'super_collapse.safe.sts.ts');
+    const u32Path = join(dir, 'super_collapse.u32.sts.ts');
+    writeFileSync(
+      bendPath,
+      [
+        'import Base',
+        '',
+        'def add(+a: Nat, b: Nat) -> Nat:',
+        '  match a:',
+        '    case 0n:',
+        '      b',
+        '    case 1n+p:',
+        '      1n+add(p, b)',
+        '',
+        'def pred(n: Nat) -> Nat:',
+        '  match n:',
+        '    case 0n:',
+        '      0n',
+        '    case 1n+p:',
+        '      p',
+        '',
+        'def sum_to(+n: Nat) -> Nat:',
+        '  match n:',
+        '    case 0n:',
+        '      0n',
+        '    case 1n+p:',
+        '      add(1n+p, sum_to(p))',
+        '',
+        'def choose2(+n: Nat) -> Nat:',
+        '  match n:',
+        '    case 0n:',
+        '      0n',
+        '    case 1n+p:',
+        '      add(p, choose2(p))',
+        '',
+        'def sq_odd(+n: Nat) -> Nat:',
+        '  match n:',
+        '    case 0n:',
+        '      0n',
+        '    case 1n+p:',
+        '      add(1n+add(p, p), sq_odd(p))',
+        '',
+        'def add_acc(a: Nat, acc: Nat) -> Nat:',
+        '  match a:',
+        '    case 0n:',
+        '      acc',
+        '    case 1n+p:',
+        '      add_acc(p, 1n+acc)',
+        '',
+        'def sub_acc(a: Nat, acc: Nat) -> Nat:',
+        '  match a:',
+        '    case 0n:',
+        '      acc',
+        '    case 1n+p:',
+        '      sub_acc(p, pred(acc))',
+        '',
+        'def sum_acc(+n: Nat, acc: Nat) -> Nat:',
+        '  match n:',
+        '    case 0n:',
+        '      acc',
+        '    case 1n+p:',
+        '      sum_acc(p, add(acc, 1n+p))',
+        '',
+        'def mul_acc(a: Nat, +step: Nat, acc: Nat) -> Nat:',
+        '  match a:',
+        '    case 0n:',
+        '      acc',
+        '    case 1n+p:',
+        '      mul_acc(p, step, add(acc, step))',
+        '',
+        'def eq_b(+a: Nat, +b: Nat) -> Bool:',
+        '  match a b:',
+        '    case 0n 0n:',
+        '      True{}',
+        '    case 0n 1n+_:',
+        '      False{}',
+        '    case 1n+_ 0n:',
+        '      False{}',
+        '    case 1n+p 1n+q:',
+        '      eq_b(p, q)',
+        '',
+        'def le_b(+a: Nat, +b: Nat) -> Bool:',
+        '  match a b:',
+        '    case 0n _:',
+        '      True{}',
+        '    case 1n+_ 0n:',
+        '      False{}',
+        '    case 1n+p 1n+q:',
+        '      le_b(p, q)',
+        '',
+        'def half(n: Nat) -> Nat:',
+        '  match n:',
+        '    case 0n:',
+        '      0n',
+        '    case 1n:',
+        '      0n',
+        '    case 2n+r:',
+        '      1n+half(r)',
+        '',
+        'def find_match(hit: Bool, rest_idx: Nat) -> Nat:',
+        '  match hit:',
+        '    case True{}:',
+        '      0n',
+        '    case False{}:',
+        '      1n+rest_idx',
+        '',
+        'def find_idx(+target: Nat, xs: List<Nat>) -> Nat:',
+        '  match xs:',
+        '    case []:',
+        '      0n',
+        '    case h <> t:',
+        '      find_match(eq_b(target, h), find_idx(target, t))',
+        '',
+        'def bsearch_pick(go_left: Bool, l_res: Nat, r_res: Nat) -> Nat:',
+        '  match go_left:',
+        '    case True{}:',
+        '      l_res',
+        '    case False{}:',
+        '      r_res',
+        '',
+        'def bsearch_steps(+depth: Nat, +target: Nat, +lo: Nat, +span: Nat) -> Nat:',
+        '  match depth:',
+        '    case 0n:',
+        '      lo',
+        '    case 1n+d:',
+        '      bsearch_pick(le_b(target, add(lo, half(span))), bsearch_steps(d, target, lo, half(span)), bsearch_steps(d, target, add(lo, half(span)), half(span)))',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+
+    const scalarFns = 'sum_to,choose2,sq_odd,add_acc,sub_acc,sum_acc,mul_acc';
+    await run([bendPath, '--fns', `${scalarFns},find_idx,bsearch_steps`, '--code-only', '--sts-module', safePath]);
+    await run([bendPath, '--fns', scalarFns, '--code-only', '--nat-repr', 'u32', '--sts-module', u32Path]);
+
+    const safeSrc = readFileSync(safePath, 'utf8');
+    const u32Src = readFileSync(u32Path, 'utf8');
+    expect(u32Src).not.toContain('for (;;)');
+    expect(u32Src).toContain('NoThrow<CheckFree<UInt32>>');
+    expect(safeSrc).toContain('let __acc__: number = 0;');
+    expect(strictTypeErrors(safePath)).toEqual([]);
+    expect(strictTypeErrors(u32Path)).toEqual([]);
+
+    const safeMod: unknown = await import(safePath);
+    const u32Mod: unknown = await import(u32Path);
+
+    const sumTo = getExportFn(safeMod, 'sum_to');
+    const choose2 = getExportFn(safeMod, 'choose2');
+    const sqOdd = getExportFn(safeMod, 'sq_odd');
+    const addAcc = getExportFn(safeMod, 'add_acc');
+    const subAcc = getExportFn(safeMod, 'sub_acc');
+    const sumAcc = getExportFn(safeMod, 'sum_acc');
+    const mulAcc = getExportFn(safeMod, 'mul_acc');
+    const findIdx = getExportFn(safeMod, 'find_idx');
+    const bsearch = getExportFn(safeMod, 'bsearch_steps');
+
+    expect(sumTo(1_000_000)).toBe(500_000_500_000);
+    expect(choose2(1_000_000)).toBe(499_999_500_000);
+    expect(sqOdd(1_000_000)).toBe(1_000_000_000_000);
+    expect(addAcc(1_000_000, 2_000_000)).toBe(3_000_000);
+    expect(subAcc(250_000, 1_000_000)).toBe(750_000);
+    expect(sumAcc(1_000_000, 42)).toBe(500_000_500_042);
+    expect(mulAcc(1_000_000, 7, 13)).toBe(7_000_013);
+
+    // Exact 2^48 - 1 Safe-Nat overflow boundary on choose2
+    expect(choose2(23_726_566)).toBe(281_474_955_212_895);
+    expect(() => choose2(23_726_567)).toThrow('Nat past 2^48');
+
+    // UInt32 modular 2^32 parity including 0xffffffff
+    const sumToU32 = getExportFn(u32Mod, 'sum_to');
+    const choose2U32 = getExportFn(u32Mod, 'choose2');
+    expect(sumToU32(1_000_000)).toBe(Number(500_000_500_000n & 0xffffffffn));
+    expect(choose2U32(0xffffffff)).toBe(0x80000001);
+    expect(sumToU32(0xffffffff)).toBe(0x80000000);
+
+    // Depth-24 binary search (2^24 = 16,777,216 virtual branches -> 24 tail-loop steps!)
+    expect(bsearch(24, 12_345_678, 0, 16_777_216)).toBe(12_345_677);
+
+    // Stack-safe 50,000-element list: instant O(1) return on head match AND zero-stack full scan!
+    let bigList: { $: 'Nil' } | { $: 'Con'; head: number; tail: unknown } = { $: 'Nil' };
+    for (let i = 49_999; i >= 0; i--) {
+      bigList = { $: 'Con', head: i, tail: bigList };
+    }
+    expect(findIdx(0, bigList)).toBe(0);
+    expect(findIdx(49_999, bigList)).toBe(49_999);
+
+    const scriptc = findTool('scriptc');
+    if (scriptc !== null) {
+      const llPath = join(dir, 'super_collapse.u32.ll');
+      const sc = spawnSync(
+        scriptc,
+        ['build', u32Path, '--tier', 'static-only', '--keep-exports', '--emit=llvm', '-o', llPath],
+        { encoding: 'utf8' },
+      );
+      expect(sc.status).toBe(0);
+      expect(sc.stderr).not.toContain('SC6101');
+      expect(sc.stderr).not.toContain('SC6001');
+    }
+  });
+});
+
+test('prelude runtime helpers never collide with user defs named nat_min, nat_sub, or nat_add', async () => {
+  await withTempDir(async (dir) => {
+    const bendPath = join(dir, 'prelude_collision.bend');
+    const rsPath = join(dir, 'prelude_collision.rs');
+    const tsModPath = join(dir, 'prelude_collision.mbt.ts');
+    const stsModPath = join(dir, 'prelude_collision.kernel.ts');
+    writeFileSync(
+      bendPath,
+      [
+        'import Base',
+        '',
+        'def le_n(+a: Nat, +b: Nat) -> Bool:',
+        '  match a b:',
+        '    case 0n _:',
+        '      True{}',
+        '    case 1n+_ 0n:',
+        '      False{}',
+        '    case 1n+p 1n+q:',
+        '      le_n(p, q)',
+        '',
+        'def nat_min_if(a: Nat, b: Nat, c: Bool) -> Nat:',
+        '  match c:',
+        '    case True{}:',
+        '      a',
+        '    case False{}:',
+        '      b',
+        '',
+        'def nat_min(+a: Nat, +b: Nat) -> Nat:',
+        '  nat_min_if(a, b, le_n(a, b))',
+        '',
+        'def nat_add(+a: Nat, +b: Nat) -> Nat:',
+        '  match a:',
+        '    case 0n:',
+        '      b',
+        '    case 1n+p:',
+        '      1n+nat_add(p, b)',
+        '',
+        'def nat_sub(+a: Nat, +b: Nat) -> Nat:',
+        '  match a b:',
+        '    case 0n _:',
+        '      0n',
+        '    case 1n+p 0n:',
+        '      1n+p',
+        '    case 1n+p 1n+q:',
+        '      nat_sub(p, q)',
+        '',
+        'law min_self:',
+        '  {nat_min(nat_add(1n, 1n), nat_sub(4n, 1n)) == 2n : Nat}',
+        '',
+        'def min_self():',
+        '  {==}',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+
+    const loaded = await checkBendFile(bendPath);
+    const allEm = loaded.emit({
+      target: { kind: 'all', stem: 'prelude_collision' },
+      functions: ['nat_min', 'nat_add', 'nat_sub'],
+      laws: ['min_self'],
+    });
+    if (allEm.kind !== 'all') throw new Error('expected all emission');
+    expect(allEm.goose).toContain('fn __bend_nat_min(');
+    expect(allEm.goose).toContain('fn nat_min(');
+
+    await run([bendPath, '--rust-module', rsPath, '--fns', 'nat_min,nat_add,nat_sub', '--laws', 'min_self']);
+    const rs = readFileSync(rsPath, 'utf8');
+    expect(rs).toContain('fn __bend_nat_min(');
+    expect(rs).toContain('fn __bend_nat_add(');
+    expect(rs).toContain('fn __bend_nat_sub(');
+    expect(rs).toContain('pub fn nat_min(');
+    expect(rs).toContain('pub fn nat_add(');
+    expect(rs).toContain('pub fn nat_sub(');
+
+    await run([bendPath, '--ts-module', tsModPath, '--fns', 'nat_min,nat_add,nat_sub', '--laws', 'min_self']);
+    const tsSrc = readFileSync(tsModPath, 'utf8');
+    expect(tsSrc).toContain('function __bend_nat_min(');
+    expect(tsSrc).toContain('export function nat_min(');
+
+    await run([
+      bendPath,
+      '--proven-kernel',
+      '--ts-module',
+      stsModPath,
+      '--fns',
+      'nat_min,nat_add,nat_sub',
+      '--laws',
+      'min_self',
+    ]);
+    const mbtMod: unknown = await import(tsModPath);
+    const kerMod: unknown = await import(stsModPath);
+    if (typeof mbtMod !== 'object' || mbtMod === null) throw new Error('bad mbtMod');
+    if (typeof kerMod !== 'object' || kerMod === null) throw new Error('bad kerMod');
+    expect(getExportFn(mbtMod, 'nat_min')(900_000, 300_000)).toBe(300_000);
+    expect(getExportFn(mbtMod, 'nat_add')(900_000, 300_000)).toBe(1_200_000);
+    expect(getExportFn(mbtMod, 'nat_sub')(900_000, 300_000)).toBe(600_000);
+    expect(getExportFn(kerMod, 'nat_min')(900_000, 300_000)).toBe(300_000);
+    expect(getExportFn(kerMod, 'nat_add')(900_000, 300_000)).toBe(1_200_000);
+    expect(getExportFn(kerMod, 'nat_sub')(900_000, 300_000)).toBe(600_000);
+  });
+});

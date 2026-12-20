@@ -17,7 +17,7 @@ export type CTy = { k: 'nat' } | { k: 'u32' } | { k: 'bool' } | { k: 'list'; el:
 export type CRel = '==' | '!=' | '<=' | '<' | '>=' | '>';
 export type CNatBinOp =
   'add' | 'sub' | 'mul' | 'div' | 'mod' | 'min' | 'max' | 'bit_and' | 'bit_or' | 'bit_xor' | 'shl' | 'shr';
-export type CNatUnOp = 'double' | 'popcount' | 'ctz_z0' | 'ctz_z64';
+export type CNatUnOp = 'double' | 'tri' | 'popcount' | 'ctz_z0' | 'ctz_z64';
 export type CU32BinOp = 'add' | 'sub' | 'mul' | 'div' | 'mod' | 'bit_and' | 'bit_or' | 'bit_xor' | 'min' | 'max';
 export type CU32UnOp = 'inc' | 'not' | 'shl1' | 'shr1';
 export type CU32ShiftOp = 'shl' | 'shr';
@@ -60,6 +60,7 @@ export type CFn = {
   body: CStmt;
   recursive: boolean;
   tailRecursive: boolean;
+  additiveAcc?: CParam;
 };
 
 export type CCtorField = { name: string; ty: CTy };
@@ -384,6 +385,11 @@ function cNatHelpers(ops: ReadonlySet<CNatBinOp | CNatUnOp>): string {
   }
   if (ops.has('double')) {
     parts.push('static inline uint64_t bend_nat_double(uint64_t a) {\n  return a + a;\n}');
+  }
+  if (ops.has('tri')) {
+    parts.push(
+      'static inline uint64_t bend_nat_tri(uint64_t a) {\n  return a <= UINT64_C(1) ? UINT64_C(0) : ((a & UINT64_C(1)) == UINT64_C(0) ? (a >> 1) * (a - UINT64_C(1)) : a * ((a - UINT64_C(1)) >> 1));\n}',
+    );
   }
   if (ops.has('sub')) {
     parts.push(
@@ -1178,9 +1184,14 @@ ${initLines}
 
     const linkage = isExported ? '' : 'static ';
     if (f.tailRecursive) {
-      const tco: CTcoCtx = { name: f.name, params: f.params };
+      const tcoParams = f.additiveAcc !== undefined ? [...f.params, f.additiveAcc] : f.params;
+      const accInit =
+        f.additiveAcc !== undefined
+          ? `  ${cTy(f.additiveAcc.ty)} ${cVar(f.additiveAcc.name)} = ${f.additiveAcc.ty.k === 'u32' ? 'UINT32_C(0)' : 'UINT64_C(0)'};\n`
+          : '';
+      const tco: CTcoCtx = { name: f.name, params: tcoParams };
       fnDefs.push(
-        `${linkage}${sigLine} {\n${unusedSilencers}  for (;;) {\n${cStmt(f.body, f.ret, used, '    ', tco)}  }\n}`,
+        `${linkage}${sigLine} {\n${unusedSilencers}${accInit}  for (;;) {\n${cStmt(f.body, f.ret, used, '    ', tco)}  }\n}`,
       );
     } else {
       fnDefs.push(`${linkage}${sigLine} {\n${unusedSilencers}${cStmt(f.body, f.ret, used, '  ', null)}}`);
