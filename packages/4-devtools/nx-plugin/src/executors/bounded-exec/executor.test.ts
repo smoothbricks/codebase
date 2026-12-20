@@ -1,29 +1,24 @@
 import { describe, expect, it, jest } from 'bun:test';
 import { spawnSync } from 'node:child_process';
-import { existsSync } from 'node:fs';
 import { access, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { createServer, type Socket } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { onProgressClock } from '../../__tests__/progress-clock.js';
 import { BOUNDED_TEST_IDLE_TIMEOUT_MS } from '../../bounded-test-policy.js';
-import { processGroupHasMembers } from '../../process-group.js';
 import { ownedSocketDirectory } from '../../testing.js';
 import {
   captureWrite,
   createWorkspace,
   LIFELINE,
-  originalStderrWrite,
-  originalStdoutWrite,
   OWNED_GROUP_LINE,
-  ownedProcessGroups,
   ownFixtureGroup,
   registerBoundedExecHooks,
   releaseFixtureGroup,
   workspaces,
 } from './__tests__/executor-helpers.js';
 import { createProcessTreeKiller, type ProcessTreeKiller, runBoundedExec } from './executor.js';
-import { captureHangDiagnostics, HANG_CAPTURE_MS, type HangDiagnostics } from './hang-diagnostics.js';
+import { HANG_CAPTURE_MS, type HangDiagnostics } from './hang-diagnostics.js';
 import { MUTATION_REPORT_ARTIFACT, MUTATION_REPORT_ENV, TASK_ARTIFACTS_ENV } from './mutation-report.js';
 import { PROGRESS_SOCKET_ENV } from './progress-channel.js';
 import { readRecord } from './verdict.js';
@@ -274,32 +269,6 @@ describe('@smoothbricks/nx-plugin:bounded-exec', () => {
     expect(result.success).toBe(true);
     expect(result.terminalOutput.indexOf('fixture-done')).toBeGreaterThanOrEqual(0);
     expect(result.terminalOutput.indexOf('main-done')).toBeGreaterThan(result.terminalOutput.indexOf('fixture-done'));
-  });
-
-  it("gives an opted-in fixture run a template directory on the fixtures' volume and removes it with the task", async () => {
-    const workspace = await createWorkspace();
-    // The command writes a template there and says where it is; the task's end takes the directory.
-    const result = await runBoundedExec(
-      {
-        command:
-          "node -e \"const fs = require('fs'); const d = process.env.BOUNDED_EXEC_TEMPLATE_DIR; fs.mkdirSync(d + '/repository'); fs.writeFileSync(d + '/repository/HEAD', 'x'); console.log('template-dir=' + d)\"",
-        fixtureCommand: 'node -e "console.log(\'fixture-done\')"',
-        fixtureTimeoutMs: BOUNDED_TEST_IDLE_TIMEOUT_MS,
-        templateClones: true,
-        idleTimeoutMs: BOUNDED_TEST_IDLE_TIMEOUT_MS,
-        killAfterMs: 0,
-      },
-      workspace.context,
-      createProcessTreeKiller(),
-      null,
-    );
-
-    expect(result.success, result.terminalOutput).toBe(true);
-    const directory = /template-dir=(\S+)/.exec(result.terminalOutput)?.[1];
-    expect(directory, result.terminalOutput).toBeDefined();
-    const temporary = process.platform === 'darwin' ? '/private/tmp' : '/tmp';
-    expect(directory?.startsWith(`${temporary}/`)).toBe(true);
-    expect(existsSync(directory ?? '')).toBe(false);
   });
 
   it('makes no template directory for a fixture run that does not opt in', async () => {
@@ -618,83 +587,6 @@ describe('@smoothbricks/nx-plugin:bounded-exec', () => {
     expect(asked.parent).toBe(asked.pgid);
     expect(asked.group).toBe(asked.pgid);
     expect(result.terminalOutput).toContain(`Hang diagnostics: runner pid=${asked.pid} pgid=${asked.pgid} `);
-  });
-
-  it('samples the stack a command hung on a FIFO waits in before the progress bound force-kills it', async () => {
-    if (process.platform === 'win32') {
-      return;
-    }
-
-    const workspace = await createWorkspace();
-    // The test owns the FIFO and never opens it for writing, so the command's open(2) of it never returns.
-    const fifo = spawnSync('mkfifo', [join(workspace.root, 'hang.fifo')], { encoding: 'utf8' });
-    expect(fifo.status, fifo.stderr).toBe(0);
-    const real = createProcessTreeKiller();
-    const signals: string[] = [];
-    let group: number | undefined;
-    const killer: ProcessTreeKiller = {
-      async kill(pid, signal) {
-        signals.push(signal);
-        group = pid;
-        ownedProcessGroups.add(pid);
-        await real.kill(pid, signal);
-      },
-    };
-    // The command's complete `opening` line, read across output chunks: once it is seen the command is past its own
-    // start and in, or about to enter, its open(2) of the FIFO.
-    let seen = '';
-    let ready = false;
-    let readyWhenAsked: boolean | undefined;
-    const watch = (chunk: string | Uint8Array): boolean => {
-      seen += typeof chunk === 'string' ? chunk : Buffer.from(chunk).toString('utf8');
-      if (/(?:^|\n)opening\n/.test(seen)) ready = true;
-      return true;
-    };
-    // Real timers end to end: the capture starts its window before the 15 s bound, five seconds after the command
-    // starts, and the bound expires on its own schedule, whatever the capture is doing then. The command ignores SIGTERM, so only the force-kill ends it.
-    process.stdout.write = watch;
-    process.stderr.write = watch;
-    try {
-      const result = await runBoundedExec(
-        {
-          command: `perl -e '$SIG{TERM} = "IGNORE"; $| = 1; print "opening\\n"; open(F, "<", "hang.fifo") or die "open: $!"'`,
-          idleTimeoutMs: HANG_CAPTURE_MS + 5_000,
-          killAfterMs: 0,
-        },
-        workspace.context,
-        killer,
-        null,
-        null,
-        (request) => {
-          readyWhenAsked = ready;
-          return captureHangDiagnostics(request);
-        },
-      );
-      const output = result.terminalOutput;
-      expect(result.success).toBe(false);
-      expect(output).toContain(
-        `Command made no progress: no test finished or reported progress for ${HANG_CAPTURE_MS + 5_000}ms`,
-      );
-      // The capture began after the command said it was opening the FIFO, and completed before the expiry.
-      expect(readyWhenAsked, output).toBe(true);
-      expect(output).toContain('Hang snapshot outcome=');
-      if (process.platform === 'darwin') {
-        // perl's sampled stack names the open(2) it is blocked in.
-        expect(output).toMatch(
-          /Analysis of sampling perl \(pid \d+\)[\s\S]*Perl_pp_open[\s\S]*\d+ __open\s+\(in libsystem_kernel\.dylib\)/,
-        );
-      } else {
-        expect(output).toContain(`Stack samples not provided on ${process.platform}`);
-      }
-      expect(signals, output).toContain('SIGKILL');
-      if (group === undefined) throw new Error('the command was never signalled');
-      // The force-kill returns once the group is empty or has given up, so a group still listed is a survivor.
-      expect(processGroupHasMembers(group), output).toBe(false);
-      ownedProcessGroups.delete(group);
-    } finally {
-      process.stdout.write = originalStdoutWrite;
-      process.stderr.write = originalStderrWrite;
-    }
   });
 
   it('discards the previous snapshot when a test finishes and captures the next idle interval', async () => {

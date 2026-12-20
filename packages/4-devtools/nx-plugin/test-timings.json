@@ -99,7 +99,6 @@
     "src/generators/bun-test-tracing/generator.test.ts": 29,
     "src/generators/create-package/generator.test.ts": 42,
     "src/generators/make-public/generator.test.ts": 32,
-    "src/graph-input-contract.test.ts": 1190,
     "src/graph-policies.test.ts": 2765,
     "src/host-controller-wiring.test.ts": 12,
     "src/index.test.ts": 5765,

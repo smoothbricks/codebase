@@ -1,5 +1,15 @@
 import { describe, expect, it } from 'bun:test';
-import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  chmodSync,
+  existsSync,
+  linkSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createCpuPool, takeParentCpuTokens } from './executors/bounded-exec/cpu-pool.js';
@@ -134,14 +144,32 @@ describe('ttsc-host-prepare cold CPU/memory pool coordination and cross-package 
       expect(readFileSync(expectedA, 'utf8')).toBe('compiled-gomaxprocs=3\n');
       expect(readFileSync(expectedB, 'utf8')).toBe('compiled-gomaxprocs=3\n');
 
-      // Published outputs are regular files (hardlinked inodes, NOT symlinks) so Nx caches real bytes.
+      // Published outputs are regular files (never symlinks) so Nx caches real bytes.
+      // Hardlinked inodes are required whenever link(2) is permitted; Seatbelt sandboxes deny
+      // file-link (EPERM), where ttsc-host-prepare falls back to copying identical executable bytes.
       const statA = lstatSync(expectedA);
       const statB = lstatSync(expectedB);
       expect(statA.isFile()).toBe(true);
       expect(statA.isSymbolicLink()).toBe(false);
       expect(statB.isFile()).toBe(true);
       expect(statB.isSymbolicLink()).toBe(false);
-      expect(statA.ino).toBe(statB.ino);
+      const probeSrc = join(scratch, 'link-probe-src');
+      const probeDst = join(scratch, 'link-probe-dst');
+      writeFileSync(probeSrc, 'p');
+      let hardlinksAllowed = true;
+      try {
+        linkSync(probeSrc, probeDst);
+      } catch (err) {
+        if (typeof err !== 'object' || err === null || !('code' in err) || err.code !== 'EPERM') throw err;
+        hardlinksAllowed = false;
+      }
+      if (hardlinksAllowed) {
+        expect(statA.ino).toBe(statB.ino);
+      } else {
+        expect(readFileSync(expectedA)).toEqual(readFileSync(expectedB));
+        expect(statA.mode & 0o111).not.toBe(0);
+        expect(statB.mode & 0o111).not.toBe(0);
+      }
     } finally {
       await created.pool.close();
       rmSync(scratch, { recursive: true, force: true });

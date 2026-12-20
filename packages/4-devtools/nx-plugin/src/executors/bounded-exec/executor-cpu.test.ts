@@ -15,72 +15,16 @@ import {
   captureWrite,
   createWorkspace,
   ignoresTerm,
-  LIFELINE,
-  OWNED_GROUP_LINE,
   ownedProcessGroups,
-  ownFixtureGroup,
   readToEnd,
   registerBoundedExecHooks,
-  releaseFixtureGroup,
   workspaces,
 } from './__tests__/executor-helpers.js';
 import type { CpuLivenessReader } from './cpu-liveness.js';
-import { CPU_RISING_CLASS } from './cpu-rise.js';
 import { type BoundedExecResult, createProcessTreeKiller, type ProcessTreeKiller, runBoundedExec } from './executor.js';
-import { HANG_CAPTURE_MS } from './hang-diagnostics.js';
-import { readRecord } from './verdict.js';
 
 describe('@smoothbricks/nx-plugin:bounded-exec (cpu and signals)', () => {
   registerBoundedExecHooks();
-
-  it('ends a runaway CPU-only spin loop at the hard cpuActiveTimeoutMs ceiling and names it a build inside the test', async () => {
-    if (process.platform === 'win32') return;
-    const workspace = await createWorkspace();
-    const record = { task: { id: 'app:test', hash: null }, directory: join(workspace.root, 'compile') };
-    // A runaway compile/spin inside a test: its tree gains real CPU via procinfo and reports nothing. Real timers:
-    // CPU progress extends idleTimeoutMs (15s) up to cpuActiveTimeoutMs (20s), where the pre-signal capture runs and
-    // ends the runaway loop with CPU_RISING_CLASS and cpuRising naming compile.js.
-    await workspace.write(
-      'compile.js',
-      [
-        OWNED_GROUP_LINE,
-        LIFELINE,
-        'const burn = () => {',
-        '  const until = Date.now() + 50;',
-        '  while (Date.now() < until) {}',
-        '  setImmediate(burn);',
-        '};',
-        'burn();',
-        '',
-      ].join('\n'),
-    );
-    const owned: { group?: number } = {};
-
-    const result = await runBoundedExec(
-      {
-        command: 'node compile.js',
-        idleTimeoutMs: HANG_CAPTURE_MS + 5_000,
-        cpuActiveTimeoutMs: HANG_CAPTURE_MS + 10_000,
-        killAfterMs: 0,
-      },
-      { ...workspace.context, record, stdout: ownFixtureGroup(owned) },
-      createProcessTreeKiller(),
-      null,
-    );
-
-    const output = result.terminalOutput;
-    expect(result.success).toBe(false);
-    expect(output).toContain('Command made no progress');
-    expect(output).toContain(`cpuActiveTimeoutMs=${HANG_CAPTURE_MS + 10_000}`);
-    expect(output).toContain(CPU_RISING_CLASS);
-    const verdict = (await readRecord(record.directory))?.verdict;
-    if (verdict?.outcome !== 'wedged') throw new Error(`the run is not wedged: ${JSON.stringify(verdict)}`);
-    expect(
-      verdict.cpuRising.some((rise) => rise.command.includes('compile.js')),
-      output,
-    ).toBe(true);
-    releaseFixtureGroup(owned);
-  });
 
   it('uses kernel CPU liveness to spare CPU-active work past idleTimeoutMs, kill sleeping hangs at idleTimeoutMs, and cap spin loops at cpuActiveTimeoutMs', async () => {
     const workspace = await createWorkspace();

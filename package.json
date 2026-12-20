@@ -81,6 +81,20 @@
             "projects": [
               "cowshed"
             ]
+          },
+          {
+            "target": "test-host",
+            "projects": [
+              "nx-plugin",
+              "cli",
+              "statebus-consumer"
+            ]
+          },
+          {
+            "target": "verify-packages",
+            "projects": [
+              "statebus-core"
+            ]
           }
         ]
       },

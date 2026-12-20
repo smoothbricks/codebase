@@ -3,7 +3,6 @@ import { spawnSync, type SpawnSyncReturns } from 'node:child_process';
 import {
   chmodSync,
   existsSync,
-  linkSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -463,16 +462,14 @@ test('nix-post-build-hook.sh fails open silently (exit 0, empty stdout/stderr) o
     // exercises ECONNREFUSED transport failure alongside the HTTP 503 JSON refusal above.
     const closedStateDir = join(closedUdsRoot, 'smoothpeer');
     mkdirSync(closedStateDir, { recursive: true });
-    const transientSock = join(closedStateDir, 'transient.sock');
     const closedBrokerSock = join(closedStateDir, 'broker.sock');
-    const transientServer = Bun.serve({
-      unix: transientSock,
-      fetch() {
-        return new Response('unavailable', { status: 503 });
-      },
-    });
-    linkSync(transientSock, closedBrokerSock);
-    await transientServer.stop(true);
+    const bindClosed = Bun.spawnSync([
+      'python3',
+      '-c',
+      'import socket, sys; s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM); s.bind(sys.argv[1]); s.close()',
+      closedBrokerSock,
+    ]);
+    expect(bindClosed.exitCode, bindClosed.stderr.toString()).toBe(0);
     expect(statSync(closedBrokerSock).isSocket()).toBe(true);
 
     // A local cache server that rejects uploads with 401/500.

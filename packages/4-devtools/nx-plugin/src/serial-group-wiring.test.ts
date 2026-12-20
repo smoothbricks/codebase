@@ -176,16 +176,20 @@ describe('the real-APFS serial groups of this repository', () => {
     const shipping = Object.keys(
       createTaskGraph(graph, {}, ['cowshed'], ['cli-native', 'napi-native'], 'production', {}).tasks,
     );
+    const hostExtras = Object.keys(
+      createTaskGraph(graph, {}, ['nx-plugin', 'cli', 'statebus-consumer'], ['test-host'], undefined, {}).tasks,
+    ).concat(Object.keys(createTaskGraph(graph, {}, ['statebus-core'], ['verify-packages'], undefined, {}).tasks));
     const landSet = [
       ...new Set([
         ...planned(['lint', 'test', 'build', DEVICE_GROUP, HOST_GROUP, HOST_NAPI, 'cargo-lint-cross']),
         ...shipping,
+        ...hostExtras,
       ]),
     ].sort();
     const gateSandbox = `${ROOT_PROJECT}:gate-sandbox`;
     expect(planned(['gate']).filter((id) => id !== gate && id !== gateSandbox && id !== hostGate)).toEqual(landSet);
     expect(planned(['host-e2e']).filter((id) => id !== hostGate)).toEqual(
-      planned([DEVICE_GROUP, HOST_GROUP, HOST_NAPI]),
+      [...new Set([...planned([DEVICE_GROUP, HOST_GROUP, HOST_NAPI]), ...hostExtras])].sort(),
     );
     expect(planned(['test'])).not.toContain(device);
     expect(planned(['test'])).not.toContain(host);

@@ -662,7 +662,27 @@ async function plantDeclaredOutputs(
 
 describe('publish collect containment probe against the resolved graph', () => {
   it('collects cowshed tsc-js and macos platform trees without overlap', async () => {
-    const projects = await readProjectTargets(join(import.meta.dir, '../../../../..'));
+    const repoRoot = join(import.meta.dir, '../../../../..');
+    const previousSocketDir = process.env.NX_SOCKET_DIR;
+    const previousDaemonSocketDir = process.env.NX_DAEMON_SOCKET_DIR;
+    let probeSocketDir: string | undefined;
+    let projects: Awaited<ReturnType<typeof readProjectTargets>>;
+    try {
+      // Reading the real workspace graph inside a cowshed sandbox needs a short socket dir belonging
+      // to this workspace (isolate-nx-env.ts unsets NX_SOCKET_DIR for foreign fixture repos).
+      if (process.env.COWSHED_RUNTIME_LINK) {
+        probeSocketDir = await mkdtemp(join(process.env.COWSHED_RUNTIME_LINK, 'cp-'));
+        process.env.NX_SOCKET_DIR = probeSocketDir;
+        process.env.NX_DAEMON_SOCKET_DIR = probeSocketDir;
+      }
+      projects = await readProjectTargets(repoRoot);
+    } finally {
+      if (previousSocketDir === undefined) delete process.env.NX_SOCKET_DIR;
+      else process.env.NX_SOCKET_DIR = previousSocketDir;
+      if (previousDaemonSocketDir === undefined) delete process.env.NX_DAEMON_SOCKET_DIR;
+      else process.env.NX_DAEMON_SOCKET_DIR = previousDaemonSocketDir;
+      if (probeSocketDir !== undefined) await rm(probeSocketDir, { recursive: true, force: true });
+    }
     const cowshed = projects.find((project) => project.project === 'cowshed');
     // The inferred aggregate declares an explicit empty output list, so a
     // cached replay of `build` can never restore bytes its children own.

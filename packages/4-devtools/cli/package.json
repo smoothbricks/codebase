@@ -140,7 +140,7 @@
           "bunToolchain"
         ],
         "options": {
-          "command": "bun test --timeout=0 --timings=test-timings.json --shard=1/8",
+          "command": "bun test --timeout=0 --timings=test-timings.json --shard=1/8 --path-ignore-patterns='**/*-host.test.ts'",
           "cwd": "{projectRoot}",
           "idleTimeoutMs": 180000,
           "killAfterMs": 10000
@@ -157,7 +157,7 @@
           "bunToolchain"
         ],
         "options": {
-          "command": "bun test --timeout=0 --timings=test-timings.json --shard=2/8",
+          "command": "bun test --timeout=0 --timings=test-timings.json --shard=2/8 --path-ignore-patterns='**/*-host.test.ts'",
           "cwd": "{projectRoot}",
           "idleTimeoutMs": 180000,
           "killAfterMs": 10000
@@ -174,7 +174,7 @@
           "bunToolchain"
         ],
         "options": {
-          "command": "bun test --timeout=0 --timings=test-timings.json --shard=3/8",
+          "command": "bun test --timeout=0 --timings=test-timings.json --shard=3/8 --path-ignore-patterns='**/*-host.test.ts'",
           "cwd": "{projectRoot}",
           "idleTimeoutMs": 180000,
           "killAfterMs": 10000
@@ -191,7 +191,7 @@
           "bunToolchain"
         ],
         "options": {
-          "command": "bun test --timeout=0 --timings=test-timings.json --shard=4/8",
+          "command": "bun test --timeout=0 --timings=test-timings.json --shard=4/8 --path-ignore-patterns='**/*-host.test.ts'",
           "cwd": "{projectRoot}",
           "idleTimeoutMs": 180000,
           "killAfterMs": 10000
@@ -208,7 +208,7 @@
           "bunToolchain"
         ],
         "options": {
-          "command": "bun test --timeout=0 --timings=test-timings.json --shard=5/8",
+          "command": "bun test --timeout=0 --timings=test-timings.json --shard=5/8 --path-ignore-patterns='**/*-host.test.ts'",
           "cwd": "{projectRoot}",
           "idleTimeoutMs": 180000,
           "killAfterMs": 10000
@@ -225,7 +225,7 @@
           "bunToolchain"
         ],
         "options": {
-          "command": "bun test --timeout=0 --timings=test-timings.json --shard=6/8",
+          "command": "bun test --timeout=0 --timings=test-timings.json --shard=6/8 --path-ignore-patterns='**/*-host.test.ts'",
           "cwd": "{projectRoot}",
           "idleTimeoutMs": 180000,
           "killAfterMs": 10000
@@ -242,7 +242,7 @@
           "bunToolchain"
         ],
         "options": {
-          "command": "bun test --timeout=0 --timings=test-timings.json --shard=7/8",
+          "command": "bun test --timeout=0 --timings=test-timings.json --shard=7/8 --path-ignore-patterns='**/*-host.test.ts'",
           "cwd": "{projectRoot}",
           "idleTimeoutMs": 180000,
           "killAfterMs": 10000
@@ -259,7 +259,23 @@
           "bunToolchain"
         ],
         "options": {
-          "command": "bun test --timeout=0 --timings=test-timings.json --shard=8/8",
+          "command": "bun test --timeout=0 --timings=test-timings.json --shard=8/8 --path-ignore-patterns='**/*-host.test.ts'",
+          "cwd": "{projectRoot}",
+          "idleTimeoutMs": 180000,
+          "killAfterMs": 10000
+        }
+      },
+      "test-host": {
+        "executor": "@smoothbricks/nx-plugin:bounded-exec",
+        "cache": true,
+        "inputs": [
+          "...",
+          "default",
+          "^dependencyDefault",
+          "bunToolchain"
+        ],
+        "options": {
+          "command": "bun test --timeout=0 ./src/monorepo/git-config-host.test.ts",
           "cwd": "{projectRoot}",
           "idleTimeoutMs": 180000,
           "killAfterMs": 10000

@@ -637,7 +637,6 @@
           "test-shard18",
           "test-shard19",
           "test-shard20",
-          "test-host",
           "test-go-bins",
           "test-pool-silence",
           "test-results-runtime",
@@ -1346,7 +1345,7 @@
           "go-progress-stdlib-cache"
         ],
         "options": {
-          "command": "bun test --timeout=0 ./src/executors/bounded-exec/ram-temp-host.test.ts ./src/executors/bounded-exec/executor-host.test.ts ./src/executors/bounded-exec/go-progress-host.test.ts ./src/executors/bounded-exec/cargo-progress-host.test.ts ./src/nx-daemon-stop-host.test.ts ./src/nx-daemon-watch-stream-host.test.ts ./src/executors/bounded-exec/hang-diagnostics-host.test.ts",
+          "command": "bun test --timeout=0 ./src/executors/bounded-exec/ram-temp-host.test.ts ./src/executors/bounded-exec/executor-host.test.ts ./src/executors/bounded-exec/go-progress-host.test.ts ./src/executors/bounded-exec/cargo-progress-host.test.ts ./src/nx-daemon-stop-host.test.ts ./src/nx-daemon-watch-stream-host.test.ts ./src/executors/bounded-exec/hang-diagnostics-host.test.ts ./src/executors/bounded-exec/executor-probes-host.test.ts ./src/graph-input-contract-host.test.ts",
           "cwd": "{projectRoot}",
           "env": {
             "COWSHED_EXECUTABLE": "{workspaceRoot}/packages/6-platform/cowshed/bin/cowshed",

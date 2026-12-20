@@ -20,7 +20,7 @@
         "cwd": "{workspaceRoot}"
       }
     },
-    "test": {
+    "test-host": {
       "executor": "nx:noop",
       "dependsOn": [
         {

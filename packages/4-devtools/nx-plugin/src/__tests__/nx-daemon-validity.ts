@@ -191,6 +191,27 @@ async function daemonRecord(workspace: string): Promise<DaemonRecord | null> {
   return typia.json.assertParse<DaemonRecord>(text);
 }
 
+/**
+ * Like `daemonRecord`, for `watchUntil` predicates: Nx does not replace its daemon record atomically,
+ * so a watcher event can fire while the file is truncated or mid-write (empty / partial JSON).
+ */
+async function daemonRecordIfComplete(workspace: string): Promise<DaemonRecord | null> {
+  let text: string;
+  try {
+    text = await readFile(recordPath(workspace), 'utf8');
+  } catch (error) {
+    if (isAbsent(error)) return null;
+    throw error;
+  }
+  if (text.length === 0) return null;
+  try {
+    return typia.json.assertParse<DaemonRecord>(text);
+  } catch (error) {
+    if (error instanceof SyntaxError) return null;
+    throw error;
+  }
+}
+
 async function recordedPid(workspace: string): Promise<number> {
   const record = await daemonRecord(workspace);
   if (record === null) throw new Error(`no daemon record at ${recordPath(workspace)}`);
@@ -547,7 +568,7 @@ async function startKeptDaemon(workspace: string, env: Record<string, string>): 
       dirname(recordPath(workspace)),
       'the kept daemon to write its record',
       async () => {
-        const current = await daemonRecord(workspace);
+        const current = await daemonRecordIfComplete(workspace);
         if (current === null || current.processId !== kept.pid) return null;
         recorded.resolve();
         return current;
@@ -577,7 +598,7 @@ function replacementAfter({ workspace, previous, action, what }: Replacement): P
     dirname(recordPath(workspace)),
     what,
     async () => {
-      const record = await daemonRecord(workspace);
+      const record = await daemonRecordIfComplete(workspace);
       return record !== null && record.processId !== previous ? record : null;
     },
     action,
