@@ -36,6 +36,7 @@ export type CExpr =
   | { k: 'u32shift'; op: CU32ShiftOp; a: CExpr; b: CExpr }
   | { k: 'u32tonat'; op: CU32ToNatOp; a: CExpr }
   | { k: 'u32fromnat'; a: CExpr }
+  | { k: 'booltonat'; a: CExpr }
   | { k: 'cmp'; op: CRel; ty: 'nat' | 'u32'; a: CExpr; b: CExpr }
   | { k: 'append'; el: CTy; a: CExpr; b: CExpr }
   | { k: 'nil'; el: CTy }
@@ -337,6 +338,7 @@ function exprChildren(e: CExpr): CExpr[] {
     case 'u32un':
     case 'u32tonat':
     case 'u32fromnat':
+    case 'booltonat':
       return [e.a];
     case 'cons':
       return [e.h, e.t];
@@ -981,6 +983,8 @@ ${initLines}
         return `bend_u32_${e.op}(${cExpr(e.a)})`;
       case 'u32fromnat':
         return `bend_u32_from_nat(${cExpr(e.a)})`;
+      case 'booltonat':
+        return `(${cExpr(e.a)} ? UINT64_C(1) : UINT64_C(0))`;
       case 'cmp':
         return `(${cExpr(e.a)} ${e.op} ${cExpr(e.b)})`;
       case 'nil':

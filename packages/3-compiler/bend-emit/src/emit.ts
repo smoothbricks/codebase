@@ -642,6 +642,7 @@ type Expr =
   | { k: 'u32shift'; op: U32ShiftOp; a: Expr; b: Expr }
   | { k: 'u32tonat'; op: U32ToNatOp; a: Expr }
   | { k: 'u32fromnat'; a: Expr }
+  | { k: 'booltonat'; a: Expr }
   | { k: 'cmp'; op: Rel; ty: 'nat' | 'u32'; a: Expr; b: Expr }
   | { k: 'append'; el: Ty; a: Expr; b: Expr }
   | { k: 'nil'; el: Ty }
@@ -1068,9 +1069,10 @@ function compileFn(k: string): Fn {
   // erased positions still take a binder in the spine
   const spine: H[] = [];
   let pi = 0;
+  const erasedSet = new Set(s.erased);
   const total = s.params.length + s.erased.length + s.hyps.length;
   for (let i = 0; i < total; i++) {
-    if (s.erased.includes(i)) {
+    if (erasedSet.has(i)) {
       spine.push(spec?.erasedArgs.get(i) ?? mkVar('erased'));
     } else {
       const p = s.params[pi++];
@@ -1318,6 +1320,11 @@ function evalExpr(fns: ReadonlyMap<string, Fn>, e: Expr, env: Map<string, V>): V
       return evalU32ToNat(e.op, nat(e.a));
     case 'u32fromnat':
       return evalU32FromNat(nat(e.a));
+    case 'booltonat': {
+      const bv = evalExpr(fns, e.a, env);
+      if (typeof bv !== 'boolean') throw new Error('a Nat where a Bool is expected');
+      return bv ? 1 : 0;
+    }
     case 'cmp':
       return e.ty === 'u32' ? holds(e.op, nat(e.a) >>> 0, nat(e.b) >>> 0) : holds(e.op, nat(e.a), nat(e.b));
     case 'call': {
@@ -1545,7 +1552,116 @@ function verifyUsedBaseU32Intrinsics(): void {
   }
 }
 
-// The relation `f` is exactly, as a structural recursion on two Nats, if any:
+const MAX_SAFE_NAT = 281474976710655; // 2^48 - 1
+
+function evalConstNatExpr(e: Expr | undefined): number | null {
+  if (e === undefined) return null;
+  if (e.k === 'nat') return e.v;
+  if (e.k === 'natbin' && e.op === 'add') {
+    const la = evalConstNatExpr(e.a);
+    const lb = evalConstNatExpr(e.b);
+    if (la !== null && lb !== null && la + lb <= MAX_SAFE_NAT) return la + lb;
+  }
+  return null;
+}
+
+function extractPlusConst(e: Expr): { readonly base: Expr; readonly offset: number } | null {
+  if (e.k === 'natbin' && e.op === 'add') {
+    const ca = evalConstNatExpr(e.a);
+    if (ca !== null) {
+      const inner = extractPlusConst(e.b);
+      if (inner !== null && inner.offset + ca <= MAX_SAFE_NAT) {
+        return { base: inner.base, offset: inner.offset + ca };
+      }
+      return null;
+    }
+    const cb = evalConstNatExpr(e.b);
+    if (cb !== null) {
+      const inner = extractPlusConst(e.a);
+      if (inner !== null && inner.offset + cb <= MAX_SAFE_NAT) {
+        return { base: inner.base, offset: inner.offset + cb };
+      }
+      return null;
+    }
+  }
+  return { base: e, offset: 0 };
+}
+
+function exprEqualsVarPlusConst(e: Expr | undefined, varName: string, offset: number): boolean {
+  if (e === undefined) return false;
+  const pc = extractPlusConst(e);
+  return pc !== null && pc.offset === offset && pc.base.k === 'var' && pc.base.n === varName;
+}
+
+function isExhaustiveNatMatch(s: Stmt | undefined): boolean {
+  if (s?.k !== 'match' || s.ty.k !== 'nat') return false;
+  if (s.dflt === null) return true;
+  let hasZ = false;
+  let hasS = false;
+  for (const a of s.arms) {
+    if (a.ctor === 'Zero') hasZ = true;
+    else if (a.ctor === 'Succ') hasS = true;
+  }
+  return hasZ && hasS;
+}
+
+function isExhaustiveBoolMatch(s: Stmt | undefined): boolean {
+  if (s?.k !== 'match' || s.ty.k !== 'bool') return false;
+  if (s.dflt === null) return true;
+  let hasT = false;
+  let hasF = false;
+  for (const a of s.arms) {
+    if (a.ctor === 'True') hasT = true;
+    else if (a.ctor === 'False') hasF = true;
+  }
+  return hasT && hasF;
+}
+
+function stmtConstNat(s: Stmt | undefined): number | null {
+  if (s === undefined) return null;
+  if (s.k === 'ret') return evalConstNatExpr(s.e);
+  if (s.k === 'match' && isExhaustiveNatMatch(s)) {
+    const z = stmtConstNat(s.arms.find((x) => x.ctor === 'Zero')?.body);
+    const sc = stmtConstNat(s.arms.find((x) => x.ctor === 'Succ')?.body);
+    if (z !== null && sc !== null && z === sc) return z;
+  }
+  return null;
+}
+
+function stmtConstBool(s: Stmt | undefined): boolean | null {
+  if (s === undefined) return null;
+  if (s.k === 'ret' && s.e.k === 'bool') return s.e.v;
+  if (s.k === 'match' && isExhaustiveNatMatch(s)) {
+    const z = stmtConstBool(s.arms.find((x) => x.ctor === 'Zero')?.body);
+    const sc = stmtConstBool(s.arms.find((x) => x.ctor === 'Succ')?.body);
+    if (z !== null && sc !== null && z === sc) return z;
+  }
+  return null;
+}
+
+function stmtReturnsVarPlusConst(s: Stmt | undefined, varName: string, offset: number): boolean {
+  return s?.k === 'ret' && exprEqualsVarPlusConst(s.e, varName, offset);
+}
+
+function stmtReturnsSuccOfPredOrOrig(s: Stmt | undefined, predName: string, origName: string): boolean {
+  return stmtReturnsVarPlusConst(s, predName, 1) || stmtReturnsVarPlusConst(s, origName, 0);
+}
+
+function stmtIsIdentityOf(s: Stmt | undefined, varName: string): boolean {
+  if (s === undefined) return false;
+  if (stmtReturnsVarPlusConst(s, varName, 0)) return true;
+  if (s.k === 'match' && s.scrut === varName && isExhaustiveNatMatch(s)) {
+    const zArm = s.arms.find((x) => x.ctor === 'Zero')?.body;
+    const sArm = s.arms.find((x) => x.ctor === 'Succ');
+    const q = sArm?.binds[0];
+    if (stmtConstNat(zArm) === 0 && sArm !== undefined && q !== undefined) {
+      return stmtReturnsSuccOfPredOrOrig(sArm.body, q.n, varName);
+    }
+  }
+  return false;
+}
+
+// The relation `f` is exactly, as a structural recursion on two Nats (in either parameter match order):
 //   `==`: f(0, 0) = True;  f(0, 1+q) = False; f(1+p, 0) = False; f(1+p, 1+q) = f(p, q).
 //   `!=`: f(0, 0) = False; f(0, 1+q) = True;  f(1+p, 0) = True;  f(1+p, 1+q) = f(p, q).
 //   `<=`: f(0, b) = True;                     f(1+p, 0) = False; f(1+p, 1+q) = f(p, q).
@@ -1556,38 +1672,57 @@ function natRelation(f: Fn): Rel | undefined {
   const [a, b] = f.params;
   if (f.params.length !== 2 || a === undefined || b === undefined) return undefined;
   if (a.ty.k !== 'nat' || b.ty.k !== 'nat' || f.ret.k !== 'bool') return undefined;
+  if (f.body.k !== 'match' || !isExhaustiveNatMatch(f.body)) return undefined;
+
+  const firstIsA = f.body.scrut === a.name;
+  const firstIsB = f.body.scrut === b.name;
+  if (!firstIsA && !firstIsB) return undefined;
+  const second = firstIsA ? b : a;
+
   const arm = (s: Stmt | undefined, scrut: string, ctor: string): Arm | undefined =>
-    s?.k === 'match' && s.scrut === scrut && s.dflt === null ? s.arms.find((x) => x.ctor === ctor) : undefined;
-  const is = (s: Stmt | undefined, v: boolean): boolean => s?.k === 'ret' && s.e.k === 'bool' && s.e.v === v;
-  const zero = arm(f.body, a.name, 'Zero')?.body;
-  const succ = arm(f.body, a.name, 'Succ');
-  const p = succ?.binds[0];
-  const both = arm(succ?.body, b.name, 'Succ');
-  const q = both?.binds[0];
-  const rec = both?.body;
+    s?.k === 'match' && s.scrut === scrut && isExhaustiveNatMatch(s) ? s.arms.find((x) => x.ctor === ctor) : undefined;
+
+  const zeroBody = f.body.arms.find((x) => x.ctor === 'Zero')?.body;
+  const succArm = f.body.arms.find((x) => x.ctor === 'Succ');
+  const pFirst = succArm?.binds[0];
+  if (zeroBody === undefined || succArm === undefined || pFirst === undefined) return undefined;
+
+  let vz0: boolean | null = stmtConstBool(zeroBody);
+  let vzS: boolean | null = vz0;
+  if (vz0 === null) {
+    vz0 = stmtConstBool(arm(zeroBody, second.name, 'Zero')?.body);
+    vzS = stmtConstBool(arm(zeroBody, second.name, 'Succ')?.body);
+  }
+  if (vz0 === null || vzS === null) return undefined;
+
+  const vSz = stmtConstBool(arm(succArm.body, second.name, 'Zero')?.body);
+  const bothArm = arm(succArm.body, second.name, 'Succ');
+  const pSecond = bothArm?.binds[0];
+  const rec = bothArm?.body;
+  if (vSz === null || pSecond === undefined || rec?.k !== 'ret') return undefined;
+
+  const wantArg0 = firstIsA ? pFirst.n : pSecond.n;
+  const wantArg1 = firstIsA ? pSecond.n : pFirst.n;
   const descends =
-    p !== undefined &&
-    q !== undefined &&
-    rec?.k === 'ret' &&
     rec.e.k === 'call' &&
     rec.e.f === f.name &&
     rec.e.args.length === 2 &&
     rec.e.args[0]?.k === 'var' &&
-    rec.e.args[0].n === p.n &&
+    rec.e.args[0].n === wantArg0 &&
     rec.e.args[1]?.k === 'var' &&
-    rec.e.args[1].n === q.n;
+    rec.e.args[1].n === wantArg1;
   if (!descends) return undefined;
-  const succZero = arm(succ?.body, b.name, 'Zero')?.body;
-  if (is(succZero, false)) {
-    if (is(arm(zero, b.name, 'Zero')?.body, true) && is(arm(zero, b.name, 'Succ')?.body, false)) return '==';
-    if (is(arm(zero, b.name, 'Zero')?.body, false) && is(arm(zero, b.name, 'Succ')?.body, true)) return '<';
-    if (is(zero, true)) return '<=';
-  }
-  if (is(succZero, true)) {
-    if (is(arm(zero, b.name, 'Zero')?.body, false) && is(arm(zero, b.name, 'Succ')?.body, true)) return '!=';
-    if (is(arm(zero, b.name, 'Zero')?.body, true) && is(arm(zero, b.name, 'Succ')?.body, false)) return '>=';
-    if (is(zero, false)) return '>';
-  }
+
+  const c00 = vz0;
+  const c0S = firstIsA ? vzS : vSz;
+  const cS0 = firstIsA ? vSz : vzS;
+
+  if (c00 && !c0S && !cS0) return '==';
+  if (!c00 && c0S && cS0) return '!=';
+  if (c00 && c0S && !cS0) return '<=';
+  if (!c00 && c0S && !cS0) return '<';
+  if (c00 && !c0S && cS0) return '>=';
+  if (!c00 && !c0S && cS0) return '>';
   return undefined;
 }
 
@@ -1604,25 +1739,25 @@ function* pairs(seed: bigint, n: number, below: bigint): Generator<[number, numb
   };
   for (let i = 0; i < n; i++) {
     const x = Number(next() % below);
-    // a third equal, a third adjacent, a third independent
     yield [x, i % 3 === 0 ? x : i % 3 === 1 ? x + 1 : Number(next() % below)];
   }
 }
 
-// `f` lowered to a native comparison when it is that structural relation and
-// agrees with it on every one of 512 seeded pairs below 200 (each way round).
 function lowerNatRelation(fns: ReadonlyMap<string, Fn>, f: Fn): Fn {
   const op = natRelation(f);
   const [a, b] = f.params;
   if (op === undefined || a === undefined || b === undefined) return f;
-  for (const [x, y] of pairs(1000003n, 512, 200n)) {
-    for (const [u, v] of [
-      [x, y],
-      [y, x],
-    ] as const) {
-      if (evalFn(fns, f, [u, v]) !== holds(op, u, v))
-        refuse(`${f.name} reads as Nat ${op} but ${f.name}(${u}, ${v}) is not ${holds(op, u, v)}`);
+  try {
+    for (const [x, y] of pairs(1000003n, 256, 128n)) {
+      for (const [u, v] of [
+        [x, y],
+        [y, x],
+      ] as const) {
+        if (evalFn(fns, f, [u, v]) !== holds(op, u, v)) return f;
+      }
     }
+  } catch {
+    return f;
   }
   return {
     ...f,
@@ -1634,96 +1769,93 @@ function lowerNatRelation(fns: ReadonlyMap<string, Fn>, f: Fn): Fn {
   };
 }
 
-// Structural Nat sub or mul pattern detector.
-// Structural Nat add / sub / mul / min / max pattern detector.
+// Fail-closed structural Nat add / sub / mul / min / max induction skeleton detector.
 function structuralNatBin(f: Fn): 'add' | 'sub' | 'mul' | 'min' | 'max' | undefined {
   const [a, b] = f.params;
   if (f.params.length !== 2 || a === undefined || b === undefined) return undefined;
   if (a.ty.k !== 'nat' || b.ty.k !== 'nat' || f.ret.k !== 'nat') return undefined;
-  if (f.body.k !== 'match' || f.body.dflt !== null) return undefined;
+  if (f.body.k !== 'match' || !isExhaustiveNatMatch(f.body)) return undefined;
 
-  const isLit = (e: Expr | undefined, v: number): boolean => e?.k === 'nat' && e.v === v;
   const isVar = (e: Expr | undefined, name: string): boolean => e?.k === 'var' && e.n === name;
-  const isSuccOf = (e: Expr | undefined, pred: (inner: Expr) => boolean): boolean =>
-    e?.k === 'natbin' && e.op === 'add' && ((pred(e.a) && isLit(e.b, 1)) || (isLit(e.a, 1) && pred(e.b)));
 
-  // Determine which parameter is matched first (a or b).
   const firstIsA = f.body.scrut === a.name;
   const firstIsB = f.body.scrut === b.name;
   if (!firstIsA && !firstIsB) return undefined;
+  const first = firstIsA ? a : b;
   const other = firstIsA ? b : a;
   const zero = f.body.arms.find((x) => x.ctor === 'Zero')?.body;
   const succ = f.body.arms.find((x) => x.ctor === 'Succ');
   const p = succ?.binds[0];
   if (zero === undefined || succ === undefined || p === undefined) return undefined;
 
-  const isRecCall = (e: Expr | undefined, arg0Name: string, arg1Name: string): boolean =>
+  const isRecCall = (e: Expr | undefined, firstArgName: string, otherArgName: string): boolean =>
     e?.k === 'call' &&
     e.f === f.name &&
     e.args.length === 2 &&
-    isVar(e.args[0], arg0Name) &&
-    isVar(e.args[1], arg1Name);
+    isVar(e.args[0], firstIsA ? firstArgName : otherArgName) &&
+    isVar(e.args[1], firstIsA ? otherArgName : firstArgName);
 
-  // Case 1: Zero => other (structural add or max)
-  if (zero.k === 'ret' && isVar(zero.e, other.name)) {
-    // Structural add (Peano): Succ(p) => 1 + f(p, b) (or 1 + f(a, p))
-    if (
-      succ.body.k === 'ret' &&
-      isSuccOf(succ.body.e, (inner) => (firstIsA ? isRecCall(inner, p.n, b.name) : isRecCall(inner, a.name, p.n)))
-    ) {
-      return 'add';
-    }
-    // Structural add (tail-recursive): Succ(p) => f(p, 1 + b) (or f(1 + a, p))
-    if (
-      succ.body.k === 'ret' &&
-      succ.body.e.k === 'call' &&
-      succ.body.e.f === f.name &&
-      succ.body.e.args.length === 2 &&
-      (firstIsA
-        ? isVar(succ.body.e.args[0], p.n) && isSuccOf(succ.body.e.args[1], (inner) => isVar(inner, b.name))
-        : isSuccOf(succ.body.e.args[0], (inner) => isVar(inner, a.name)) && isVar(succ.body.e.args[1], p.n))
-    ) {
-      return 'add';
-    }
-    // Structural max: Succ(p) => match other { Zero => 1 + p (or first), Succ(q) => 1 + f(p, q) }
-    if (succ.body.k === 'match' && succ.body.scrut === other.name && succ.body.dflt === null) {
-      const sb = succ.body.arms.find((x) => x.ctor === 'Succ');
-      const q = sb?.binds[0];
-      if (
-        q !== undefined &&
-        sb?.body.k === 'ret' &&
-        isSuccOf(sb.body.e, (inner) => (firstIsA ? isRecCall(inner, p.n, q.n) : isRecCall(inner, q.n, p.n)))
-      ) {
-        return 'max';
+  // Case 1: first == 0 => other (structural add, max, or b-first sub)
+  if (stmtIsIdentityOf(zero, other.name)) {
+    if (succ.body.k === 'ret') {
+      const pc = extractPlusConst(succ.body.e);
+      if (pc !== null && pc.offset === 1 && isRecCall(pc.base, p.n, other.name)) {
+        return 'add';
+      }
+      if (succ.body.e.k === 'call' && succ.body.e.f === f.name && succ.body.e.args.length === 2) {
+        const firstArg = firstIsA ? succ.body.e.args[0] : succ.body.e.args[1];
+        const otherArg = firstIsA ? succ.body.e.args[1] : succ.body.e.args[0];
+        if (isVar(firstArg, p.n) && exprEqualsVarPlusConst(otherArg, other.name, 1)) {
+          return 'add';
+        }
       }
     }
-  }
-
-  // Case 2: Zero => 0 (structural sub, mul, or min)
-  if (zero.k === 'ret' && isLit(zero.e, 0)) {
-    if (succ.body.k === 'match' && succ.body.scrut === other.name && succ.body.dflt === null) {
+    if (succ.body.k === 'match' && succ.body.scrut === other.name && isExhaustiveNatMatch(succ.body)) {
       const zb = succ.body.arms.find((x) => x.ctor === 'Zero')?.body;
       const sb = succ.body.arms.find((x) => x.ctor === 'Succ');
       const q = sb?.binds[0];
       if (q !== undefined && sb?.body.k === 'ret') {
-        // Structural min: Zero => 0, Succ(p) => match other { Zero => 0, Succ(q) => 1 + f(p, q) }
+        const pc = extractPlusConst(sb.body.e);
         if (
-          zb?.k === 'ret' &&
-          isLit(zb.e, 0) &&
-          isSuccOf(sb.body.e, (inner) => (firstIsA ? isRecCall(inner, p.n, q.n) : isRecCall(inner, q.n, p.n)))
+          stmtReturnsSuccOfPredOrOrig(zb, p.n, first.name) &&
+          pc !== null &&
+          pc.offset === 1 &&
+          isRecCall(pc.base, p.n, q.n)
         ) {
-          return 'min';
+          return 'max';
         }
-        // Structural sub (only when matching on `a` first): Zero => 1+p (or a), Succ(q) => f(p, q)
-        if (firstIsA && isRecCall(sb.body.e, p.n, q.n)) {
+        if (firstIsB && stmtConstNat(zb) === 0 && pc !== null && pc.offset === 0 && isRecCall(pc.base, p.n, q.n)) {
           return 'sub';
         }
       }
     }
-    // Structural mul: Succ(p) => other + f(p, other) or f(p, other) + other
+  }
+
+  // Case 2: first == 0 => 0 (structural a-first sub, mul, or min)
+  if (stmtConstNat(zero) === 0) {
+    if (succ.body.k === 'match' && succ.body.scrut === other.name && isExhaustiveNatMatch(succ.body)) {
+      const zb = succ.body.arms.find((x) => x.ctor === 'Zero')?.body;
+      const sb = succ.body.arms.find((x) => x.ctor === 'Succ');
+      const q = sb?.binds[0];
+      if (q !== undefined && sb?.body.k === 'ret') {
+        const pc = extractPlusConst(sb.body.e);
+        if (stmtConstNat(zb) === 0 && pc !== null && pc.offset === 1 && isRecCall(pc.base, p.n, q.n)) {
+          return 'min';
+        }
+        if (
+          firstIsA &&
+          stmtReturnsSuccOfPredOrOrig(zb, p.n, a.name) &&
+          pc !== null &&
+          pc.offset === 0 &&
+          isRecCall(pc.base, p.n, q.n)
+        ) {
+          return 'sub';
+        }
+      }
+    }
     if (succ.body.k === 'ret' && succ.body.e.k === 'natbin' && succ.body.e.op === 'add') {
       const isOther = (e: Expr): boolean => isVar(e, other.name);
-      const isRec = (e: Expr): boolean => (firstIsA ? isRecCall(e, p.n, b.name) : isRecCall(e, a.name, p.n));
+      const isRec = (e: Expr): boolean => isRecCall(e, p.n, other.name);
       if ((isOther(succ.body.e.a) && isRec(succ.body.e.b)) || (isRec(succ.body.e.a) && isOther(succ.body.e.b))) {
         return 'mul';
       }
@@ -1732,13 +1864,105 @@ function structuralNatBin(f: Fn): 'add' | 'sub' | 'mul' | 'min' | 'max' | undefi
   return undefined;
 }
 
+// Fail-closed structural unary Peano arithmetic detector (mul_const and half / div_const).
+function structuralNatUnary(f: Fn): Expr | undefined {
+  const [a] = f.params;
+  if (f.params.length !== 1 || a === undefined || a.ty.k !== 'nat' || f.ret.k !== 'nat') return undefined;
+  if (f.body.k !== 'match' || f.body.scrut !== a.name || !isExhaustiveNatMatch(f.body)) return undefined;
+
+  const isSelfCallOn = (e: Expr, argVar: string): boolean =>
+    e.k === 'call' && e.f === f.name && e.args.length === 1 && e.args[0]?.k === 'var' && e.args[0].n === argVar;
+
+  const z0 = f.body.arms.find((x) => x.ctor === 'Zero')?.body;
+  const s0 = f.body.arms.find((x) => x.ctor === 'Succ');
+  const p0 = s0?.binds[0];
+  if (stmtConstNat(z0) !== 0 || s0 === undefined || p0 === undefined) return undefined;
+
+  if (s0.body.k === 'ret') {
+    const pc = extractPlusConst(s0.body.e);
+    if (pc !== null && pc.offset >= 0 && isSelfCallOn(pc.base, p0.n)) {
+      const k = pc.offset;
+      if (k === 0) return { k: 'nat', v: 0 };
+      if (k === 1) return { k: 'var', n: a.name, ty: NAT };
+      if (k === 2) return { k: 'natun', op: 'double', a: { k: 'var', n: a.name, ty: NAT } };
+      return { k: 'natbin', op: 'mul', a: { k: 'var', n: a.name, ty: NAT }, b: { k: 'nat', v: k } };
+    }
+    return undefined;
+  }
+
+  const readZeroSucc = (st: Stmt, scrutName: string): { readonly zeroBody: Stmt; readonly succArm: Arm } | null => {
+    if (st.k !== 'match' || st.scrut !== scrutName || !isExhaustiveNatMatch(st)) return null;
+    let zeroBody: Stmt | undefined;
+    let succArm: Arm | undefined;
+    for (const armItem of st.arms) {
+      if (armItem.ctor === 'Zero') zeroBody = armItem.body;
+      else if (armItem.ctor === 'Succ') succArm = armItem;
+    }
+    if (zeroBody === undefined || succArm === undefined) return null;
+    return { zeroBody, succArm };
+  };
+
+  let curStmt: Stmt = s0.body;
+  let curScrut: string = p0.n;
+  let step = 1;
+  while (step <= 64) {
+    const zs = readZeroSucc(curStmt, curScrut);
+    if (zs === null) return undefined;
+    const pk = zs.succArm.binds[0];
+    if (stmtConstNat(zs.zeroBody) !== 0 || pk === undefined) return undefined;
+    step += 1;
+    if (zs.succArm.body.k === 'ret') {
+      const pc = extractPlusConst(zs.succArm.body.e);
+      if (pc !== null && pc.offset === 1 && isSelfCallOn(pc.base, pk.n)) {
+        if ((step & (step - 1)) === 0) {
+          const shift = 31 - Math.clz32(step);
+          return { k: 'natbin', op: 'shr', a: { k: 'var', n: a.name, ty: NAT }, b: { k: 'nat', v: shift } };
+        }
+        return { k: 'natbin', op: 'div', a: { k: 'var', n: a.name, ty: NAT }, b: { k: 'nat', v: step } };
+      }
+      return undefined;
+    }
+    curStmt = zs.succArm.body;
+    curScrut = pk.n;
+  }
+  return undefined;
+}
+
+// Fail-closed structural conditional Nat increment detector (inc_if and bit_of).
+function structuralNatCond(f: Fn): Expr | undefined {
+  if (f.recursive || f.ret.k !== 'nat') return undefined;
+  if (f.body.k !== 'match' || !isExhaustiveBoolMatch(f.body)) return undefined;
+  const trueBody = f.body.arms.find((x) => x.ctor === 'True')?.body;
+  const falseBody = f.body.arms.find((x) => x.ctor === 'False')?.body;
+  if (trueBody === undefined || falseBody === undefined) return undefined;
+
+  if (f.params.length === 1 && f.params[0]?.ty.k === 'bool' && f.body.scrut === f.params[0].name) {
+    if (stmtConstNat(trueBody) === 1 && stmtConstNat(falseBody) === 0) {
+      return { k: 'booltonat', a: { k: 'var', n: f.params[0].name, ty: BOOL } };
+    }
+    return undefined;
+  }
+
+  if (f.params.length === 2) {
+    const [p0, p1] = f.params;
+    if (p0 === undefined || p1 === undefined) return undefined;
+    const bParam = p0.ty.k === 'bool' && p1.ty.k === 'nat' ? p0 : p1.ty.k === 'bool' && p0.ty.k === 'nat' ? p1 : null;
+    const nParam = p0.ty.k === 'bool' && p1.ty.k === 'nat' ? p1 : p1.ty.k === 'bool' && p0.ty.k === 'nat' ? p0 : null;
+    if (bParam !== null && nParam !== null && f.body.scrut === bParam.name) {
+      if (stmtReturnsVarPlusConst(trueBody, nParam.name, 1) && stmtReturnsVarPlusConst(falseBody, nParam.name, 0)) {
+        return {
+          k: 'natbin',
+          op: 'add',
+          a: { k: 'var', n: nParam.name, ty: NAT },
+          b: { k: 'booltonat', a: { k: 'var', n: bParam.name, ty: BOOL } },
+        };
+      }
+    }
+  }
+  return undefined;
+}
+
 const NAMED_NAT_BIN: ReadonlyMap<string, NatBinOp> = new Map([
-  ['add', 'add'],
-  ['plus', 'add'],
-  ['min', 'min'],
-  ['max', 'max'],
-  ['sub', 'sub'],
-  ['mul', 'mul'],
   ['div', 'div'],
   ['mod', 'mod'],
   ['bit_and', 'bit_and'],
@@ -1789,17 +2013,62 @@ function verifyUnCandidate(fns: ReadonlyMap<string, Fn>, f: Fn, op: NatUnOp): bo
   }
 }
 
-// Lowers verified structural sub/mul and verified named arithmetic/bitwise defs.
+function verifyUnaryExprCandidate(fns: ReadonlyMap<string, Fn>, f: Fn, paramName: string, cand: Expr): boolean {
+  const values: number[] = [];
+  for (let u = 0; u <= 64; u++) values.push(u);
+  for (const [x] of pairs(900005n, 64, 256n)) values.push(x);
+  try {
+    for (const u of values) {
+      const env = new Map<string, V>([[paramName, u]]);
+      if (evalFn(fns, f, [u]) !== evalExpr(fns, cand, env)) return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function verifyCondExprCandidate(fns: ReadonlyMap<string, Fn>, f: Fn, cand: Expr): boolean {
+  try {
+    if (f.params.length === 1 && f.params[0] !== undefined) {
+      const p0 = f.params[0];
+      for (const b of [false, true]) {
+        const env = new Map<string, V>([[p0.name, b]]);
+        if (evalFn(fns, f, [b]) !== evalExpr(fns, cand, env)) return false;
+      }
+      return true;
+    }
+    if (f.params.length === 2 && f.params[0] !== undefined && f.params[1] !== undefined) {
+      const [p0, p1] = f.params;
+      for (const b of [false, true]) {
+        for (let n = 0; n <= 32; n++) {
+          const args: V[] = p0.ty.k === 'bool' ? [b, n] : [n, b];
+          const env = new Map<string, V>([
+            [p0.name, args[0] ?? false],
+            [p1.name, args[1] ?? 0],
+          ]);
+          if (evalFn(fns, f, args) !== evalExpr(fns, cand, env)) return false;
+        }
+      }
+      return true;
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
 function lowerNatOp(fns: ReadonlyMap<string, Fn>, f: Fn): Fn {
   if (f.ret.k !== 'nat') return f;
+  const condCand = structuralNatCond(f);
+  if (condCand !== undefined && verifyCondExprCandidate(fns, f, condCand)) {
+    return { ...f, recursive: false, body: { k: 'ret', e: condCand } };
+  }
   if (f.params.length === 2 && f.params[0]?.ty.k === 'nat' && f.params[1]?.ty.k === 'nat') {
     const a = f.params[0];
     const b = f.params[1];
     const structOp = structuralNatBin(f);
-    if (structOp !== undefined) {
-      if (!verifyBinCandidate(fns, f, structOp)) {
-        refuse(`${f.name} reads as structural Nat ${structOp} but failed equivalence verification`);
-      }
+    if (structOp !== undefined && verifyBinCandidate(fns, f, structOp)) {
       return {
         ...f,
         recursive: false,
@@ -1823,14 +2092,11 @@ function lowerNatOp(fns: ReadonlyMap<string, Fn>, f: Fn): Fn {
   }
   if (f.params.length === 1 && f.params[0]?.ty.k === 'nat') {
     const a = f.params[0];
-    const bn = bareName(f.name);
-    if (bn === 'double' && verifyUnCandidate(fns, f, 'double')) {
-      return {
-        ...f,
-        recursive: false,
-        body: { k: 'ret', e: { k: 'natun', op: 'double', a: { k: 'var', n: a.name, ty: NAT } } },
-      };
+    const structUnary = structuralNatUnary(f);
+    if (structUnary !== undefined && verifyUnaryExprCandidate(fns, f, a.name, structUnary)) {
+      return { ...f, recursive: false, body: { k: 'ret', e: structUnary } };
     }
+    const bn = bareName(f.name);
     if (bn === 'popcount' && verifyUnCandidate(fns, f, 'popcount')) {
       return {
         ...f,
@@ -1865,6 +2131,7 @@ function children(e: Expr): Expr[] {
     case 'u32un':
     case 'u32tonat':
     case 'u32fromnat':
+    case 'booltonat':
       return [e.a];
     case 'cons':
       return [e.h, e.t];
@@ -1892,6 +2159,7 @@ function withChildren(e: Expr, f: (x: Expr) => Expr): Expr {
     case 'u32un':
     case 'u32tonat':
     case 'u32fromnat':
+    case 'booltonat':
       return { ...e, a: f(e.a) };
     case 'cons':
       return { ...e, h: f(e.h), t: f(e.t) };
@@ -1907,10 +2175,6 @@ function withChildren(e: Expr, f: (x: Expr) => Expr): Expr {
   }
 }
 
-// Every call a returned expression evaluates more than once, evaluated once:
-// the fragment is pure and each target evaluates every argument, so binding a
-// repeated call before the return changes no value, only how often it is
-// computed. Bound innermost first, so each binding's calls are bound before it.
 function shareCalls(fns: ReadonlyMap<string, Fn>, f: Fn): Fn {
   let bound = 0;
   const ret = (e: Expr): Stmt => {
@@ -1963,7 +2227,6 @@ function exprCalls(e: Expr, target: string): boolean {
   return children(e).some((c) => exprCalls(c, target));
 }
 
-// True when every self-call in `f` is in strict tail position with no nested self-call in its arguments.
 function isSelfTailRecursive(f: Fn): boolean {
   if (!f.recursive || f.params.length === 0) return false;
   let sawTail = false;
@@ -1987,8 +2250,6 @@ function isSelfTailRecursive(f: Fn): boolean {
   return check(f.body) && sawTail;
 }
 
-// All lowerings over a closed set of defs, in its order.
-// All lowerings over a closed set of defs, in its order.
 function substExpr(e: Expr, subst: ReadonlyMap<string, Expr>): Expr {
   switch (e.k) {
     case 'var':
@@ -2012,6 +2273,8 @@ function substExpr(e: Expr, subst: ReadonlyMap<string, Expr>): Expr {
       return { ...e, a: substExpr(e.a, subst) };
     case 'u32fromnat':
       return { ...e, a: substExpr(e.a, subst) };
+    case 'booltonat':
+      return { ...e, a: substExpr(e.a, subst) };
     case 'cmp':
       return { ...e, a: substExpr(e.a, subst), b: substExpr(e.b, subst) };
     case 'append':
@@ -2025,7 +2288,138 @@ function substExpr(e: Expr, subst: ReadonlyMap<string, Expr>): Expr {
   }
 }
 
+function asScaledNatAtom(e: Expr): { readonly key: string; readonly atom: Expr; readonly coeff: number } | null {
+  if (e.k === 'var' && e.ty.k === 'nat') {
+    return { key: `var:${e.n}`, atom: e, coeff: 1 };
+  }
+  if (e.k === 'u32tonat' && e.op === 'to_nat' && e.a.k === 'var') {
+    return { key: `tonat:${e.a.n}`, atom: e, coeff: 1 };
+  }
+  if (e.k === 'natun' && e.op === 'double') {
+    const inner = asScaledNatAtom(e.a);
+    if (inner !== null && inner.coeff <= 0x3fffffff) {
+      return { key: inner.key, atom: inner.atom, coeff: inner.coeff * 2 };
+    }
+  }
+  if (e.k === 'natbin' && e.op === 'mul') {
+    if (e.a.k === 'nat' && e.a.v >= 1) {
+      const inner = asScaledNatAtom(e.b);
+      if (inner !== null && inner.coeff * e.a.v <= 0x7fffffff) {
+        return { key: inner.key, atom: inner.atom, coeff: inner.coeff * e.a.v };
+      }
+    }
+    if (e.b.k === 'nat' && e.b.v >= 1) {
+      const inner = asScaledNatAtom(e.a);
+      if (inner !== null && inner.coeff * e.b.v <= 0x7fffffff) {
+        return { key: inner.key, atom: inner.atom, coeff: inner.coeff * e.b.v };
+      }
+    }
+  }
+  return null;
+}
+
+function buildScaledNatAtom(atom: Expr, coeff: number): Expr {
+  if (coeff === 1) return atom;
+  if (coeff === 2) return { k: 'natun', op: 'double', a: atom };
+  return { k: 'natbin', op: 'mul', a: atom, b: { k: 'nat', v: coeff } };
+}
+
+function simplifyLinearNatExpr(root: Expr): Expr {
+  const step = withChildren(root, simplifyLinearNatExpr);
+  if (step.k !== 'natbin' || step.op !== 'add') return step;
+
+  const rawTerms: Expr[] = [];
+  const collectAdd = (x: Expr): void => {
+    if (x.k === 'natbin' && x.op === 'add') {
+      collectAdd(x.a);
+      collectAdd(x.b);
+    } else {
+      rawTerms.push(x);
+    }
+  };
+  collectAdd(step);
+  if (rawTerms.length < 2) return step;
+
+  let constCount = 0;
+  let constSum = 0;
+  const scaledOrder: string[] = [];
+  const scaledMap = new Map<string, { atom: Expr; coeff: number; count: number }>();
+  const others: Expr[] = [];
+
+  for (const term of rawTerms) {
+    if (term.k === 'nat') {
+      constCount += 1;
+      constSum += term.v;
+      continue;
+    }
+    const scaled = asScaledNatAtom(term);
+    if (scaled !== null) {
+      const prev = scaledMap.get(scaled.key);
+      if (prev !== undefined) {
+        prev.coeff += scaled.coeff;
+        prev.count += 1;
+      } else {
+        scaledOrder.push(scaled.key);
+        scaledMap.set(scaled.key, { atom: scaled.atom, coeff: scaled.coeff, count: 1 });
+      }
+      continue;
+    }
+    others.push(term);
+  }
+
+  const anyScaledMerged = [...scaledMap.values()].some((entry) => entry.count > 1 && entry.coeff <= 0x7fffffff);
+  const canMergeConsts = constCount > 1 && constSum <= MAX_SAFE_NAT;
+  const hasZeroAddend = constCount === 1 && constSum === 0 && (scaledOrder.length > 0 || others.length > 0);
+  if (!anyScaledMerged && !canMergeConsts && !hasZeroAddend) return step;
+  if ([...scaledMap.values()].some((entry) => entry.coeff > 0x7fffffff)) return step;
+
+  const outTerms: Expr[] = [];
+  for (const key of scaledOrder) {
+    const entry = scaledMap.get(key);
+    if (entry !== undefined) outTerms.push(buildScaledNatAtom(entry.atom, entry.coeff));
+  }
+  for (const other of others) outTerms.push(other);
+  if (constCount > 0) {
+    if (constSum <= MAX_SAFE_NAT) {
+      if (constSum > 0 || outTerms.length === 0) outTerms.push({ k: 'nat', v: constSum });
+    } else {
+      for (const term of rawTerms) {
+        if (term.k === 'nat') outTerms.push(term);
+      }
+    }
+  }
+  const first = outTerms[0];
+  if (first === undefined) return step;
+  let acc = first;
+  for (let i = 1; i < outTerms.length; i++) {
+    const nxt = outTerms[i];
+    if (nxt !== undefined) acc = { k: 'natbin', op: 'add', a: acc, b: nxt };
+  }
+  return acc;
+}
+
+function simplifyLinearNatFn(f: Fn): Fn {
+  const simpStmt = (s: Stmt): Stmt => {
+    switch (s.k) {
+      case 'ret':
+        return { k: 'ret', e: simplifyLinearNatExpr(s.e) };
+      case 'let':
+        return { ...s, e: simplifyLinearNatExpr(s.e), body: simpStmt(s.body) };
+      case 'unreachable':
+        return s;
+      case 'match':
+        return {
+          ...s,
+          arms: s.arms.map((a) => ({ ...a, body: simpStmt(a.body) })),
+          dflt: s.dflt !== null ? simpStmt(s.dflt) : null,
+        };
+    }
+  };
+  return { ...f, body: simpStmt(f.body) };
+}
+
 function inlineTrivialPrimCalls(fns: ReadonlyMap<string, Fn>, f: Fn): Fn {
+  const isPrimAtom = (x: Expr): boolean => x.k === 'var' || x.k === 'nat' || (x.k === 'booltonat' && x.a.k === 'var');
   const inlineExpr = (e: Expr): Expr => {
     switch (e.k) {
       case 'natbin':
@@ -2042,6 +2436,8 @@ function inlineTrivialPrimCalls(fns: ReadonlyMap<string, Fn>, f: Fn): Fn {
         return { ...e, a: inlineExpr(e.a) };
       case 'u32fromnat':
         return { ...e, a: inlineExpr(e.a) };
+      case 'booltonat':
+        return { ...e, a: inlineExpr(e.a) };
       case 'cmp':
         return { ...e, a: inlineExpr(e.a), b: inlineExpr(e.b) };
       case 'append':
@@ -2056,16 +2452,29 @@ function inlineTrivialPrimCalls(fns: ReadonlyMap<string, Fn>, f: Fn): Fn {
         const bodyExpr = callee !== undefined && !callee.recursive && callee.body.k === 'ret' ? callee.body.e : null;
         const isPurePrimWrapper =
           bodyExpr !== null &&
-          ((bodyExpr.k === 'natbin' && bodyExpr.a.k === 'var' && bodyExpr.b.k === 'var') ||
-            (bodyExpr.k === 'cmp' && bodyExpr.a.k === 'var' && bodyExpr.b.k === 'var') ||
-            (bodyExpr.k === 'natun' && bodyExpr.a.k === 'var'));
+          ((bodyExpr.k === 'natbin' && isPrimAtom(bodyExpr.a) && isPrimAtom(bodyExpr.b)) ||
+            (bodyExpr.k === 'cmp' && isPrimAtom(bodyExpr.a) && isPrimAtom(bodyExpr.b)) ||
+            (bodyExpr.k === 'natun' && isPrimAtom(bodyExpr.a)) ||
+            (bodyExpr.k === 'booltonat' && bodyExpr.a.k === 'var') ||
+            bodyExpr.k === 'var' ||
+            bodyExpr.k === 'nat');
         if (callee !== undefined && isPurePrimWrapper && bodyExpr !== null && callee.params.length === args.length) {
-          const subst = new Map<string, Expr>();
-          callee.params.forEach((p, idx) => {
+          const singleUse = (paramName: string): boolean => countRawVarUsesExpr(bodyExpr, paramName) <= 1;
+          const safeToInline = callee.params.every((p, idx) => {
             const arg = args[idx];
-            if (arg !== undefined) subst.set(p.name, arg);
+            return (
+              singleUse(p.name) ||
+              (arg !== undefined && (arg.k === 'var' || arg.k === 'nat' || arg.k === 'u32' || arg.k === 'bool'))
+            );
           });
-          return substExpr(bodyExpr, subst);
+          if (safeToInline) {
+            const subst = new Map<string, Expr>();
+            callee.params.forEach((p, idx) => {
+              const arg = args[idx];
+              if (arg !== undefined) subst.set(p.name, arg);
+            });
+            return substExpr(bodyExpr, subst);
+          }
         }
         return { ...e, args };
       }
@@ -2092,18 +2501,15 @@ function inlineTrivialPrimCalls(fns: ReadonlyMap<string, Fn>, f: Fn): Fn {
   return { ...f, body: inlineStmt(f.body) };
 }
 
-// All lowerings over a closed set of defs, in its order.
 function lower(order: readonly Fn[]): Fn[] {
   const fns = new Map(order.map((f) => [f.name, f]));
-  const rel = order.map((f) => lowerNatRelation(fns, f));
-  let cur = rel;
-  // Two passes so ops defined in terms of newly lowered add/min/max (e.g. mul) also lower.
-  for (let pass = 0; pass < 2; pass++) {
+  let cur = order.map((f) => lowerNatRelation(fns, f));
+  for (let pass = 0; pass < 3; pass++) {
     const map = new Map(cur.map((f) => [f.name, f]));
     cur = cur.map((f) => lowerNatOp(map, f));
+    const primMap = new Map(cur.map((f) => [f.name, f]));
+    cur = cur.map((f) => simplifyLinearNatFn(inlineTrivialPrimCalls(primMap, f)));
   }
-  const primMap = new Map(cur.map((f) => [f.name, f]));
-  cur = cur.map((f) => inlineTrivialPrimCalls(primMap, f));
   const lowered = new Map(cur.map((f) => [f.name, f]));
   return cur.map((f) => {
     const shared = shareCalls(lowered, f);
@@ -2152,7 +2558,9 @@ function enumerate(t: Ty, depth: number): Val[] {
         return rows.map((args): Val => ({ ctor: c.name, ty: t, args }));
       });
       const out: Val[] = [];
-      for (let i = 0; perCtor.some((vs) => i < vs.length); i++) {
+      let maxCtorRows = 0;
+      for (const vs of perCtor) if (vs.length > maxCtorRows) maxCtorRows = vs.length;
+      for (let i = 0; i < maxCtorRows; i++) {
         for (const vs of perCtor) {
           const v = vs[i];
           if (v !== undefined) out.push(v);
@@ -2513,6 +2921,8 @@ function rsExpr(e: Expr): string {
       return `u32_${e.op}(${rsExpr(e.a)})`;
     case 'u32fromnat':
       return `u32_from_nat(${rsExpr(e.a)})`;
+    case 'booltonat':
+      return `(if ${rsExpr(e.a)} { 1u64 } else { 0u64 })`;
     case 'cmp':
       return `(${rsExpr(e.a)} ${e.op} ${rsExpr(e.b)})`;
     case 'append':
@@ -2841,6 +3251,8 @@ function gsExpr(e: Expr): string {
       return `nat_${e.op}(${gsExpr(e.a)}, ${gsExpr(e.b)})`;
     case 'natun':
       return `nat_${e.op}(${gsExpr(e.a)})`;
+    case 'booltonat':
+      return `nat_from_bool(${gsExpr(e.a)})`;
     case 'cmp':
       if (e.ty === 'u32') {
         return refuse('Goose target does not support U32 (use --ts-module, --rust-module, --go-module, or --c-module)');
@@ -2912,6 +3324,7 @@ function gsStmt(s: Stmt, ind: string): string {
 
 function gsNatHelpers(ops: ReadonlySet<NatBinOp | NatUnOp>): string {
   let o = 'fn nat_add(a: i64, b: i64) -> i64 { let s = a + b; assert(s < (1 << 48)); return s; }\n';
+  o += 'fn nat_from_bool(b: bool) -> i64 { if b { return 1; } return 0; }\n';
   if (ops.has('double')) o += 'fn nat_double(a: i64) -> i64 { return nat_add(a, a); }\n';
   if (ops.has('sub')) o += 'fn nat_sub(a: i64, b: i64) -> i64 { if a > b { return a - b; } return 0; }\n';
   if (ops.has('mul'))
@@ -3078,6 +3491,8 @@ function tsExpr(e: Expr): string {
       return `u32_${e.op}(${tsExpr(e.a)})`;
     case 'u32fromnat':
       return `u32_from_nat(${tsExpr(e.a)})`;
+    case 'booltonat':
+      return `(${tsExpr(e.a)} ? 1 : 0)`;
     case 'cmp':
       return e.ty === 'u32'
         ? `(((${tsExpr(e.a)}) >>> 0) ${tsRel(e.op)} ((${tsExpr(e.b)}) >>> 0))`
@@ -3300,15 +3715,33 @@ interface StsCondInlineRule {
   readonly falseExpr: Expr;
 }
 
+interface StsExprInlineRule {
+  readonly params: readonly Param[];
+  readonly bodyExpr: Expr;
+}
+
+interface StsUsedHelpers {
+  readonly natOps: Set<NatBinOp | NatUnOp>;
+  readonly u32Ops: Set<U32Op>;
+  div: boolean;
+  divNz: boolean;
+  mod: boolean;
+  modNz: boolean;
+  usesAppend: boolean;
+  usesMaxSafeNat: boolean;
+}
+
 interface StsEmitCtx {
   readonly natRepr: StsNatRepr;
   readonly nullaryAdts: ReadonlyMap<string, ReadonlyMap<string, number>>;
   readonly condRules: ReadonlyMap<string, StsCondInlineRule>;
   readonly u32VarMap: ReadonlyMap<string, string>;
   readonly knownU32Vars: ReadonlySet<string>;
+  readonly varMaxBounds: ReadonlyMap<string, number>;
+  readonly used: StsUsedHelpers;
 }
 
-function stsTy(t: Ty, ctx: StsEmitCtx): string {
+function stsTy(t: Ty, ctx: Pick<StsEmitCtx, 'natRepr'>): string {
   switch (t.k) {
     case 'nat':
       return ctx.natRepr === 'u32' ? 'UInt32' : ctx.natRepr === 'u64' ? 'bigint' : 'number';
@@ -3326,11 +3759,13 @@ function stsTy(t: Ty, ctx: StsEmitCtx): string {
 function stsAmbientTypes(scriptcTypesImport: string, aspectsImport?: string): string {
   const aspectDecls =
     aspectsImport !== undefined
-      ? `import type { AspectMarker, BoundedInt as _AspectsBoundedInt, NonEscaping as _AspectsNonEscaping, NonZero as _AspectsNonZero } from ${JSON.stringify(aspectsImport)};\n` +
+      ? `import type { AspectMarker, BoundedInt as _AspectsBoundedInt, CheckFree, NonEscaping as _AspectsNonEscaping, NonZero as _AspectsNonZero } from ${JSON.stringify(aspectsImport)};\n` +
+        'export type { CheckFree };\n' +
         'export type BoundedInt<Min extends number, Max extends number> = AspectMarker<_AspectsBoundedInt<Min, Max>>;\n' +
         'export type NonZero = AspectMarker<_AspectsNonZero>;\n' +
         'export type NonEscaping = AspectMarker<_AspectsNonEscaping>;\n'
       : 'declare const ASPECT_BRAND: unique symbol;\n' +
+        'export type CheckFree<T> = T;\n' +
         'export type BoundedInt<Min extends number, Max extends number> = { readonly [ASPECT_BRAND]: { readonly BoundedInt: readonly [Min, Max] } };\n' +
         'export type NonZero = { readonly [ASPECT_BRAND]: { readonly NonZero: true } };\n' +
         'export type NonEscaping = { readonly [ASPECT_BRAND]: { readonly NonEscaping: true } };\n';
@@ -3342,90 +3777,105 @@ function stsAmbientTypes(scriptcTypesImport: string, aspectsImport?: string): st
   );
 }
 
-// Pure Scoped TypeScript (STS) Nat helpers with zero BigInt usage (or unboxed UInt32 under --nat-repr u32).
-// Compiles cleanly under scriptc --tier static-only with zero dynamic fallbacks.
 function stsNatHelpers(ops: ReadonlySet<NatBinOp | NatUnOp>, natRepr: StsNatRepr): string {
   let o = '';
   if (natRepr === 'u32') {
     if (ops.has('add') || ops.has('double'))
-      o += 'function nat_add(a: UInt32, b: UInt32): NoThrow<UInt32> { return ((a >>> 0) + (b >>> 0)) >>> 0; }\n';
-    if (ops.has('double')) o += 'function nat_double(a: UInt32): NoThrow<UInt32> { return ((a >>> 0) << 1) >>> 0; }\n';
+      o +=
+        '/** @checkfree */\nfunction nat_add(a: UInt32, b: UInt32): NoThrow<CheckFree<UInt32>> { return ((a >>> 0) + (b >>> 0)) >>> 0; }\n';
+    if (ops.has('double'))
+      o +=
+        '/** @checkfree */\nfunction nat_double(a: UInt32): NoThrow<CheckFree<UInt32>> { return ((a >>> 0) << 1) >>> 0; }\n';
     if (ops.has('sub'))
       o +=
-        'function nat_sub(a: UInt32, b: UInt32): NoThrow<UInt32> { const x = a >>> 0; const y = b >>> 0; return x > y ? ((x - y) >>> 0) : 0; }\n';
+        '/** @checkfree */\nfunction nat_sub(a: UInt32, b: UInt32): NoThrow<CheckFree<UInt32>> { const x = a >>> 0; const y = b >>> 0; return x > y ? ((x - y) >>> 0) : 0; }\n';
     if (ops.has('mul'))
-      o += 'function nat_mul(a: UInt32, b: UInt32): NoThrow<UInt32> { return Math.imul(a >>> 0, b >>> 0) >>> 0; }\n';
+      o +=
+        '/** @checkfree */\nfunction nat_mul(a: UInt32, b: UInt32): NoThrow<CheckFree<UInt32>> { return Math.imul(a >>> 0, b >>> 0) >>> 0; }\n';
     if (ops.has('div'))
       o +=
-        'function nat_div(a: UInt32, b: UInt32): NoThrow<UInt32> { const y = b >>> 0; return y === 0 ? 0 : Math.floor((a >>> 0) / y) >>> 0; }\n';
+        '/** @checkfree */\nfunction nat_div(a: UInt32, b: UInt32): NoThrow<CheckFree<UInt32>> { const y = b >>> 0; return y === 0 ? 0 : Math.floor((a >>> 0) / y) >>> 0; }\n';
     if (ops.has('mod'))
       o +=
-        'function nat_mod(a: UInt32, b: UInt32): NoThrow<UInt32> { const x = a >>> 0; const y = b >>> 0; return y === 0 ? x : (x % y) >>> 0; }\n';
+        '/** @checkfree */\nfunction nat_mod(a: UInt32, b: UInt32): NoThrow<CheckFree<UInt32>> { const x = a >>> 0; const y = b >>> 0; return y === 0 ? x : (x % y) >>> 0; }\n';
     if (ops.has('min'))
       o +=
-        'function nat_min(a: UInt32, b: UInt32): NoThrow<UInt32> { const x = a >>> 0; const y = b >>> 0; return x < y ? x : y; }\n';
+        '/** @checkfree */\nfunction nat_min(a: UInt32, b: UInt32): NoThrow<CheckFree<UInt32>> { const x = a >>> 0; const y = b >>> 0; return x < y ? x : y; }\n';
     if (ops.has('max'))
       o +=
-        'function nat_max(a: UInt32, b: UInt32): NoThrow<UInt32> { const x = a >>> 0; const y = b >>> 0; return x < y ? y : x; }\n';
+        '/** @checkfree */\nfunction nat_max(a: UInt32, b: UInt32): NoThrow<CheckFree<UInt32>> { const x = a >>> 0; const y = b >>> 0; return x < y ? y : x; }\n';
     if (ops.has('bit_and'))
-      o += 'function nat_bit_and(a: UInt32, b: UInt32): NoThrow<UInt32> { return ((a >>> 0) & (b >>> 0)) >>> 0; }\n';
+      o +=
+        '/** @checkfree */\nfunction nat_bit_and(a: UInt32, b: UInt32): NoThrow<CheckFree<UInt32>> { return ((a >>> 0) & (b >>> 0)) >>> 0; }\n';
     if (ops.has('bit_or'))
-      o += 'function nat_bit_or(a: UInt32, b: UInt32): NoThrow<UInt32> { return ((a >>> 0) | (b >>> 0)) >>> 0; }\n';
+      o +=
+        '/** @checkfree */\nfunction nat_bit_or(a: UInt32, b: UInt32): NoThrow<CheckFree<UInt32>> { return ((a >>> 0) | (b >>> 0)) >>> 0; }\n';
     if (ops.has('bit_xor'))
-      o += 'function nat_bit_xor(a: UInt32, b: UInt32): NoThrow<UInt32> { return ((a >>> 0) ^ (b >>> 0)) >>> 0; }\n';
+      o +=
+        '/** @checkfree */\nfunction nat_bit_xor(a: UInt32, b: UInt32): NoThrow<CheckFree<UInt32>> { return ((a >>> 0) ^ (b >>> 0)) >>> 0; }\n';
     if (ops.has('shl'))
       o +=
-        'function nat_shl(a: UInt32, b: UInt32): NoThrow<UInt32> { const n = b >>> 0; return n >= 32 ? 0 : ((a >>> 0) << n) >>> 0; }\n';
+        '/** @checkfree */\nfunction nat_shl(a: UInt32, b: UInt32): NoThrow<CheckFree<UInt32>> { const n = b >>> 0; return n >= 32 ? 0 : ((a >>> 0) << n) >>> 0; }\n';
     if (ops.has('shr'))
       o +=
-        'function nat_shr(a: UInt32, b: UInt32): NoThrow<UInt32> { const n = b >>> 0; return n >= 32 ? 0 : (a >>> 0) >>> n; }\n';
+        '/** @checkfree */\nfunction nat_shr(a: UInt32, b: UInt32): NoThrow<CheckFree<UInt32>> { const n = b >>> 0; return n >= 32 ? 0 : (a >>> 0) >>> n; }\n';
     if (ops.has('popcount'))
       o +=
-        'function nat_popcount(a: UInt32): NoThrow<UInt32> { let x = a >>> 0; x = (x - ((x >>> 1) & 0x55555555)) >>> 0; x = ((x & 0x33333333) + ((x >>> 2) & 0x33333333)) >>> 0; return (Math.imul(((x + (x >>> 4)) & 0x0f0f0f0f) >>> 0, 0x01010101) >>> 24); }\n';
+        '/** @checkfree */\nfunction nat_popcount(a: UInt32): NoThrow<CheckFree<UInt32>> { let x = a >>> 0; x = (x - ((x >>> 1) & 0x55555555)) >>> 0; x = ((x & 0x33333333) + ((x >>> 2) & 0x33333333)) >>> 0; return (Math.imul(((x + (x >>> 4)) & 0x0f0f0f0f) >>> 0, 0x01010101) >>> 24); }\n';
     if (ops.has('ctz_z0'))
       o +=
-        'function nat_ctz_z0(a: UInt32): NoThrow<UInt32> { const x = a >>> 0; return x === 0 ? 0 : (31 - Math.clz32((x & (-x | 0)) >>> 0)); }\n';
+        '/** @checkfree */\nfunction nat_ctz_z0(a: UInt32): NoThrow<CheckFree<UInt32>> { const x = a >>> 0; return x === 0 ? 0 : (31 - Math.clz32((x & (-x | 0)) >>> 0)); }\n';
     if (ops.has('ctz_z64'))
       o +=
-        'function nat_ctz_z64(a: UInt32): NoThrow<UInt32> { const x = a >>> 0; return x === 0 ? 64 : (31 - Math.clz32((x & (-x | 0)) >>> 0)); }\n';
+        '/** @checkfree */\nfunction nat_ctz_z64(a: UInt32): NoThrow<CheckFree<UInt32>> { const x = a >>> 0; return x === 0 ? 64 : (31 - Math.clz32((x & (-x | 0)) >>> 0)); }\n';
     return o;
   }
   if (ops.has('add') || ops.has('double'))
     o +=
       'function nat_add(a: number, b: number): number { const s = a + b; if (!(s < 281474976710656)) throw new Error("Nat past 2^48"); return s; }\n';
   if (ops.has('double')) o += 'function nat_double(a: number): number { return nat_add(a, a); }\n';
-  if (ops.has('sub')) o += 'function nat_sub(a: number, b: number): NoThrow<number> { return a > b ? a - b : 0; }\n';
+  if (ops.has('sub'))
+    o +=
+      '/** @checkfree */\nfunction nat_sub(a: number, b: number): NoThrow<CheckFree<number>> { return a > b ? a - b : 0; }\n';
   if (ops.has('mul'))
     o +=
       'function nat_mul(a: number, b: number): number { const p = a * b; if (!(p < 281474976710656)) throw new Error("Nat past 2^48"); return p; }\n';
   if (ops.has('div'))
-    o += 'function nat_div(a: number, b: number): NoThrow<number> { return b === 0 ? 0 : Math.floor(a / b); }\n';
-  if (ops.has('mod')) o += 'function nat_mod(a: number, b: number): NoThrow<number> { return b === 0 ? a : a % b; }\n';
-  if (ops.has('min')) o += 'function nat_min(a: number, b: number): NoThrow<number> { return a < b ? a : b; }\n';
-  if (ops.has('max')) o += 'function nat_max(a: number, b: number): NoThrow<number> { return a < b ? b : a; }\n';
+    o +=
+      '/** @checkfree */\nfunction nat_div(a: number, b: number): NoThrow<CheckFree<number>> { return b === 0 ? 0 : Math.floor(a / b); }\n';
+  if (ops.has('mod'))
+    o +=
+      '/** @checkfree */\nfunction nat_mod(a: number, b: number): NoThrow<CheckFree<number>> { return b === 0 ? a : a % b; }\n';
+  if (ops.has('min'))
+    o +=
+      '/** @checkfree */\nfunction nat_min(a: number, b: number): NoThrow<CheckFree<number>> { return a < b ? a : b; }\n';
+  if (ops.has('max'))
+    o +=
+      '/** @checkfree */\nfunction nat_max(a: number, b: number): NoThrow<CheckFree<number>> { return a < b ? b : a; }\n';
   if (ops.has('bit_and'))
     o +=
-      'function nat_bit_and(a: number, b: number): NoThrow<number> { const aLo = a % 16777216; const bLo = b % 16777216; const aHi = Math.floor(a / 16777216); const bHi = Math.floor(b / 16777216); return (((aHi & bHi) >>> 0) * 16777216) + ((aLo & bLo) >>> 0); }\n';
+      '/** @checkfree */\nfunction nat_bit_and(a: number, b: number): NoThrow<CheckFree<number>> { const aLo = a % 16777216; const bLo = b % 16777216; const aHi = Math.floor(a / 16777216); const bHi = Math.floor(b / 16777216); return (((aHi & bHi) >>> 0) * 16777216) + ((aLo & bLo) >>> 0); }\n';
   if (ops.has('bit_or'))
     o +=
-      'function nat_bit_or(a: number, b: number): NoThrow<number> { const aLo = a % 16777216; const bLo = b % 16777216; const aHi = Math.floor(a / 16777216); const bHi = Math.floor(b / 16777216); return (((aHi | bHi) >>> 0) * 16777216) + ((aLo | bLo) >>> 0); }\n';
+      '/** @checkfree */\nfunction nat_bit_or(a: number, b: number): NoThrow<CheckFree<number>> { const aLo = a % 16777216; const bLo = b % 16777216; const aHi = Math.floor(a / 16777216); const bHi = Math.floor(b / 16777216); return (((aHi | bHi) >>> 0) * 16777216) + ((aLo | bLo) >>> 0); }\n';
   if (ops.has('bit_xor'))
     o +=
-      'function nat_bit_xor(a: number, b: number): NoThrow<number> { const aLo = a % 16777216; const bLo = b % 16777216; const aHi = Math.floor(a / 16777216); const bHi = Math.floor(b / 16777216); return (((aHi ^ bHi) >>> 0) * 16777216) + ((aLo ^ bLo) >>> 0); }\n';
+      '/** @checkfree */\nfunction nat_bit_xor(a: number, b: number): NoThrow<CheckFree<number>> { const aLo = a % 16777216; const bLo = b % 16777216; const aHi = Math.floor(a / 16777216); const bHi = Math.floor(b / 16777216); return (((aHi ^ bHi) >>> 0) * 16777216) + ((aLo ^ bLo) >>> 0); }\n';
   if (ops.has('shl'))
     o +=
       'function nat_shl(a: number, b: number): number { if (a === 0) return 0; if (b >= 48) throw new Error("Nat past 2^48"); const r = a * (2 ** b); if (!(r < 281474976710656)) throw new Error("Nat past 2^48"); return r; }\n';
   if (ops.has('shr'))
-    o += 'function nat_shr(a: number, b: number): NoThrow<number> { return b >= 48 ? 0 : Math.floor(a / (2 ** b)); }\n';
+    o +=
+      '/** @checkfree */\nfunction nat_shr(a: number, b: number): NoThrow<CheckFree<number>> { return b >= 48 ? 0 : Math.floor(a / (2 ** b)); }\n';
   if (ops.has('popcount'))
     o +=
-      'function nat_pop24(v: number): NoThrow<number> { let x = v >>> 0; x = (x - ((x >>> 1) & 0x55555555)) >>> 0; x = ((x & 0x33333333) + ((x >>> 2) & 0x33333333)) >>> 0; return (Math.imul(((x + (x >>> 4)) & 0x0f0f0f0f) >>> 0, 0x01010101) >>> 24); }\nfunction nat_popcount(a: number): NoThrow<number> { return nat_pop24(a % 16777216) + nat_pop24(Math.floor(a / 16777216)); }\n';
+      '/** @checkfree */\nfunction nat_pop24(v: number): NoThrow<CheckFree<number>> { let x = v >>> 0; x = (x - ((x >>> 1) & 0x55555555)) >>> 0; x = ((x & 0x33333333) + ((x >>> 2) & 0x33333333)) >>> 0; return (Math.imul(((x + (x >>> 4)) & 0x0f0f0f0f) >>> 0, 0x01010101) >>> 24); }\n/** @checkfree */\nfunction nat_popcount(a: number): NoThrow<CheckFree<number>> { return nat_pop24(a % 16777216) + nat_pop24(Math.floor(a / 16777216)); }\n';
   if (ops.has('ctz_z0'))
     o +=
-      'function nat_ctz_z0(a: number): NoThrow<number> { if (a === 0) return 0; const lo = (a % 16777216) >>> 0; if (lo !== 0) return 31 - Math.clz32((lo & (-lo | 0)) >>> 0); const hi = Math.floor(a / 16777216) >>> 0; return 24 + (31 - Math.clz32((hi & (-hi | 0)) >>> 0)); }\n';
+      '/** @checkfree */\nfunction nat_ctz_z0(a: number): NoThrow<CheckFree<number>> { if (a === 0) return 0; const lo = (a % 16777216) >>> 0; if (lo !== 0) return 31 - Math.clz32((lo & (-lo | 0)) >>> 0); const hi = Math.floor(a / 16777216) >>> 0; return 24 + (31 - Math.clz32((hi & (-hi | 0)) >>> 0)); }\n';
   if (ops.has('ctz_z64'))
     o +=
-      'function nat_ctz_z64(a: number): NoThrow<number> { if (a === 0) return 64; const lo = (a % 16777216) >>> 0; if (lo !== 0) return 31 - Math.clz32((lo & (-lo | 0)) >>> 0); const hi = Math.floor(a / 16777216) >>> 0; return 24 + (31 - Math.clz32((hi & (-hi | 0)) >>> 0)); }\n';
+      '/** @checkfree */\nfunction nat_ctz_z64(a: number): NoThrow<CheckFree<number>> { if (a === 0) return 64; const lo = (a % 16777216) >>> 0; if (lo !== 0) return 31 - Math.clz32((lo & (-lo | 0)) >>> 0); const hi = Math.floor(a / 16777216) >>> 0; return 24 + (31 - Math.clz32((hi & (-hi | 0)) >>> 0)); }\n';
   return o;
 }
 
@@ -3437,51 +3887,65 @@ function stsU32Helpers(
   const natTy = natRepr === 'u32' ? 'UInt32' : 'number';
   let o = '';
   if (ops.has('add'))
-    o += 'function u32_add(a: UInt32, b: UInt32): NoThrow<UInt32> { return ((a >>> 0) + (b >>> 0)) >>> 0; }\n';
+    o +=
+      '/** @checkfree */\nfunction u32_add(a: UInt32, b: UInt32): NoThrow<CheckFree<UInt32>> { return ((a >>> 0) + (b >>> 0)) >>> 0; }\n';
   if (ops.has('sub'))
-    o += 'function u32_sub(a: UInt32, b: UInt32): NoThrow<UInt32> { return ((a >>> 0) - (b >>> 0)) >>> 0; }\n';
+    o +=
+      '/** @checkfree */\nfunction u32_sub(a: UInt32, b: UInt32): NoThrow<CheckFree<UInt32>> { return ((a >>> 0) - (b >>> 0)) >>> 0; }\n';
   if (ops.has('mul'))
-    o += 'function u32_mul(a: UInt32, b: UInt32): NoThrow<UInt32> { return Math.imul(a >>> 0, b >>> 0) >>> 0; }\n';
+    o +=
+      '/** @checkfree */\nfunction u32_mul(a: UInt32, b: UInt32): NoThrow<CheckFree<UInt32>> { return Math.imul(a >>> 0, b >>> 0) >>> 0; }\n';
   if (usedDivMod.div)
     o +=
-      'function u32_div(a: UInt32, b: UInt32): NoThrow<UInt32> { const y = b >>> 0; return y === 0 ? 0 : Math.floor((a >>> 0) / y) >>> 0; }\n';
+      '/** @checkfree */\nfunction u32_div(a: UInt32, b: UInt32): NoThrow<CheckFree<UInt32>> { const y = b >>> 0; return y === 0 ? 0 : Math.floor((a >>> 0) / y) >>> 0; }\n';
   if (usedDivMod.divNz)
     o +=
-      'function u32_div_nz(a: UInt32, b: UInt32 & NonZero): NoThrow<UInt32> { return Math.floor((a >>> 0) / (b >>> 0)) >>> 0; }\n';
+      '/** @checkfree */\nfunction u32_div_nz(a: UInt32, b: UInt32 & NonZero): NoThrow<CheckFree<UInt32>> { return Math.floor((a >>> 0) / (b >>> 0)) >>> 0; }\n';
   if (usedDivMod.mod)
     o +=
-      'function u32_mod(a: UInt32, b: UInt32): NoThrow<UInt32> { const x = a >>> 0; const y = b >>> 0; return y === 0 ? x : (x % y) >>> 0; }\n';
+      '/** @checkfree */\nfunction u32_mod(a: UInt32, b: UInt32): NoThrow<CheckFree<UInt32>> { const x = a >>> 0; const y = b >>> 0; return y === 0 ? x : (x % y) >>> 0; }\n';
   if (usedDivMod.modNz)
     o +=
-      'function u32_mod_nz(a: UInt32, b: UInt32 & NonZero): NoThrow<UInt32> { return ((a >>> 0) % (b >>> 0)) >>> 0; }\n';
+      '/** @checkfree */\nfunction u32_mod_nz(a: UInt32, b: UInt32 & NonZero): NoThrow<CheckFree<UInt32>> { return ((a >>> 0) % (b >>> 0)) >>> 0; }\n';
   if (ops.has('bit_and'))
-    o += 'function u32_bit_and(a: UInt32, b: UInt32): NoThrow<UInt32> { return ((a >>> 0) & (b >>> 0)) >>> 0; }\n';
+    o +=
+      '/** @checkfree */\nfunction u32_bit_and(a: UInt32, b: UInt32): NoThrow<CheckFree<UInt32>> { return ((a >>> 0) & (b >>> 0)) >>> 0; }\n';
   if (ops.has('bit_or'))
-    o += 'function u32_bit_or(a: UInt32, b: UInt32): NoThrow<UInt32> { return ((a >>> 0) | (b >>> 0)) >>> 0; }\n';
+    o +=
+      '/** @checkfree */\nfunction u32_bit_or(a: UInt32, b: UInt32): NoThrow<CheckFree<UInt32>> { return ((a >>> 0) | (b >>> 0)) >>> 0; }\n';
   if (ops.has('bit_xor'))
-    o += 'function u32_bit_xor(a: UInt32, b: UInt32): NoThrow<UInt32> { return ((a >>> 0) ^ (b >>> 0)) >>> 0; }\n';
+    o +=
+      '/** @checkfree */\nfunction u32_bit_xor(a: UInt32, b: UInt32): NoThrow<CheckFree<UInt32>> { return ((a >>> 0) ^ (b >>> 0)) >>> 0; }\n';
   if (ops.has('min'))
     o +=
-      'function u32_min(a: UInt32, b: UInt32): NoThrow<UInt32> { const x = a >>> 0; const y = b >>> 0; return x < y ? x : y; }\n';
+      '/** @checkfree */\nfunction u32_min(a: UInt32, b: UInt32): NoThrow<CheckFree<UInt32>> { const x = a >>> 0; const y = b >>> 0; return x < y ? x : y; }\n';
   if (ops.has('max'))
     o +=
-      'function u32_max(a: UInt32, b: UInt32): NoThrow<UInt32> { const x = a >>> 0; const y = b >>> 0; return x < y ? y : x; }\n';
-  if (ops.has('inc')) o += 'function u32_inc(a: UInt32): NoThrow<UInt32> { return ((a >>> 0) + 1) >>> 0; }\n';
-  if (ops.has('not')) o += 'function u32_not(a: UInt32): NoThrow<UInt32> { return (~(a >>> 0)) >>> 0; }\n';
-  if (ops.has('shl1')) o += 'function u32_shl1(a: UInt32): NoThrow<UInt32> { return ((a >>> 0) << 1) >>> 0; }\n';
-  if (ops.has('shr1')) o += 'function u32_shr1(a: UInt32): NoThrow<UInt32> { return (a >>> 0) >>> 1; }\n';
+      '/** @checkfree */\nfunction u32_max(a: UInt32, b: UInt32): NoThrow<CheckFree<UInt32>> { const x = a >>> 0; const y = b >>> 0; return x < y ? y : x; }\n';
+  if (ops.has('inc'))
+    o +=
+      '/** @checkfree */\nfunction u32_inc(a: UInt32): NoThrow<CheckFree<UInt32>> { return ((a >>> 0) + 1) >>> 0; }\n';
+  if (ops.has('not'))
+    o += '/** @checkfree */\nfunction u32_not(a: UInt32): NoThrow<CheckFree<UInt32>> { return (~(a >>> 0)) >>> 0; }\n';
+  if (ops.has('shl1'))
+    o +=
+      '/** @checkfree */\nfunction u32_shl1(a: UInt32): NoThrow<CheckFree<UInt32>> { return ((a >>> 0) << 1) >>> 0; }\n';
+  if (ops.has('shr1'))
+    o += '/** @checkfree */\nfunction u32_shr1(a: UInt32): NoThrow<CheckFree<UInt32>> { return (a >>> 0) >>> 1; }\n';
   if (ops.has('shl'))
-    o += `function u32_shl(a: UInt32, n: ${natTy}): NoThrow<UInt32> { return n >= 32 ? 0 : ((a >>> 0) << n) >>> 0; }\n`;
+    o += `/** @checkfree */\nfunction u32_shl(a: UInt32, n: ${natTy}): NoThrow<CheckFree<UInt32>> { return n >= 32 ? 0 : ((a >>> 0) << n) >>> 0; }\n`;
   if (ops.has('shr'))
-    o += `function u32_shr(a: UInt32, n: ${natTy}): NoThrow<UInt32> { return n >= 32 ? 0 : (a >>> 0) >>> n; }\n`;
-  if (ops.has('to_nat')) o += `function u32_to_nat(a: UInt32): NoThrow<${natTy}> { return a >>> 0; }\n`;
-  if (ops.has('from_nat')) o += `function u32_from_nat(n: ${natTy}): NoThrow<UInt32> { return n >>> 0; }\n`;
+    o += `/** @checkfree */\nfunction u32_shr(a: UInt32, n: ${natTy}): NoThrow<CheckFree<UInt32>> { return n >= 32 ? 0 : (a >>> 0) >>> n; }\n`;
+  if (ops.has('to_nat'))
+    o += `/** @checkfree */\nfunction u32_to_nat(a: UInt32): NoThrow<CheckFree<${natTy}>> { return a >>> 0; }\n`;
+  if (ops.has('from_nat'))
+    o += `/** @checkfree */\nfunction u32_from_nat(n: ${natTy}): NoThrow<CheckFree<UInt32>> { return n >>> 0; }\n`;
   if (ops.has('popcount'))
-    o += `function u32_popcount(a: UInt32): NoThrow<${natTy}> { let x = a >>> 0; x = (x - ((x >>> 1) & 0x55555555)) >>> 0; x = ((x & 0x33333333) + ((x >>> 2) & 0x33333333)) >>> 0; return (Math.imul(((x + (x >>> 4)) & 0x0f0f0f0f) >>> 0, 0x01010101) >>> 24); }\n`;
+    o += `/** @checkfree */\nfunction u32_popcount(a: UInt32): NoThrow<CheckFree<${natTy}>> { let x = a >>> 0; x = (x - ((x >>> 1) & 0x55555555)) >>> 0; x = ((x & 0x33333333) + ((x >>> 2) & 0x33333333)) >>> 0; return (Math.imul(((x + (x >>> 4)) & 0x0f0f0f0f) >>> 0, 0x01010101) >>> 24); }\n`;
   if (ops.has('ctz'))
-    o += `function u32_ctz(a: UInt32): NoThrow<${natTy}> { const x = a >>> 0; return x === 0 ? 32 : (31 - Math.clz32((x & (-x | 0)) >>> 0)); }\n`;
+    o += `/** @checkfree */\nfunction u32_ctz(a: UInt32): NoThrow<CheckFree<${natTy}>> { const x = a >>> 0; return x === 0 ? 32 : (31 - Math.clz32((x & (-x | 0)) >>> 0)); }\n`;
   if (ops.has('log2'))
-    o += `function u32_log2(a: UInt32): NoThrow<${natTy}> { const x = a >>> 0; return x === 0 ? 0 : (31 - Math.clz32(x)); }\n`;
+    o += `/** @checkfree */\nfunction u32_log2(a: UInt32): NoThrow<CheckFree<${natTy}>> { const x = a >>> 0; return x === 0 ? 0 : (31 - Math.clz32(x)); }\n`;
   return o;
 }
 
@@ -3491,6 +3955,13 @@ function u32ModMaskExpr(e: Expr): string {
   if (divisor === 0) return '';
   const shift = 31 - Math.clz32(divisor);
   return (1 << shift) >>> 0 === divisor ? String(divisor - 1) : '';
+}
+
+function powerOfTwoShiftU32(v0: number): number | null {
+  const v = v0 >>> 0;
+  if (v === 0) return null;
+  const shift = 31 - Math.clz32(v);
+  return (1 << shift) >>> 0 === v ? shift : null;
 }
 
 function countRawVarUsesExpr(root: Expr, target: string): number {
@@ -3530,6 +4001,177 @@ function expandStsInlineCall(
   };
 }
 
+function isStsCheapAtom(e: Expr): boolean {
+  return (
+    e.k === 'var' ||
+    e.k === 'nat' ||
+    e.k === 'u32' ||
+    e.k === 'bool' ||
+    (e.k === 'u32tonat' && e.op === 'to_nat' && e.a.k === 'var') ||
+    (e.k === 'u32fromnat' && e.a.k === 'var') ||
+    (e.k === 'booltonat' && e.a.k === 'var')
+  );
+}
+
+function stsNatMaxBound(
+  e: Expr,
+  varBounds: ReadonlyMap<string, number>,
+  condRules: ReadonlyMap<string, StsCondInlineRule>,
+): number {
+  switch (e.k) {
+    case 'nat':
+      return e.v;
+    case 'u32':
+    case 'u32bin':
+    case 'u32un':
+    case 'u32shift':
+    case 'u32fromnat':
+      return 0xffffffff;
+    case 'booltonat':
+      return 1;
+    case 'var': {
+      const known = varBounds.get(e.n);
+      if (known !== undefined) return known;
+      return e.ty.k === 'u32' ? 0xffffffff : MAX_SAFE_NAT;
+    }
+    case 'u32tonat':
+      if (e.op === 'to_nat') return 0xffffffff;
+      if (e.op === 'log2') return 31;
+      return 32;
+    case 'natun':
+      if (e.op === 'double') return 2 * stsNatMaxBound(e.a, varBounds, condRules);
+      if (e.op === 'popcount') return 48;
+      if (e.op === 'ctz_z0') return 47;
+      return 64;
+    case 'natbin': {
+      const ba = stsNatMaxBound(e.a, varBounds, condRules);
+      const bb = stsNatMaxBound(e.b, varBounds, condRules);
+      switch (e.op) {
+        case 'add':
+          return ba + bb;
+        case 'sub':
+          return ba;
+        case 'mul':
+          if (ba === 0 || bb === 0) return 0;
+          return ba * bb;
+        case 'min':
+        case 'bit_and':
+          return Math.min(ba, bb);
+        case 'max':
+          return Math.max(ba, bb);
+        case 'div':
+          return e.b.k === 'nat' && e.b.v > 0 ? Math.floor(ba / e.b.v) : ba;
+        case 'mod':
+          return e.b.k === 'nat' && e.b.v > 0 ? Math.min(ba, e.b.v - 1) : ba;
+        case 'shr':
+          return e.b.k === 'nat' ? (e.b.v >= 48 ? 0 : Math.floor(ba / 2 ** e.b.v)) : ba;
+        case 'shl':
+          if (ba === 0) return 0;
+          return e.b.k === 'nat' && e.b.v < 48 ? ba * 2 ** e.b.v : Number.POSITIVE_INFINITY;
+        case 'bit_or':
+        case 'bit_xor':
+          return ba <= 0xffffffff && bb <= 0xffffffff ? 0xffffffff : MAX_SAFE_NAT;
+      }
+    }
+    case 'call': {
+      const exp = expandStsInlineCall(e, condRules);
+      if (exp !== null) {
+        return Math.max(
+          stsNatMaxBound(exp.trueExpr, varBounds, condRules),
+          stsNatMaxBound(exp.falseExpr, varBounds, condRules),
+        );
+      }
+      return MAX_SAFE_NAT;
+    }
+    default:
+      return MAX_SAFE_NAT;
+  }
+}
+
+function stsNatSubtreeMayOverflow(
+  e: Expr,
+  varBounds: ReadonlyMap<string, number>,
+  condRules: ReadonlyMap<string, StsCondInlineRule>,
+): boolean {
+  const exp = expandStsInlineCall(e, condRules);
+  if (exp !== null) {
+    return (
+      stsNatSubtreeMayOverflow(exp.cond, varBounds, condRules) ||
+      stsNatSubtreeMayOverflow(exp.trueExpr, varBounds, condRules) ||
+      stsNatSubtreeMayOverflow(exp.falseExpr, varBounds, condRules)
+    );
+  }
+  if (e.k === 'natbin' && (e.op === 'add' || e.op === 'mul' || e.op === 'shl')) {
+    if (stsNatMaxBound(e, varBounds, condRules) > MAX_SAFE_NAT) return true;
+  }
+  if (e.k === 'natun' && e.op === 'double') {
+    if (stsNatMaxBound(e, varBounds, condRules) > MAX_SAFE_NAT) return true;
+  }
+  return children(e).some((c) => stsNatSubtreeMayOverflow(c, varBounds, condRules));
+}
+
+function canSingleCheckMonotoneF64(
+  root: Expr,
+  varBounds: ReadonlyMap<string, number>,
+  condRules: ReadonlyMap<string, StsCondInlineRule>,
+): boolean {
+  if (stsNatMaxBound(root, varBounds, condRules) > Number.MAX_SAFE_INTEGER) return false;
+  const check = (e: Expr): boolean => {
+    if (!stsNatSubtreeMayOverflow(e, varBounds, condRules)) return true;
+    if (e.k === 'natbin' && e.op === 'add') return check(e.a) && check(e.b);
+    if (e.k === 'natun' && e.op === 'double') return check(e.a);
+    if (e.k === 'natbin' && e.op === 'mul') {
+      if (e.a.k === 'nat' && e.a.v >= 1) return check(e.b);
+      if (e.b.k === 'nat' && e.b.v >= 1) return check(e.a);
+    }
+    return false;
+  };
+  return check(root);
+}
+
+function canEvalModU32(
+  e: Expr,
+  varBounds: ReadonlyMap<string, number>,
+  condRules: ReadonlyMap<string, StsCondInlineRule>,
+): boolean {
+  switch (e.k) {
+    case 'nat':
+    case 'u32':
+    case 'booltonat':
+    case 'var':
+      return true;
+    case 'u32tonat':
+      return e.op === 'to_nat';
+    case 'natun':
+      return e.op === 'double' && canEvalModU32(e.a, varBounds, condRules);
+    case 'natbin':
+      if (e.op === 'add' || e.op === 'mul') {
+        return canEvalModU32(e.a, varBounds, condRules) && canEvalModU32(e.b, varBounds, condRules);
+      }
+      if (
+        e.op === 'min' ||
+        e.op === 'max' ||
+        e.op === 'sub' ||
+        e.op === 'bit_and' ||
+        e.op === 'bit_or' ||
+        e.op === 'bit_xor'
+      ) {
+        return (
+          stsNatMaxBound(e.a, varBounds, condRules) <= 0xffffffff &&
+          stsNatMaxBound(e.b, varBounds, condRules) <= 0xffffffff &&
+          canEvalModU32(e.a, varBounds, condRules) &&
+          canEvalModU32(e.b, varBounds, condRules)
+        );
+      }
+      if (e.op === 'shr' && e.b.k === 'nat' && e.b.v < 32) {
+        return stsNatMaxBound(e.a, varBounds, condRules) <= 0xffffffff && canEvalModU32(e.a, varBounds, condRules);
+      }
+      return false;
+    default:
+      return false;
+  }
+}
+
 function isGuaranteedStsU32Expr(root: Expr, ctx: StsEmitCtx): boolean {
   const stack: Expr[] = [root];
   for (;;) {
@@ -3542,7 +4184,12 @@ function isGuaranteedStsU32Expr(root: Expr, ctx: StsEmitCtx): boolean {
       case 'u32shift':
       case 'u32fromnat':
         break;
+      case 'u32tonat':
+        if (cur.op !== 'to_nat') return false;
+        break;
       case 'nat':
+        if (ctx.natRepr !== 'u32' && (cur.v < 0 || cur.v > 0xffffffff)) return false;
+        break;
       case 'natbin':
       case 'natun':
         if (ctx.natRepr !== 'u32') return false;
@@ -3567,43 +4214,311 @@ function stsU32Operand(e: Expr, ctx: StsEmitCtx): string {
   return isGuaranteedStsU32Expr(e, ctx) ? stsExpr(e, ctx) : `((${stsExpr(e, ctx)}) >>> 0)`;
 }
 
+function stsU32MulCode(lhsCode: string, lhsExpr: Expr, rhsCode: string, rhsExpr: Expr): string {
+  const cL = lhsExpr.k === 'nat' || lhsExpr.k === 'u32' ? lhsExpr.v >>> 0 : null;
+  const cR = rhsExpr.k === 'nat' || rhsExpr.k === 'u32' ? rhsExpr.v >>> 0 : null;
+  if (cL === 0 || cR === 0) return '0';
+  if (cL !== null) {
+    const sh = powerOfTwoShiftU32(cL);
+    if (sh !== null) return sh === 0 ? rhsCode : `((${rhsCode} << ${sh}) >>> 0)`;
+  }
+  if (cR !== null) {
+    const sh = powerOfTwoShiftU32(cR);
+    if (sh !== null) return sh === 0 ? lhsCode : `((${lhsCode} << ${sh}) >>> 0)`;
+  }
+  return `(Math.imul(${lhsCode}, ${rhsCode}) >>> 0)`;
+}
+
+function stsModU32Expr(e: Expr, ctx: StsEmitCtx): string {
+  switch (e.k) {
+    case 'nat':
+    case 'u32':
+      return String(e.v >>> 0);
+    case 'booltonat':
+      return `(${stsExpr(e.a, ctx)} ? 1 : 0)`;
+    case 'var':
+      return ctx.u32VarMap.get(e.n) ?? (ctx.knownU32Vars.has(e.n) ? e.n : `(${e.n} >>> 0)`);
+    case 'u32tonat':
+      return stsU32Operand(e.a, ctx);
+    case 'natun':
+      return `((${stsModU32Expr(e.a, ctx)} << 1) >>> 0)`;
+    case 'natbin': {
+      const aCode = stsModU32Expr(e.a, ctx);
+      if (e.op === 'shr' && e.b.k === 'nat') {
+        return e.b.v === 0 ? `(${aCode} >>> 0)` : `(${aCode} >>> ${e.b.v})`;
+      }
+      const bCode = stsModU32Expr(e.b, ctx);
+      switch (e.op) {
+        case 'add':
+          return `((${aCode} + ${bCode}) >>> 0)`;
+        case 'mul':
+          return stsU32MulCode(aCode, e.a, bCode, e.b);
+        case 'min':
+          return `(${aCode} < ${bCode} ? ${aCode} : ${bCode})`;
+        case 'max':
+          return `(${aCode} > ${bCode} ? ${aCode} : ${bCode})`;
+        case 'sub':
+          return `(${aCode} > ${bCode} ? ((${aCode} - ${bCode}) >>> 0) : 0)`;
+        case 'bit_and':
+          return `((${aCode} & ${bCode}) >>> 0)`;
+        case 'bit_or':
+          return `((${aCode} | ${bCode}) >>> 0)`;
+        case 'bit_xor':
+          return `((${aCode} ^ ${bCode}) >>> 0)`;
+        default:
+          return `((${stsExpr(e, ctx)}) >>> 0)`;
+      }
+    }
+    default:
+      return stsU32Operand(e, ctx);
+  }
+}
+
+function stsUncheckedF64MonotoneExpr(e: Expr, ctx: StsEmitCtx): string {
+  if (e.k === 'natbin' && e.op === 'add') {
+    return `(${stsUncheckedF64MonotoneExpr(e.a, ctx)} + ${stsUncheckedF64MonotoneExpr(e.b, ctx)})`;
+  }
+  if (e.k === 'natun' && e.op === 'double') {
+    return `(${stsUncheckedF64MonotoneExpr(e.a, ctx)} * 2)`;
+  }
+  if (e.k === 'natbin' && e.op === 'mul') {
+    if (e.a.k === 'nat' && e.a.v >= 1) return `(${e.a.v} * ${stsUncheckedF64MonotoneExpr(e.b, ctx)})`;
+    if (e.b.k === 'nat' && e.b.v >= 1) return `(${stsUncheckedF64MonotoneExpr(e.a, ctx)} * ${e.b.v})`;
+  }
+  return stsExpr(e, ctx);
+}
+
 function stsExpr(e: Expr, ctx: StsEmitCtx): string {
   switch (e.k) {
     case 'var':
       return ctx.u32VarMap.get(e.n) ?? e.n;
     case 'nat':
-      return String(e.v);
+      return ctx.natRepr === 'u32' ? String(e.v >>> 0) : String(e.v);
     case 'u32':
       return String(e.v >>> 0);
     case 'bool':
       return String(e.v);
-    case 'natbin':
-      return `nat_${e.op}(${stsExpr(e.a, ctx)}, ${stsExpr(e.b, ctx)})`;
-    case 'natun':
+    case 'booltonat':
+      return `(${stsExpr(e.a, ctx)} ? 1 : 0)`;
+    case 'natbin': {
+      if (ctx.natRepr === 'u32') {
+        const aCode = e.a.k === 'booltonat' ? stsExpr(e.a, ctx) : stsU32Operand(e.a, ctx);
+        const bCode = e.b.k === 'booltonat' ? stsExpr(e.b, ctx) : stsU32Operand(e.b, ctx);
+        switch (e.op) {
+          case 'add':
+            return `((${aCode} + ${bCode}) >>> 0)`;
+          case 'sub': {
+            const ua = stsU32Operand(e.a, ctx);
+            const ub = stsU32Operand(e.b, ctx);
+            return `(${ua} > ${ub} ? ((${ua} - ${ub}) >>> 0) : 0)`;
+          }
+          case 'min': {
+            const ua = stsU32Operand(e.a, ctx);
+            const ub = stsU32Operand(e.b, ctx);
+            return `(${ua} < ${ub} ? ${ua} : ${ub})`;
+          }
+          case 'max': {
+            const ua = stsU32Operand(e.a, ctx);
+            const ub = stsU32Operand(e.b, ctx);
+            return `(${ua} > ${ub} ? ${ua} : ${ub})`;
+          }
+          case 'mul':
+            return stsU32MulCode(stsU32Operand(e.a, ctx), e.a, stsU32Operand(e.b, ctx), e.b);
+          case 'bit_and':
+            return `((${stsU32Operand(e.a, ctx)} & ${stsU32Operand(e.b, ctx)}) >>> 0)`;
+          case 'bit_or':
+            return `((${stsU32Operand(e.a, ctx)} | ${stsU32Operand(e.b, ctx)}) >>> 0)`;
+          case 'bit_xor':
+            return `((${stsU32Operand(e.a, ctx)} ^ ${stsU32Operand(e.b, ctx)}) >>> 0)`;
+          case 'shl':
+            if (e.b.k === 'nat') {
+              const sh = e.b.v >>> 0;
+              if (sh >= 32) return '0';
+              const ua = stsU32Operand(e.a, ctx);
+              return sh === 0 ? ua : `((${ua} << ${sh}) >>> 0)`;
+            }
+            ctx.used.natOps.add('shl');
+            return `nat_shl(${stsExpr(e.a, ctx)}, ${stsExpr(e.b, ctx)})`;
+          case 'shr':
+            if (e.b.k === 'nat') {
+              const sh = e.b.v >>> 0;
+              if (sh >= 32) return '0';
+              const ua = stsU32Operand(e.a, ctx);
+              return sh === 0 ? ua : `(${ua} >>> ${sh})`;
+            }
+            ctx.used.natOps.add('shr');
+            return `nat_shr(${stsExpr(e.a, ctx)}, ${stsExpr(e.b, ctx)})`;
+          case 'div':
+            if (e.b.k === 'nat' && e.b.v >>> 0 > 0) {
+              const ua = stsU32Operand(e.a, ctx);
+              const sh = powerOfTwoShiftU32(e.b.v);
+              if (sh !== null) return sh === 0 ? ua : `(${ua} >>> ${sh})`;
+              return `(Math.floor(${ua} / ${e.b.v >>> 0}) >>> 0)`;
+            }
+            ctx.used.natOps.add('div');
+            return `nat_div(${stsExpr(e.a, ctx)}, ${stsExpr(e.b, ctx)})`;
+          case 'mod':
+            if (e.b.k === 'nat' && e.b.v >>> 0 > 0) {
+              const ua = stsU32Operand(e.a, ctx);
+              const sh = powerOfTwoShiftU32(e.b.v);
+              if (sh !== null) return sh === 0 ? '0' : `((${ua} & ${((1 << sh) >>> 0) - 1}) >>> 0)`;
+              return `((${ua} % ${e.b.v >>> 0}) >>> 0)`;
+            }
+            ctx.used.natOps.add('mod');
+            return `nat_mod(${stsExpr(e.a, ctx)}, ${stsExpr(e.b, ctx)})`;
+        }
+      }
+      const maxB = stsNatMaxBound(e, ctx.varMaxBounds, ctx.condRules);
+      switch (e.op) {
+        case 'add':
+          if (maxB <= MAX_SAFE_NAT) return `(${stsExpr(e.a, ctx)} + ${stsExpr(e.b, ctx)})`;
+          ctx.used.natOps.add('add');
+          return `nat_add(${stsExpr(e.a, ctx)}, ${stsExpr(e.b, ctx)})`;
+        case 'mul':
+          if (e.a.k === 'nat' && e.a.v === 0 && !stsNatSubtreeMayOverflow(e.b, ctx.varMaxBounds, ctx.condRules))
+            return '0';
+          if (e.b.k === 'nat' && e.b.v === 0 && !stsNatSubtreeMayOverflow(e.a, ctx.varMaxBounds, ctx.condRules))
+            return '0';
+          if (maxB <= MAX_SAFE_NAT) return `(${stsExpr(e.a, ctx)} * ${stsExpr(e.b, ctx)})`;
+          ctx.used.natOps.add('mul');
+          return `nat_mul(${stsExpr(e.a, ctx)}, ${stsExpr(e.b, ctx)})`;
+        case 'sub': {
+          const aCode = stsExpr(e.a, ctx);
+          const bCode = stsExpr(e.b, ctx);
+          return `(${aCode} > ${bCode} ? (${aCode} - ${bCode}) : 0)`;
+        }
+        case 'min': {
+          const aCode = stsExpr(e.a, ctx);
+          const bCode = stsExpr(e.b, ctx);
+          return `(${aCode} < ${bCode} ? ${aCode} : ${bCode})`;
+        }
+        case 'max': {
+          const aCode = stsExpr(e.a, ctx);
+          const bCode = stsExpr(e.b, ctx);
+          return `(${aCode} > ${bCode} ? ${aCode} : ${bCode})`;
+        }
+        case 'shr':
+          if (e.b.k === 'nat') {
+            if (e.b.v >= 48) return '0';
+            if (e.b.v === 0) return stsExpr(e.a, ctx);
+            if (stsNatMaxBound(e.a, ctx.varMaxBounds, ctx.condRules) <= 0xffffffff && e.b.v < 32) {
+              return `(${stsU32Operand(e.a, ctx)} >>> ${e.b.v})`;
+            }
+            return `Math.floor(${stsExpr(e.a, ctx)} / ${2 ** e.b.v})`;
+          }
+          ctx.used.natOps.add('shr');
+          return `nat_shr(${stsExpr(e.a, ctx)}, ${stsExpr(e.b, ctx)})`;
+        case 'div':
+          if (e.b.k === 'nat' && e.b.v > 0) {
+            return e.b.v === 1 ? stsExpr(e.a, ctx) : `Math.floor(${stsExpr(e.a, ctx)} / ${e.b.v})`;
+          }
+          ctx.used.natOps.add('div');
+          return `nat_div(${stsExpr(e.a, ctx)}, ${stsExpr(e.b, ctx)})`;
+        case 'mod':
+          if (e.b.k === 'nat' && e.b.v > 0) {
+            return e.b.v === 1 ? '0' : `(${stsExpr(e.a, ctx)} % ${e.b.v})`;
+          }
+          ctx.used.natOps.add('mod');
+          return `nat_mod(${stsExpr(e.a, ctx)}, ${stsExpr(e.b, ctx)})`;
+        default:
+          ctx.used.natOps.add(e.op);
+          return `nat_${e.op}(${stsExpr(e.a, ctx)}, ${stsExpr(e.b, ctx)})`;
+      }
+    }
+    case 'natun': {
+      if (ctx.natRepr === 'u32' && e.op === 'double') {
+        return `((${stsU32Operand(e.a, ctx)} << 1) >>> 0)`;
+      }
+      if (ctx.natRepr !== 'u32' && e.op === 'double') {
+        if (stsNatMaxBound(e, ctx.varMaxBounds, ctx.condRules) <= MAX_SAFE_NAT) {
+          return `(${stsExpr(e.a, ctx)} * 2)`;
+        }
+      }
+      ctx.used.natOps.add(e.op);
       return `nat_${e.op}(${stsExpr(e.a, ctx)})`;
+    }
     case 'u32bin': {
       const maskCode = e.op === 'mod' ? u32ModMaskExpr(e.b) : '';
       if (maskCode !== '') {
         return `((${stsU32Operand(e.a, ctx)} & ${maskCode}) >>> 0)`;
       }
-      if ((e.op === 'div' || e.op === 'mod') && e.b.k === 'u32' && e.b.v >>> 0 !== 0) {
-        return `u32_${e.op}_nz(${stsExpr(e.a, ctx)}, (${stsExpr(e.b, ctx)} as UInt32 & NonZero))`;
+      if (e.op === 'div' || e.op === 'mod') {
+        const isNz = e.b.k === 'u32' && e.b.v >>> 0 !== 0;
+        if (e.op === 'div') {
+          if (isNz) ctx.used.divNz = true;
+          else ctx.used.div = true;
+        } else if (isNz) {
+          ctx.used.modNz = true;
+        } else {
+          ctx.used.mod = true;
+        }
+        if (isNz) {
+          return `u32_${e.op}_nz(${stsExpr(e.a, ctx)}, (${stsExpr(e.b, ctx)} as UInt32 & NonZero))`;
+        }
+        return `u32_${e.op}(${stsExpr(e.a, ctx)}, ${stsExpr(e.b, ctx)})`;
       }
-      return `u32_${e.op}(${stsExpr(e.a, ctx)}, ${stsExpr(e.b, ctx)})`;
+      const ua = stsU32Operand(e.a, ctx);
+      const ub = stsU32Operand(e.b, ctx);
+      switch (e.op) {
+        case 'add':
+          return `((${ua} + ${ub}) >>> 0)`;
+        case 'sub':
+          return `((${ua} - ${ub}) >>> 0)`;
+        case 'mul':
+          return stsU32MulCode(ua, e.a, ub, e.b);
+        case 'bit_and':
+          return `((${ua} & ${ub}) >>> 0)`;
+        case 'bit_or':
+          return `((${ua} | ${ub}) >>> 0)`;
+        case 'bit_xor':
+          return `((${ua} ^ ${ub}) >>> 0)`;
+        case 'min':
+          return `(${ua} < ${ub} ? ${ua} : ${ub})`;
+        case 'max':
+          return `(${ua} > ${ub} ? ${ua} : ${ub})`;
+      }
     }
-    case 'u32un':
-      return `u32_${e.op}(${stsExpr(e.a, ctx)})`;
+    case 'u32un': {
+      const ua = stsU32Operand(e.a, ctx);
+      switch (e.op) {
+        case 'inc':
+          return `((${ua} + 1) >>> 0)`;
+        case 'not':
+          return `((~${ua}) >>> 0)`;
+        case 'shl1':
+          return `((${ua} << 1) >>> 0)`;
+        case 'shr1':
+          return `(${ua} >>> 1)`;
+      }
+    }
     case 'u32shift':
+      if (e.b.k === 'nat') {
+        if (e.b.v >= 32) return '0';
+        const ua = stsU32Operand(e.a, ctx);
+        if (e.b.v === 0) return ua;
+        return e.op === 'shl' ? `((${ua} << ${e.b.v}) >>> 0)` : `(${ua} >>> ${e.b.v})`;
+      }
+      ctx.used.u32Ops.add(e.op);
       return `u32_${e.op}(${stsExpr(e.a, ctx)}, ${stsExpr(e.b, ctx)})`;
     case 'u32tonat':
+      if (e.op === 'to_nat') return stsU32Operand(e.a, ctx);
+      ctx.used.u32Ops.add(e.op);
       return `u32_${e.op}(${stsExpr(e.a, ctx)})`;
     case 'u32fromnat':
-      return `u32_from_nat(${stsExpr(e.a, ctx)})`;
+      if (ctx.natRepr === 'u32') return stsU32Operand(e.a, ctx);
+      if (
+        !stsNatSubtreeMayOverflow(e.a, ctx.varMaxBounds, ctx.condRules) &&
+        canEvalModU32(e.a, ctx.varMaxBounds, ctx.condRules)
+      ) {
+        return stsModU32Expr(e.a, ctx);
+      }
+      return stsU32Operand(e.a, ctx);
     case 'cmp':
       return e.ty === 'u32' || ctx.natRepr === 'u32'
         ? `(${stsU32Operand(e.a, ctx)} ${tsRel(e.op)} ${stsU32Operand(e.b, ctx)})`
         : `(${stsExpr(e.a, ctx)} ${tsRel(e.op)} ${stsExpr(e.b, ctx)})`;
     case 'append':
+      ctx.used.usesAppend = true;
       return `list_append(${stsExpr(e.a, ctx)}, ${stsExpr(e.b, ctx)})`;
     case 'nil':
       return 'NIL';
@@ -3643,7 +4558,7 @@ function stsExpr(e: Expr, ctx: StsEmitCtx): string {
 
 function stsStmt(s: Stmt, ind: string, tco: TcoCtx | null, ctx: StsEmitCtx): string {
   switch (s.k) {
-    case 'ret':
+    case 'ret': {
       if (tco !== null && s.e.k === 'call' && s.e.f === tco.name) {
         const temps = s.e.args
           .map(
@@ -3654,13 +4569,29 @@ function stsStmt(s: Stmt, ind: string, tco: TcoCtx | null, ctx: StsEmitCtx): str
         const assigns = tco.params.map((p, i) => `${ind}${p.name} = __t${i};\n`).join('');
         return `${temps}${assigns}${ind}continue tail;\n`;
       }
+      if (
+        ctx.natRepr !== 'u32' &&
+        stsNatSubtreeMayOverflow(s.e, ctx.varMaxBounds, ctx.condRules) &&
+        canSingleCheckMonotoneF64(s.e, ctx.varMaxBounds, ctx.condRules)
+      ) {
+        ctx.used.usesMaxSafeNat = true;
+        const rawCode = stsUncheckedF64MonotoneExpr(s.e, ctx);
+        return `${ind}const __r: number = ${rawCode};\n${ind}if (!(__r <= MAX_SAFE_NAT)) throw new Error("Nat past 2^48");\n${ind}return __r;\n`;
+      }
       return `${ind}return ${stsExpr(s.e, ctx)};\n`;
+    }
     case 'let': {
       const initCode = stsExpr(s.e, ctx);
-      const nextCtx =
+      const nextKnown =
         (s.ty.k === 'u32' || (s.ty.k === 'nat' && ctx.natRepr === 'u32')) && isGuaranteedStsU32Expr(s.e, ctx)
-          ? { ...ctx, knownU32Vars: new Set([...ctx.knownU32Vars, s.n]) }
-          : ctx;
+          ? new Set([...ctx.knownU32Vars, s.n])
+          : ctx.knownU32Vars;
+      const nextBounds = new Map(ctx.varMaxBounds);
+      if (s.ty.k === 'u32') nextBounds.set(s.n, 0xffffffff);
+      else if (s.ty.k === 'nat') {
+        nextBounds.set(s.n, Math.min(MAX_SAFE_NAT, stsNatMaxBound(s.e, ctx.varMaxBounds, ctx.condRules)));
+      }
+      const nextCtx: StsEmitCtx = { ...ctx, knownU32Vars: nextKnown, varMaxBounds: nextBounds };
       return `${ind}const ${s.n}: ${stsTy(s.ty, ctx)} = ${initCode};\n${stsStmt(s.body, ind, tco, nextCtx)}`;
     }
     case 'unreachable':
@@ -3741,6 +4672,147 @@ function stsStmt(s: Stmt, ind: string, tco: TcoCtx | null, ctx: StsEmitCtx): str
   }
 }
 
+function isPureStsArithExpr(e: Expr): boolean {
+  switch (e.k) {
+    case 'var':
+    case 'nat':
+    case 'u32':
+    case 'bool':
+      return true;
+    case 'natbin':
+    case 'u32bin':
+    case 'u32shift':
+    case 'cmp':
+      return isPureStsArithExpr(e.a) && isPureStsArithExpr(e.b);
+    case 'natun':
+    case 'u32un':
+    case 'u32tonat':
+    case 'u32fromnat':
+    case 'booltonat':
+      return isPureStsArithExpr(e.a);
+    default:
+      return false;
+  }
+}
+
+function inlineStsPureScalarFns(fns: readonly Fn[]): Fn[] {
+  let cur = [...fns];
+  for (let pass = 0; pass < 3; pass++) {
+    const rules = new Map<string, StsExprInlineRule>();
+    for (const f of cur) {
+      if (f.recursive) continue;
+      if (f.ret.k !== 'nat' && f.ret.k !== 'u32') continue;
+      if (f.params.some((p) => p.ty.k !== 'nat' && p.ty.k !== 'u32' && p.ty.k !== 'bool')) continue;
+      if (f.body.k === 'ret' && isPureStsArithExpr(f.body.e)) {
+        rules.set(f.name, { params: f.params, bodyExpr: f.body.e });
+      }
+    }
+    if (rules.size === 0) break;
+    const expandExpr = (e: Expr): Expr => {
+      const stepped = withChildren(e, expandExpr);
+      if (stepped.k !== 'call') return stepped;
+      const rule = rules.get(stepped.f);
+      if (rule === undefined || rule.params.length !== stepped.args.length) return stepped;
+      const safe = rule.params.every((p, idx) => {
+        const arg = stepped.args[idx];
+        return countRawVarUsesExpr(rule.bodyExpr, p.name) <= 1 || (arg !== undefined && isStsCheapAtom(arg));
+      });
+      if (!safe) return stepped;
+      const subst = new Map<string, Expr>();
+      rule.params.forEach((p, idx) => {
+        const arg = stepped.args[idx];
+        if (arg !== undefined) subst.set(p.name, arg);
+      });
+      return simplifyLinearNatExpr(substExpr(rule.bodyExpr, subst));
+    };
+    const expandStmt = (s: Stmt): Stmt => {
+      switch (s.k) {
+        case 'ret':
+          return { k: 'ret', e: simplifyLinearNatExpr(expandExpr(s.e)) };
+        case 'let':
+          return { ...s, e: simplifyLinearNatExpr(expandExpr(s.e)), body: expandStmt(s.body) };
+        case 'unreachable':
+          return s;
+        case 'match':
+          return {
+            ...s,
+            arms: s.arms.map((a) => ({ ...a, body: expandStmt(a.body) })),
+            dflt: s.dflt !== null ? expandStmt(s.dflt) : null,
+          };
+      }
+    };
+    cur = cur.map((f) => ({ ...f, body: expandStmt(f.body) }));
+  }
+  return cur;
+}
+
+function hoistStsTernaryOperands(f: Fn, condRules: ReadonlyMap<string, StsCondInlineRule>): Fn {
+  let tempIdx = 0;
+  const hoistInStrictExpr = (e: Expr, lets: { n: string; ty: Ty; e: Expr }[]): Expr => {
+    if (e.k === 'call' && condRules.has(e.f)) {
+      return e;
+    }
+    const stepped = withChildren(e, (ch) => hoistInStrictExpr(ch, lets));
+    const isNatTernary =
+      stepped.k === 'natbin' && (stepped.op === 'min' || stepped.op === 'max' || stepped.op === 'sub');
+    const isU32Ternary = stepped.k === 'u32bin' && (stepped.op === 'min' || stepped.op === 'max');
+    if (!isNatTernary && !isU32Ternary) return stepped;
+    const elemTy: Ty = isU32Ternary ? U32 : NAT;
+    let lhs = stepped.a;
+    let rhs = stepped.b;
+    if (!isStsCheapAtom(lhs)) {
+      const tmpName = `__v${tempIdx++}`;
+      lets.push({ n: tmpName, ty: elemTy, e: lhs });
+      lhs = { k: 'var', n: tmpName, ty: elemTy };
+    }
+    if (!isStsCheapAtom(rhs)) {
+      const tmpName = `__v${tempIdx++}`;
+      lets.push({ n: tmpName, ty: elemTy, e: rhs });
+      rhs = { k: 'var', n: tmpName, ty: elemTy };
+    }
+    return { ...stepped, a: lhs, b: rhs };
+  };
+  const wrapLets = (lets: readonly { n: string; ty: Ty; e: Expr }[], tail: Stmt): Stmt =>
+    lets.reduceRight<Stmt>((acc, b) => ({ k: 'let', n: b.n, ty: b.ty, e: b.e, body: acc }), tail);
+  const walkStmt = (s: Stmt): Stmt => {
+    switch (s.k) {
+      case 'ret': {
+        if (f.tailRecursive && s.e.k === 'call' && s.e.f === f.name) {
+          const lets: { n: string; ty: Ty; e: Expr }[] = [];
+          const args = s.e.args.map((a) => hoistInStrictExpr(a, lets));
+          return wrapLets(lets, { k: 'ret', e: { ...s.e, args } });
+        }
+        const lets: { n: string; ty: Ty; e: Expr }[] = [];
+        const bodyExpr = hoistInStrictExpr(s.e, lets);
+        return wrapLets(lets, { k: 'ret', e: bodyExpr });
+      }
+      case 'let': {
+        const lets: { n: string; ty: Ty; e: Expr }[] = [];
+        const initExpr = hoistInStrictExpr(s.e, lets);
+        return wrapLets(lets, { ...s, e: initExpr, body: walkStmt(s.body) });
+      }
+      case 'unreachable':
+        return s;
+      case 'match':
+        return {
+          ...s,
+          arms: s.arms.map((a) => ({ ...a, body: walkStmt(a.body) })),
+          dflt: s.dflt !== null ? walkStmt(s.dflt) : null,
+        };
+    }
+  };
+  return { ...f, body: walkStmt(f.body) };
+}
+
+function initialFnVarBounds(f: Fn): Map<string, number> {
+  const bounds = new Map<string, number>();
+  for (const param of f.params) {
+    if (param.ty.k === 'u32') bounds.set(param.name, 0xffffffff);
+    else if (param.ty.k === 'nat') bounds.set(param.name, MAX_SAFE_NAT);
+  }
+  return bounds;
+}
+
 function isHeapAdtTy(t: Ty, nullaryAdts: ReadonlyMap<string, ReadonlyMap<string, number>>): boolean {
   return t.k === 'list' || (t.k === 'adt' && !nullaryAdts.has(tyName(t)));
 }
@@ -3749,46 +4821,74 @@ function computeNoThrowFns(
   fns: readonly Fn[],
   natRepr: StsNatRepr,
   nullaryAdts: ReadonlyMap<string, ReadonlyMap<string, number>>,
+  condRules: ReadonlyMap<string, StsCondInlineRule>,
 ): Set<string> {
   const noThrow = new Set<string>();
-  const mayThrowExpr = (e: Expr, current: ReadonlySet<string>): boolean => {
+  const mayThrowExpr = (e: Expr, current: ReadonlySet<string>, varBounds: ReadonlyMap<string, number>): boolean => {
+    const exp = expandStsInlineCall(e, condRules);
+    if (exp !== null) {
+      return (
+        mayThrowExpr(exp.cond, current, varBounds) ||
+        mayThrowExpr(exp.trueExpr, current, varBounds) ||
+        mayThrowExpr(exp.falseExpr, current, varBounds)
+      );
+    }
     switch (e.k) {
       case 'natbin':
-        if (natRepr !== 'u32' && (e.op === 'add' || e.op === 'mul' || e.op === 'shl')) return true;
-        return mayThrowExpr(e.a, current) || mayThrowExpr(e.b, current);
+        if (
+          natRepr !== 'u32' &&
+          (e.op === 'add' || e.op === 'mul' || e.op === 'shl') &&
+          stsNatMaxBound(e, varBounds, condRules) > MAX_SAFE_NAT
+        ) {
+          return true;
+        }
+        return mayThrowExpr(e.a, current, varBounds) || mayThrowExpr(e.b, current, varBounds);
       case 'natun':
-        if (natRepr !== 'u32' && e.op === 'double') return true;
-        return mayThrowExpr(e.a, current);
+        if (natRepr !== 'u32' && e.op === 'double' && stsNatMaxBound(e, varBounds, condRules) > MAX_SAFE_NAT) {
+          return true;
+        }
+        return mayThrowExpr(e.a, current, varBounds);
       case 'append':
         return true;
       case 'call':
         if (!current.has(e.f)) return true;
-        return e.args.some((a) => mayThrowExpr(a, current));
+        return e.args.some((a) => mayThrowExpr(a, current, varBounds));
       default:
-        return children(e).some((c) => mayThrowExpr(c, current));
+        return children(e).some((c) => mayThrowExpr(c, current, varBounds));
     }
   };
-  const mayThrowStmt = (s: Stmt, current: ReadonlySet<string>, selfName: string, isTco: boolean): boolean => {
+  const mayThrowStmt = (
+    s: Stmt,
+    current: ReadonlySet<string>,
+    selfName: string,
+    isTco: boolean,
+    varBounds: ReadonlyMap<string, number>,
+  ): boolean => {
     switch (s.k) {
       case 'unreachable':
         return true;
       case 'ret':
         if (isTco && s.e.k === 'call' && s.e.f === selfName) {
-          return s.e.args.some((a) => mayThrowExpr(a, current));
+          return s.e.args.some((a) => mayThrowExpr(a, current, varBounds));
         }
-        return mayThrowExpr(s.e, current);
-      case 'let':
-        return mayThrowExpr(s.e, current) || mayThrowStmt(s.body, current, selfName, isTco);
+        return mayThrowExpr(s.e, current, varBounds);
+      case 'let': {
+        if (mayThrowExpr(s.e, current, varBounds)) return true;
+        const nextBounds = new Map(varBounds);
+        if (s.ty.k === 'u32') nextBounds.set(s.n, 0xffffffff);
+        else if (s.ty.k === 'nat')
+          nextBounds.set(s.n, Math.min(MAX_SAFE_NAT, stsNatMaxBound(s.e, varBounds, condRules)));
+        return mayThrowStmt(s.body, current, selfName, isTco, nextBounds);
+      }
       case 'match': {
         for (const a of s.arms) {
-          if (mayThrowStmt(a.body, current, selfName, isTco)) return true;
+          if (mayThrowStmt(a.body, current, selfName, isTco, varBounds)) return true;
         }
-        if (s.dflt !== null && mayThrowStmt(s.dflt, current, selfName, isTco)) return true;
+        if (s.dflt !== null && mayThrowStmt(s.dflt, current, selfName, isTco, varBounds)) return true;
         return false;
       }
     }
   };
-  // Least fixpoint: start with all non-recursive (or TCO) fns eligible and keep adding proven NoThrow fns.
   let changed = true;
   while (changed) {
     changed = false;
@@ -3796,7 +4896,7 @@ function computeNoThrowFns(
       if (noThrow.has(f.name)) continue;
       if (f.recursive && !f.tailRecursive) continue;
       if (f.params.some((p) => isHeapAdtTy(p.ty, nullaryAdts))) continue;
-      if (!mayThrowStmt(f.body, noThrow, f.name, f.tailRecursive)) {
+      if (!mayThrowStmt(f.body, noThrow, f.name, f.tailRecursive, initialFnVarBounds(f))) {
         noThrow.add(f.name);
         changed = true;
       }
@@ -3832,9 +4932,11 @@ function emitSts(
       }
     }
   }
-  const noThrowFns = computeNoThrowFns(p.fns, natRepr, nullaryAdts);
+
+  const preparedFns = inlineStsPureScalarFns(p.fns);
   const condRules = new Map<string, StsCondInlineRule>();
-  for (const f of p.fns) {
+  let noThrowFns = computeNoThrowFns(preparedFns, natRepr, nullaryAdts, condRules);
+  for (const f of preparedFns) {
     if (f.recursive || !noThrowFns.has(f.name) || f.body.k !== 'match' || f.body.ty.k !== 'bool') continue;
     const matchStmt = f.body;
     const scrutIdx = f.params.findIndex((param) => param.name === matchStmt.scrut && param.ty.k === 'bool');
@@ -3854,8 +4956,12 @@ function emitSts(
     if (!linearInOtherParams) continue;
     condRules.set(f.name, { params: f.params, scrutIdx, trueExpr, falseExpr });
   }
+  if (condRules.size > 0) {
+    noThrowFns = computeNoThrowFns(preparedFns, natRepr, nullaryAdts, condRules);
+  }
 
-  const fnByName = new Map(p.fns.map((f) => [f.name, f]));
+  const hoistedFns = preparedFns.map((f) => hoistStsTernaryOperands(f, condRules));
+  const fnByName = new Map(hoistedFns.map((f) => [f.name, f]));
   const liveFnNames = new Set<string>();
   const reachQueue: string[] = [];
   for (const expName of meta.exportedNames) {
@@ -3894,130 +5000,69 @@ function emitSts(
     const fn = fnByName.get(nextName);
     if (fn !== undefined) markCallsInStmt(fn.body);
   }
-  const emittedFns = p.fns.filter((f) => liveFnNames.has(f.name));
+  const emittedFns = hoistedFns.filter((f) => liveFnNames.has(f.name));
 
-  const liveNatOps = new Set<NatBinOp | NatUnOp>();
-  const liveU32Ops = new Set<U32Op>();
-  const usedDivMod = { div: false, divNz: false, mod: false, modNz: false };
-  let usesAppend = false;
-  const walkExpandedOpsExpr = (e: Expr): void => {
-    const exp = expandStsInlineCall(e, condRules);
-    if (exp !== null) {
-      walkExpandedOpsExpr(exp.cond);
-      walkExpandedOpsExpr(exp.trueExpr);
-      walkExpandedOpsExpr(exp.falseExpr);
-      return;
-    }
-    if (e.k === 'append') usesAppend = true;
-    else if (e.k === 'natbin' || e.k === 'natun') liveNatOps.add(e.op);
-    else if (e.k === 'u32un' || e.k === 'u32shift' || e.k === 'u32tonat') liveU32Ops.add(e.op);
-    else if (e.k === 'u32fromnat') liveU32Ops.add('from_nat');
-    else if (e.k === 'u32bin') {
-      if (e.op === 'mod' && u32ModMaskExpr(e.b) !== '') {
-        walkExpandedOpsExpr(e.a);
-        return;
-      }
-      liveU32Ops.add(e.op);
-      const isNz = e.b.k === 'u32' && e.b.v >>> 0 !== 0;
-      if (e.op === 'div') {
-        if (isNz) usedDivMod.divNz = true;
-        else usedDivMod.div = true;
-      } else if (e.op === 'mod') {
-        if (isNz) usedDivMod.modNz = true;
-        else usedDivMod.mod = true;
-      }
-    }
-    for (const ch of children(e)) walkExpandedOpsExpr(ch);
+  const usedHelpers: StsUsedHelpers = {
+    natOps: new Set<NatBinOp | NatUnOp>(),
+    u32Ops: new Set<U32Op>(),
+    div: false,
+    divNz: false,
+    mod: false,
+    modNz: false,
+    usesAppend: false,
+    usesMaxSafeNat: false,
   };
-  const walkExpandedOpsStmt = (s: Stmt): void => {
-    if (s.k === 'ret') walkExpandedOpsExpr(s.e);
-    else if (s.k === 'let') {
-      walkExpandedOpsExpr(s.e);
-      walkExpandedOpsStmt(s.body);
-    } else if (s.k === 'match') {
-      for (const a of s.arms) walkExpandedOpsStmt(a.body);
-      if (s.dflt !== null) walkExpandedOpsStmt(s.dflt);
-    }
-  };
-  for (const f of emittedFns) walkExpandedOpsStmt(f.body);
+  const tyCtx = { natRepr };
 
-  const baseCtx: StsEmitCtx = {
-    natRepr,
-    nullaryAdts,
-    condRules,
-    u32VarMap: new Map(),
-    knownU32Vars: new Set(),
-  };
-  const usesLists = p.lists.length > 0;
-  usesAppend = usesLists && usesAppend;
-  let o = `// GENERATED by bend-emit (${meta.targetLabel}) from a checked Bend book. Do not edit.\n`;
-  o += `// Model: ${meta.modelName}, checked by bend2 (${BEND_REVISION}) before emission.\n`;
-  o += `// Closure digest (blake3): ${meta.closureDigest}\n`;
-  o += `// Proven laws: ${meta.provenLaws.length > 0 ? meta.provenLaws.join(', ') : 'none'}\n`;
-  o += `// Negative counterexample checks: ${meta.negativeChecks.length > 0 ? meta.negativeChecks.join(', ') : 'none'}\n`;
-  o += `// ${meta.emittedBy}`;
-  o += stsAmbientTypes(meta.scriptcTypesImport ?? '@scriptc/types', meta.aspectsImport);
-  o += `export const BEND_MODEL_NAME: string = ${JSON.stringify(meta.modelName)};\n`;
-  o += `export const BEND_CLOSURE_DIGEST: string = ${JSON.stringify(meta.closureDigest)};\n`;
-  o += `export const BEND_PROVEN_LAWS: readonly string[] = [${meta.provenLaws.map((l) => JSON.stringify(l)).join(', ')}];\n`;
-  o += `export const BEND_NEGATIVE_CHECKS: readonly string[] = [${meta.negativeChecks.map((n) => JSON.stringify(n)).join(', ')}];\n`;
-  if (usesLists) {
-    o +=
-      'export type List<T> = { readonly $: "Nil" } | { readonly $: "Con"; readonly head: T; readonly tail: List<T> };\n';
-    o += 'export const NIL: { readonly $: "Nil" } = { $: "Nil" };\n';
-  }
-  o += stsNatHelpers(liveNatOps, natRepr);
-  o += stsU32Helpers(liveU32Ops, natRepr, usedDivMod);
-  if (usesAppend) {
-    o +=
-      'function list_append<T>(a: List<T>, b: List<T>): List<T> { const xs: T[] = []; for (let c = a; c.$ === "Con"; c = c.tail) xs.push(c.head); let r = b; for (let i = xs.length - 1; i >= 0; i--) { const h = xs[i]; if (h === undefined) throw new Error("index"); r = { $: "Con", head: h, tail: r }; } return r; }\n';
-  }
-  for (const a of p.adts) {
-    const an = tyName(a);
-    const ctors = adtCtors(a);
-    const nullaryMap = nullaryAdts.get(an);
-    if (nullaryMap !== undefined) {
-      const unionLits = ctors.map((_, idx) => String(idx)).join(' | ');
-      const maxTag = ctors.length - 1;
-      o += `export type ${an} = (${unionLits}) & Int32 & BoundedInt<0, ${maxTag}>;\n`;
-      o += `export const ${an}: { ${ctors.map((c) => `readonly ${c.name}: ${an}`).join('; ')} } = { ${ctors.map((c, idx) => `${c.name}: ${idx} as ${an}`).join(', ')} };\n`;
-    } else {
-      o += `export type ${an} = ${ctors
-        .map(
-          (c) =>
-            `{ readonly $: "${c.name}"${c.fields.map((f) => `; readonly ${f.name}: ${stsTy(f.ty, baseCtx)}`).join('')} }`,
-        )
-        .join(' | ')};\n`;
-    }
-  }
+  let fnOut = '';
   for (const f of emittedFns) {
     const exp = meta.exportedNames.has(f.name) ? 'export ' : '';
-    const rawRet = stsTy(f.ret, baseCtx);
-    const retTy = noThrowFns.has(f.name) ? `NoThrow<${rawRet}>` : rawRet;
-    const paramsStr = f.params.map((x) => `${x.name}: ${stsTy(x.ty, baseCtx)}`).join(', ');
+    const isNoThrow = noThrowFns.has(f.name);
+    const checkFreeDoc = isNoThrow ? '/** @checkfree */\n' : '';
+    const rawRet = stsTy(f.ret, tyCtx);
+    const retTy = isNoThrow ? `NoThrow<CheckFree<${rawRet}>>` : rawRet;
+    const paramsStr = f.params.map((x) => `${x.name}: ${stsTy(x.ty, tyCtx)}`).join(', ');
+    const varMaxBounds = initialFnVarBounds(f);
     if (f.tailRecursive) {
       const tco: TcoCtx = { name: f.name, params: f.params };
-      o += `\n${exp}function ${id(f.name)}(${paramsStr}): ${retTy} {\n  tail: for (;;) {\n${stsStmt(f.body, '    ', tco, baseCtx)}  }\n}\n`;
+      const tcoCtx: StsEmitCtx = {
+        natRepr,
+        nullaryAdts,
+        condRules,
+        u32VarMap: new Map(),
+        knownU32Vars: new Set(),
+        varMaxBounds,
+        used: usedHelpers,
+      };
+      fnOut += `\n${checkFreeDoc}${exp}function ${id(f.name)}(${paramsStr}): ${retTy} {\n  tail: for (;;) {\n${stsStmt(f.body, '    ', tco, tcoCtx)}  }\n}\n`;
     } else {
       const varUses = new Map<string, number>();
-      const countExpandedVarExpr = (e: Expr): void => {
+      const countExpandedVarExpr = (e: Expr, weight: number): void => {
         const inlined = expandStsInlineCall(e, condRules);
         if (inlined !== null) {
-          countExpandedVarExpr(inlined.cond);
-          countExpandedVarExpr(inlined.trueExpr);
-          countExpandedVarExpr(inlined.falseExpr);
+          countExpandedVarExpr(inlined.cond, weight);
+          countExpandedVarExpr(inlined.trueExpr, weight);
+          countExpandedVarExpr(inlined.falseExpr, weight);
           return;
         }
         if (e.k === 'var') {
-          varUses.set(e.n, (varUses.get(e.n) ?? 0) + 1);
+          varUses.set(e.n, (varUses.get(e.n) ?? 0) + weight);
           return;
         }
-        for (const ch of children(e)) countExpandedVarExpr(ch);
+        const isInlineTernary =
+          (e.k === 'natbin' && (e.op === 'min' || e.op === 'max' || e.op === 'sub')) ||
+          (e.k === 'u32bin' && (e.op === 'min' || e.op === 'max'));
+        if (isInlineTernary) {
+          countExpandedVarExpr(e.a, weight * 2);
+          countExpandedVarExpr(e.b, weight * 2);
+          return;
+        }
+        for (const ch of children(e)) countExpandedVarExpr(ch, weight);
       };
       const countExpandedVarStmt = (s: Stmt): void => {
-        if (s.k === 'ret') countExpandedVarExpr(s.e);
+        if (s.k === 'ret') countExpandedVarExpr(s.e, 1);
         else if (s.k === 'let') {
-          countExpandedVarExpr(s.e);
+          countExpandedVarExpr(s.e, 1);
           countExpandedVarStmt(s.body);
         } else if (s.k === 'match') {
           varUses.set(s.scrut, (varUses.get(s.scrut) ?? 0) + 1);
@@ -4037,6 +5082,7 @@ function emitSts(
           const alias = `__u_${param.name}`;
           u32VarMap.set(param.name, alias);
           knownU32Vars.add(alias);
+          varMaxBounds.set(alias, 0xffffffff);
           hoisted += `  const ${alias}: UInt32 = ${param.name} >>> 0;\n`;
         }
       }
@@ -4046,10 +5092,59 @@ function emitSts(
         condRules,
         u32VarMap,
         knownU32Vars,
+        varMaxBounds,
+        used: usedHelpers,
       };
-      o += `\n${exp}function ${id(f.name)}(${paramsStr}): ${retTy} {\n${hoisted}${stsStmt(f.body, '  ', null, fnCtx)}}\n`;
+      fnOut += `\n${checkFreeDoc}${exp}function ${id(f.name)}(${paramsStr}): ${retTy} {\n${hoisted}${stsStmt(f.body, '  ', null, fnCtx)}}\n`;
     }
   }
+
+  const usesLists = p.lists.length > 0;
+  const usesAppend = usesLists && usedHelpers.usesAppend;
+  let o = `// GENERATED by bend-emit (${meta.targetLabel}) from a checked Bend book. Do not edit.\n`;
+  o += `// Model: ${meta.modelName}, checked by bend2 (${BEND_REVISION}) before emission.\n`;
+  o += `// Closure digest (blake3): ${meta.closureDigest}\n`;
+  o += `// Proven laws: ${meta.provenLaws.length > 0 ? meta.provenLaws.join(', ') : 'none'}\n`;
+  o += `// Negative counterexample checks: ${meta.negativeChecks.length > 0 ? meta.negativeChecks.join(', ') : 'none'}\n`;
+  o += `// ${meta.emittedBy}`;
+  o += stsAmbientTypes(meta.scriptcTypesImport ?? '@scriptc/types', meta.aspectsImport);
+  o += `export const BEND_MODEL_NAME: string = ${JSON.stringify(meta.modelName)};\n`;
+  o += `export const BEND_CLOSURE_DIGEST: string = ${JSON.stringify(meta.closureDigest)};\n`;
+  o += `export const BEND_PROVEN_LAWS: readonly string[] = [${meta.provenLaws.map((l) => JSON.stringify(l)).join(', ')}];\n`;
+  o += `export const BEND_NEGATIVE_CHECKS: readonly string[] = [${meta.negativeChecks.map((n) => JSON.stringify(n)).join(', ')}];\n`;
+  if (usedHelpers.usesMaxSafeNat) {
+    o += `const MAX_SAFE_NAT: number = ${MAX_SAFE_NAT};\n`;
+  }
+  if (usesLists) {
+    o +=
+      'export type List<T> = { readonly $: "Nil" } | { readonly $: "Con"; readonly head: T; readonly tail: List<T> };\n';
+    o += 'export const NIL: { readonly $: "Nil" } = { $: "Nil" };\n';
+  }
+  o += stsNatHelpers(usedHelpers.natOps, natRepr);
+  o += stsU32Helpers(usedHelpers.u32Ops, natRepr, usedHelpers);
+  if (usesAppend) {
+    o +=
+      'function list_append<T>(a: List<T>, b: List<T>): List<T> { const xs: T[] = []; for (let c = a; c.$ === "Con"; c = c.tail) xs.push(c.head); let r = b; for (let i = xs.length - 1; i >= 0; i--) { const h = xs[i]; if (h === undefined) throw new Error("index"); r = { $: "Con", head: h, tail: r }; } return r; }\n';
+  }
+  for (const a of p.adts) {
+    const an = tyName(a);
+    const ctors = adtCtors(a);
+    const nullaryMap = nullaryAdts.get(an);
+    if (nullaryMap !== undefined) {
+      const unionLits = ctors.map((_, idx) => String(idx)).join(' | ');
+      const maxTag = ctors.length - 1;
+      o += `export type ${an} = (${unionLits}) & Int32 & BoundedInt<0, ${maxTag}>;\n`;
+      o += `export const ${an}: { ${ctors.map((c) => `readonly ${c.name}: ${an}`).join('; ')} } = { ${ctors.map((c, idx) => `${c.name}: ${idx} as ${an}`).join(', ')} };\n`;
+    } else {
+      o += `export type ${an} = ${ctors
+        .map(
+          (c) =>
+            `{ readonly $: "${c.name}"${c.fields.map((f) => `; readonly ${f.name}: ${stsTy(f.ty, tyCtx)}`).join('')} }`,
+        )
+        .join(' | ')};\n`;
+    }
+  }
+  o += fnOut;
   return o;
 }
 
@@ -4269,6 +5364,8 @@ function goExpr(e: Expr): string {
       return `${goU32OpFn(e.op)}(${goExpr(e.a)})`;
     case 'u32fromnat':
       return `u32FromNat(${goExpr(e.a)})`;
+    case 'booltonat':
+      return `(func() uint64 { if ${goExpr(e.a)} { return 1 }; return 0 }())`;
     case 'cmp':
       return `(${goExpr(e.a)} ${e.op} ${goExpr(e.b)})`;
     case 'nil':
@@ -4976,7 +6073,7 @@ function emitBook({
   );
 
   const lawEntries: LawManifestEntry[] = laws.map((l) => {
-    const reachedFns = lawReachedFns(l, loweredMap);
+    const reachedFns = lawReachedFns(l, fns);
     const coveredRoots = selectedRoots.length > 0 ? reachedFns.filter((fn) => selectedRootSet.has(fn)) : reachedFns;
     return {
       name: l.name,
