@@ -266,7 +266,11 @@ const scenarios = {
   // and the bare `--preload` before it stops the scan. (Node refuses such an operand: `--title requires an argument`.)
   async bunPreloadKeepsItsOperand() {
     const said = await stderrOf(bun, ['--preload', inspectZero, '-e', '1']);
-    return { passed: said.includes(`preload not found "${inspectZero}"`), detail: `bun said ${said}` };
+    return {
+      passed:
+        said.includes(`preload not found "${inspectZero}"`) || said.includes(`preload not found: "${inspectZero}"`),
+      detail: `bun said ${said}`,
+    };
   },
 };
 function unchanged(seen) {

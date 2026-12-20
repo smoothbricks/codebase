@@ -182,7 +182,8 @@ describe('the real-APFS serial groups of this repository', () => {
         ...shipping,
       ]),
     ].sort();
-    expect(planned(['gate']).filter((id) => id !== gate && id !== hostGate)).toEqual(landSet);
+    const gateSandbox = `${ROOT_PROJECT}:gate-sandbox`;
+    expect(planned(['gate']).filter((id) => id !== gate && id !== gateSandbox && id !== hostGate)).toEqual(landSet);
     expect(planned(['host-e2e']).filter((id) => id !== hostGate)).toEqual(
       planned([DEVICE_GROUP, HOST_GROUP, HOST_NAPI]),
     );
