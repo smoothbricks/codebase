@@ -68,9 +68,18 @@ say() {
   echo "land-install: $*" >&2
 }
 
+# Prefers the repository's own node_modules/.bin/nx over any wrapper on PATH.
+nx_bin() {
+  if [ -x "$main/node_modules/.bin/nx" ]; then
+    echo "$main/node_modules/.bin/nx"
+  else
+    echo nx
+  fi
+}
+
 # Runs a command in main's devenv, reusing the active shell when already inside main's devenv.
 devenv() {
-  if [ "${DEVENV_ROOT:-}" = "$main" ] && command -v nx >/dev/null 2>&1 && command -v cargo >/dev/null 2>&1; then
+  if [ "${DEVENV_ROOT:-}" = "$main" ] && command -v cargo >/dev/null 2>&1 && { [ -x "$main/node_modules/.bin/nx" ] || command -v nx >/dev/null 2>&1; }; then
     "$@"
   else
     direnv exec "$main" "$@"
@@ -176,7 +185,7 @@ build_in_shed() {
   say "building the production CLI ($target) and the Nx cache server bundle for $head in $shed"
   build_status=0
   {
-    cs exec "$ws" --host -- sh -c 'if command -v nx >/dev/null 2>&1; then nx run nx-cache-server:bundle --outputStyle=static-failures-only && nx run "cowshed:$1:production" --outputStyle=static-failures-only; else direnv exec . sh -c "nx run nx-cache-server:bundle --outputStyle=static-failures-only && nx run "cowshed:$1:production" --outputStyle=static-failures-only"; fi' _ "$target" </dev/null
+    cs exec "$ws" --host -- sh -c 'nx=$([ -x ./node_modules/.bin/nx ] && echo ./node_modules/.bin/nx || echo nx); if command -v "$nx" >/dev/null 2>&1 && command -v cargo >/dev/null 2>&1; then "$nx" run nx-cache-server:bundle --outputStyle=static-failures-only && "$nx" run "cowshed:$1:production" --outputStyle=static-failures-only; else direnv exec . sh -c "nx=\$([ -x ./node_modules/.bin/nx ] && echo ./node_modules/.bin/nx || echo nx); \"\$nx\" run nx-cache-server:bundle --outputStyle=static-failures-only && \"\$nx\" run cowshed:$1:production --outputStyle=static-failures-only"; fi' _ "$target" </dev/null
   } >&2 || build_status=$?
   if [ "$build_status" -ne 0 ]; then
     record failed "the production build of cowshed:$target exited $build_status"
@@ -256,7 +265,7 @@ before=$1 head=$2
 bun "$here/land-install.ts" commit "$before" "$head"
 
 if [ -z "$under_lock" ]; then
-  affected=$(cd "$main" && devenv nx show projects --affected --base="$before" --head="$head" --json </dev/null) || affected=
+  affected=$(cd "$main" && devenv "$(nx_bin)" show projects --affected --base="$before" --head="$head" --json </dev/null) || affected=
   changed=$(git -C "$main" diff --name-only "$before" "$head") || changed=
   wanted=$(bun "$here/land-install.ts" wanted "$affected" "$changed")
   case $wanted in

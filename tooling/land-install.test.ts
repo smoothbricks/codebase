@@ -880,7 +880,7 @@ const NX_BUNDLE = (install: Install): string =>
 /** What the install asks the installed cowshed, in the order a build in the shed asks it. */
 function cowshedCalls(install: Install) {
   const build = (target: string) =>
-    `exec ${install.shed} --host -- sh -c if command -v nx >/dev/null 2>&1; then nx run nx-cache-server:bundle --outputStyle=static-failures-only && nx run "cowshed:$1:production" --outputStyle=static-failures-only; else direnv exec . sh -c "nx run nx-cache-server:bundle --outputStyle=static-failures-only && nx run "cowshed:$1:production" --outputStyle=static-failures-only"; fi _ ${target}`;
+    `exec ${install.shed} --host -- sh -c nx=$([ -x ./node_modules/.bin/nx ] && echo ./node_modules/.bin/nx || echo nx); if command -v "$nx" >/dev/null 2>&1 && command -v cargo >/dev/null 2>&1; then "$nx" run nx-cache-server:bundle --outputStyle=static-failures-only && "$nx" run "cowshed:$1:production" --outputStyle=static-failures-only; else direnv exec . sh -c "nx=\\$([ -x ./node_modules/.bin/nx ] && echo ./node_modules/.bin/nx || echo nx); \\"\\$nx\\" run nx-cache-server:bundle --outputStyle=static-failures-only && \\"\\$nx\\" run cowshed:$1:production --outputStyle=static-failures-only"; fi _ ${target}`;
   const lock = join(install.main, '.cache', 'cowshed-release.lock');
   return {
     status: 'gateway status [cwd /]',
