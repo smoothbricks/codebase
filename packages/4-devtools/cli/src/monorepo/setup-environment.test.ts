@@ -400,7 +400,7 @@ describe('the managed .envrc', () => {
 
   type Exported = Readonly<Record<string, string | null>>;
   interface Entry {
-    readonly exitCode: number;
+    readonly exitCode: number | null;
     readonly stderr: string;
     readonly exported: Exported;
   }

@@ -457,13 +457,13 @@ in {
     # across every managed repository. Where no repository replaces `bun`, `bun`
     # and `smooBun` are one store path: one Bun, fetched once.
     #
-    # `bun --version` of this build prints 1.4.6, the release it precedes, and
-    # that is what `packageManager` names. When Bun 1.4.6 is released, pin that
-    # release here; `packageManager` then stays as it is.
+    # Official Bun 1.5.0 release (ships `bun lint` and the macOS `Bun.spawn`
+    # reap fix); `bun --version` prints `1.5.0`, matching
+    # `packageManager = "bun@1.5.0"`.
     (_final: prev: let
       nixpkgsBun = prev.callPackage (prev.path + "/pkgs/by-name/bu/bun/package.nix") {};
       smooBun = nixpkgsBun.overrideAttrs (finalAttrs: previous: {
-        version = "1.4.5-canary.20261127.1";
+        version = "1.5.0";
         # nixpkgs warns when `version` changes and `src` is not set beside it.
         # Here `src` follows `passthru.sources`, as the derivation defines it.
         __intentionallyOverridingVersion = true;
@@ -478,17 +478,17 @@ in {
               }) {
               aarch64-darwin = {
                 platform = "darwin-aarch64";
-                hash = "sha512-wErlyMFvEHDUBiFyhIMqxIh3UgTBG1B0M9YAi1e9WOz1cBg6gKda4e9WzgSY/3Vu3X/y32ZZqW0BuRlyitLNfQ==";
+                hash = "sha512-4TxAYZCfVYcbjWLSCJQHnSHy6MO+XcVeyntguKYiUZfuYsQAVb3M0urLb4e6GkUosL6r3hfbZUwvjKTiG3uNNQ==";
               };
               aarch64-linux = {
                 platform = "linux-aarch64";
-                hash = "sha512-yiC5J03ZGTIFBaVJjh4c5bEcggg1jaHo5aGnGKY8uZUWKCrp9gM+kOQ5wcAPihnfEjlB78VD4LK9C6P5Z6ZlmA==";
+                hash = "sha512-2wuCl4uzDRyEcce91YcO/znzgCJPHNQ4tWp8tA24hreFW0jVlOwochNZ4ikPQ7rLFuh13ZpnWj766m3JcrVYhQ==";
               };
               x86_64-linux = {
                 # The baseline build, as nixpkgs' own x86_64-linux source: it
                 # runs on a CPU without AVX2.
                 platform = "linux-x64-baseline";
-                hash = "sha512-OC4tNbC9kTzbiQCG8V0maAxTS4XejZJwJfLQbpURq57dtBOtnaJr/BrQTXU+R4hUp40iMnC3hU6uyU0liO91WQ==";
+                hash = "sha512-IqKaO8sYyULHJnqfkC7fd8UxtUD92W08UjbQXDmode8b1vu3KOL0FKo3NitCi74Nua1+RESMdBBIyc1fPATCvA==";
               };
             };
           };

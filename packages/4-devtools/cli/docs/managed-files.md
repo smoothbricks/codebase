@@ -54,20 +54,16 @@ same module. Nix installs the prebuilt executable with the shell; no validation-
 CI puts the same devenv profile bin on PATH, so CI uses the same pin.
 
 The managed module also supplies `bun`, through an overlay on nixpkgs' own `bun` package, so every managed repository
-runs one Bun build. The pin is the daily canary `1.4.5-canary.20261127.1` (Bun commit `d82a8a7b9`), because no Bun
-release has what the fleet needs. `bun lint` exists in canary builds only (oven-sh/bun#46438). On macOS, Bun 1.4.5 and
-earlier never reap a `Bun.spawn` child whose exit arrives during a nested event-loop tick, so the child stays a zombie
-and its `exited` promise never settles (oven-sh/bun#45365, #45527); Bun main has the fix at `bd92f9bef`, 17 commits
-before the pinned one. The archives are the npm registry's per-platform packages, for the three systems nixpkgs' own
-package has (`@oven/bun-darwin-aarch64`, `@oven/bun-linux-aarch64` and `@oven/bun-linux-x64-baseline`), where a
-published version is immutable and carries its SHA-512; GitHub's `canary` release is a rolling tag and is never fetched.
-nixpkgs' derivation still does the rest: autoPatchelf on Linux, the ICU relink and re-sign on macOS.
+runs one Bun build. The pin is the official Bun `1.5.0` release (Bun commit `9749a871a`), which ships both `bun lint`
+and the macOS `Bun.spawn` reap fix (oven-sh/bun#45365, #45527). The archives are the npm registry's per-platform
+packages, for the three systems nixpkgs' own package has (`@oven/bun-darwin-aarch64`, `@oven/bun-linux-aarch64` and
+`@oven/bun-linux-x64-baseline`), where a published version is immutable and carries its SHA-512. nixpkgs' derivation
+still does the rest: autoPatchelf on Linux, the ICU relink and re-sign on macOS.
 
-This build prints 1.4.6 for `bun --version`, the release it precedes, so `packageManager` is `bun@1.4.6` and the
-executors and cowshed's wrapper that compare the two agree. When Bun 1.4.6 is released the pin moves to that release and
-`packageManager` stays. A repository's own overlays apply after the managed one: a repository that pinned a Bun release
-in its `nixpkgs-overlay` removes that entry to run the managed build, and one that builds Bun itself keeps deciding
-`pkgs.bun`.
+This build prints `1.5.0` for `bun --version`, so `packageManager` is `bun@1.5.0` and the executors and cowshed's
+wrapper that compare the two agree. A repository's own overlays apply after the managed one: a repository that pinned a
+Bun release in its `nixpkgs-overlay` removes that entry to run the managed build, and one that builds Bun itself keeps
+deciding `pkgs.bun`.
 
 The managed package list also provides `shellcheck-minimal` and an executable-only `pyflakes` package, pinned by the
 existing devenv lockfile. The pyflakes package exposes only its checker executable, leaving the repository's configured

@@ -101,7 +101,7 @@ program (TS18003) contributes no test files.
 The command names no file. It is
 `"$SMOO_LINT_BUN" lint --no-script --type-aware --no-warn-ignored -f stylish {eslintSources}`, and the target's
 `eslintProjectRoot` option names the project whose sources the placeholder stands for. `SMOO_LINT_BUN` names the managed
-Bun that `devenv.smoo.nix` pins for every repository (a Bun 1.4.6 canary, the first with `bun lint`). It is the shell's
+Bun that `devenv.smoo.nix` pins for every repository (Bun 1.5.0, an official release with `bun lint`). It is the shell's
 own `bun` unless a repository builds its runtime Bun itself, and then it stays the managed one, so a repository's
 runtime Bun never decides whether or how it lints; the command refuses an unset variable. A graph holds the files of the
 moment it was computed, and the daemon serves it past a deletion or an addition its watcher never reported: a list in

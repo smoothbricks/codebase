@@ -131,6 +131,6 @@ describe('make-public generator', () => {
   it('throws for unknown project', async () => {
     const tree = setupTree();
 
-    expect(generator(tree, { project: 'nonexistent' })).rejects.toThrow('Could not resolve project nonexistent');
+    await expect(generator(tree, { project: 'nonexistent' })).rejects.toThrow('Could not resolve project nonexistent');
   });
 });

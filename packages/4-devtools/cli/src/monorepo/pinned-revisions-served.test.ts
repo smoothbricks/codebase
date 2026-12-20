@@ -152,7 +152,7 @@ describe('the command', () => {
     return workspace;
   }
 
-  function run(cwd: string, ...args: string[]): { exitCode: number; stdout: string; stderr: string } {
+  function run(cwd: string, ...args: string[]): { exitCode: number | null; stdout: string; stderr: string } {
     const child = Bun.spawnSync([process.execPath, SCRIPT, ...args], { cwd });
     return { exitCode: child.exitCode, stdout: child.stdout.toString(), stderr: child.stderr.toString() };
   }
