@@ -318,7 +318,10 @@ export function nativeOutputPlatform(facts: NativeBuildFacts, host: string): str
   }
   // Foreign outputs are the same wherever they are cross-built; a host-native one is not.
   if (platforms.has(host)) return host;
-  if (platforms.size <= 1) return platforms.values().next().value;
+  if (platforms.size <= 1) {
+    for (const platform of platforms) return platform;
+    return undefined;
+  }
   throw new Error(
     `builds native outputs for ${[...platforms].sort().join(' and ')}; split it into one target per platform`,
   );
