@@ -512,11 +512,15 @@ pub fn drop_id(x_130: u64, q_131: Rc<List<U>>) -> Rc<List<U>> {
         List::Con(h__, t__) => {
             let head_323: U = h__.clone();
             let tail_324: Rc<List<U>> = t__.clone();
-            return drop_id_if(
-                head_323.clone(),
-                drop_id(x_130, tail_324.clone()),
-                (x_130 == id_of(head_323.clone())),
-            );
+            let __mc_0: bool = (x_130 == id_of(head_323.clone()));
+            if __mc_0 {
+                return drop_id(x_130, tail_324.clone());
+            } else {
+                return Rc::new(List::Con(
+                    head_323.clone(),
+                    drop_id(x_130, tail_324.clone()),
+                ));
+            }
         }
     }
 }
@@ -537,11 +541,12 @@ pub fn remove(x_134: u64, xs_135: Rc<List<u64>>) -> Rc<List<u64>> {
         List::Con(h__, t__) => {
             let head_515: u64 = h__.clone();
             let tail_516: Rc<List<u64>> = t__.clone();
-            return remove_if(
-                head_515,
-                remove(x_134, tail_516.clone()),
-                (x_134 == head_515),
-            );
+            let __mc_0: bool = (x_134 == head_515);
+            if __mc_0 {
+                return remove(x_134, tail_516.clone());
+            } else {
+                return Rc::new(List::Con(head_515, remove(x_134, tail_516.clone())));
+            }
         }
     }
 }

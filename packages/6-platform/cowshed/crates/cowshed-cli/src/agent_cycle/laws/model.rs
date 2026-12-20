@@ -210,11 +210,14 @@ pub fn blockers_q(ts_33: Rc<List<RT>>, rest_34: Rc<List<u64>>) -> Rc<List<u64>> 
                 RT::RT(f0__, f1__) => {
                     let num_40: u64 = f0__.clone();
                     let fenced_41: bool = f1__.clone();
-                    return blockers_if(
-                        num_40,
-                        fenced_41,
-                        blockers_q(tail_37.clone(), rest_34.clone()),
-                    );
+                    if fenced_41 {
+                        return blockers_q(tail_37.clone(), rest_34.clone());
+                    } else {
+                        return Rc::new(List::Con(
+                            num_40,
+                            blockers_q(tail_37.clone(), rest_34.clone()),
+                        ));
+                    }
                 }
             }
         }

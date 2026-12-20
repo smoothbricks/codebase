@@ -442,16 +442,7 @@ pub fn eq_names(mut xs_61: Rc<List<u64>>, mut ys_62: Rc<List<u64>>) -> bool {
 }
 
 pub fn cat(xs_157: Rc<List<u64>>, ys_158: Rc<List<u64>>) -> Rc<List<u64>> {
-    match &*xs_157 {
-        List::Nil => {
-            return ys_158.clone();
-        }
-        List::Con(h__, t__) => {
-            let head_218: u64 = h__.clone();
-            let tail_219: Rc<List<u64>> = t__.clone();
-            return Rc::new(List::Con(head_218, cat(tail_219.clone(), ys_158.clone())));
-        }
-    }
+    return list_append(&xs_157.clone(), ys_158.clone());
 }
 
 pub fn root_names(r_64: R) -> Rc<List<u64>> {

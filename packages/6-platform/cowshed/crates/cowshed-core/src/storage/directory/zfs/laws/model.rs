@@ -402,16 +402,7 @@ pub fn root_of(d_30: Rc<List<u64>>) -> Found {
 }
 
 pub fn cat(xs_159: Rc<List<u64>>, ys_160: Rc<List<u64>>) -> Rc<List<u64>> {
-    match &*xs_159 {
-        List::Nil => {
-            return ys_160.clone();
-        }
-        List::Con(h__, t__) => {
-            let head_166: u64 = h__.clone();
-            let tail_167: Rc<List<u64>> = t__.clone();
-            return Rc::new(List::Con(head_166, cat(tail_167.clone(), ys_160.clone())));
-        }
-    }
+    return list_append(&xs_159.clone(), ys_160.clone());
 }
 
 pub fn root_names(r_109: R) -> Rc<List<u64>> {

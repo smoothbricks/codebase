@@ -861,11 +861,12 @@ pub fn remove(x_791: u64, xs_792: Rc<List<u64>>) -> Rc<List<u64>> {
         List::Con(h__, t__) => {
             let head_945: u64 = h__.clone();
             let tail_946: Rc<List<u64>> = t__.clone();
-            return remove_if(
-                head_945,
-                remove(x_791, tail_946.clone()),
-                (x_791 == head_945),
-            );
+            let __mc_0: bool = (x_791 == head_945);
+            if __mc_0 {
+                return remove(x_791, tail_946.clone());
+            } else {
+                return Rc::new(List::Con(head_945, remove(x_791, tail_946.clone())));
+            }
         }
     }
 }

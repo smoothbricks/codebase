@@ -172,6 +172,18 @@ export type AdmitResult = {
   readonly free: number;
   readonly held_kib: number;
 };
+function list_append_Nat(a: List<number>, b: List<number>): List<number> {
+  if (a.$ === 'Nil') return b;
+  const root: { $: 'Con'; head: number; tail: List<number> } = { $: 'Con', head: a.head, tail: b };
+  let last: { $: 'Con'; head: number; tail: List<number> } = root;
+  let c: List<number> = a.tail;
+  for (; c.$ === 'Con'; c = c.tail) {
+    const next: { $: 'Con'; head: number; tail: List<number> } = { $: 'Con', head: c.head, tail: b };
+    last.tail = next;
+    last = next;
+  }
+  return root;
+}
 
 function list_last(xs_1212: List<number>, def_val_1213: number): number {
   tail: for (;;) {
@@ -193,18 +205,43 @@ function list_last(xs_1212: List<number>, def_val_1213: number): number {
 }
 
 function insert_asc(x_1588: number, xs_1589: List<number>): List<number> {
-  switch (xs_1589.$) {
-    case 'Nil': {
-      return { $: 'Con', head: x_1588, tail: NIL };
-    }
-    case 'Con': {
-      const head_1995: number = xs_1589.head;
-      const tail_1996: List<number> = xs_1589.tail;
-      const __mc_0: boolean = x_1588 <= head_1995;
-      if (__mc_0) {
-        return { $: 'Con', head: x_1588, tail: { $: 'Con', head: head_1995, tail: tail_1996 } };
-      } else {
-        return { $: 'Con', head: head_1995, tail: insert_asc(x_1588, tail_1996) };
+  let __trmc_head: List<number> = NIL;
+  let __trmc_last: { $: 'Con'; head: number; tail: List<number> } | null = null;
+  tail: for (;;) {
+    switch (xs_1589.$) {
+      case 'Nil': {
+        const __res: List<number> = { $: 'Con', head: x_1588, tail: NIL };
+        if (__trmc_last !== null) {
+          __trmc_last.tail = __res;
+          return __trmc_head;
+        }
+        return __res;
+      }
+      case 'Con': {
+        const head_1995: number = xs_1589.head;
+        const tail_1996: List<number> = xs_1589.tail;
+        const __mc_0: boolean = x_1588 <= head_1995;
+        if (__mc_0) {
+          const __res: List<number> = { $: 'Con', head: x_1588, tail: { $: 'Con', head: head_1995, tail: tail_1996 } };
+          if (__trmc_last !== null) {
+            __trmc_last.tail = __res;
+            return __trmc_head;
+          }
+          return __res;
+        } else {
+          const __node: { $: 'Con'; head: number; tail: List<number> } = { $: 'Con', head: head_1995, tail: NIL };
+          if (__trmc_last !== null) {
+            __trmc_last.tail = __node;
+          } else {
+            __trmc_head = __node;
+          }
+          __trmc_last = __node;
+          const __t0: number = x_1588;
+          const __t1: List<number> = tail_1996;
+          x_1588 = __t0;
+          xs_1589 = __t1;
+          continue tail;
+        }
       }
     }
   }
@@ -334,18 +371,43 @@ function keeps_finishing_desc(ends_desc_783: List<number>, idle_ms_784: number):
 }
 
 function insert_desc(x_1631: number, xs_1632: List<number>): List<number> {
-  switch (xs_1632.$) {
-    case 'Nil': {
-      return { $: 'Con', head: x_1631, tail: NIL };
-    }
-    case 'Con': {
-      const head_1981: number = xs_1632.head;
-      const tail_1982: List<number> = xs_1632.tail;
-      const __mc_0: boolean = x_1631 >= head_1981;
-      if (__mc_0) {
-        return { $: 'Con', head: x_1631, tail: { $: 'Con', head: head_1981, tail: tail_1982 } };
-      } else {
-        return { $: 'Con', head: head_1981, tail: insert_desc(x_1631, tail_1982) };
+  let __trmc_head: List<number> = NIL;
+  let __trmc_last: { $: 'Con'; head: number; tail: List<number> } | null = null;
+  tail: for (;;) {
+    switch (xs_1632.$) {
+      case 'Nil': {
+        const __res: List<number> = { $: 'Con', head: x_1631, tail: NIL };
+        if (__trmc_last !== null) {
+          __trmc_last.tail = __res;
+          return __trmc_head;
+        }
+        return __res;
+      }
+      case 'Con': {
+        const head_1981: number = xs_1632.head;
+        const tail_1982: List<number> = xs_1632.tail;
+        const __mc_0: boolean = x_1631 >= head_1981;
+        if (__mc_0) {
+          const __res: List<number> = { $: 'Con', head: x_1631, tail: { $: 'Con', head: head_1981, tail: tail_1982 } };
+          if (__trmc_last !== null) {
+            __trmc_last.tail = __res;
+            return __trmc_head;
+          }
+          return __res;
+        } else {
+          const __node: { $: 'Con'; head: number; tail: List<number> } = { $: 'Con', head: head_1981, tail: NIL };
+          if (__trmc_last !== null) {
+            __trmc_last.tail = __node;
+          } else {
+            __trmc_head = __node;
+          }
+          __trmc_last = __node;
+          const __t0: number = x_1631;
+          const __t1: List<number> = tail_1982;
+          x_1631 = __t0;
+          xs_1632 = __t1;
+          continue tail;
+        }
       }
     }
   }
@@ -598,10 +660,10 @@ export function whole_suite_minimum(
       if (__mc_0) {
         return 1;
       } else {
-        const __mf_1: List<number> = { $: 'Con', head: head_723, tail: tail_724 };
-        const c0__: number = nat_list_len(__mf_1);
-        const __v0: number = opt_liveness(has_idle_700, __mf_1, want_699 < c0__ ? want_699 : c0__, idle_ms_701);
-        const __v1: number = opt_floor(has_aging_702, __mf_1, want_699 < c0__ ? want_699 : c0__, aging_ms_703);
+        const __ml_1: List<number> = { $: 'Con', head: head_723, tail: tail_724 };
+        const c0__: number = nat_list_len(__ml_1);
+        const __v0: number = opt_liveness(has_idle_700, __ml_1, want_699 < c0__ ? want_699 : c0__, idle_ms_701);
+        const __v1: number = opt_floor(has_aging_702, __ml_1, want_699 < c0__ ? want_699 : c0__, aging_ms_703);
         return __v0 > __v1 ? __v0 : __v1;
       }
     }
@@ -1018,16 +1080,7 @@ function locks_disjoint(a_238: List<number>, b_239: List<number>): boolean {
 }
 
 function locks_union(a_1038: List<number>, b_1039: List<number>): List<number> {
-  switch (a_1038.$) {
-    case 'Nil': {
-      return b_1039;
-    }
-    case 'Con': {
-      const head_1459: number = a_1038.head;
-      const tail_1460: List<number> = a_1038.tail;
-      return { $: 'Con', head: head_1459, tail: locks_union(tail_1460, b_1039) };
-    }
-  }
+  return list_append_Nat(a_1038, b_1039);
 }
 
 function ceil_div(num_2093: number, denom_2094: number): number {

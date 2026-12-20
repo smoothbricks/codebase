@@ -374,16 +374,7 @@ pub fn all_below(mut root_4: Rc<List<u64>>, mut ds_5: Rc<List<Rc<List<u64>>>>) -
 }
 
 pub fn cat(xs_72: Rc<List<u64>>, ys_73: Rc<List<u64>>) -> Rc<List<u64>> {
-    match &*xs_72 {
-        List::Nil => {
-            return ys_73.clone();
-        }
-        List::Con(h__, t__) => {
-            let head_110: u64 = h__.clone();
-            let tail_111: Rc<List<u64>> = t__.clone();
-            return Rc::new(List::Con(head_110, cat(tail_111.clone(), ys_73.clone())));
-        }
-    }
+    return list_append(&xs_72.clone(), ys_73.clone());
 }
 
 pub fn root_names(r_7: R) -> Rc<List<u64>> {

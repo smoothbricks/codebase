@@ -1332,3 +1332,37 @@ describe('Bend2 proven owned_retirement kernel (retirement-kernel)', () => {
     );
   });
 });
+
+describe('closed-form ConstantRun O(1) LPT collapse in suite-minimum', () => {
+  it('matches pool-kernel differentially across uniform counts, walls, thread caps, idleMs, and agingMs and collapses N=1,000,000 in O(1)', () => {
+    for (let n = 0; n <= 16; n += 1) {
+      for (const w of [0, 1, 5, 300]) {
+        const arr = Array.from({ length: n }, () => w);
+        let list: poolKernel.List<number> = poolKernel.NIL;
+        for (let i = 0; i < n; i += 1) list = { $: 'Con', head: w, tail: list };
+        for (const want of [0, 1, 2, 5, 20]) {
+          expect(suiteWall(arr, want)).toBe(poolKernel.suite_wall(list, want));
+          for (const idle of [0, 4, 5, 300, 1000]) {
+            expect(suiteMinimum(arr, want, idle)).toBe(poolKernel.suite_minimum(list, want, idle));
+          }
+          for (const target of [0, 3, 5, 15, 300, 1200]) {
+            expect(fewestThreadsWithin(arr, want, target)).toBe(poolKernel.fewest_threads_within(list, want, target));
+          }
+          if (n > 0 && want > 1) {
+            expect(wholeSuiteMinimum(arr, want, 5, 10)).toBe(
+              poolKernel.whole_suite_minimum(list, want, true, 5, true, 10),
+            );
+          }
+        }
+      }
+    }
+
+    // N = 1,000,000 uniform tasks (would allocate O(N^2) = 10^12 cons cells without O(1) collapse)
+    const millionUniform = Array.from({ length: 1_000_000 }, () => 300);
+    expect(suiteWall(millionUniform, 20)).toBe(50_000 * 300);
+    expect(suiteMinimum(millionUniform, 20, 300)).toBe(1);
+    expect(suiteMinimum(millionUniform, 20, 299)).toBe(20);
+    expect(fewestThreadsWithin(millionUniform, 64, 6_000_000)).toBe(50);
+    expect(wholeSuiteMinimum(millionUniform, 64, 180_000, 300_000)).toBe(61);
+  });
+});
