@@ -1153,7 +1153,7 @@ function declaredWantsInferredDependsOn(declared: ClosedTargetConfiguration | un
 }
 
 function isTtscPluginHostsDep(dep: ArtifactDependsOnItem): boolean {
-  return dep === 'ttsc-plugin-hosts' || (typeof dep === 'object' && dep !== null && dep.target === 'ttsc-plugin-hosts');
+  return dep === 'ttsc-plugin-hosts' || (typeof dep !== 'string' && dep.target === 'ttsc-plugin-hosts');
 }
 
 function isBlanketTestBuildDependsOn(deps: readonly ArtifactDependsOnItem[]): boolean {

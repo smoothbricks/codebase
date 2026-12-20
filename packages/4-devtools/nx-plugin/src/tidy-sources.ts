@@ -1,7 +1,7 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { join, posix } from 'node:path';
 import { Minimatch } from 'minimatch';
-import { parse as parseYaml } from 'yaml';
+import { isScalar, isSeq, parseDocument } from 'yaml';
 import { TIDY_SOURCES_TOKEN } from './executors/all-verdicts/schema.js';
 import { runtimeInput, shellWord } from './runtime-input.js';
 import { freshIndexedFiles } from './workspace-index.js';
@@ -20,10 +20,6 @@ export const TIDY_PATTERNS_COMMAND = 'node node_modules/@smoothbricks/nx-plugin/
 /** The runtime input of the tidy patterns an inferred `lint` checks by, a fresh value for each caller. */
 export function tidyPatternsInput(): { runtime: string } {
   return runtimeInput(TIDY_PATTERNS_COMMAND);
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
 /**
@@ -70,22 +66,20 @@ export function readTidyHookPatterns(workspaceRoot: string): readonly string[] |
   const cached = tidyPatternsCache.get(path);
   if (cached !== undefined && cached.raw === raw) return cached.patterns;
 
-  let parsed: unknown;
-  try {
-    parsed = parseYaml(raw);
-  } catch (error) {
-    throw new Error(`${path}: could not parse YAML`, { cause: error });
+  const doc = parseDocument(raw);
+  if (doc.errors.length > 0) {
+    throw new Error(`${path}: could not parse YAML`, { cause: doc.errors[0] });
   }
+  const node = doc.getIn(['formatters', 'tidy', 'patterns'], true);
   let patterns: readonly string[] | null = null;
-  if (isRecord(parsed) && isRecord(parsed.formatters)) {
-    const tidy = parsed.formatters.tidy;
-    if (isRecord(tidy) && Array.isArray(tidy.patterns)) {
-      const list: string[] = [];
-      for (const entry of tidy.patterns) {
-        if (typeof entry === 'string' && entry.length > 0) list.push(entry);
+  if (isSeq(node)) {
+    const list: string[] = [];
+    for (const item of node.items) {
+      if (isScalar(item) && typeof item.value === 'string' && item.value.length > 0) {
+        list.push(item.value);
       }
-      patterns = list;
     }
+    patterns = list;
   }
   tidyPatternsCache.set(path, { raw, patterns });
   return patterns;

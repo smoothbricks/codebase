@@ -95,6 +95,7 @@ export async function formatWithTidyAsync(path: string, text: string): Promise<s
   }
   const absolute = resolve(path);
   const cwd = nearestExistingDirectory(dirname(absolute));
+  // smoo-lint-ignore WAIT-PROMISE -- WHY unbounded: tidy formats the text on its stdin and exits; it waits on no other process
   return await new Promise<string>((resolvePromise, rejectPromise) => {
     const child = spawn(binary, tidyHookArguments(absolute), { cwd, stdio: ['pipe', 'pipe', 'pipe'] });
     const stdoutChunks: Buffer[] = [];
