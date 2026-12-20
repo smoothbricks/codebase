@@ -1027,6 +1027,10 @@ export function inferCargoWorkspaceTargets(input: CargoMemberTargetInferenceInpu
       const lintDeps = dedupeDeps(ownedPackages.flatMap((plan) => plan.reads.dependsOn ?? []));
       const fmtCmd = singleWorkspaceScope ? 'cargo fmt --all --check' : cargoLintFmtCommand(ownedNames);
       const clippyCmd = singleWorkspaceScope ? CARGO_LINT_CLIPPY_COMMAND : cargoLintClippyCommand(ownedNames);
+      const cargoLintOptions: RunCommandsOptions = {
+        commands: [fmtCmd, clippyCmd],
+        cwd: cargoWorkspaceRoot,
+      };
       targets['cargo-lint'] = {
         executor: 'nx:run-commands',
         metadata: CARGO_PRODUCER_METADATA,
@@ -1034,10 +1038,7 @@ export function inferCargoWorkspaceTargets(input: CargoMemberTargetInferenceInpu
         inputs: lintInputs,
         outputs: [],
         ...(lintDeps.length > 0 ? { dependsOn: lintDeps } : {}),
-        options: {
-          commands: [fmtCmd, clippyCmd],
-          cwd: cargoWorkspaceRoot,
-        } satisfies RunCommandsOptions,
+        options: cargoLintOptions,
       };
       const crossCmd = singleWorkspaceScope ? CARGO_CROSS_LINT_COMMAND : cargoCrossLintClippyCommand(ownedNames);
       const crossInputs = singleWorkspaceScope ? [...readPlan.workspaceCargoReads.inputs] : lintInputs;
@@ -1068,6 +1069,10 @@ export function inferCargoWorkspaceTargets(input: CargoMemberTargetInferenceInpu
         const crossTargetName = cargoCrossLintPackageTargetName(plan.packageName);
         crateLintTargets.push(lintTargetName);
         crateCrossTargets.push(crossTargetName);
+        const crateLintOptions: RunCommandsOptions = {
+          commands: [cargoLintFmtCommand([plan.packageName]), cargoLintClippyCommand([plan.packageName])],
+          cwd: cargoWorkspaceRoot,
+        };
         targets[lintTargetName] = {
           executor: 'nx:run-commands',
           metadata: CARGO_PRODUCER_METADATA,
@@ -1075,10 +1080,7 @@ export function inferCargoWorkspaceTargets(input: CargoMemberTargetInferenceInpu
           inputs: crateInputs,
           outputs: [],
           ...(crateDeps.length > 0 ? { dependsOn: crateDeps } : {}),
-          options: {
-            commands: [cargoLintFmtCommand([plan.packageName]), cargoLintClippyCommand([plan.packageName])],
-            cwd: cargoWorkspaceRoot,
-          } satisfies RunCommandsOptions,
+          options: crateLintOptions,
         };
         targets[crossTargetName] = {
           executor: 'nx:run-commands',
