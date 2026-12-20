@@ -11,25 +11,63 @@ process.stdout.write = process.stderr.write.bind(process.stderr);
 // Bun's console writes to the descriptor, not through process.stdout.write: route it to stderr as well, so under
 // either runtime nothing but the answer reaches stdout.
 console.log = console.info = console.debug = console.error;
+const fs = require('node:fs');
 const path = require('node:path');
 const { createRequire } = require('node:module');
 const { pathToFileURL } = require('node:url');
 const root = process.argv[2];
+const cachedGraphMinMs = process.argv[3] !== undefined ? Number(process.argv[3]) : Number.NaN;
 if (!root || !path.isAbsolute(root)) {
   throw new Error(`declared output enumeration requires an absolute Nx root, got ${JSON.stringify(root)}`);
 }
+const workspaceDataDir = path.join(root, '.nx', 'workspace-data');
 process.env.NX_WORKSPACE_ROOT_PATH = root;
-process.env.NX_WORKSPACE_DATA_DIRECTORY = path.join(root, '.nx', 'workspace-data');
+process.env.NX_WORKSPACE_DATA_DIRECTORY = workspaceDataDir;
 process.env.NX_CACHE_DIRECTORY = path.join(root, '.nx', 'cache');
 const requireNx = createRequire(path.join(root, 'package.json'));
 const { createProjectGraphAsync } = requireNx('nx/src/project-graph/project-graph');
 
+// Reuse `.nx/workspace-data/project-graph.json` when the caller proves the workspace's git state has not
+// advanced since the gate wrote it (mtime and computedAt >= cachedGraphMinMs, valid nodes, zero errors).
+// Any missing, stale, errored, or unreadable cache falls back to createProjectGraphAsync.
+function tryReadCachedProjectGraph() {
+  if (!Number.isFinite(cachedGraphMinMs) || cachedGraphMinMs <= 0) {
+    return null;
+  }
+  const graphPath = path.join(workspaceDataDir, 'project-graph.json');
+  try {
+    const stat = fs.statSync(graphPath);
+    if (!stat.isFile() || stat.mtimeMs < cachedGraphMinMs) {
+      return null;
+    }
+    const parsed = JSON.parse(fs.readFileSync(graphPath, 'utf8'));
+    if (
+      !parsed ||
+      typeof parsed !== 'object' ||
+      !parsed.nodes ||
+      typeof parsed.nodes !== 'object' ||
+      Array.isArray(parsed.nodes)
+    ) {
+      return null;
+    }
+    if (Array.isArray(parsed.errors) && parsed.errors.length > 0) {
+      return null;
+    }
+    if (typeof parsed.computedAt === 'number' && parsed.computedAt < cachedGraphMinMs) {
+      return null;
+    }
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
 async function main() {
-  // The landing tree is the one its gate checked: the land moved only the target since. So the checkout's own daemon,
-  // when one runs, holds this tree's graph, and it is left running: quiesce stops it through the job ledger (Land 4). A
-  // job finding none builds the graph in its own process (NX_DAEMON_START=never), writing only the build volume its
-  // grant names.
-  const graph = await createProjectGraphAsync({ exitOnError: false, resetDaemonClient: false });
+  // The landing tree is the one its gate checked: the land moved only the target since. Reuse the
+  // gate's fresh project-graph.json when available so sandboxed enumeration avoids cold-building the
+  // graph when no reachable daemon is running; otherwise query the checkout's daemon or build in-process.
+  const graph =
+    tryReadCachedProjectGraph() ?? (await createProjectGraphAsync({ exitOnError: false, resetDaemonClient: false }));
   // Absent is the package itself not resolving from the root, nothing else: once its manifest resolves, every failure
   // of the plugin's own is the enumeration's failure.
   try {

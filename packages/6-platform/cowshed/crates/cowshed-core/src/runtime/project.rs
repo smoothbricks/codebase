@@ -65,6 +65,43 @@ pub const BUILD_VOLUME_COLLECTION_VERB: &str = "__collect-build-volumes";
 /// before enumeration. Read-only jobs adopt that activation but never refresh it themselves.
 pub(super) const SOURCE_PATHS_MODE: RunSandboxMode = RunSandboxMode::ReadWrite;
 
+/// Latest modification timestamp (ms since UNIX_EPOCH) of a checkout's git `HEAD` and `index`.
+/// Used to verify a cached `.nx/workspace-data/project-graph.json` was written after the checkout's
+/// current git state (e.g. by the land gate on this fenced commit). Returns `None` on any read
+/// failure so callers fail closed and rebuild the graph.
+fn checkout_git_state_mtime_ms(checkout: &Path) -> Option<u128> {
+    let dot_git = checkout.join(".git");
+    let git_dir = if dot_git.is_dir() {
+        dot_git
+    } else if dot_git.is_file() {
+        let content = std::fs::read_to_string(&dot_git).ok()?;
+        let raw = content.lines().next()?.strip_prefix("gitdir:")?.trim();
+        let path = PathBuf::from(raw);
+        if path.is_absolute() {
+            path
+        } else {
+            checkout.join(path)
+        }
+    } else {
+        return None;
+    };
+    let head_ms = std::fs::metadata(git_dir.join("HEAD"))
+        .ok()?
+        .modified()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_millis();
+    let index_ms = std::fs::metadata(git_dir.join("index"))
+        .ok()?
+        .modified()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_millis();
+    Some(head_ms.max(index_ms))
+}
+
 /// Immutable facts returned by one authoritative substrate enumeration.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct WorkspaceSnapshot {
@@ -6449,7 +6486,7 @@ self.finish_retire_intent(&workspace).await?;
                 timed_async(
                     "land",
                     "source-paths",
-                    self.source_paths(workspace, landing),
+                    self.source_paths(workspace, landing, true),
                 )
                 .await?
             }
@@ -7147,6 +7184,7 @@ self.finish_retire_intent(&workspace).await?;
         &mut self,
         workspace: &WorkspaceName,
         landing: &Path,
+        allow_cached_graph: bool,
     ) -> Result<crate::runtime::build_volumes::SourcePaths> {
         let git = crate::git::GitRepository::from_root(self.git.store_root(), landing);
         let mut paths = crate::runtime::build_volumes::SourcePaths {
@@ -7160,14 +7198,21 @@ self.finish_retire_intent(&workspace).await?;
         if roots.peek().is_some() {
             let (handle, build_volume) = self.admit_build_state(workspace).await?;
             let runtime = handle.script_runtime().await?;
+            let cached_graph_min_ms = allow_cached_graph
+                .then(|| checkout_git_state_mtime_ms(landing))
+                .flatten();
             for relative_root in roots {
                 let root = landing.join(relative_root);
+                let mut argv = vec![
+                    runtime.clone(),
+                    "-".into(),
+                    root.as_os_str().to_owned().into(),
+                ];
+                if let Some(min_ms) = cached_graph_min_ms {
+                    argv.push(min_ms.to_string().into());
+                }
                 let request = ExecRequest {
-                    command: crate::api::dto::ExecCommand::Argv(vec![
-                        runtime.clone(),
-                        "-".into(),
-                        root.as_os_str().to_owned().into(),
-                    ]),
+                    command: crate::api::dto::ExecCommand::Argv(argv),
                     cwd: None,
                     mode: SOURCE_PATHS_MODE,
                     env: std::collections::HashMap::new(),
@@ -17303,7 +17348,7 @@ impl<H: RuntimeStorageHost> ProjectRuntimeHost for StorageProjectRuntimeHost<H> 
         let paths = if mbx {
             super::build_volumes::SourcePaths::default()
         } else {
-            self.source_paths(&workspace, &checkout).await?
+            self.source_paths(&workspace, &checkout, false).await?
         };
         let target_lock = self
             .layout
@@ -18409,7 +18454,7 @@ impl<H: RuntimeStorageHost> ProjectRuntimeHost for StorageProjectRuntimeHost<H> 
                         timed_async(
                             "land",
                             "source-paths",
-                            self.source_paths(&workspace, &source_mount),
+                            self.source_paths(&workspace, &source_mount, true),
                         )
                         .await?,
                     )

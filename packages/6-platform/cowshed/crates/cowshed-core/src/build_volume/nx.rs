@@ -2142,12 +2142,114 @@ mod tests {
 
     /// The source-path helper as the land runs it: `<runtime> -` with the program on stdin, in its
     /// own process (no daemon), without the caller's `NX_*` or `CI`.
+    #[test]
+    fn source_paths_reuses_fresh_cached_project_graph_and_falls_back_when_stale() {
+        let root = crate::scratch_directory::ScratchRoot::new("nx-source-paths-cached")
+            .expect("scratch root");
+        let stock = StockNx::new(root.path());
+        let plugin = stock.checkout.join("node_modules/@smoothbricks/nx-plugin");
+        fs::create_dir_all(&plugin).unwrap();
+        fs::write(
+            plugin.join("package.json"),
+            r#"{"name":"@smoothbricks/nx-plugin","exports":{"./package.json":"./package.json","./build-state-output-policy":"./policy.mjs"}}"#,
+        )
+        .unwrap();
+        // Echo the node names from the received graph so we can prove whether the cached graph or
+        // createProjectGraphAsync supplied the graph.
+        fs::write(
+            plugin.join("policy.mjs"),
+            "export function existingOutputFiles(graph) {\n  return Object.keys(graph.nodes ?? {}).sort();\n}\n",
+        )
+        .unwrap();
+
+        let workspace_data = stock.checkout.join(".nx/workspace-data");
+        fs::create_dir_all(&workspace_data).unwrap();
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis();
+        fs::write(
+            workspace_data.join("project-graph.json"),
+            format!(
+                r#"{{"nodes":{{"cached-sentinel":{{}}}},"dependencies":{{}},"errors":[],"computedAt":{now_ms}}}"#
+            ),
+        )
+        .unwrap();
+
+        // 1. Fresh cache (min_ms <= mtime and computedAt) -> reuses project-graph.json directly.
+        let fresh = enumerate_source_paths_with_min_ms(
+            "node",
+            &stock.checkout,
+            Some(now_ms.saturating_sub(5_000)),
+        );
+        assert!(
+            fresh.status.success(),
+            "{}",
+            String::from_utf8_lossy(&fresh.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&fresh.stdout),
+            "[\"cached-sentinel\"]\n"
+        );
+
+        // 2. Stale cache (min_ms in the future) -> ignores cache and falls back to live graph.
+        let stale =
+            enumerate_source_paths_with_min_ms("node", &stock.checkout, Some(now_ms + 60_000));
+        assert!(
+            stale.status.success(),
+            "{}",
+            String::from_utf8_lossy(&stale.stderr)
+        );
+        assert_ne!(
+            String::from_utf8_lossy(&stale.stdout),
+            "[\"cached-sentinel\"]\n"
+        );
+
+        // 3. Cached graph with errors -> ignores cache and falls back to live graph.
+        fs::write(
+            workspace_data.join("project-graph.json"),
+            format!(
+                r#"{{"nodes":{{"cached-sentinel":{{}}}},"dependencies":{{}},"errors":["broken"],"computedAt":{now_ms}}}"#
+            ),
+        )
+        .unwrap();
+        let errored = enumerate_source_paths_with_min_ms(
+            "node",
+            &stock.checkout,
+            Some(now_ms.saturating_sub(5_000)),
+        );
+        assert!(
+            errored.status.success(),
+            "{}",
+            String::from_utf8_lossy(&errored.stderr)
+        );
+        assert_ne!(
+            String::from_utf8_lossy(&errored.stdout),
+            "[\"cached-sentinel\"]\n"
+        );
+    }
+
     fn enumerate_source_paths(runtime: &str, checkout: &Path) -> std::process::Output {
+        enumerate_source_paths_with_min_ms(runtime, checkout, None)
+    }
+
+    fn enumerate_source_paths_with_min_ms(
+        runtime: &str,
+        checkout: &Path,
+        min_ms: Option<u128>,
+    ) -> std::process::Output {
         use std::io::Write as _;
 
         let mut helper = std::process::Command::new(runtime);
+        let mut args = vec![
+            "-".to_owned(),
+            checkout.to_str().expect("a UTF-8 checkout").to_owned(),
+        ];
+        if let Some(ms) = min_ms {
+            args.push(ms.to_string());
+        }
         helper
-            .args(["-", checkout.to_str().expect("a UTF-8 checkout")])
+            .args(&args)
             .current_dir(checkout)
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
