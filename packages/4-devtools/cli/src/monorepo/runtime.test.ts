@@ -125,4 +125,17 @@ describe('validateRuntimePins', () => {
       expect(validateRuntimePins(pkg, { node: '24.16.0', bun })).toBe(0);
     }
   });
+
+  test('strips valid SemVer build metadata in validateRuntimePins and runtimeTypesRangeForPublishedVersions', () => {
+    const pkg = aligned();
+    pkg.packageManager = 'bun@1.4.6';
+    expect(validateRuntimePins(pkg, { node: '24.16.0', bun: '1.4.6+d82a8a7b9.f6d3508a2894' })).toBe(0);
+    expect(validateRuntimePins(pkg, { node: '24.16.0', bun: '1.4.2+abc.def' })).toBe(1);
+    expect(validateRuntimePins(pkg, { node: '24.16.0', bun: '1.4.0+abc.def' })).toBe(2);
+    expect(validateRuntimePins(pkg, { node: '24.16.0', bun: '1.4.6+' })).toBe(1);
+    expect(validateRuntimePins(pkg, { node: '24.16.0', bun: '1.4.6+a..b' })).toBe(1);
+    expect(
+      runtimeTypesRangeForPublishedVersions('@types/bun', '1.4.6+d82a8a7b9.f6d3508a2894', 'exact', ['1.4.5', '1.4.6']),
+    ).toBe('1.4.6');
+  });
 });

@@ -1218,6 +1218,19 @@ fn reported_version(program: &Path) -> io::Result<String> {
         })
 }
 
+/// Strip a valid SemVer 2.0.0 §10 `+...` build-metadata suffix (non-empty dot-separated
+/// `[0-9A-Za-z-]+` identifiers). Malformed suffixes are returned unchanged so callers fail closed.
+fn strip_build_metadata(version: &str) -> &str {
+    let Some((core, build)) = version.split_once('+') else {
+        return version;
+    };
+    let valid = !build.is_empty()
+        && build.split('.').all(|part| {
+            !part.is_empty() && part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        });
+    if valid { core } else { version }
+}
+
 /// Refuse `program` when the workspace declares `manager` at a version the program does not
 /// report. `witness` ([`REPORTED_ENV`]) answers for the one program file it names.
 fn verify(
@@ -1245,7 +1258,7 @@ fn verify(
         Some(version) => version,
         None => reported_version(&program.path)?,
     };
-    if reported == declared.version {
+    if strip_build_metadata(&reported) == declared.version {
         return Ok(());
     }
     Err(io::Error::other(format!(
@@ -3212,6 +3225,80 @@ mod tests {
         assert!(
             !Arc::ptr_eq(&before_commondir, &after_commondir),
             ".git/commondir creation must recapture"
+        );
+    }
+
+    #[test]
+    fn verify_tolerates_valid_semver_build_metadata_and_rejects_mismatched_or_malformed() {
+        let scratch = crate::temp_root::TempRoot::new_in(
+            &std::env::temp_dir(),
+            "developer-links-bun-buildmeta",
+        );
+        let root = scratch.join("ws");
+        let bin = scratch.join("bin");
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&bin).unwrap();
+
+        let make_bun = |name: &str, printed: &str| -> Managed {
+            let path = bin.join(name);
+            fs::write(&path, format!("#!/bin/sh\nprintf '%s\\n' '{printed}'\n")).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mut perms = fs::metadata(&path).unwrap().permissions();
+                perms.set_mode(0o755);
+                fs::set_permissions(&path, perms).unwrap();
+            }
+            let identity = identity(&fs::metadata(&path).unwrap());
+            Managed { path, identity }
+        };
+
+        let bun_meta = make_bun("bun-meta", "1.4.6+d82a8a7b9.f6d3508a2894");
+        let bun_wrong_core = make_bun("bun-wrong", "1.4.2+d82a8a7b9.f6d3508a2894");
+        let witness_for = |m: &Managed, ver: &str| -> OsString {
+            format!("{ver} {}:{}", m.identity.0, m.identity.1).into()
+        };
+
+        // Direct probe and witnessed version with valid build metadata pass against plain and +sha declarations.
+        for decl in ["bun@1.4.6", "bun@1.4.6+sha224.0123"] {
+            fs::write(
+                root.join("package.json"),
+                format!("{{\"name\":\"ws\",\"packageManager\":\"{decl}\"}}"),
+            )
+            .unwrap();
+            verify(OsStr::new("bun"), &bun_meta, &root, None).unwrap();
+            let wit = witness_for(&bun_meta, "1.4.6+d82a8a7b9.f6d3508a2894");
+            verify(OsStr::new("bun"), &bun_meta, &root, Some(&wit)).unwrap();
+        }
+
+        fs::write(
+            root.join("package.json"),
+            "{\"name\":\"ws\",\"packageManager\":\"bun@1.4.6\"}",
+        )
+        .unwrap();
+
+        // Mismatched core with valid build metadata fails and reports the full raw version.
+        let err = verify(OsStr::new("bun"), &bun_wrong_core, &root, None).unwrap_err();
+        assert!(
+            err.to_string().contains("1.4.2+d82a8a7b9.f6d3508a2894"),
+            "expected full reported version in error, got: {err}"
+        );
+
+        // Prerelease mismatch and malformed build metadata all fail closed.
+        for bad in ["1.4.6-rc.1+abc", "1.4.6+", "1.4.6+a..b"] {
+            let wit = witness_for(&bun_meta, bad);
+            let err = verify(OsStr::new("bun"), &bun_meta, &root, Some(&wit)).unwrap_err();
+            assert!(
+                err.to_string().contains(bad),
+                "expected {bad:?} to fail and appear in error, got: {err}"
+            );
+        }
+        // Space in build metadata must be tested via direct probe (a space-delimited witness falls back to probing).
+        let bun_space = make_bun("bun-space", "1.4.6+a b");
+        let err = verify(OsStr::new("bun"), &bun_space, &root, None).unwrap_err();
+        assert!(
+            err.to_string().contains("1.4.6+a b"),
+            "expected \"1.4.6+a b\" to fail and appear in error, got: {err}"
         );
     }
 }

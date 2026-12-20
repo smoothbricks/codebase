@@ -159,6 +159,15 @@ export const probeBunVersion: BunProbe = async (bun, env, cwd) => {
   }
 };
 
+const SEMVER_BUILD_METADATA = /^[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*$/;
+
+/** Strip a valid SemVer 2.0.0 §10 `+...` build-metadata suffix; leave malformed strings unchanged to fail closed. */
+function stripBuildMetadata(version: string): string {
+  const plus = version.indexOf('+');
+  if (plus < 0) return version;
+  return SEMVER_BUILD_METADATA.test(version.slice(plus + 1)) ? version.slice(0, plus) : version;
+}
+
 /**
  * The refusal that keeps a leg off a Bun its workspace does not declare, or `null` when the leg may run: it names no
  * `bun`, the workspace declares none, PATH finds none (the shell will say so), or the one it finds is the declared
@@ -192,7 +201,7 @@ export async function checkRuntimePin(
       pathSource: check.pathSource,
     };
   }
-  return printed.value === declared.value.version
+  return stripBuildMetadata(printed.value) === declared.value.version
     ? null
     : { code: 'mismatch', declared: declared.value, bun, version: printed.value, pathSource: check.pathSource };
 }

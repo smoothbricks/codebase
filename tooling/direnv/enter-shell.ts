@@ -55,7 +55,8 @@ async function syncRuntimePinsIfDrifted(): Promise<void> {
     .catch(() => null);
   const pinnedBun = typeof manifest?.packageManager === 'string' ? manifest.packageManager : null;
   const pinnedNode = typeof manifest?.engines?.node === 'string' ? manifest.engines.node : null;
-  const [bun, node] = await Promise.all([
+  const semverBuildMetadata = /^[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*$/;
+  const [bunRaw, node] = await Promise.all([
     $`bun --version`
       .cwd(projectRoot)
       .quiet(true)
@@ -67,6 +68,11 @@ async function syncRuntimePinsIfDrifted(): Promise<void> {
       .nothrow()
       .then((r) => (r.exitCode === 0 ? r.text().trim().replace(/^v/, '') : null)),
   ]);
+  const plusIdx = bunRaw === null ? -1 : bunRaw.indexOf('+');
+  const bun =
+    bunRaw !== null && plusIdx >= 0 && semverBuildMetadata.test(bunRaw.slice(plusIdx + 1))
+      ? bunRaw.slice(0, plusIdx)
+      : bunRaw;
   const nodeMajor = node?.split('.', 1)[0];
   if (
     (pinnedBun === null || pinnedBun === `bun@${bun}`) &&

@@ -311,6 +311,59 @@ describe('checkRuntimePin', () => {
     });
     expect(await exists(join(root, 'bin', FAKE_BUN_INVOKED))).toBe(false);
   });
+
+  it('accepts valid SemVer build metadata and refuses mismatched core, prerelease, or malformed suffixes', async () => {
+    const root = await workspace(declaring('bun@1.4.3'));
+    const okDir = join(root, 'bin-ok');
+    await fakeBun(okDir, '1.4.3+d82a8a7b9.f6d3508a2894');
+    expect(
+      await checkRuntimePin({
+        root,
+        command: 'bun test',
+        env: { PATH: okDir },
+        cwd: root,
+        pathSource: 'the inherited environment',
+      }),
+    ).toBeNull();
+
+    const wrongDir = join(root, 'bin-wrong');
+    const wrongBun = await fakeBun(wrongDir, '1.4.2+d82a8a7b9.f6d3508a2894');
+    expect(
+      await checkRuntimePin({
+        root,
+        command: 'bun test',
+        env: { PATH: wrongDir },
+        cwd: root,
+        pathSource: 'the inherited environment',
+      }),
+    ).toEqual({
+      code: 'mismatch',
+      declared: { manifest: join(root, 'package.json'), declaration: 'bun@1.4.3', version: '1.4.3' },
+      bun: wrongBun,
+      version: '1.4.2+d82a8a7b9.f6d3508a2894',
+      pathSource: 'the inherited environment',
+    });
+
+    for (const bad of ['1.4.3-rc.1+abc', '1.4.3+', '1.4.3+a..b', '1.4.3+a b']) {
+      const badDir = join(root, `bin-bad-${encodeURIComponent(bad)}`);
+      const badBun = await fakeBun(badDir, bad);
+      expect(
+        await checkRuntimePin({
+          root,
+          command: 'bun test',
+          env: { PATH: badDir },
+          cwd: root,
+          pathSource: 'the inherited environment',
+        }),
+      ).toEqual({
+        code: 'mismatch',
+        declared: { manifest: join(root, 'package.json'), declaration: 'bun@1.4.3', version: '1.4.3' },
+        bun: badBun,
+        version: bad,
+        pathSource: 'the inherited environment',
+      });
+    }
+  });
 });
 
 describe('describeRuntimePinRefusal', () => {

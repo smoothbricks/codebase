@@ -18,6 +18,15 @@ export interface RuntimeVersions {
   bun: string;
 }
 
+const SEMVER_BUILD_METADATA = /^[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*$/;
+
+/** Strip a valid SemVer 2.0.0 §10 `+...` build-metadata suffix; leave malformed strings unchanged to fail closed. */
+function stripBuildMetadata(version: string): string {
+  const plus = version.indexOf('+');
+  if (plus < 0) return version;
+  return SEMVER_BUILD_METADATA.test(version.slice(plus + 1)) ? version.slice(0, plus) : version;
+}
+
 /**
  * Live runtime versions of the `bun` and `node` the shell's PATH resolves — the single source sync AND validate derive
  * from, and the same binaries shell entry probes for drift. The devenv shell declares them; reading a checkout path
@@ -27,7 +36,7 @@ export interface RuntimeVersions {
 export async function runtimeVersionsFromPath(root: string): Promise<RuntimeVersions> {
   return {
     node: (await runText('node', ['--version'], root)).trim().replace(/^v/, ''),
-    bun: (await runText('bun', ['--version'], root)).trim(),
+    bun: stripBuildMetadata((await runText('bun', ['--version'], root)).trim()),
   };
 }
 
@@ -99,9 +108,10 @@ export function validateRuntimePins(packageJson: PackageJson, runtime: RuntimeVe
     failures++;
   }
   const packageManager = packageJson.packageManager ?? null;
-  if (packageManager !== `bun@${runtime.bun}`) {
+  const pathBunCore = stripBuildMetadata(runtime.bun);
+  if (packageManager !== `bun@${pathBunCore}`) {
     console.error(
-      `package.json packageManager is ${packageManager ?? 'missing'} but the PATH bun is ${runtime.bun} — expected bun@${runtime.bun}; ${repair}`,
+      `package.json packageManager is ${packageManager ?? 'missing'} but the PATH bun is ${runtime.bun} — expected bun@${pathBunCore}; ${repair}`,
     );
     failures++;
   }
@@ -110,7 +120,7 @@ export function validateRuntimePins(packageJson: PackageJson, runtime: RuntimeVe
   // versions, so they fail here with upgrade guidance instead of shipping
   // bad tarballs.
   const minimumBunVersion = '1.4.2';
-  const pathBun = parseVersionLenient(runtime.bun);
+  const pathBun = parseVersionLenient(pathBunCore);
   if (!pathBun || compareVersions(pathBun, minimumBunVersion) < 0) {
     console.error(
       `PATH bun is ${runtime.bun} but smoo requires bun >= ${minimumBunVersion} for workspace pack resolution; upgrade the shell bun, ${repair}`,
@@ -151,7 +161,8 @@ export function runtimeTypesRangeForPublishedVersions(
   pinMode: RuntimeTypesPinMode,
   versions: readonly string[],
 ): string {
-  const parsedRuntimeVersion = parseVersion(runtimeVersion);
+  const normalizedRuntimeVersion = stripBuildMetadata(runtimeVersion);
+  const parsedRuntimeVersion = parseVersion(normalizedRuntimeVersion);
   if (!parsedRuntimeVersion) {
     throw new Error(`Unable to parse runtime version ${runtimeVersion}`);
   }
@@ -166,8 +177,8 @@ export function runtimeTypesRangeForPublishedVersions(
     }
     return `^${latestInMajor}`;
   }
-  if (versions.includes(runtimeVersion)) {
-    return runtimeVersion;
+  if (versions.includes(normalizedRuntimeVersion)) {
+    return normalizedRuntimeVersion;
   }
 
   const latest = latestVersion(versions);
