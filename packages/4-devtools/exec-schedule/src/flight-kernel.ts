@@ -66,15 +66,6 @@ export type FlightJoinAction =
   | { readonly $: 'JoinCacheHitReader' }
   | { readonly $: 'JoinCacheHitFailed' };
 
-function pred_nat(n_165: number): number {
-  if (n_165 === 0) {
-    return 0;
-  } else {
-    const pred_234: number = n_165 - 1;
-    return pred_234;
-  }
-}
-
 export function flight_release_reader_step(state_138: PoolLifecycleState): PoolLifecycleState {
   const closing_158: boolean = state_138.closing;
   const runningFlights_159: number = state_138.runningFlights;
@@ -83,7 +74,7 @@ export function flight_release_reader_step(state_138: PoolLifecycleState): PoolL
     $: 'PoolLifecycleState',
     closing: closing_158,
     runningFlights: runningFlights_159,
-    activeReaders: pred_nat(activeReaders_160),
+    activeReaders: activeReaders_160 > 0 ? activeReaders_160 - 1 : 0,
   };
 }
 
@@ -129,14 +120,14 @@ export function flight_complete_step(
     return {
       $: 'PoolLifecycleState',
       closing: closing_192,
-      runningFlights: pred_nat(runningFlights_193),
+      runningFlights: runningFlights_193 > 0 ? runningFlights_193 - 1 : 0,
       activeReaders: nat_add(nat_add(followerCount_60, 1), activeReaders_194),
     };
   } else {
     return {
       $: 'PoolLifecycleState',
       closing: closing_192,
-      runningFlights: pred_nat(runningFlights_193),
+      runningFlights: runningFlights_193 > 0 ? runningFlights_193 - 1 : 0,
       activeReaders: activeReaders_194,
     };
   }

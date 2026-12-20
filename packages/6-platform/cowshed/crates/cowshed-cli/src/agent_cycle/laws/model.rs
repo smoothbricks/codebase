@@ -230,8 +230,7 @@ pub fn blockers(qs_5: Rc<List<RQ>>) -> Rc<List<u64>> {
             let head_25: RQ = h__.clone();
             let tail_26: Rc<List<RQ>> = t__.clone();
             match &head_25 {
-                RQ::RQ(f0__, f1__) => {
-                    let repo_29: u64 = f0__.clone();
+                RQ::RQ(_f0__, f1__) => {
                     let tickets_30: Rc<List<RT>> = f1__.clone();
                     return blockers_q(tickets_30.clone(), blockers(tail_26.clone()));
                 }
@@ -242,8 +241,7 @@ pub fn blockers(qs_5: Rc<List<RQ>>) -> Rc<List<u64>> {
 
 pub fn fenced_now(p_53: IR, f_54: bool) -> bool {
     match &p_53 {
-        IR::IRUnbuilt(f0__) => {
-            let turn_60: bool = f0__.clone();
+        IR::IRUnbuilt(_f0__) => {
             return false;
         }
         IR::IRBuilding => {
@@ -291,9 +289,7 @@ pub fn is_nil(xs_64: Rc<List<u64>>) -> bool {
         List::Nil => {
             return true;
         }
-        List::Con(h__, t__) => {
-            let head_66: u64 = h__.clone();
-            let tail_67: Rc<List<u64>> = t__.clone();
+        List::Con(_h__, _t__) => {
             return false;
         }
     }

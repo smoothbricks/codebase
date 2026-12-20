@@ -140,7 +140,7 @@ pub fn not(a_43: bool) -> bool {
 }
 
 pub fn lt(a_39: u64, b_40: u64) -> bool {
-    return not(ge(a_39, b_40));
+    return not((a_39 >= b_40));
 }
 
 pub fn adoption_capacity_plan(landing_29: u64, target_30: u64) -> CapacityPlan {

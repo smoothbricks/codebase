@@ -83,9 +83,6 @@ function nat_add(a: number, b: number): number {
   if (!(s < 281474976710656)) throw new Error('Nat past 2^48');
   return s;
 }
-function nat_sub(a: number, b: number): number {
-  return a > b ? a - b : 0;
-}
 function nat_mul(a: number, b: number): number {
   const p = a * b;
   if (!(p < 281474976710656)) throw new Error('Nat past 2^48');
@@ -195,20 +192,6 @@ function list_last(xs_1212: List<number>, def_val_1213: number): number {
   }
 }
 
-function insert_asc_if(
-  le_xh_2002: boolean,
-  x_2003: number,
-  h_2004: number,
-  t_2005: List<number>,
-  rest_2006: List<number>,
-): List<number> {
-  if (le_xh_2002) {
-    return { $: 'Con', head: x_2003, tail: { $: 'Con', head: h_2004, tail: t_2005 } };
-  } else {
-    return { $: 'Con', head: h_2004, tail: rest_2006 };
-  }
-}
-
 function insert_asc(x_1588: number, xs_1589: List<number>): List<number> {
   switch (xs_1589.$) {
     case 'Nil': {
@@ -217,7 +200,12 @@ function insert_asc(x_1588: number, xs_1589: List<number>): List<number> {
     case 'Con': {
       const head_1995: number = xs_1589.head;
       const tail_1996: List<number> = xs_1589.tail;
-      return insert_asc_if(x_1588 <= head_1995, x_1588, head_1995, tail_1996, insert_asc(x_1588, tail_1996));
+      const __mc_0: boolean = x_1588 <= head_1995;
+      if (__mc_0) {
+        return { $: 'Con', head: x_1588, tail: { $: 'Con', head: head_1995, tail: tail_1996 } };
+      } else {
+        return { $: 'Con', head: head_1995, tail: insert_asc(x_1588, tail_1996) };
+      }
     }
   }
 }
@@ -251,47 +239,32 @@ function lpt_free_after(walls_desc_1216: List<number>, free_asc_1217: List<numbe
 }
 
 function replicate_zero(n_792: number): List<number> {
-  if (n_792 === 0) {
-    return NIL;
-  } else {
-    const pred_1633: number = n_792 - 1;
-    return { $: 'Con', head: 0, tail: replicate_zero(pred_1633) };
+  let __acc: List<number> = NIL;
+  for (let __i: number = 0; __i < n_792; __i = __i + 1) {
+    __acc = { $: 'Con', head: 0, tail: __acc };
   }
-}
-
-function pos_nat(n_720: number): number {
-  if (n_720 === 0) {
-    return 1;
-  } else {
-    const pred_1635: number = n_720 - 1;
-    return nat_add(pred_1635, 1);
-  }
+  return __acc;
 }
 
 function lpt_makespan(walls_desc_713: List<number>, threads_714: number): number {
-  return list_last(lpt_free_after(walls_desc_713, replicate_zero(pos_nat(threads_714))), 0);
-}
-
-function if_nat(cond_796: boolean, a_797: number, b_798: number): number {
-  if (cond_796) {
-    return a_797;
-  } else {
-    return b_798;
-  }
-}
-
-function min_nat(a_717: number, b_718: number): number {
-  return if_nat(a_717 <= b_718, a_717, b_718);
+  return list_last(lpt_free_after(walls_desc_713, replicate_zero(threads_714 > 1 ? threads_714 : 1)), 0);
 }
 
 function nat_list_len(xs_722: List<number>): number {
-  switch (xs_722.$) {
-    case 'Nil': {
-      return 0;
-    }
-    case 'Con': {
-      const tail_1602: List<number> = xs_722.tail;
-      return nat_add(1, nat_list_len(tail_1602));
+  let __acc__: number = 0;
+  tail: for (;;) {
+    switch (xs_722.$) {
+      case 'Nil': {
+        return __acc__;
+      }
+      case 'Con': {
+        const tail_1602: List<number> = xs_722.tail;
+        const __t0: List<number> = tail_1602;
+        const __t1: number = nat_add(__acc__, 1);
+        xs_722 = __t0;
+        __acc__ = __t1;
+        continue tail;
+      }
     }
   }
 }
@@ -304,16 +277,11 @@ export function suite_wall(walls_desc_707: List<number>, threads_708: number): n
     case 'Con': {
       const head_709: number = walls_desc_707.head;
       const tail_710: List<number> = walls_desc_707.tail;
-      return lpt_makespan(
-        { $: 'Con', head: head_709, tail: tail_710 },
-        min_nat(pos_nat(threads_708), nat_list_len({ $: 'Con', head: head_709, tail: tail_710 })),
-      );
+      const __v0: number = threads_708 > 1 ? threads_708 : 1;
+      const __v1: number = nat_list_len({ $: 'Con', head: head_709, tail: tail_710 });
+      return lpt_makespan({ $: 'Con', head: head_709, tail: tail_710 }, __v0 < __v1 ? __v0 : __v1);
     }
   }
-}
-
-function max_nat(a_12: number, b_13: number): number {
-  return if_nat(a_12 <= b_13, b_13, a_12);
 }
 
 function keeps_finishing_desc_go(
@@ -336,7 +304,7 @@ function keeps_finishing_desc_go(
         const tail_1976: List<number> = rest_1616.tail;
         if (ok_1617) {
           const __t0: List<number> = tail_1976;
-          const __t1: boolean = nat_sub(hi_1618, head_1975) <= idle_ms_1619;
+          const __t1: boolean = (hi_1618 > head_1975 ? hi_1618 - head_1975 : 0) <= idle_ms_1619;
           const __t2: number = head_1975;
           const __t3: number = idle_ms_1619;
           rest_1616 = __t0;
@@ -365,20 +333,6 @@ function keeps_finishing_desc(ends_desc_783: List<number>, idle_ms_784: number):
   }
 }
 
-function insert_desc_if(
-  ge_xh_1988: boolean,
-  x_1989: number,
-  h_1990: number,
-  t_1991: List<number>,
-  rest_1992: List<number>,
-): List<number> {
-  if (ge_xh_1988) {
-    return { $: 'Con', head: x_1989, tail: { $: 'Con', head: h_1990, tail: t_1991 } };
-  } else {
-    return { $: 'Con', head: h_1990, tail: rest_1992 };
-  }
-}
-
 function insert_desc(x_1631: number, xs_1632: List<number>): List<number> {
   switch (xs_1632.$) {
     case 'Nil': {
@@ -387,7 +341,12 @@ function insert_desc(x_1631: number, xs_1632: List<number>): List<number> {
     case 'Con': {
       const head_1981: number = xs_1632.head;
       const tail_1982: List<number> = xs_1632.tail;
-      return insert_desc_if(x_1631 >= head_1981, x_1631, head_1981, tail_1982, insert_desc(x_1631, tail_1982));
+      const __mc_0: boolean = x_1631 >= head_1981;
+      if (__mc_0) {
+        return { $: 'Con', head: x_1631, tail: { $: 'Con', head: head_1981, tail: tail_1982 } };
+      } else {
+        return { $: 'Con', head: head_1981, tail: insert_desc(x_1631, tail_1982) };
+      }
     }
   }
 }
@@ -445,9 +404,10 @@ function find_liveness_go(
       if (done_773) {
         return cur_776;
       } else {
+        const __v0: number = nat_add(cur_776, 1);
         const __t0: number = pred_1288;
         const __t1: boolean = keeps_finishing_desc(
-          lpt_ends_desc(walls_desc_774, replicate_zero(pos_nat(nat_add(cur_776, 1))), NIL),
+          lpt_ends_desc(walls_desc_774, replicate_zero(__v0 > 1 ? __v0 : 1), NIL),
           idle_ms_775,
         );
         const __t2: List<number> = walls_desc_774;
@@ -472,8 +432,11 @@ export function suite_minimum(walls_desc_674: List<number>, want_675: number, id
     case 'Con': {
       const head_765: number = walls_desc_674.head;
       const tail_766: List<number> = walls_desc_674.tail;
+      const __v0: number = want_675 > 1 ? want_675 : 1;
+      const __v1: number = nat_list_len({ $: 'Con', head: head_765, tail: tail_766 });
+      const __v2: number = __v0 < __v1 ? __v0 : __v1;
       return find_liveness_go(
-        nat_sub(min_nat(pos_nat(want_675), nat_list_len({ $: 'Con', head: head_765, tail: tail_766 })), 1),
+        __v2 > 0 ? __v2 - 1 : 0,
         keeps_finishing_desc(
           lpt_ends_desc({ $: 'Con', head: head_765, tail: tail_766 }, replicate_zero(1), NIL),
           idle_ms_676,
@@ -495,27 +458,11 @@ function opt_liveness(has_idle_1226: boolean, ws_1227: List<number>, cap_1228: n
 }
 
 function find_within_next_t(better_1261: boolean, cur_1262: number, best_t_1263: number): number {
-  return if_nat(better_1261, cur_1262, best_t_1263);
-}
-
-function Bool_or(a_812: boolean, b_813: boolean): boolean {
-  if (a_812) {
-    return true;
-  } else {
-    return b_813;
-  }
-}
-
-function Bool_not(b_806: boolean): boolean {
-  if (b_806) {
-    return false;
-  } else {
-    return true;
-  }
+  return better_1261 ? cur_1262 : best_t_1263;
 }
 
 function find_within_next_w(better_1270: boolean, wall_1271: number, best_w_1272: number): number {
-  return if_nat(better_1270, wall_1271, best_w_1272);
+  return better_1270 ? wall_1271 : best_w_1272;
 }
 
 function find_within_go(
@@ -569,14 +516,14 @@ function find_within_go(
         if (hit_753) {
           return cur_756;
         } else {
-          const c0__: boolean = Bool_not(has_best_760);
-          const c1__: boolean = Bool_or(c0__, wall_757 < best_w_759);
+          const c0__: boolean = !has_best_760;
+          const c1__: boolean = c0__ || wall_757 < best_w_759;
           const __t0: number = pred_1244;
           const __t1: boolean = wall_757 > target_ms_755;
           const __t2: boolean = wall_757 <= target_ms_755;
           const __t3: List<number> = walls_desc_754;
           const __t4: number = target_ms_755;
-          const __t5: number = if_nat(wall_757 <= target_ms_755, cur_756, nat_add(cur_756, 1));
+          const __t5: number = wall_757 <= target_ms_755 ? cur_756 : nat_add(cur_756, 1);
           const __t6: number = wall_757;
           const __t7: number = find_within_next_t(c1__, cur_756, best_t_758);
           const __t8: number = find_within_next_w(c1__, wall_757, best_w_759);
@@ -606,8 +553,10 @@ export function fewest_threads_within(walls_desc_683: List<number>, want_684: nu
     case 'Con': {
       const head_739: number = walls_desc_683.head;
       const tail_740: List<number> = walls_desc_683.tail;
+      const __v0: number = want_684 > 1 ? want_684 : 1;
+      const __v1: number = nat_list_len({ $: 'Con', head: head_739, tail: tail_740 });
       return find_within_go(
-        nat_add(nat_mul(min_nat(pos_nat(want_684), nat_list_len({ $: 'Con', head: head_739, tail: tail_740 })), 2), 1),
+        nat_add(nat_mul(__v0 < __v1 ? __v0 : __v1, 2), 1),
         true,
         false,
         { $: 'Con', head: head_739, tail: tail_740 },
@@ -630,27 +579,6 @@ function opt_floor(has_aging_1237: boolean, ws_1238: List<number>, cap_1239: num
   }
 }
 
-function whole_suite_small(
-  small_732: boolean,
-  ws_733: List<number>,
-  want_734: number,
-  has_idle_735: boolean,
-  idle_ms_736: number,
-  has_aging_737: boolean,
-  aging_ms_738: number,
-): number {
-  if (small_732) {
-    return 1;
-  } else {
-    const c0__: number = nat_list_len(ws_733);
-    const c1__: number = min_nat(want_734, c0__);
-    return max_nat(
-      opt_liveness(has_idle_735, ws_733, c1__, idle_ms_736),
-      opt_floor(has_aging_737, ws_733, c1__, aging_ms_738),
-    );
-  }
-}
-
 export function whole_suite_minimum(
   walls_desc_698: List<number>,
   want_699: number,
@@ -666,33 +594,32 @@ export function whole_suite_minimum(
     case 'Con': {
       const head_723: number = walls_desc_698.head;
       const tail_724: List<number> = walls_desc_698.tail;
-      return whole_suite_small(
-        want_699 <= 1,
-        { $: 'Con', head: head_723, tail: tail_724 },
-        want_699,
-        has_idle_700,
-        idle_ms_701,
-        has_aging_702,
-        aging_ms_703,
-      );
+      const __mc_0: boolean = want_699 <= 1;
+      if (__mc_0) {
+        return 1;
+      } else {
+        const __mf_1: List<number> = { $: 'Con', head: head_723, tail: tail_724 };
+        const c0__: number = nat_list_len(__mf_1);
+        const __v0: number = opt_liveness(has_idle_700, __mf_1, want_699 < c0__ ? want_699 : c0__, idle_ms_701);
+        const __v1: number = opt_floor(has_aging_702, __mf_1, want_699 < c0__ ? want_699 : c0__, aging_ms_703);
+        return __v0 > __v1 ? __v0 : __v1;
+      }
     }
   }
 }
 
 export function lease_remaining_ms(due_666: number, now_667: number): number {
-  return nat_sub(due_666, now_667);
+  return due_666 > now_667 ? due_666 - now_667 : 0;
 }
 
 export function lease_look_at(at_658: number, now_659: number, looked_660: number): number {
-  return if_nat(nat_sub(now_659, looked_660) > 20000, max_nat(at_658, nat_sub(now_659, 10000)), at_658);
-}
-
-function Bool_and(a_803: boolean, b_804: boolean): boolean {
-  if (a_803) {
-    return b_804;
-  } else {
-    return false;
-  }
+  return (now_659 > looked_660 ? now_659 - looked_660 : 0) > 20000
+    ? at_658 > (now_659 > 10000 ? now_659 - 10000 : 0)
+      ? at_658
+      : now_659 > 10000
+        ? now_659 - 10000
+        : 0
+    : at_658;
 }
 
 export function killed_from_outside(
@@ -701,85 +628,111 @@ export function killed_from_outside(
   is_sigkill_643: boolean,
   code_644: number,
 ): boolean {
-  return Bool_and(
-    Bool_not(sent_signal_641),
-    Bool_and(Bool_not(bounded_642), Bool_or(is_sigkill_643, code_644 === 137)),
-  );
+  return !sent_signal_641 && !bounded_642 && (is_sigkill_643 || code_644 === 137);
 }
 
 function cap_ceiling(value_1305: number, ceiling_1306: number): number {
   if (ceiling_1306 === 0) {
     return value_1305;
   } else {
-    const pred_1639: number = ceiling_1306 - 1;
-    return min_nat(value_1305, nat_add(pred_1639, 1));
+    return value_1305 < ceiling_1306 ? value_1305 : ceiling_1306;
   }
 }
 
 function clamp_positive(value_822: number, ceiling_823: number): number {
-  return max_nat(1, cap_ceiling(value_822, ceiling_823));
+  const __v0: number = cap_ceiling(value_822, ceiling_823);
+  return 1 > __v0 ? 1 : __v0;
 }
 
 export function compile_budget(cores_627: number, run_mem_mib_628: number): CompileBudget {
   if (run_mem_mib_628 === 0) {
-    return { $: 'CompileBudget', want: clamp_positive(4, pos_nat(cores_627)), charge_mib: 0 };
+    return { $: 'CompileBudget', want: clamp_positive(4, cores_627 > 1 ? cores_627 : 1), charge_mib: 0 };
   } else {
-    const pred_825: number = run_mem_mib_628 - 1;
+    const __v0: number = Math.floor(nat_mul(run_mem_mib_628, 52) / 100);
     return {
       $: 'CompileBudget',
-      want: clamp_positive(nat_div(nat_add(pred_825, 1), 4096), pos_nat(cores_627)),
-      charge_mib: min_nat(nat_div(nat_mul(nat_add(pred_825, 1), 52), 100), 18432),
+      want: clamp_positive(Math.floor(run_mem_mib_628 / 4096), cores_627 > 1 ? cores_627 : 1),
+      charge_mib: __v0 < 18432 ? __v0 : 18432,
     };
   }
 }
 
-function place_match(hit_1329: boolean, rest_idx_1330: number): number {
-  if (hit_1329) {
-    return 0;
-  } else {
-    return nat_add(1, rest_idx_1330);
-  }
-}
-
 function place_alone(queue_837: List<Ask>): number {
-  switch (queue_837.$) {
-    case 'Nil': {
-      return 0;
-    }
-    case 'Con': {
-      const head_1358: Ask = queue_837.head;
-      const tail_1359: List<Ask> = queue_837.tail;
-      const alone_1374: boolean = head_1358.alone;
-      return place_match(Bool_not(alone_1374), place_alone(tail_1359));
+  let __acc__: number = 0;
+  tail: for (;;) {
+    switch (queue_837.$) {
+      case 'Nil': {
+        return __acc__;
+      }
+      case 'Con': {
+        const head_1358: Ask = queue_837.head;
+        const tail_1359: List<Ask> = queue_837.tail;
+        const alone_1374: boolean = head_1358.alone;
+        const __mc_0: boolean = !alone_1374;
+        if (__mc_0) {
+          return __acc__;
+        } else {
+          const __t0: List<Ask> = tail_1359;
+          const __t1: number = nat_add(__acc__, 1);
+          queue_837 = __t0;
+          __acc__ = __t1;
+          continue tail;
+        }
+      }
     }
   }
 }
 
 function place_leaf(queue_839: List<Ask>): number {
-  switch (queue_839.$) {
-    case 'Nil': {
-      return 0;
-    }
-    case 'Con': {
-      const head_1335: Ask = queue_839.head;
-      const tail_1336: List<Ask> = queue_839.tail;
-      const lend_1353: boolean = head_1335.lend;
-      return place_match(lend_1353, place_leaf(tail_1336));
+  let __acc__: number = 0;
+  tail: for (;;) {
+    switch (queue_839.$) {
+      case 'Nil': {
+        return __acc__;
+      }
+      case 'Con': {
+        const head_1335: Ask = queue_839.head;
+        const tail_1336: List<Ask> = queue_839.tail;
+        const lend_1353: boolean = head_1335.lend;
+        if (lend_1353) {
+          return __acc__;
+        } else {
+          const __t0: List<Ask> = tail_1336;
+          const __t1: number = nat_add(__acc__, 1);
+          queue_839 = __t0;
+          __acc__ = __t1;
+          continue tail;
+        }
+      }
     }
   }
 }
 
 function place_lend(queue_842: List<Ask>, new_left_843: number): number {
-  switch (queue_842.$) {
-    case 'Nil': {
-      return 0;
-    }
-    case 'Con': {
-      const head_1307: Ask = queue_842.head;
-      const tail_1308: List<Ask> = queue_842.tail;
-      const lend_1325: boolean = head_1307.lend;
-      const left_1326: number = head_1307.left;
-      return place_match(Bool_and(lend_1325, left_1326 < new_left_843), place_lend(tail_1308, new_left_843));
+  let __acc__: number = 0;
+  tail: for (;;) {
+    switch (queue_842.$) {
+      case 'Nil': {
+        return __acc__;
+      }
+      case 'Con': {
+        const head_1307: Ask = queue_842.head;
+        const tail_1308: List<Ask> = queue_842.tail;
+        const lend_1325: boolean = head_1307.lend;
+        const left_1326: number = head_1307.left;
+        const __mc_0: boolean = lend_1325 && left_1326 < new_left_843;
+        if (__mc_0) {
+          return __acc__;
+        } else {
+          const __t0: List<Ask> = tail_1308;
+          const __t1: number = new_left_843;
+          const __t2: number = nat_add(__acc__, 1);
+          queue_842 = __t0;
+          new_left_843 = __t1;
+          __acc__ = __t2;
+          continue tail;
+        }
+      }
     }
   }
 }
@@ -810,23 +763,6 @@ function sr_cons(g_1421: StageGrant, r_1422: StageResult): StageResult {
   };
 }
 
-function stage_step_slots(
-  id_2015: number,
-  slots_2016: number,
-  mem_kib_2017: number,
-  has_mem_2018: boolean,
-  slots_blocked_2019: boolean,
-): StageStep {
-  if (slots_blocked_2019) {
-    return { $: 'StageStop', reason: { $: 'StageWaitSlots' } };
-  } else {
-    return {
-      $: 'StageTake',
-      grant: { $: 'StageGrant', id: id_2015, slots: slots_2016, mem_kib: if_nat(has_mem_2018, mem_kib_2017, 0) },
-    };
-  }
-}
-
 function stage_step_mem(
   id_1666: number,
   slots_1667: number,
@@ -838,7 +774,12 @@ function stage_step_mem(
   if (mem_blocked_1671) {
     return { $: 'StageStop', reason: { $: 'StageWaitMemory' } };
   } else {
-    return stage_step_slots(id_1666, slots_1667, mem_kib_1668, has_mem_1670, slots_1667 > free_slots_1669);
+    return slots_1667 > free_slots_1669
+      ? { $: 'StageStop', reason: { $: 'StageWaitSlots' } }
+      : {
+          $: 'StageTake',
+          grant: { $: 'StageGrant', id: id_1666, slots: slots_1667, mem_kib: has_mem_1670 ? mem_kib_1668 : 0 },
+        };
   }
 }
 
@@ -858,13 +799,9 @@ function stage_step(
     mem_kib_1659,
     free_slots_893,
     has_mem_894,
-    Bool_and(
-      has_mem_894,
-      Bool_and(
-        nat_add(mem_kib_1659, held_kib_896) > cap_kib_895,
-        Bool_not(Bool_and(mem_kib_1659 > cap_kib_895, held_kib_896 === 0)),
-      ),
-    ),
+    has_mem_894 &&
+      nat_add(mem_kib_1659, held_kib_896) > cap_kib_895 &&
+      !(mem_kib_1659 > cap_kib_895 && held_kib_896 === 0),
   );
 }
 
@@ -902,7 +839,7 @@ function stage_after(
               tail: NIL,
             },
             waiting: { $: 'StageWaitNone' },
-            free_slots: nat_sub(free_slots_883, slots_1394),
+            free_slots: free_slots_883 > slots_1394 ? free_slots_883 - slots_1394 : 0,
             held_kib: nat_add(held_kib_886, mem_kib_1395),
           };
         }
@@ -933,12 +870,12 @@ function stage_after(
               tail_1404,
               stage_step(
                 head_1403,
-                nat_sub(free_slots_883, slots_1417),
+                free_slots_883 > slots_1417 ? free_slots_883 - slots_1417 : 0,
                 has_mem_884,
                 cap_kib_885,
                 nat_add(held_kib_886, mem_kib_1418),
               ),
-              nat_sub(free_slots_883, slots_1417),
+              free_slots_883 > slots_1417 ? free_slots_883 - slots_1417 : 0,
               has_mem_884,
               cap_kib_885,
               nat_add(held_kib_886, mem_kib_1418),
@@ -996,29 +933,6 @@ function rr_cons(h_1457: Holder, r_1458: ReleaseResult): ReleaseResult {
   };
 }
 
-function release_holder_if(
-  eq_970: boolean,
-  h_971: Holder,
-  toks_972: number,
-  chg_973: number,
-  rest_974: List<Holder>,
-  free_975: number,
-  held_kib_976: number,
-  rest_res_977: ReleaseResult,
-): ReleaseResult {
-  if (eq_970) {
-    return {
-      $: 'ReleaseResult',
-      released: true,
-      free: nat_add(free_975, toks_972),
-      held_kib: nat_sub(held_kib_976, chg_973),
-      holders: rest_974,
-    };
-  } else {
-    return rr_cons(h_971, rest_res_977);
-  }
-}
-
 export function release_holder(
   id_508: number,
   free_509: number,
@@ -1036,42 +950,69 @@ export function release_holder(
       const tokens_959: number = head_952.tokens;
       const charge_kib_960: number = head_952.charge_kib;
       const exclusive_961: boolean = head_952.exclusive;
-      return release_holder_if(
-        id_508 === id_958,
-        { $: 'Holder', id: id_958, tokens: tokens_959, charge_kib: charge_kib_960, exclusive: exclusive_961 },
-        tokens_959,
-        charge_kib_960,
-        tail_953,
-        free_509,
-        held_kib_510,
-        release_holder(id_508, free_509, held_kib_510, tail_953),
-      );
+      const __mc_0: boolean = id_508 === id_958;
+      if (__mc_0) {
+        return {
+          $: 'ReleaseResult',
+          released: true,
+          free: nat_add(free_509, tokens_959),
+          held_kib: held_kib_510 > charge_kib_960 ? held_kib_510 - charge_kib_960 : 0,
+          holders: tail_953,
+        };
+      } else {
+        return rr_cons(
+          { $: 'Holder', id: id_958, tokens: tokens_959, charge_kib: charge_kib_960, exclusive: exclusive_961 },
+          release_holder(id_508, free_509, held_kib_510, tail_953),
+        );
+      }
     }
   }
 }
 
 function nat_in(x_1470: number, xs_1471: List<number>): boolean {
-  switch (xs_1471.$) {
-    case 'Nil': {
-      return false;
-    }
-    case 'Con': {
-      const head_1691: number = xs_1471.head;
-      const tail_1692: List<number> = xs_1471.tail;
-      return Bool_or(x_1470 === head_1691, nat_in(x_1470, tail_1692));
+  tail: for (;;) {
+    switch (xs_1471.$) {
+      case 'Nil': {
+        return false;
+      }
+      case 'Con': {
+        const head_1691: number = xs_1471.head;
+        const tail_1692: List<number> = xs_1471.tail;
+        const __mc_0: boolean = x_1470 === head_1691;
+        if (__mc_0) {
+          return true;
+        } else {
+          const __t0: number = x_1470;
+          const __t1: List<number> = tail_1692;
+          x_1470 = __t0;
+          xs_1471 = __t1;
+          continue tail;
+        }
+      }
     }
   }
 }
 
 function locks_disjoint(a_238: List<number>, b_239: List<number>): boolean {
-  switch (a_238.$) {
-    case 'Nil': {
-      return true;
-    }
-    case 'Con': {
-      const head_1463: number = a_238.head;
-      const tail_1464: List<number> = a_238.tail;
-      return Bool_and(Bool_not(nat_in(head_1463, b_239)), locks_disjoint(tail_1464, b_239));
+  tail: for (;;) {
+    switch (a_238.$) {
+      case 'Nil': {
+        return true;
+      }
+      case 'Con': {
+        const head_1463: number = a_238.head;
+        const tail_1464: List<number> = a_238.tail;
+        const __mc_0: boolean = !nat_in(head_1463, b_239);
+        if (__mc_0) {
+          const __t0: List<number> = tail_1464;
+          const __t1: List<number> = b_239;
+          a_238 = __t0;
+          b_239 = __t1;
+          continue tail;
+        } else {
+          return false;
+        }
+      }
     }
   }
 }
@@ -1094,7 +1035,7 @@ function ceil_div(num_2093: number, denom_2094: number): number {
     return 0;
   } else {
     const pred_2139: number = denom_2094 - 1;
-    return nat_div(nat_add(num_2093, pred_2139), nat_add(pred_2139, 1));
+    return nat_div(nat_add(num_2093, pred_2139), denom_2094);
   }
 }
 
@@ -1115,8 +1056,7 @@ function charge_proportional(peak_kib_1569: number, measured_1570: number, token
   if (measured_1570 === 0) {
     return peak_kib_1569;
   } else {
-    const pred_1966: number = measured_1570 - 1;
-    return charge_scaled(peak_kib_1569, nat_add(pred_1966, 1), tokens_1571, tokens_1571 <= nat_add(pred_1966, 1));
+    return charge_scaled(peak_kib_1569, measured_1570, tokens_1571, tokens_1571 <= measured_1570);
   }
 }
 
@@ -1143,8 +1083,8 @@ export function charge_at(mem_6: MemoryModel, floor_kib_7: number, tokens_8: num
   if (tokens_8 === 0) {
     return 0;
   } else {
-    const pred_1203: number = tokens_8 - 1;
-    return max_nat(charge_raw(mem_6, nat_add(pred_1203, 1)), floor_kib_7);
+    const __v0: number = charge_raw(mem_6, tokens_8);
+    return __v0 > floor_kib_7 ? __v0 : floor_kib_7;
   }
 }
 
@@ -1158,14 +1098,6 @@ function decide_charge(
     return charge_at(mem_2203, floor_kib_2204, tokens_2205);
   } else {
     return 0;
-  }
-}
-
-function stop_wait_for(alone_2210: boolean): WaitReason {
-  if (alone_2210) {
-    return { $: 'WaitAlone' };
-  } else {
-    return { $: 'WaitMemory' };
   }
 }
 
@@ -1189,21 +1121,21 @@ function make_take(
       oversized: oversized_2177,
       locks: locks_2174,
     },
-    stop_after: Bool_or(alone_2175, oversized_2177),
-    stop_reason: stop_wait_for(alone_2175),
+    stop_after: alone_2175 || oversized_2177,
+    stop_reason: alone_2175 ? { $: 'WaitAlone' } : { $: 'WaitMemory' },
   };
 }
 
 function fit_flat(f_1937: number, most_1938: number, room_kib_1939: number): number {
-  return if_nat(f_1937 <= room_kib_1939, most_1938, 0);
+  return f_1937 <= room_kib_1939 ? most_1938 : 0;
 }
 
 function fit_prop_pos(p1_2084: number, m1_2085: number, most_2086: number, room_kib_2087: number): number {
-  return if_nat(
-    nat_add(p1_2084, 1) <= room_kib_2087,
-    min_nat(most_2086, nat_div(nat_mul(room_kib_2087, nat_add(m1_2085, 1)), nat_add(p1_2084, 1))),
-    0,
-  );
+  return nat_add(p1_2084, 1) <= room_kib_2087
+    ? most_2086 < nat_div(nat_mul(room_kib_2087, nat_add(m1_2085, 1)), nat_add(p1_2084, 1))
+      ? most_2086
+      : nat_div(nat_mul(room_kib_2087, nat_add(m1_2085, 1)), nat_add(p1_2084, 1))
+    : 0;
 }
 
 function fit_prop(p_1948: number, m_1949: number, most_1950: number, room_kib_1951: number): number {
@@ -1212,7 +1144,7 @@ function fit_prop(p_1948: number, m_1949: number, most_1950: number, room_kib_19
   } else {
     const pred_2075: number = p_1948 - 1;
     if (m_1949 === 0) {
-      return if_nat(nat_add(pred_2075, 1) <= room_kib_1951, most_1950, 0);
+      return p_1948 <= room_kib_1951 ? most_1950 : 0;
     } else {
       const pred_2079: number = m_1949 - 1;
       return fit_prop_pos(pred_2075, pred_2079, most_1950, room_kib_1951);
@@ -1231,8 +1163,8 @@ function fit_affine_room(
     if (s_1962 === 0) {
       return most_1964;
     } else {
-      const pred_2072: number = s_1962 - 1;
-      return min_nat(most_1964, nat_div(nat_sub(room_kib_1965, b_1963), nat_add(pred_2072, 1)));
+      const __v0: number = nat_div(room_kib_1965 > b_1963 ? room_kib_1965 - b_1963 : 0, s_1962);
+      return most_1964 < __v0 ? most_1964 : __v0;
     }
   } else {
     return 0;
@@ -1280,8 +1212,7 @@ export function tokens_fitting(
   if (most_47 === 0) {
     return 0;
   } else {
-    const pred_1194: number = most_47 - 1;
-    return fit_after_floor(mem_45, nat_add(pred_1194, 1), room_kib_48, floor_kib_46 <= room_kib_48);
+    return fit_after_floor(mem_45, most_47, room_kib_48, floor_kib_46 <= room_kib_48);
   }
 }
 
@@ -1318,7 +1249,6 @@ function step_with_cpu(
   if (most_2158 === 0) {
     return { $: 'Stop', reason: { $: 'WaitCpu' } };
   } else {
-    const pred_2162: number = most_2158 - 1;
     return make_take(
       id_2150,
       mem_2151,
@@ -1327,7 +1257,7 @@ function step_with_cpu(
       alone_2154,
       has_mem_2155,
       oversized_2156,
-      decide_tokens(mem_2151, floor_kib_2152, nat_add(pred_2162, 1), room_kib_2157, has_mem_2155, oversized_2156),
+      decide_tokens(mem_2151, floor_kib_2152, most_2158, room_kib_2157, has_mem_2155, oversized_2156),
     );
   }
 }
@@ -1357,7 +1287,7 @@ function step_with_mem(
       has_mem_2121,
       oversized_2122,
       room_kib_2123,
-      min_nat(want_2115, free_2120),
+      want_2115 < free_2120 ? want_2115 : free_2120,
     );
   }
 }
@@ -1389,13 +1319,9 @@ function step_check_mem(
     has_mem_2042,
     oversized_2047,
     room_kib_2048,
-    Bool_and(
-      has_mem_2042,
-      Bool_and(
-        nat_add(min_kib_2046, held_kib_2044) > cap_kib_2043,
-        Bool_not(Bool_and(oversized_2047, Bool_and(holders_2045 === 0, held_kib_2044 === 0))),
-      ),
-    ),
+    has_mem_2042 &&
+      nat_add(min_kib_2046, held_kib_2044) > cap_kib_2043 &&
+      !(oversized_2047 && holders_2045 === 0 && held_kib_2044 === 0),
   );
 }
 
@@ -1430,8 +1356,8 @@ function step_with_settle(
       held_kib_1720,
       holders_1721,
       c0__,
-      Bool_and(has_mem_1718, c0__ > cap_kib_1719),
-      nat_sub(cap_kib_1719, held_kib_1720),
+      has_mem_1718 && c0__ > cap_kib_1719,
+      cap_kib_1719 > held_kib_1720 ? cap_kib_1719 - held_kib_1720 : 0,
     );
   }
 }
@@ -1465,7 +1391,7 @@ function step_with_lock(
       cap_kib_1498,
       held_kib_1499,
       holders_1500,
-      Bool_and(lend_1495, Bool_not(lendable_1501)),
+      lend_1495 && !lendable_1501,
     );
   } else {
     return { $: 'Skip', reason: { $: 'WaitLock' }, is_lend: lend_1495 };
@@ -1543,7 +1469,7 @@ function admit_step(
     holders_253,
     active_locks_254,
     lendable_255,
-    Bool_and(alone_1078, holders_253 > 0),
+    alone_1078 && holders_253 > 0,
   );
 }
 
@@ -1695,7 +1621,7 @@ function admit_after(
             },
             waiting: wait_acc_1533,
             needs_cpu: false,
-            free: nat_sub(free_1525, tokens_1762),
+            free: free_1525 > tokens_1762 ? free_1525 - tokens_1762 : 0,
             held_kib: nat_add(held_kib_1528, charge_kib_1763),
           };
         }
@@ -1798,7 +1724,7 @@ function admit_after(
         case 'Skip': {
           const reason_1780: WaitReason = st_1524.reason;
           const is_lend_1781: boolean = st_1524.is_lend;
-          const c0__: boolean = Bool_and(lendable_1531, is_lend_1781);
+          const c0__: boolean = lendable_1531 && is_lend_1781;
           return admit_after(
             tail_1777,
             admit_step(
@@ -1848,7 +1774,7 @@ function admit_after(
               },
               waiting: first_wait(wait_acc_1533, stop_reason_1877),
               needs_cpu: false,
-              free: nat_sub(free_1525, tokens_1884),
+              free: free_1525 > tokens_1884 ? free_1525 - tokens_1884 : 0,
               held_kib: nat_add(held_kib_1528, charge_kib_1885),
             };
           } else {
@@ -1866,7 +1792,7 @@ function admit_after(
                 tail_1777,
                 admit_step(
                   head_1776,
-                  nat_sub(free_1525, tokens_1884),
+                  free_1525 > tokens_1884 ? free_1525 - tokens_1884 : 0,
                   has_mem_1526,
                   cap_kib_1527,
                   nat_add(held_kib_1528, charge_kib_1885),
@@ -1874,7 +1800,7 @@ function admit_after(
                   c1__,
                   lendable_1531,
                 ),
-                nat_sub(free_1525, tokens_1884),
+                free_1525 > tokens_1884 ? free_1525 - tokens_1884 : 0,
                 has_mem_1526,
                 cap_kib_1527,
                 nat_add(held_kib_1528, charge_kib_1885),

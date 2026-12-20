@@ -27,6 +27,9 @@ fn nat_add(a: u64, b: u64) -> u64 {
     assert!(s < (1u64 << 48), "Nat past 2^48");
     s
 }
+fn nat_sub(a: u64, b: u64) -> u64 {
+    a.saturating_sub(b)
+}
 fn list_append<T: Clone>(a: &Rc<List<T>>, b: Rc<List<T>>) -> Rc<List<T>> {
     let mut xs = Vec::new();
     let mut c = a.clone();
@@ -343,44 +346,43 @@ pub fn and(a_31: bool, b_32: bool) -> bool {
 
 pub fn num(e_36: E) -> u64 {
     match &e_36 {
-        E::E(f0__, f1__, f2__, f3__, f4__, f5__, f6__) => {
+        E::E(f0__, _f1__, _f2__, _f3__, _f4__, _f5__, _f6__) => {
             let num_89: u64 = f0__.clone();
-            let pid_90: u64 = f1__.clone();
-            let asker_91: bool = f2__.clone();
-            let bound_92: Rc<List<u64>> = f3__.clone();
-            let held_93: bool = f4__.clone();
-            let bounded_94: bool = f5__.clone();
-            let fenced_95: bool = f6__.clone();
             return num_89;
         }
     }
 }
 
-pub fn chain_b(q_13: Rc<List<E>>, lo_14: u64, top_15: u64) -> bool {
-    match &*q_13 {
-        List::Nil => {
-            return le_b(lo_14, top_15);
-        }
-        List::Con(h__, t__) => {
-            let head_27: E = h__.clone();
-            let tail_28: Rc<List<E>> = t__.clone();
-            let c0__: u64 = num(head_27.clone());
-            return and(
-                le_b(nat_add(lo_14, 1u64), c0__),
-                chain_b(tail_28.clone(), c0__, top_15),
-            );
+pub fn chain_b(mut q_13: Rc<List<E>>, mut lo_14: u64, mut top_15: u64) -> bool {
+    loop {
+        match &*q_13.clone() {
+            List::Nil => {
+                return (lo_14 <= top_15);
+            }
+            List::Con(h__, t__) => {
+                let head_27: E = h__.clone();
+                let tail_28: Rc<List<E>> = t__.clone();
+                let __mc_0: bool = (nat_add(lo_14, 1u64) <= num(head_27.clone()));
+                if __mc_0 {
+                    let __t0 = tail_28.clone();
+                    let __t1 = num(head_27.clone());
+                    let __t2 = top_15;
+                    q_13 = __t0;
+                    lo_14 = __t1;
+                    top_15 = __t2;
+                    continue;
+                } else {
+                    return false;
+                }
+            }
         }
     }
 }
 
 pub fn counter(s_20: St) -> u64 {
     match &s_20 {
-        St::St(f0__, f1__, f2__, f3__, f4__) => {
-            let q_46: Rc<List<E>> = f0__.clone();
+        St::St(_f0__, f1__, _f2__, _f3__, _f4__) => {
             let numbered_47: u64 = f1__.clone();
-            let fences_48: u64 = f2__.clone();
-            let waiting_49: u64 = f3__.clone();
-            let parked_50: Rc<List<P>> = f4__.clone();
             return numbered_47;
         }
     }
@@ -388,14 +390,8 @@ pub fn counter(s_20: St) -> u64 {
 
 pub fn held(e_56: E) -> bool {
     match &e_56 {
-        E::E(f0__, f1__, f2__, f3__, f4__, f5__, f6__) => {
-            let num_114: u64 = f0__.clone();
-            let pid_115: u64 = f1__.clone();
-            let asker_116: bool = f2__.clone();
-            let bound_117: Rc<List<u64>> = f3__.clone();
+        E::E(_f0__, _f1__, _f2__, _f3__, f4__, _f5__, _f6__) => {
             let held_118: bool = f4__.clone();
-            let bounded_119: bool = f5__.clone();
-            let fenced_120: bool = f6__.clone();
             return held_118;
         }
     }
@@ -414,9 +410,7 @@ pub fn is_nil(xs_379: Rc<List<u64>>) -> bool {
         List::Nil => {
             return true;
         }
-        List::Con(h__, t__) => {
-            let head_514: u64 = h__.clone();
-            let tail_515: Rc<List<u64>> = t__.clone();
+        List::Con(_h__, _t__) => {
             return false;
         }
     }
@@ -424,28 +418,32 @@ pub fn is_nil(xs_379: Rc<List<u64>>) -> bool {
 
 pub fn idle_b(e_105: E) -> bool {
     match &e_105 {
-        E::E(f0__, f1__, f2__, f3__, f4__, f5__, f6__) => {
-            let num_367: u64 = f0__.clone();
-            let pid_368: u64 = f1__.clone();
-            let asker_369: bool = f2__.clone();
+        E::E(_f0__, _f1__, _f2__, f3__, f4__, _f5__, _f6__) => {
             let bound_370: Rc<List<u64>> = f3__.clone();
             let held_371: bool = f4__.clone();
-            let bounded_372: bool = f5__.clone();
-            let fenced_373: bool = f6__.clone();
             return and(not(held_371), is_nil(bound_370.clone()));
         }
     }
 }
 
-pub fn waiters_b(q_58: Rc<List<E>>) -> bool {
-    match &*q_58 {
-        List::Nil => {
-            return true;
-        }
-        List::Con(h__, t__) => {
-            let head_100: E = h__.clone();
-            let tail_101: Rc<List<E>> = t__.clone();
-            return and(idle_b(head_100.clone()), waiters_b(tail_101.clone()));
+pub fn waiters_b(mut q_58: Rc<List<E>>) -> bool {
+    loop {
+        match &*q_58.clone() {
+            List::Nil => {
+                return true;
+            }
+            List::Con(h__, t__) => {
+                let head_100: E = h__.clone();
+                let tail_101: Rc<List<E>> = t__.clone();
+                let __mc_0: bool = idle_b(head_100.clone());
+                if __mc_0 {
+                    let __t0 = tail_101.clone();
+                    q_58 = __t0;
+                    continue;
+                } else {
+                    return false;
+                }
+            }
         }
     }
 }
@@ -458,19 +456,20 @@ pub fn turn_ok_b(q_2: Rc<List<E>>) -> bool {
         List::Con(h__, t__) => {
             let head_51: E = h__.clone();
             let tail_52: Rc<List<E>> = t__.clone();
-            return and(held(head_51.clone()), waiters_b(tail_52.clone()));
+            let __mc_0: bool = held(head_51.clone());
+            if __mc_0 {
+                return waiters_b(tail_52.clone());
+            } else {
+                return false;
+            }
         }
     }
 }
 
 pub fn queue(s_4: St) -> Rc<List<E>> {
     match &s_4 {
-        St::St(f0__, f1__, f2__, f3__, f4__) => {
+        St::St(f0__, _f1__, _f2__, _f3__, _f4__) => {
             let q_64: Rc<List<E>> = f0__.clone();
-            let numbered_65: u64 = f1__.clone();
-            let fences_66: u64 = f2__.clone();
-            let waiting_67: u64 = f3__.clone();
-            let parked_68: Rc<List<P>> = f4__.clone();
             return q_64.clone();
         }
     }
@@ -485,12 +484,11 @@ pub fn tell(q_428: Rc<List<E>>) -> Rc<List<E>> {
             let head_611: E = h__.clone();
             let tail_612: Rc<List<E>> = t__.clone();
             match &head_611 {
-                E::E(f0__, f1__, f2__, f3__, f4__, f5__, f6__) => {
+                E::E(f0__, f1__, f2__, f3__, _f4__, f5__, f6__) => {
                     let num_620: u64 = f0__.clone();
                     let pid_621: u64 = f1__.clone();
                     let asker_622: bool = f2__.clone();
                     let bound_623: Rc<List<u64>> = f3__.clone();
-                    let held_624: bool = f4__.clone();
                     let bounded_625: bool = f5__.clone();
                     let fenced_626: bool = f6__.clone();
                     return Rc::new(List::Con(
@@ -591,31 +589,31 @@ pub fn or(a_506: bool, b_507: bool) -> bool {
 
 pub fn bounded(e_995: E) -> bool {
     match &e_995 {
-        E::E(f0__, f1__, f2__, f3__, f4__, f5__, f6__) => {
-            let num_1008: u64 = f0__.clone();
-            let pid_1009: u64 = f1__.clone();
-            let asker_1010: bool = f2__.clone();
-            let bound_1011: Rc<List<u64>> = f3__.clone();
-            let held_1012: bool = f4__.clone();
+        E::E(_f0__, _f1__, _f2__, _f3__, _f4__, f5__, _f6__) => {
             let bounded_1013: bool = f5__.clone();
-            let fenced_1014: bool = f6__.clone();
             return bounded_1013;
         }
     }
 }
 
-pub fn has_unbounded(q_912: Rc<List<E>>) -> bool {
-    match &*q_912 {
-        List::Nil => {
-            return false;
-        }
-        List::Con(h__, t__) => {
-            let head_989: E = h__.clone();
-            let tail_990: Rc<List<E>> = t__.clone();
-            return or(
-                not(bounded(head_989.clone())),
-                has_unbounded(tail_990.clone()),
-            );
+pub fn has_unbounded(mut q_912: Rc<List<E>>) -> bool {
+    loop {
+        match &*q_912.clone() {
+            List::Nil => {
+                return false;
+            }
+            List::Con(h__, t__) => {
+                let head_989: E = h__.clone();
+                let tail_990: Rc<List<E>> = t__.clone();
+                let __mc_0: bool = not(bounded(head_989.clone()));
+                if __mc_0 {
+                    return true;
+                } else {
+                    let __t0 = tail_990.clone();
+                    q_912 = __t0;
+                    continue;
+                }
+            }
         }
     }
 }
@@ -663,7 +661,7 @@ pub fn ask_w(
                 q_593.clone(),
                 c_594,
                 0u64,
-                nat_add(pred_889, 1u64),
+                w_595,
                 push_p(p_596.clone(), P::P(x_597, false)),
             );
         }
@@ -682,11 +680,10 @@ pub fn ask(
     if f_497 == 0 {
         return ask_w(q_495.clone(), c_496, w_498, p_499.clone(), x_500, d_501);
     } else {
-        let pred_599: u64 = f_497 - 1;
         return St::St(
             q_495.clone(),
             c_496,
-            nat_add(pred_599, 1u64),
+            f_497,
             w_498,
             push_p(p_499.clone(), P::P(x_500, d_501)),
         );
@@ -739,15 +736,26 @@ pub fn same(a_450: u64, b_451: u64) -> bool {
     return (a_450 == b_451);
 }
 
-pub fn mem(x_656: u64, xs_657: Rc<List<u64>>) -> bool {
-    match &*xs_657 {
-        List::Nil => {
-            return false;
-        }
-        List::Con(h__, t__) => {
-            let head_922: u64 = h__.clone();
-            let tail_923: Rc<List<u64>> = t__.clone();
-            return or(same(x_656, head_922), mem(x_656, tail_923.clone()));
+pub fn mem(mut x_656: u64, mut xs_657: Rc<List<u64>>) -> bool {
+    loop {
+        match &*xs_657.clone() {
+            List::Nil => {
+                return false;
+            }
+            List::Con(h__, t__) => {
+                let head_922: u64 = h__.clone();
+                let tail_923: Rc<List<u64>> = t__.clone();
+                let __mc_0: bool = (x_656 == head_922);
+                if __mc_0 {
+                    return true;
+                } else {
+                    let __t0 = x_656;
+                    let __t1 = tail_923.clone();
+                    x_656 = __t0;
+                    xs_657 = __t1;
+                    continue;
+                }
+            }
         }
     }
 }
@@ -770,38 +778,44 @@ pub fn mine_if(a_661: bool, h_662: bool, s_663: bool) -> bool {
 
 pub fn within(x_510: u64, e_511: E) -> bool {
     match &e_511 {
-        E::E(f0__, f1__, f2__, f3__, f4__, f5__, f6__) => {
-            let num_645: u64 = f0__.clone();
+        E::E(_f0__, f1__, f2__, f3__, f4__, _f5__, f6__) => {
             let pid_646: u64 = f1__.clone();
             let asker_647: bool = f2__.clone();
             let bound_648: Rc<List<u64>> = f3__.clone();
             let held_649: bool = f4__.clone();
-            let bounded_650: bool = f5__.clone();
             let fenced_651: bool = f6__.clone();
             if fenced_651 {
                 return false;
             } else {
                 return or(
                     mem(x_510, bound_648.clone()),
-                    mine_if(asker_647, held_649, same(x_510, pid_646)),
+                    mine_if(asker_647, held_649, (x_510 == pid_646)),
                 );
             }
         }
     }
 }
 
-pub fn inside(x_153: u64, q_154: Rc<List<E>>) -> bool {
-    match &*q_154 {
-        List::Nil => {
-            return false;
-        }
-        List::Con(h__, t__) => {
-            let head_502: E = h__.clone();
-            let tail_503: Rc<List<E>> = t__.clone();
-            return or(
-                within(x_153, head_502.clone()),
-                inside(x_153, tail_503.clone()),
-            );
+pub fn inside(mut x_153: u64, mut q_154: Rc<List<E>>) -> bool {
+    loop {
+        match &*q_154.clone() {
+            List::Nil => {
+                return false;
+            }
+            List::Con(h__, t__) => {
+                let head_502: E = h__.clone();
+                let tail_503: Rc<List<E>> = t__.clone();
+                let __mc_0: bool = within(x_153, head_502.clone());
+                if __mc_0 {
+                    return true;
+                } else {
+                    let __t0 = x_153;
+                    let __t1 = tail_503.clone();
+                    x_153 = __t0;
+                    q_154 = __t1;
+                    continue;
+                }
+            }
         }
     }
 }
@@ -850,7 +864,7 @@ pub fn remove(x_791: u64, xs_792: Rc<List<u64>>) -> Rc<List<u64>> {
             return remove_if(
                 head_945,
                 remove(x_791, tail_946.clone()),
-                same(x_791, head_945),
+                (x_791 == head_945),
             );
         }
     }
@@ -905,10 +919,9 @@ pub fn apply(k_578: Edit, e_579: E) -> E {
             }
         }
         Edit::Depart => match &e_579 {
-            E::E(f0__, f1__, f2__, f3__, f4__, f5__, f6__) => {
+            E::E(f0__, f1__, _f2__, f3__, f4__, f5__, f6__) => {
                 let num_800: u64 = f0__.clone();
                 let pid_801: u64 = f1__.clone();
-                let asker_802: bool = f2__.clone();
                 let bound_803: Rc<List<u64>> = f3__.clone();
                 let held_804: bool = f4__.clone();
                 let bounded_805: bool = f5__.clone();
@@ -925,14 +938,13 @@ pub fn apply(k_578: Edit, e_579: E) -> E {
             }
         },
         Edit::MarkFenced => match &e_579 {
-            E::E(f0__, f1__, f2__, f3__, f4__, f5__, f6__) => {
+            E::E(f0__, f1__, f2__, f3__, f4__, f5__, _f6__) => {
                 let num_821: u64 = f0__.clone();
                 let pid_822: u64 = f1__.clone();
                 let asker_823: bool = f2__.clone();
                 let bound_824: Rc<List<u64>> = f3__.clone();
                 let held_825: bool = f4__.clone();
                 let bounded_826: bool = f5__.clone();
-                let fenced_827: bool = f6__.clone();
                 return E::E(
                     num_821,
                     pid_822,
@@ -945,14 +957,13 @@ pub fn apply(k_578: Edit, e_579: E) -> E {
             }
         },
         Edit::UnfenceOne => match &e_579 {
-            E::E(f0__, f1__, f2__, f3__, f4__, f5__, f6__) => {
+            E::E(f0__, f1__, f2__, f3__, f4__, f5__, _f6__) => {
                 let num_842: u64 = f0__.clone();
                 let pid_843: u64 = f1__.clone();
                 let asker_844: bool = f2__.clone();
                 let bound_845: Rc<List<u64>> = f3__.clone();
                 let held_846: bool = f4__.clone();
                 let bounded_847: bool = f5__.clone();
-                let fenced_848: bool = f6__.clone();
                 return E::E(
                     num_842,
                     pid_843,
@@ -992,13 +1003,18 @@ pub fn edit(n_217: u64, k_218: Edit, q_219: Rc<List<E>>) -> Rc<List<E>> {
         List::Con(h__, t__) => {
             let head_433: E = h__.clone();
             let tail_434: Rc<List<E>> = t__.clone();
-            return edit_if(
-                k_218.clone(),
-                head_433.clone(),
-                tail_434.clone(),
-                edit(n_217, k_218.clone(), tail_434.clone()),
-                same(n_217, num(head_433.clone())),
-            );
+            let __mc_0: bool = (n_217 == num(head_433.clone()));
+            if __mc_0 {
+                return Rc::new(List::Con(
+                    apply(k_218.clone(), head_433.clone()),
+                    tail_434.clone(),
+                ));
+            } else {
+                return Rc::new(List::Con(
+                    head_433.clone(),
+                    edit(n_217, k_218.clone(), tail_434.clone()),
+                ));
+            }
         }
     }
 }
@@ -1034,13 +1050,7 @@ pub fn find_held(h_582: bool, f_583: bool) -> Bound {
 
 pub fn is_fenced(e_586: E) -> bool {
     match &e_586 {
-        E::E(f0__, f1__, f2__, f3__, f4__, f5__, f6__) => {
-            let num_863: u64 = f0__.clone();
-            let pid_864: u64 = f1__.clone();
-            let asker_865: bool = f2__.clone();
-            let bound_866: Rc<List<u64>> = f3__.clone();
-            let held_867: bool = f4__.clone();
-            let bounded_868: bool = f5__.clone();
+        E::E(_f0__, _f1__, _f2__, _f3__, _f4__, _f5__, f6__) => {
             let fenced_869: bool = f6__.clone();
             return fenced_869;
         }
@@ -1055,30 +1065,32 @@ pub fn find_if(e_463: E, r_464: Bound, b_465: bool) -> Bound {
     }
 }
 
-pub fn find(n_184: u64, q_185: Rc<List<E>>) -> Bound {
-    match &*q_185 {
-        List::Nil => {
-            return Bound::BGone;
-        }
-        List::Con(h__, t__) => {
-            let head_458: E = h__.clone();
-            let tail_459: Rc<List<E>> = t__.clone();
-            return find_if(
-                head_458.clone(),
-                find(n_184, tail_459.clone()),
-                same(n_184, num(head_458.clone())),
-            );
+pub fn find(mut n_184: u64, mut q_185: Rc<List<E>>) -> Bound {
+    loop {
+        match &*q_185.clone() {
+            List::Nil => {
+                return Bound::BGone;
+            }
+            List::Con(h__, t__) => {
+                let head_458: E = h__.clone();
+                let tail_459: Rc<List<E>> = t__.clone();
+                let __mc_0: bool = (n_184 == num(head_458.clone()));
+                if __mc_0 {
+                    return find_held(held(head_458.clone()), is_fenced(head_458.clone()));
+                } else {
+                    let __t0 = n_184;
+                    let __t1 = tail_459.clone();
+                    n_184 = __t0;
+                    q_185 = __t1;
+                    continue;
+                }
+            }
         }
     }
 }
 
 pub fn plus(a_547: u64, b_548: u64) -> u64 {
-    if a_547 == 0 {
-        return b_548;
-    } else {
-        let pred_714: u64 = a_547 - 1;
-        return nat_add(plus(pred_714, b_548), 1u64);
-    }
+    return nat_add(a_547, b_548);
 }
 
 pub fn wake_if(
@@ -1093,7 +1105,7 @@ pub fn wake_if(
         return St::St(
             q_420.clone(),
             c_421,
-            plus(w_423, f_422),
+            nat_add(w_423, f_422),
             0u64,
             p_424.clone(),
         );
@@ -1104,13 +1116,8 @@ pub fn wake_if(
 
 pub fn ticket_fenced(e_559: E) -> bool {
     match &e_559 {
-        E::E(f0__, f1__, f2__, f3__, f4__, f5__, f6__) => {
-            let num_724: u64 = f0__.clone();
-            let pid_725: u64 = f1__.clone();
+        E::E(_f0__, _f1__, f2__, _f3__, _f4__, _f5__, f6__) => {
             let asker_726: bool = f2__.clone();
-            let bound_727: Rc<List<u64>> = f3__.clone();
-            let held_728: bool = f4__.clone();
-            let bounded_729: bool = f5__.clone();
             let fenced_730: bool = f6__.clone();
             if asker_726 {
                 return fenced_730;
@@ -1121,18 +1128,24 @@ pub fn ticket_fenced(e_559: E) -> bool {
     }
 }
 
-pub fn all_fenced(q_393: Rc<List<E>>) -> bool {
-    match &*q_393 {
-        List::Nil => {
-            return true;
-        }
-        List::Con(h__, t__) => {
-            let head_554: E = h__.clone();
-            let tail_555: Rc<List<E>> = t__.clone();
-            return and(
-                ticket_fenced(head_554.clone()),
-                all_fenced(tail_555.clone()),
-            );
+pub fn all_fenced(mut q_393: Rc<List<E>>) -> bool {
+    loop {
+        match &*q_393.clone() {
+            List::Nil => {
+                return true;
+            }
+            List::Con(h__, t__) => {
+                let head_554: E = h__.clone();
+                let tail_555: Rc<List<E>> = t__.clone();
+                let __mc_0: bool = ticket_fenced(head_554.clone());
+                if __mc_0 {
+                    let __t0 = tail_555.clone();
+                    q_393 = __t0;
+                    continue;
+                } else {
+                    return false;
+                }
+            }
         }
     }
 }
@@ -1158,14 +1171,9 @@ pub fn drop_if(e_734: E, t_735: Rc<List<E>>, b_736: bool) -> Rc<List<E>> {
 
 pub fn done(e_738: E) -> bool {
     match &e_738 {
-        E::E(f0__, f1__, f2__, f3__, f4__, f5__, f6__) => {
-            let num_937: u64 = f0__.clone();
-            let pid_938: u64 = f1__.clone();
+        E::E(_f0__, _f1__, f2__, f3__, _f4__, _f5__, _f6__) => {
             let asker_939: bool = f2__.clone();
             let bound_940: Rc<List<u64>> = f3__.clone();
-            let held_941: bool = f4__.clone();
-            let bounded_942: bool = f5__.clone();
-            let fenced_943: bool = f6__.clone();
             if asker_939 {
                 return false;
             } else {
@@ -1191,12 +1199,12 @@ pub fn sweep(n_431: u64, q_432: Rc<List<E>>) -> Rc<List<E>> {
         List::Con(h__, t__) => {
             let head_561: E = h__.clone();
             let tail_562: Rc<List<E>> = t__.clone();
-            return sweep_if(
-                head_561.clone(),
-                tail_562.clone(),
-                sweep(n_431, tail_562.clone()),
-                same(n_431, num(head_561.clone())),
-            );
+            let __mc_0: bool = (n_431 == num(head_561.clone()));
+            if __mc_0 {
+                return drop_if(head_561.clone(), tail_562.clone(), done(head_561.clone()));
+            } else {
+                return Rc::new(List::Con(head_561.clone(), sweep(n_431, tail_562.clone())));
+            }
         }
     }
 }
@@ -1206,15 +1214,18 @@ pub fn settle(n_212: u64, q_213: Rc<List<E>>) -> Rc<List<E>> {
 }
 
 pub fn fence_if(f_411: u64, ready_412: bool) -> u64 {
-    if ready_412 {
-        return nat_add(f_411, 1u64);
-    } else {
-        return f_411;
-    }
+    return nat_add(f_411, (if ready_412 { 1u64 } else { 0u64 }));
 }
 
 pub fn fence(q_260: Rc<List<E>>, f_261: u64) -> u64 {
-    return fence_if(f_261, all_fenced(q_260.clone()));
+    return nat_add(
+        f_261,
+        (if all_fenced(q_260.clone()) {
+            1u64
+        } else {
+            0u64
+        }),
+    );
 }
 
 pub fn admit(mut p_529: Rc<List<P>>, mut q_530: Rc<List<E>>, mut c_531: u64) -> St {
@@ -1264,14 +1275,13 @@ pub fn unfence_all(q_533: Rc<List<E>>) -> Rc<List<E>> {
             let head_690: E = h__.clone();
             let tail_691: Rc<List<E>> = t__.clone();
             match &head_690 {
-                E::E(f0__, f1__, f2__, f3__, f4__, f5__, f6__) => {
+                E::E(f0__, f1__, f2__, f3__, f4__, f5__, _f6__) => {
                     let num_699: u64 = f0__.clone();
                     let pid_700: u64 = f1__.clone();
                     let asker_701: bool = f2__.clone();
                     let bound_702: Rc<List<u64>> = f3__.clone();
                     let held_703: bool = f4__.clone();
                     let bounded_704: bool = f5__.clone();
-                    let fenced_705: bool = f6__.clone();
                     return Rc::new(List::Con(
                         E::E(
                             num_699,
@@ -1294,14 +1304,7 @@ pub fn lift_w(q_398: Rc<List<E>>, c_399: u64, w_400: u64, p_401: Rc<List<P>>) ->
     if w_400 == 0 {
         return admit(p_401.clone(), unfence_all(q_398.clone()), c_399);
     } else {
-        let pred_534: u64 = w_400 - 1;
-        return St::St(
-            q_398.clone(),
-            c_399,
-            0u64,
-            nat_add(pred_534, 1u64),
-            p_401.clone(),
-        );
+        return St::St(q_398.clone(), c_399, 0u64, w_400, p_401.clone());
     }
 }
 
@@ -1309,24 +1312,12 @@ pub fn lift(q_277: Rc<List<E>>, c_278: u64, f_279: u64, w_280: u64, p_281: Rc<Li
     if f_279 == 0 {
         return lift_w(q_277.clone(), c_278, w_280, p_281.clone());
     } else {
-        let pred_402: u64 = f_279 - 1;
-        return St::St(
-            q_277.clone(),
-            c_278,
-            nat_add(pred_402, 1u64),
-            w_280,
-            p_281.clone(),
-        );
+        return St::St(q_277.clone(), c_278, f_279, w_280, p_281.clone());
     }
 }
 
 pub fn less(f_283: u64) -> u64 {
-    if f_283 == 0 {
-        return 0u64;
-    } else {
-        let pred_408: u64 = f_283 - 1;
-        return pred_408;
-    }
+    return nat_sub(f_283, 1u64);
 }
 
 pub fn wait_if(
@@ -1485,7 +1476,7 @@ pub fn step(o_75: Op, s_76: St) -> St {
                 return lift(
                     q_267.clone(),
                     numbered_268,
-                    less(fences_269),
+                    nat_sub(fences_269, 1u64),
                     waiting_270,
                     parked_271.clone(),
                 );
@@ -1518,7 +1509,7 @@ pub fn step(o_75: Op, s_76: St) -> St {
                     q_309.clone(),
                     numbered_310,
                     fences_311,
-                    less(waiting_312),
+                    nat_sub(waiting_312, 1u64),
                     parked_313.clone(),
                 );
             }
@@ -1589,11 +1580,7 @@ pub fn empty() -> St {
 
 pub fn parked(s_1019: St) -> Rc<List<P>> {
     match &s_1019 {
-        St::St(f0__, f1__, f2__, f3__, f4__) => {
-            let q_1025: Rc<List<E>> = f0__.clone();
-            let numbered_1026: u64 = f1__.clone();
-            let fences_1027: u64 = f2__.clone();
-            let waiting_1028: u64 = f3__.clone();
+        St::St(_f0__, _f1__, _f2__, _f3__, f4__) => {
             let parked_1029: Rc<List<P>> = f4__.clone();
             return parked_1029.clone();
         }
@@ -1602,12 +1589,8 @@ pub fn parked(s_1019: St) -> Rc<List<P>> {
 
 pub fn waiting(s_1030: St) -> u64 {
     match &s_1030 {
-        St::St(f0__, f1__, f2__, f3__, f4__) => {
-            let q_1036: Rc<List<E>> = f0__.clone();
-            let numbered_1037: u64 = f1__.clone();
-            let fences_1038: u64 = f2__.clone();
+        St::St(_f0__, _f1__, _f2__, f3__, _f4__) => {
             let waiting_1039: u64 = f3__.clone();
-            let parked_1040: Rc<List<P>> = f4__.clone();
             return waiting_1039;
         }
     }
@@ -1615,12 +1598,8 @@ pub fn waiting(s_1030: St) -> u64 {
 
 pub fn fences(s_1041: St) -> u64 {
     match &s_1041 {
-        St::St(f0__, f1__, f2__, f3__, f4__) => {
-            let q_1047: Rc<List<E>> = f0__.clone();
-            let numbered_1048: u64 = f1__.clone();
+        St::St(_f0__, _f1__, f2__, _f3__, _f4__) => {
             let fences_1049: u64 = f2__.clone();
-            let waiting_1050: u64 = f3__.clone();
-            let parked_1051: Rc<List<P>> = f4__.clone();
             return fences_1049;
         }
     }

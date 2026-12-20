@@ -3,8 +3,11 @@
 //! Emitted by: bend-emit --fns plan,admits,names,planned,named,root_names --laws a_plan_stays_below_its_root,admit_check --cap 400 --props 2000 --prop-len 24 --rust-module --model-name specs/cowshed/laws/zfs_substrate.bend
 #![allow(
     non_snake_case,
+    non_camel_case_types,
     unused_variables,
+    unused_mut,
     unused_parens,
+    unused_comparisons,
     unreachable_code,
     dead_code,
     clippy::all,
@@ -256,129 +259,142 @@ pub fn show_ListNat(x: &Rc<List<u64>>) -> String {
     s
 }
 
-pub fn and(a_12: bool, b_13: bool) -> bool {
-    if a_12 {
-        return b_13;
+pub fn and(a_20: bool, b_21: bool) -> bool {
+    if a_20 {
+        return b_21;
     } else {
         return false;
     }
 }
 
-pub fn not(a_18: bool) -> bool {
-    if a_18 {
+pub fn not(a_31: bool) -> bool {
+    if a_31 {
         return false;
     } else {
         return true;
     }
 }
 
-pub fn same(a_25: u64, b_26: u64) -> bool {
-    return (a_25 == b_26);
+pub fn same(a_44: u64, b_45: u64) -> bool {
+    return (a_44 == b_45);
 }
 
-pub fn names(o_19: Owner, c_20: u64) -> bool {
-    match &o_19 {
+pub fn names(o_34: Owner, c_35: u64) -> bool {
+    match &o_34 {
         Owner::Unread => {
             return false;
         }
         Owner::Read(f0__, f1__) => {
-            let value_23: u64 = f0__.clone();
-            let local_24: bool = f1__.clone();
-            return and(local_24, same(value_23, c_20));
+            let value_38: u64 = f0__.clone();
+            let local_39: bool = f1__.clone();
+            return and(local_39, (value_38 == c_35));
         }
     }
 }
 
-pub fn planned(p_27: Plan) -> bool {
-    match &p_27 {
+pub fn planned(p_51: Plan) -> bool {
+    match &p_51 {
         Plan::Refused => {
             return false;
         }
-        Plan::Runs(f0__) => {
-            let names_53: Rc<List<Rc<List<u64>>>> = f0__.clone();
+        Plan::Runs(_f0__) => {
             return true;
         }
     }
 }
 
-pub fn guard(ok_54: bool, ns_55: Rc<List<Rc<List<u64>>>>) -> Plan {
-    if ok_54 {
-        return Plan::Runs(ns_55.clone());
+pub fn guard(ok_83: bool, ns_84: Rc<List<Rc<List<u64>>>>) -> Plan {
+    if ok_83 {
+        return Plan::Runs(ns_84.clone());
     } else {
         return Plan::Refused;
     }
 }
 
-pub fn below(root_36: Rc<List<u64>>, d_37: Rc<List<u64>>) -> bool {
-    match &*root_36 {
-        List::Nil => match &*d_37 {
-            List::Nil => {
-                return false;
-            }
-            List::Con(h__, t__) => {
-                let head_67: u64 = h__.clone();
-                let tail_68: Rc<List<u64>> = t__.clone();
-                return true;
-            }
-        },
-        List::Con(h__, t__) => {
-            let head_73: u64 = h__.clone();
-            let tail_74: Rc<List<u64>> = t__.clone();
-            match &*d_37 {
+pub fn below(mut root_60: Rc<List<u64>>, mut d_61: Rc<List<u64>>) -> bool {
+    loop {
+        match &*root_60.clone() {
+            List::Nil => match &*d_61.clone() {
                 List::Nil => {
                     return false;
                 }
-                List::Con(h__, t__) => {
-                    let head_81: u64 = h__.clone();
-                    let tail_82: Rc<List<u64>> = t__.clone();
-                    return and(
-                        same(head_73, head_81),
-                        below(tail_74.clone(), tail_82.clone()),
-                    );
+                List::Con(_h__, _t__) => {
+                    return true;
+                }
+            },
+            List::Con(h__, t__) => {
+                let head_100: u64 = h__.clone();
+                let tail_101: Rc<List<u64>> = t__.clone();
+                match &*d_61.clone() {
+                    List::Nil => {
+                        return false;
+                    }
+                    List::Con(h__, t__) => {
+                        let head_102: u64 = h__.clone();
+                        let tail_103: Rc<List<u64>> = t__.clone();
+                        let __mc_0: bool = (head_100 == head_102);
+                        if __mc_0 {
+                            let __t0 = tail_101.clone();
+                            let __t1 = tail_103.clone();
+                            root_60 = __t0;
+                            d_61 = __t1;
+                            continue;
+                        } else {
+                            return false;
+                        }
+                    }
                 }
             }
         }
     }
 }
 
-pub fn all_below(root_2: Rc<List<u64>>, ds_3: Rc<List<Rc<List<u64>>>>) -> bool {
-    match &*ds_3 {
-        List::Nil => {
-            return true;
-        }
-        List::Con(h__, t__) => {
-            let head_34: Rc<List<u64>> = h__.clone();
-            let tail_35: Rc<List<Rc<List<u64>>>> = t__.clone();
-            return and(
-                below(root_2.clone(), head_34.clone()),
-                all_below(root_2.clone(), tail_35.clone()),
-            );
-        }
-    }
-}
-
-pub fn cat(xs_44: Rc<List<u64>>, ys_45: Rc<List<u64>>) -> Rc<List<u64>> {
-    match &*xs_44 {
-        List::Nil => {
-            return ys_45.clone();
-        }
-        List::Con(h__, t__) => {
-            let head_89: u64 = h__.clone();
-            let tail_90: Rc<List<u64>> = t__.clone();
-            return Rc::new(List::Con(head_89, cat(tail_90.clone(), ys_45.clone())));
+pub fn all_below(mut root_4: Rc<List<u64>>, mut ds_5: Rc<List<Rc<List<u64>>>>) -> bool {
+    loop {
+        match &*ds_5.clone() {
+            List::Nil => {
+                return true;
+            }
+            List::Con(h__, t__) => {
+                let head_54: Rc<List<u64>> = h__.clone();
+                let tail_55: Rc<List<Rc<List<u64>>>> = t__.clone();
+                let __mc_0: bool = below(root_4.clone(), head_54.clone());
+                if __mc_0 {
+                    let __t0 = root_4.clone();
+                    let __t1 = tail_55.clone();
+                    root_4 = __t0;
+                    ds_5 = __t1;
+                    continue;
+                } else {
+                    return false;
+                }
+            }
         }
     }
 }
 
-pub fn root_names(r_4: R) -> Rc<List<u64>> {
-    match &r_4 {
+pub fn cat(xs_72: Rc<List<u64>>, ys_73: Rc<List<u64>>) -> Rc<List<u64>> {
+    match &*xs_72 {
+        List::Nil => {
+            return ys_73.clone();
+        }
+        List::Con(h__, t__) => {
+            let head_110: u64 = h__.clone();
+            let tail_111: Rc<List<u64>> = t__.clone();
+            return Rc::new(List::Con(head_110, cat(tail_111.clone(), ys_73.clone())));
+        }
+    }
+}
+
+pub fn root_names(r_7: R) -> Rc<List<u64>> {
+    match &r_7 {
         R::R(f0__, f1__) => {
-            let pool_42: u64 = f0__.clone();
-            let parents_43: Rc<List<u64>> = f1__.clone();
+            let pool_68: u64 = f0__.clone();
+            let parents_69: Rc<List<u64>> = f1__.clone();
             return Rc::new(List::Con(
-                pool_42,
+                pool_68,
                 cat(
-                    parents_43.clone(),
+                    parents_69.clone(),
                     Rc::new(List::Con(0u64, Rc::new(List::Nil))),
                 ),
             ));
@@ -386,106 +402,97 @@ pub fn root_names(r_4: R) -> Rc<List<u64>> {
     }
 }
 
-pub fn args(v_56: Verb) -> Rc<List<Rc<List<u64>>>> {
-    match &v_56 {
+pub fn args(v_91: Verb) -> Rc<List<Rc<List<u64>>>> {
+    match &v_91 {
         Verb::VCheck => {
             return Rc::new(List::Nil);
         }
         Verb::VCreate(f0__) => {
-            let d_97: Rc<List<u64>> = f0__.clone();
-            return Rc::new(List::Con(d_97.clone(), Rc::new(List::Nil)));
+            let d_122: Rc<List<u64>> = f0__.clone();
+            return Rc::new(List::Con(d_122.clone(), Rc::new(List::Nil)));
         }
-        Verb::VClone(f0__, f1__, f2__) => {
-            let origin_101: Rc<List<u64>> = f0__.clone();
-            let snap_102: u64 = f1__.clone();
-            let d_103: Rc<List<u64>> = f2__.clone();
+        Verb::VClone(f0__, _f1__, f2__) => {
+            let origin_126: Rc<List<u64>> = f0__.clone();
+            let d_128: Rc<List<u64>> = f2__.clone();
             return Rc::new(List::Con(
-                origin_101.clone(),
-                Rc::new(List::Con(d_103.clone(), Rc::new(List::Nil))),
+                origin_126.clone(),
+                Rc::new(List::Con(d_128.clone(), Rc::new(List::Nil))),
             ));
         }
-        Verb::VSnapshot(f0__, f1__) => {
-            let d_106: Rc<List<u64>> = f0__.clone();
-            let snap_107: u64 = f1__.clone();
-            return Rc::new(List::Con(d_106.clone(), Rc::new(List::Nil)));
+        Verb::VSnapshot(f0__, _f1__) => {
+            let d_131: Rc<List<u64>> = f0__.clone();
+            return Rc::new(List::Con(d_131.clone(), Rc::new(List::Nil)));
         }
         Verb::VDestroy(f0__) => {
-            let d_109: Rc<List<u64>> = f0__.clone();
-            return Rc::new(List::Con(d_109.clone(), Rc::new(List::Nil)));
+            let d_134: Rc<List<u64>> = f0__.clone();
+            return Rc::new(List::Con(d_134.clone(), Rc::new(List::Nil)));
         }
-        Verb::VDestroySnap(f0__, f1__, f2__) => {
-            let d_113: Rc<List<u64>> = f0__.clone();
-            let snap_114: u64 = f1__.clone();
-            let defer_115: bool = f2__.clone();
-            return Rc::new(List::Con(d_113.clone(), Rc::new(List::Nil)));
+        Verb::VDestroySnap(f0__, _f1__, _f2__) => {
+            let d_138: Rc<List<u64>> = f0__.clone();
+            return Rc::new(List::Con(d_138.clone(), Rc::new(List::Nil)));
         }
         Verb::VRename(f0__, f1__) => {
-            let src_118: Rc<List<u64>> = f0__.clone();
-            let dst_119: Rc<List<u64>> = f1__.clone();
+            let src_143: Rc<List<u64>> = f0__.clone();
+            let dst_144: Rc<List<u64>> = f1__.clone();
             return Rc::new(List::Con(
-                src_118.clone(),
-                Rc::new(List::Con(dst_119.clone(), Rc::new(List::Nil))),
+                src_143.clone(),
+                Rc::new(List::Con(dst_144.clone(), Rc::new(List::Nil))),
             ));
         }
-        Verb::VRenameSnap(f0__, f1__, f2__) => {
-            let d_123: Rc<List<u64>> = f0__.clone();
-            let a_124: u64 = f1__.clone();
-            let b_125: u64 = f2__.clone();
+        Verb::VRenameSnap(f0__, _f1__, _f2__) => {
+            let d_148: Rc<List<u64>> = f0__.clone();
             return Rc::new(List::Con(
-                d_123.clone(),
-                Rc::new(List::Con(d_123.clone(), Rc::new(List::Nil))),
+                d_148.clone(),
+                Rc::new(List::Con(d_148.clone(), Rc::new(List::Nil))),
             ));
         }
         Verb::VPromote(f0__) => {
-            let d_127: Rc<List<u64>> = f0__.clone();
-            return Rc::new(List::Con(d_127.clone(), Rc::new(List::Nil)));
+            let d_152: Rc<List<u64>> = f0__.clone();
+            return Rc::new(List::Con(d_152.clone(), Rc::new(List::Nil)));
         }
         Verb::VMount(f0__) => {
-            let d_129: Rc<List<u64>> = f0__.clone();
-            return Rc::new(List::Con(d_129.clone(), Rc::new(List::Nil)));
+            let d_154: Rc<List<u64>> = f0__.clone();
+            return Rc::new(List::Con(d_154.clone(), Rc::new(List::Nil)));
         }
-        Verb::VUnmount(f0__, f1__) => {
-            let d_132: Rc<List<u64>> = f0__.clone();
-            let force_133: bool = f1__.clone();
-            return Rc::new(List::Con(d_132.clone(), Rc::new(List::Nil)));
+        Verb::VUnmount(f0__, _f1__) => {
+            let d_157: Rc<List<u64>> = f0__.clone();
+            return Rc::new(List::Con(d_157.clone(), Rc::new(List::Nil)));
         }
         Verb::VSet(f0__) => {
-            let d_135: Rc<List<u64>> = f0__.clone();
-            return Rc::new(List::Con(d_135.clone(), Rc::new(List::Nil)));
+            let d_160: Rc<List<u64>> = f0__.clone();
+            return Rc::new(List::Con(d_160.clone(), Rc::new(List::Nil)));
         }
     }
 }
 
-pub fn build_tail(xs_138: Rc<List<u64>>) -> bool {
-    match &*xs_138 {
+pub fn build_tail(xs_162: Rc<List<u64>>) -> bool {
+    match &*xs_162 {
         List::Nil => {
             return false;
         }
         List::Con(h__, t__) => {
-            let head_157: u64 = h__.clone();
-            let tail_158: Rc<List<u64>> = t__.clone();
-            match &*tail_158 {
+            let head_173: u64 = h__.clone();
+            let tail_174: Rc<List<u64>> = t__.clone();
+            match &*tail_174 {
                 List::Nil => {
                     return false;
                 }
-                List::Con(h__, t__) => {
-                    let head_163: u64 = h__.clone();
-                    let tail_164: Rc<List<u64>> = t__.clone();
-                    match &*tail_164 {
+                List::Con(_h__, t__) => {
+                    let tail_176: Rc<List<u64>> = t__.clone();
+                    match &*tail_176 {
                         List::Nil => {
                             return false;
                         }
-                        List::Con(h__, t__) => {
-                            let head_169: u64 = h__.clone();
-                            let tail_170: Rc<List<u64>> = t__.clone();
-                            match &*tail_170 {
+                        List::Con(_h__, t__) => {
+                            let tail_178: Rc<List<u64>> = t__.clone();
+                            match &*tail_178 {
                                 List::Nil => {
                                     return false;
                                 }
                                 List::Con(h__, t__) => {
-                                    let head_175: u64 = h__.clone();
-                                    let tail_176: Rc<List<u64>> = t__.clone();
-                                    match &*tail_176 {
+                                    let head_179: u64 = h__.clone();
+                                    let tail_180: Rc<List<u64>> = t__.clone();
+                                    match &*tail_180 {
                                         List::Nil => {
                                             return false;
                                         }
@@ -495,14 +502,14 @@ pub fn build_tail(xs_138: Rc<List<u64>>) -> bool {
                                             match &*tail_182 {
                                                 List::Nil => {
                                                     return and(
-                                                        same(head_157, 1u64),
+                                                        (head_173 == 1u64),
                                                         and(
-                                                            same(head_175, 3u64),
-                                                            not(same(head_181, 4u64)),
+                                                            (head_179 == 3u64),
+                                                            not((head_181 == 4u64)),
                                                         ),
                                                     );
                                                 }
-                                                List::Con(h__, t__) => {
+                                                List::Con(_h__, _t__) => {
                                                     return false;
                                                 }
                                             }
@@ -518,100 +525,110 @@ pub fn build_tail(xs_138: Rc<List<u64>>) -> bool {
     }
 }
 
-pub fn build_at(root_94: Rc<List<u64>>, d_95: Rc<List<u64>>) -> bool {
-    match &*root_94 {
-        List::Nil => {
-            return build_tail(d_95.clone());
-        }
-        List::Con(h__, t__) => {
-            let head_143: u64 = h__.clone();
-            let tail_144: Rc<List<u64>> = t__.clone();
-            match &*d_95 {
-                List::Nil => {
-                    return false;
-                }
-                List::Con(h__, t__) => {
-                    let head_151: u64 = h__.clone();
-                    let tail_152: Rc<List<u64>> = t__.clone();
-                    return and(
-                        same(head_143, head_151),
-                        build_at(tail_144.clone(), tail_152.clone()),
-                    );
+pub fn build_at(mut root_119: Rc<List<u64>>, mut d_120: Rc<List<u64>>) -> bool {
+    loop {
+        match &*root_119.clone() {
+            List::Nil => {
+                return build_tail(d_120.clone());
+            }
+            List::Con(h__, t__) => {
+                let head_163: u64 = h__.clone();
+                let tail_164: Rc<List<u64>> = t__.clone();
+                match &*d_120.clone() {
+                    List::Nil => {
+                        return false;
+                    }
+                    List::Con(h__, t__) => {
+                        let head_165: u64 = h__.clone();
+                        let tail_166: Rc<List<u64>> = t__.clone();
+                        let __mc_0: bool = (head_163 == head_165);
+                        if __mc_0 {
+                            let __t0 = tail_164.clone();
+                            let __t1 = tail_166.clone();
+                            root_119 = __t0;
+                            d_120 = __t1;
+                            continue;
+                        } else {
+                            return false;
+                        }
+                    }
                 }
             }
         }
     }
 }
 
-pub fn shape(root_57: Rc<List<u64>>, v_58: Verb) -> bool {
-    match &v_58 {
+pub fn shape(root_94: Rc<List<u64>>, v_95: Verb) -> bool {
+    match &v_95 {
         Verb::VCheck => {
             return true;
         }
-        Verb::VCreate(f0__) => {
+        Verb::VCreate(_f0__) => {
             return true;
         }
-        Verb::VClone(f0__, f1__, f2__) => {
+        Verb::VClone(_f0__, _f1__, _f2__) => {
             return true;
         }
-        Verb::VSnapshot(f0__, f1__) => {
+        Verb::VSnapshot(_f0__, _f1__) => {
             return true;
         }
-        Verb::VDestroy(f0__) => {
+        Verb::VDestroy(_f0__) => {
             return true;
         }
-        Verb::VDestroySnap(f0__, f1__, f2__) => {
+        Verb::VDestroySnap(_f0__, _f1__, _f2__) => {
             return true;
         }
-        Verb::VRename(f0__, f1__) => {
+        Verb::VRename(_f0__, _f1__) => {
             return true;
         }
-        Verb::VRenameSnap(f0__, f1__, f2__) => {
+        Verb::VRenameSnap(_f0__, _f1__, _f2__) => {
             return true;
         }
         Verb::VPromote(f0__) => {
-            let d_93: Rc<List<u64>> = f0__.clone();
-            return build_at(root_57.clone(), d_93.clone());
+            let d_116: Rc<List<u64>> = f0__.clone();
+            return build_at(root_94.clone(), d_116.clone());
         }
-        Verb::VMount(f0__) => {
+        Verb::VMount(_f0__) => {
             return true;
         }
-        Verb::VUnmount(f0__, f1__) => {
+        Verb::VUnmount(_f0__, _f1__) => {
             return true;
         }
-        Verb::VSet(f0__) => {
+        Verb::VSet(_f0__) => {
             return true;
         }
     }
 }
 
-pub fn plan(root_6: R, v_7: Verb) -> Plan {
-    let c0__: Rc<List<u64>> = root_names(root_6.clone());
-    let c1__: Rc<List<Rc<List<u64>>>> = args(v_7.clone());
-    return guard(
-        and(
-            all_below(c0__.clone(), c1__.clone()),
-            shape(c0__.clone(), v_7.clone()),
-        ),
-        c1__.clone(),
+pub fn plan(root_12: R, v_13: Verb) -> Plan {
+    let __mc_0: bool = and(
+        all_below(root_names(root_12.clone()), args(v_13.clone())),
+        shape(root_names(root_12.clone()), v_13.clone()),
     );
+    if __mc_0 {
+        return Plan::Runs(args(v_13.clone()));
+    } else {
+        return Plan::Refused;
+    }
 }
 
-pub fn admits(root_14: R, o_15: Owner, c_16: u64, v_17: Verb) -> bool {
-    return and(
-        names(o_15.clone(), c_16),
-        planned(plan(root_14.clone(), v_17.clone())),
-    );
+pub fn admits(root_26: R, o_27: Owner, c_28: u64, v_29: Verb) -> bool {
+    let __mc_0: bool = names(o_27.clone(), c_28);
+    if __mc_0 {
+        return planned(plan(root_26.clone(), v_29.clone()));
+    } else {
+        return false;
+    }
 }
 
-pub fn named(p_5: Plan) -> Rc<List<Rc<List<u64>>>> {
-    match &p_5 {
+pub fn named(p_9: Plan) -> Rc<List<Rc<List<u64>>>> {
+    match &p_9 {
         Plan::Refused => {
             return Rc::new(List::Nil);
         }
         Plan::Runs(f0__) => {
-            let names_39: Rc<List<Rc<List<u64>>>> = f0__.clone();
-            return names_39.clone();
+            let names_65: Rc<List<Rc<List<u64>>>> = f0__.clone();
+            return names_65.clone();
         }
     }
 }
@@ -626,10 +643,10 @@ pub fn law_a_plan_stays_below_its_root(root_0: R, v_1: Verb) -> (bool, String) {
     (sa == show_Bool(&b), sa)
 }
 
-pub fn law_admit_check(root_8: R, o_9: Owner, c_10: u64, v_11: Verb) -> (bool, String) {
+pub fn law_admit_check(root_14: R, o_15: Owner, c_16: u64, v_17: Verb) -> (bool, String) {
     let a = and(
-        admits(root_8.clone(), o_9.clone(), c_10, v_11.clone()),
-        not(names(o_9.clone(), c_10)),
+        admits(root_14.clone(), o_15.clone(), c_16, v_17.clone()),
+        not(names(o_15.clone(), c_16)),
     );
     let b = false;
     let sa = show_Bool(&a);
@@ -760,6 +777,22 @@ pub fn gen_Verb(r: &mut Rng, _m: u64) -> Verb {
             let f0 = gen_ListNat(r, 3);
             Verb::VSet(f0)
         }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LawStats {
+    pub total: u64,
+    pub tested: u64,
+    pub vacuous: u64,
+    pub failed: u64,
+}
+impl LawStats {
+    pub fn is_vacuous(&self) -> bool {
+        self.total > 0 && self.tested == 0
+    }
+    pub fn passed(&self) -> bool {
+        self.failed == 0 && !self.is_vacuous()
     }
 }
 
@@ -2794,6 +2827,42 @@ pub fn corpus_a_plan_stays_below_its_root() -> Vec<(R, Verb)> {
 pub const SEED_A_PLAN_STAYS_BELOW_ITS_ROOT: u64 = 1000003;
 pub const PROPS_A_PLAN_STAYS_BELOW_ITS_ROOT: u64 = 2000;
 pub const PROP_LEN_A_PLAN_STAYS_BELOW_ITS_ROOT: u64 = 24;
+pub fn check_a_plan_stays_below_its_root_definedness() -> LawStats {
+    let mut s = LawStats {
+        total: 0,
+        tested: 0,
+        vacuous: 0,
+        failed: 0,
+    };
+    for (root_0, v_1) in corpus_a_plan_stays_below_its_root() {
+        let (ok, v) = law_a_plan_stays_below_its_root(root_0, v_1);
+        s.total += 1;
+        if !ok {
+            s.failed += 1;
+            s.tested += 1;
+        } else if v == "vacuous" {
+            s.vacuous += 1;
+        } else {
+            s.tested += 1;
+        }
+    }
+    let mut r = Rng(SEED_A_PLAN_STAYS_BELOW_ITS_ROOT);
+    for _ in 0..PROPS_A_PLAN_STAYS_BELOW_ITS_ROOT {
+        let root_0 = gen_R(&mut r, PROP_LEN_A_PLAN_STAYS_BELOW_ITS_ROOT);
+        let v_1 = gen_Verb(&mut r, PROP_LEN_A_PLAN_STAYS_BELOW_ITS_ROOT);
+        let (ok, v) = law_a_plan_stays_below_its_root(root_0, v_1);
+        s.total += 1;
+        if !ok {
+            s.failed += 1;
+            s.tested += 1;
+        } else if v == "vacuous" {
+            s.vacuous += 1;
+        } else {
+            s.tested += 1;
+        }
+    }
+    s
+}
 
 /// admit_check (proven): 400 enumerated cases.
 pub fn corpus_admit_check() -> Vec<(R, Owner, u64, Verb)> {
@@ -5632,3 +5701,41 @@ pub fn corpus_admit_check() -> Vec<(R, Owner, u64, Verb)> {
 pub const SEED_ADMIT_CHECK: u64 = 2000006;
 pub const PROPS_ADMIT_CHECK: u64 = 2000;
 pub const PROP_LEN_ADMIT_CHECK: u64 = 24;
+pub fn check_admit_check_definedness() -> LawStats {
+    let mut s = LawStats {
+        total: 0,
+        tested: 0,
+        vacuous: 0,
+        failed: 0,
+    };
+    for (root_14, o_15, c_16, v_17) in corpus_admit_check() {
+        let (ok, v) = law_admit_check(root_14, o_15, c_16, v_17);
+        s.total += 1;
+        if !ok {
+            s.failed += 1;
+            s.tested += 1;
+        } else if v == "vacuous" {
+            s.vacuous += 1;
+        } else {
+            s.tested += 1;
+        }
+    }
+    let mut r = Rng(SEED_ADMIT_CHECK);
+    for _ in 0..PROPS_ADMIT_CHECK {
+        let root_14 = gen_R(&mut r, PROP_LEN_ADMIT_CHECK);
+        let o_15 = gen_Owner(&mut r, PROP_LEN_ADMIT_CHECK);
+        let c_16 = gen_Nat(&mut r, PROP_LEN_ADMIT_CHECK);
+        let v_17 = gen_Verb(&mut r, PROP_LEN_ADMIT_CHECK);
+        let (ok, v) = law_admit_check(root_14, o_15, c_16, v_17);
+        s.total += 1;
+        if !ok {
+            s.failed += 1;
+            s.tested += 1;
+        } else if v == "vacuous" {
+            s.vacuous += 1;
+        } else {
+            s.tested += 1;
+        }
+    }
+    s
+}

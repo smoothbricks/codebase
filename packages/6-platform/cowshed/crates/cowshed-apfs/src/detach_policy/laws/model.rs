@@ -27,6 +27,9 @@ fn nat_add(a: u64, b: u64) -> u64 {
     assert!(s < (1u64 << 48), "Nat past 2^48");
     s
 }
+fn nat_max(a: u64, b: u64) -> u64 {
+    if a < b { b } else { a }
+}
 fn list_append<T: Clone>(a: &Rc<List<T>>, b: Rc<List<T>>) -> Rc<List<T>> {
     let mut xs = Vec::new();
     let mut c = a.clone();
@@ -283,25 +286,46 @@ pub fn detach_policy_ok(
     dissented_10: bool,
     expired_11: bool,
 ) -> bool {
-    let c0__: DissentAction =
-        decide_dissent(intent_8.clone(), mode_9.clone(), dissented_10, expired_11);
-    let c1__: bool = forces(c0__.clone());
-    return and(
-        eq_bool(
-            c1__,
-            and(
-                is_release(intent_8.clone()),
-                and(is_normal(mode_9.clone()), and(dissented_10, expired_11)),
-            ),
-        ),
+    let __mc_0: bool = eq_bool(
+        forces(decide_dissent(
+            intent_8.clone(),
+            mode_9.clone(),
+            dissented_10,
+            expired_11,
+        )),
         and(
-            or(
-                not(is_when_idle(intent_8.clone())),
-                is_return_error(c0__.clone()),
-            ),
-            or(not(is_within_grace(intent_8.clone())), not(c1__)),
+            is_release(intent_8.clone()),
+            and(is_normal(mode_9.clone()), and(dissented_10, expired_11)),
         ),
     );
+    if __mc_0 {
+        let __mc_1: bool = or(
+            not(is_when_idle(intent_8.clone())),
+            is_return_error(decide_dissent(
+                intent_8.clone(),
+                mode_9.clone(),
+                dissented_10,
+                expired_11,
+            )),
+        );
+        if __mc_1 {
+            let __mc_2: bool = not(is_within_grace(intent_8.clone()));
+            if __mc_2 {
+                return true;
+            } else {
+                return not(forces(decide_dissent(
+                    intent_8.clone(),
+                    mode_9.clone(),
+                    dissented_10,
+                    expired_11,
+                )));
+            }
+        } else {
+            return false;
+        }
+    } else {
+        return false;
+    }
 }
 
 pub fn sleeps(a_77: DissentAction) -> bool {
@@ -323,21 +347,11 @@ pub fn ge(a_83: u64, b_84: u64) -> bool {
 }
 
 pub fn max_nat(a_87: u64, b_88: u64) -> u64 {
-    if a_87 == 0 {
-        return b_88;
-    } else {
-        let pred_94: u64 = a_87 - 1;
-        if b_88 == 0 {
-            return nat_add(pred_94, 1u64);
-        } else {
-            let pred_95: u64 = b_88 - 1;
-            return nat_add(max_nat(pred_94, pred_95), 1u64);
-        }
-    }
+    return nat_max(a_87, b_88);
 }
 
 pub fn grace_expired(polled_78: u64, elapsed_79: u64, total_80: u64) -> bool {
-    return ge(max_nat(polled_78, elapsed_79), total_80);
+    return (nat_max(polled_78, elapsed_79) >= total_80);
 }
 
 pub fn law_detach_policy_check(
