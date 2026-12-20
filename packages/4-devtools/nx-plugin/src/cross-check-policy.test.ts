@@ -256,12 +256,20 @@ describe('managed pre-push cross probe', () => {
     readonly nxStatus: number;
     /** Whether direnv is on the hook's PATH. */
     readonly direnv?: boolean;
+    /** Pre-push stdin lines (`<local ref> <local sha> <remote ref> <remote sha>`). */
+    readonly stdin?: string;
   }
 
-  async function push({ nxOutput, nxStatus, direnv = true }: Push): Promise<{ status: number | null; stderr: string }> {
+  async function push({
+    nxOutput,
+    nxStatus,
+    direnv = true,
+    stdin = '',
+  }: Push): Promise<{ status: number | null; stderr: string; smooArgs: string }> {
     const root = await mkdtemp(join(tmpdir(), 'pre-push-cross-'));
     try {
       const bin = join(root, 'bin');
+      const smooLog = join(root, 'smoo-args');
       await mkdir(bin);
       await mkdir(join(root, 'repo', 'tooling', 'direnv'), { recursive: true });
       const stub = async (name: string, body: string) => {
@@ -269,7 +277,7 @@ describe('managed pre-push cross probe', () => {
         await chmod(join(bin, name), 0o755);
       };
       await stub('uname', 'echo Darwin');
-      await stub('smoo', 'exit 0');
+      await stub('smoo', `printf '%s\\n' "$*" > '${smooLog}'\nexit 0`);
       // Nx keys on the environment it runs in: outside the checkout's, it is not the gate's run. `AR` stands for any
       // variable the caller's shell carries and the checkout does not declare, which `direnv exec` alone lets through:
       // the cargo toolchain input keys on it, and the land gate, which starts from a cleared environment, never sees it.
@@ -296,10 +304,11 @@ describe('managed pre-push cross probe', () => {
         // The caller's shell carries another directory's SDK and an archiver the checkout does not declare, as a shell
         // inside a parent directory's devenv does.
         env: { ...process.env, SDKROOT: '/nix/store/caller-apple-sdk/MacOSX.sdk', AR: 'ar' },
-        input: '',
+        input: stdin,
         encoding: 'utf8',
       });
-      return { status: run.status, stderr: run.stderr };
+      const smooArgs = (await Bun.file(smooLog).exists()) ? (await Bun.file(smooLog).text()).trim() : '';
+      return { status: run.status, stderr: run.stderr, smooArgs };
     } finally {
       await rm(root, { recursive: true, force: true });
     }
@@ -337,5 +346,58 @@ describe('managed pre-push cross probe', () => {
     expect(status).toBe(1);
     expect(stderr).toContain('direnv is not on PATH');
     expect(stderr).not.toContain('NOT cached');
+  });
+
+  it('runs the denylist and skips the cross probe for pure refs/heads/wip/* pushes', async () => {
+    const sha = '1111111111111111111111111111111111111111';
+    const zero = '0000000000000000000000000000000000000000';
+    const { status, stderr, smooArgs } = await push({
+      nxOutput: CARGO_CROSS_LINT_REFUSAL,
+      nxStatus: 1,
+      stdin: `refs/heads/wip/foo ${sha} refs/heads/wip/foo ${zero}\n`,
+    });
+    expect(status).toBe(0);
+    expect(stderr).not.toContain('NOT cached');
+    expect(smooArgs).toBe(`monorepo check-public-denylist --remote origin ${sha}`);
+  });
+
+  it('runs the cross probe when a push mixes refs/heads/wip/* and refs/heads/main', async () => {
+    const wipSha = '1111111111111111111111111111111111111111';
+    const mainSha = '2222222222222222222222222222222222222222';
+    const zero = '0000000000000000000000000000000000000000';
+    const { status, stderr, smooArgs } = await push({
+      nxOutput: CARGO_CROSS_LINT_REFUSAL,
+      nxStatus: 1,
+      stdin: `refs/heads/wip/foo ${wipSha} refs/heads/wip/foo ${zero}\nrefs/heads/main ${mainSha} refs/heads/main ${zero}\n`,
+    });
+    expect(status).toBe(1);
+    expect(stderr).toContain('NOT cached for this tree');
+    expect(smooArgs).toBe(`monorepo check-public-denylist --remote origin ${wipSha} ${mainSha}`);
+  });
+
+  it('runs the cross probe when local refs/heads/wip/* pushes to remote refs/heads/main', async () => {
+    const sha = '1111111111111111111111111111111111111111';
+    const zero = '0000000000000000000000000000000000000000';
+    const { status, stderr, smooArgs } = await push({
+      nxOutput: CARGO_CROSS_LINT_REFUSAL,
+      nxStatus: 1,
+      stdin: `refs/heads/wip/foo ${sha} refs/heads/main ${zero}\n`,
+    });
+    expect(status).toBe(1);
+    expect(stderr).toContain('NOT cached for this tree');
+    expect(smooArgs).toBe(`monorepo check-public-denylist --remote origin ${sha}`);
+  });
+
+  it('skips the cross probe and denylist for pure deletions', async () => {
+    const zero = '0000000000000000000000000000000000000000';
+    const remoteSha = '3333333333333333333333333333333333333333';
+    const { status, stderr, smooArgs } = await push({
+      nxOutput: CARGO_CROSS_LINT_REFUSAL,
+      nxStatus: 1,
+      stdin: `(delete) ${zero} refs/heads/foo ${remoteSha}\n`,
+    });
+    expect(status).toBe(0);
+    expect(stderr).not.toContain('NOT cached');
+    expect(smooArgs).toBe('');
   });
 });

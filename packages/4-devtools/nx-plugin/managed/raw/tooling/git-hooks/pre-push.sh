@@ -8,7 +8,9 @@
 # repository so the guard never publishes what it guards; with none
 # configured the check passes silently.
 #
-# 2. The macOS-only Linux cross-compile gate. It asks Nx for cargo-lint-cross,
+# 2. The macOS-only Linux cross-compile gate (skipped only when stdin lists
+# refs and every non-deletion updates `refs/heads/wip/*`). It asks Nx for
+# cargo-lint-cross,
 # whose hit means a real `cargo-zigbuild clippy --target x86_64-unknown-linux-gnu`
 # already passed for exactly this tree, so the push is safe with no toolchain
 # present. The probe asks the cross target to replay and never to compile: on a
@@ -70,9 +72,18 @@ PATH="$("$TOOLING/direnv/repo-path")" || exit $?
 # the remote's tracking branches do not already hold, so history that is
 # already public is not judged again on every push.
 pushed=()
-while read -r _local_ref local_sha _remote_ref _remote_sha; do
+saw_ref=0
+saw_non_wip=0
+while read -r _local_ref local_sha remote_ref _remote_sha; do
+  saw_ref=1
   case "$local_sha" in
-    *[!0]*) pushed+=("$local_sha") ;;
+    *[!0]*)
+      pushed+=("$local_sha")
+      case "$remote_ref" in
+        refs/heads/wip/*) ;;
+        *) saw_non_wip=1 ;;
+      esac
+      ;;
   esac
 done
 if [ "${#pushed[@]}" -gt 0 ]; then
@@ -133,5 +144,9 @@ EOF
 }
 
 case "$(uname -s)" in
-  Darwin) cross_gate || exit 1 ;;
+  Darwin)
+    if [ "$saw_ref" -eq 0 ] || [ "$saw_non_wip" -eq 1 ]; then
+      cross_gate || exit 1
+    fi
+    ;;
 esac
