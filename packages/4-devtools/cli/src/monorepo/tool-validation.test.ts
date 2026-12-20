@@ -12,6 +12,7 @@ import {
   ttscCowshedCacheFailure,
   validateAntiSlopTooling,
   validateDevenvPackages,
+  validateRootDevDependencies,
   validateToolConfig,
   validateToolingPackage,
   validateTtscCowshedCache,
@@ -100,6 +101,60 @@ describe('tool configuration validation', () => {
       expect(devenv).not.toContain('nodejs');
       expect(devenv).not.toMatch(/^\s*go\s*(#.*)?$/m);
       expect(devenv).not.toContain('sccache');
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('accepts a full pinned git commit SHA matching Bun abbreviated bun.lock SHA prefix', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'smoo-ttsc-sha-prefix-'));
+    const fullSha = 'd272400f15722ec85c150329918443d3ec2ebb72';
+    const shortSha = 'd272400';
+    try {
+      await writeJson(join(root, 'package.json'), {
+        name: '@fixture/app',
+        version: '0.0.0',
+        private: true,
+        workspaces: ['tooling'],
+        devDependencies: {
+          '@nx/js': '24.1.1',
+          '@smoothbricks/nx-plugin': '^0.3.0',
+          '@typescript/native': 'npm:typescript@^7.0.2',
+          nx: '24.1.1',
+          ttsc: `github:vizanto/ttsc#${fullSha}`,
+          typescript: '^6.0.3',
+        },
+      });
+      await writeFile(join(root, 'bun.lock'), lockfileWithTtsc(`github:vizanto/ttsc#${shortSha}`));
+
+      const ctx = readToolContext(root);
+      const rootPkg = ctx.rootPackage;
+      if (rootPkg === null) {
+        throw new Error('expected rootPackage');
+      }
+      expect(validateRootDevDependencies(ctx.policy, rootPkg, root)).toBe(0);
+
+      // Mismatched SHA, different repo, short prefix (< 7 hex), or non-SHA ref must still fail.
+      for (const [declared, locked] of [
+        [`github:vizanto/ttsc#deadbeef15722ec85c150329918443d3ec2ebb72`, `github:vizanto/ttsc#${shortSha}`],
+        [`github:other/ttsc#${fullSha}`, `github:vizanto/ttsc#${shortSha}`],
+        [`github:vizanto/ttsc#${fullSha}`, 'github:vizanto/ttsc#d27240'],
+        ['github:vizanto/ttsc#d272400main', `github:vizanto/ttsc#${shortSha}`],
+        [`github:vizanto/ttsc#${shortSha}`, `github:vizanto/ttsc#${fullSha}`],
+      ] as const) {
+        const errorSpy = spyOn(console, 'error').mockImplementation(() => {});
+        try {
+          expect(
+            validateRootDevDependencies(
+              { ...ctx.policy, lockedToolVersions: { ...ctx.policy.lockedToolVersions, ttsc: locked } },
+              { ...rootPkg, devDependencies: { ...rootPkg.devDependencies, ttsc: declared } },
+              root,
+            ),
+          ).toBe(1);
+        } finally {
+          errorSpy.mockRestore();
+        }
+      }
     } finally {
       await rm(root, { recursive: true, force: true });
     }

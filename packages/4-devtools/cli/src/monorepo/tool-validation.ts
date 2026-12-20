@@ -647,6 +647,39 @@ function escapeRegex(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
+const gitCommitSpecifierPattern = /^((?:github|git\+https?|git\+ssh):[^#]+#)([0-9a-f]{7,64})$/;
+
+function matchesPinnedLockfileVersion(declared: string, expected: string): boolean {
+  if (declared === expected) {
+    return true;
+  }
+  // Bun's text lockfile abbreviates pinned git commit SHAs (e.g. 7-char prefix),
+  // while package.json holds the full 40-char SHA-1 (or 64-char SHA-256) commit hash.
+  const declaredMatch = gitCommitSpecifierPattern.exec(declared);
+  const expectedMatch = gitCommitSpecifierPattern.exec(expected);
+  if (!declaredMatch || !expectedMatch) {
+    return false;
+  }
+  const declaredPrefix = declaredMatch[1];
+  const declaredSha = declaredMatch[2];
+  const expectedPrefix = expectedMatch[1];
+  const expectedSha = expectedMatch[2];
+  if (
+    declaredPrefix === undefined ||
+    declaredSha === undefined ||
+    expectedPrefix === undefined ||
+    expectedSha === undefined
+  ) {
+    return false;
+  }
+  return (
+    declaredPrefix === expectedPrefix &&
+    (declaredSha.length === 40 || declaredSha.length === 64) &&
+    expectedSha.length < declaredSha.length &&
+    declaredSha.startsWith(expectedSha)
+  );
+}
+
 function satisfiesDependencyPolicy(policy: ToolPolicy, version: string, dependency: RequiredDependency): boolean {
   if (workspaceDependencyExpected(policy, dependency)) {
     return version === 'workspace:*';
@@ -656,7 +689,7 @@ function satisfiesDependencyPolicy(policy: ToolPolicy, version: string, dependen
     return isTypeScriptNativeAlias(version);
   }
   if (dependency.pinnedFromLockfile === true) {
-    return version === expectedPinnedVersion(policy, dependency);
+    return matchesPinnedLockfileVersion(version, expectedPinnedVersion(policy, dependency));
   }
   if (dependency.minimumVersion === undefined) {
     return version === dependency.fallbackVersion;
