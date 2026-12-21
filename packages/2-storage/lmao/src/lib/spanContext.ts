@@ -30,21 +30,11 @@ import {
   type SpanLoggerImpl,
 } from './codegen/spanLoggerGenerator.js';
 import { Blocked, type BlockedConfig } from './errors/Blocked.js';
-import type { RetryPolicy } from './errors/retry-policy.js';
-import { TransientError } from './errors/Transient.js';
 import type { Op } from './op.js';
 import type { OpContext, OpMetadata, SpanContext, SpanFn, SpanLogger, SpanSyncFn } from './opContext/types.js';
 import type { CallsitePlan, PhysicalLayoutPlan } from './physicalLayoutPlan.js';
 import { resolveMessage } from './resolveMessage.js';
-import {
-  Err,
-  errorCodeOf,
-  type ErrResult,
-  Ok,
-  type OkResult,
-  type Result,
-  SPAN_COMPLETION_OWNER_ERROR,
-} from './result.js';
+import { Err, type ErrResult, Ok, type OkResult, type Result, SPAN_COMPLETION_OWNER_ERROR } from './result.js';
 import {
   RUNTIME_HINT_DEPS,
   RUNTIME_HINT_FF,
@@ -56,13 +46,29 @@ import {
   RUNTIME_HINT_TAG,
 } from './runtimeHint.js';
 import type { FeatureFlagEvaluator, FlagEvaluator, InferFeatureFlagsWithContext } from './schema/evaluator.js';
-import {
-  ENTRY_TYPE_SPAN_ERR,
-  ENTRY_TYPE_SPAN_EXCEPTION,
-  ENTRY_TYPE_SPAN_OK,
-  ENTRY_TYPE_SPAN_RETRY,
-} from './schema/systemSchema.js';
+import { ENTRY_TYPE_SPAN_EXCEPTION } from './schema/systemSchema.js';
 import type { InferSchema, LogSchema } from './schema/types.js';
+import {
+  type RetryTrigger,
+  writeRetryEntry,
+  writeSpanEndBuffer,
+  writeSpanEndEntry,
+  writeSpanStartBuffer,
+} from './span-context/lifecycle.js';
+import {
+  calculateDelay,
+  executeWithRetry0,
+  executeWithRetry1,
+  executeWithRetry2,
+  executeWithRetry3,
+  executeWithRetry4,
+  executeWithRetry5,
+  executeWithRetry6,
+  executeWithRetry7,
+  executeWithRetry8,
+  getRetryableError,
+  sleep,
+} from './span-context/retry.js';
 import { thrownEvidence, thrownMessage } from './thrownValue.js';
 import { extractSpanIdentity } from './traceId.js';
 import type { AnySpanBuffer, LogBinding, SpanBuffer } from './types.js';
@@ -199,375 +205,18 @@ function isSynchronousResult<S, E>(value: Result<S, E> | PromiseLike<Result<S, E
   return value instanceof Ok || value instanceof Err;
 }
 
-function getRetryableError<S, E>(
-  result: Result<S, E>,
-  attempt: number,
-  owner: object,
-): TransientError<string, unknown> | undefined {
-  if (!(result instanceof Ok) && !(result instanceof Err)) {
-    // Broken traced call graph: the callback fulfilled with a non-Result.
-    throw new TypeError(SPAN_COMPLETION_OWNER_ERROR);
-  }
-  // Validate before retry policy: a foreign transient error must never retry this span.
-  result._assertOwner(owner);
-  if (!(result instanceof Err) || !(result.error instanceof TransientError)) return undefined;
-  return attempt < result.error.policy.maxAttempts ? result.error : undefined;
-}
-
-// =============================================================================
-// Helper Functions
-// =============================================================================
-
-//#region smoo/lmao!n/lmao-entry-span-lifecycle-entry-types.start
-/**
- * Write span-start entry to buffer at row 0 (fixed layout)
- * Pre-initialize row 1 as span-exception (will be overwritten by ok/err)
- * Set writeIndex to 2 (events start after reserved rows)
- *
- * Per specs/lmao/01h_entry_types_and_logging_primitives.md:
- * - Row 0: span-start (written here)
- * - Row 1: span-end (pre-initialized as exception, overwritten by ok/err)
- * - Row 2+: events (ctx.log.* appends here)
- *
- * @param buffer - SpanBuffer to write to
- * @param spanName - Name for this span
- */
 export function writeSpanStart<T extends LogSchema>(buffer: SpanBuffer<T>, spanName: string): void {
-  // Delegate to TraceRoot - platform-specific implementation handles timestamps
-  buffer._traceRoot._writeSpanStart(buffer._traceRoot, buffer, spanName);
+  writeSpanStartBuffer(buffer, spanName);
 }
-//#endregion smoo/lmao!n/lmao-entry-span-lifecycle-entry-types.start
 
 /** Create a SpanLogger bound to an existing SpanContext writer state. */
 export function createSpanLogger<T extends LogSchema>(schema: T, state: WriterState): SpanLoggerImpl<T> {
   return createSpanLoggerFromGenerator(schema, state);
 }
 
-//#region smoo/lmao!n/op-retry.delay
-/**
- * Calculate delay for retry based on policy and attempt number.
- *
- * @param policy - RetryPolicy from TransientError
- * @param attempt - Current attempt number (1-indexed)
- * @returns Delay in milliseconds before next retry
- */
-function calculateDelay(policy: RetryPolicy, attempt: number): number {
-  let delay: number;
-
-  switch (policy.backoff) {
-    case 'exponential':
-      // Delay doubles each attempt: baseDelay * 2^(attempt-1)
-      delay = Math.min(policy.baseDelayMs * 2 ** (attempt - 1), policy.maxDelayMs ?? 30000);
-      break;
-    case 'linear':
-      // Delay increases linearly: baseDelay * attempt
-      delay = Math.min(policy.baseDelayMs * attempt, policy.maxDelayMs ?? 30000);
-      break;
-    case 'fixed':
-      // Same delay between each attempt
-      delay = policy.baseDelayMs;
-      break;
-    default:
-      delay = policy.baseDelayMs;
-  }
-
-  // Apply jitter if enabled (default true) - random value between 0 and delay
-  if (policy.jitter !== false) {
-    delay = Math.floor(Math.random() * delay);
-  }
-
-  return delay;
-}
-//#endregion smoo/lmao!n/op-retry.delay
-
-//#region smoo/lmao!n/lmao-entry-span-lifecycle-entry-types.retry
-/**
- * Write span-retry entry to buffer.
- *
- * Per specs/lmao/01h_entry_types_and_logging_primitives.md:
- * - span-retry appends to Row 2+ in parent span buffer (like log entries)
- * - Trace-only entry (NOT written to event log)
- * - Contains: attempt number, error code, and delay until next attempt
- *
- * @param buffer - SpanBuffer to write to (appends at _writeIndex)
- * @param attempt - Attempt number (1-indexed)
- * @param error - TransientError that triggered the retry
- * @param delayMs - Delay before next attempt
- */
-function writeRetryEntry<T extends LogSchema>(
-  buffer: SpanBuffer<T>,
-  attempt: number,
-  error: TransientError<string, unknown>,
-  delayMs: number,
-): void {
-  // Get current write index and advance for next write
-  const index = buffer._writeIndex;
-
-  const traceRoot = buffer._traceRoot;
-  buffer._appendLogEntry(traceRoot, buffer, ENTRY_TYPE_SPAN_RETRY);
-
-  // Write retry-specific message: retry:op:{opName} for prefix-based querying
-  const opName = buffer._opMetadata?.name ?? 'unknown';
-  buffer.message(index, `retry:op:${opName}`);
-
-  // Write error code if available
-  if (error.code) {
-    buffer.error_code(index, error.code);
-  }
-
-  // Retry metadata fields for direct queryability in Arrow output
-  buffer.retry_attempt(index, attempt);
-  buffer.retry_delay_ms(index, delayMs);
-}
-//#endregion smoo/lmao!n/lmao-entry-span-lifecycle-entry-types.retry
-
-//#region smoo/lmao!n/op-retry.loop
-/**
- * Sleep for the specified duration.
- *
- * @param ms - Duration in milliseconds
- * @returns Promise that resolves after the delay
- */
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
-async function executeWithRetry0<Ctx extends OpContext, S, E>(
-  buffer: SpanBuffer<Ctx['logSchema']>,
-  fn: (ctx: SpanContext<Ctx>) => Result<S, E> | Promise<Result<S, E>>,
-  ctx: SpanContext<Ctx>,
-): Promise<Result<S, E>> {
-  let attempt = 0;
-  while (true) {
-    attempt++;
-    const result = await fn(ctx);
-    const retryError = getRetryableError(result, attempt, ctx);
-    if (!retryError) return result;
-    const delay = calculateDelay(retryError.policy, attempt);
-    writeRetryEntry(buffer, attempt, retryError, delay);
-    await sleep(delay);
-  }
-}
-
-async function executeWithRetry1<Ctx extends OpContext, S, E, A1>(
-  buffer: SpanBuffer<Ctx['logSchema']>,
-  fn: (ctx: SpanContext<Ctx>, a1: A1) => Result<S, E> | Promise<Result<S, E>>,
-  ctx: SpanContext<Ctx>,
-  a1: A1,
-): Promise<Result<S, E>> {
-  let attempt = 0;
-  while (true) {
-    attempt++;
-    const result = await fn(ctx, a1);
-    const retryError = getRetryableError(result, attempt, ctx);
-    if (!retryError) return result;
-    const delay = calculateDelay(retryError.policy, attempt);
-    writeRetryEntry(buffer, attempt, retryError, delay);
-    await sleep(delay);
-  }
-}
-
-async function executeWithRetry2<Ctx extends OpContext, S, E, A1, A2>(
-  buffer: SpanBuffer<Ctx['logSchema']>,
-  fn: (ctx: SpanContext<Ctx>, a1: A1, a2: A2) => Result<S, E> | Promise<Result<S, E>>,
-  ctx: SpanContext<Ctx>,
-  a1: A1,
-  a2: A2,
-): Promise<Result<S, E>> {
-  let attempt = 0;
-  while (true) {
-    attempt++;
-    const result = await fn(ctx, a1, a2);
-    const retryError = getRetryableError(result, attempt, ctx);
-    if (!retryError) return result;
-    const delay = calculateDelay(retryError.policy, attempt);
-    writeRetryEntry(buffer, attempt, retryError, delay);
-    await sleep(delay);
-  }
-}
-
-async function executeWithRetry3<Ctx extends OpContext, S, E, A1, A2, A3>(
-  buffer: SpanBuffer<Ctx['logSchema']>,
-  fn: (ctx: SpanContext<Ctx>, a1: A1, a2: A2, a3: A3) => Result<S, E> | Promise<Result<S, E>>,
-  ctx: SpanContext<Ctx>,
-  a1: A1,
-  a2: A2,
-  a3: A3,
-): Promise<Result<S, E>> {
-  let attempt = 0;
-  while (true) {
-    attempt++;
-    const result = await fn(ctx, a1, a2, a3);
-    const retryError = getRetryableError(result, attempt, ctx);
-    if (!retryError) return result;
-    const delay = calculateDelay(retryError.policy, attempt);
-    writeRetryEntry(buffer, attempt, retryError, delay);
-    await sleep(delay);
-  }
-}
-
-async function executeWithRetry4<Ctx extends OpContext, S, E, A1, A2, A3, A4>(
-  buffer: SpanBuffer<Ctx['logSchema']>,
-  fn: (ctx: SpanContext<Ctx>, a1: A1, a2: A2, a3: A3, a4: A4) => Result<S, E> | Promise<Result<S, E>>,
-  ctx: SpanContext<Ctx>,
-  a1: A1,
-  a2: A2,
-  a3: A3,
-  a4: A4,
-): Promise<Result<S, E>> {
-  let attempt = 0;
-  while (true) {
-    attempt++;
-    const result = await fn(ctx, a1, a2, a3, a4);
-    const retryError = getRetryableError(result, attempt, ctx);
-    if (!retryError) return result;
-    const delay = calculateDelay(retryError.policy, attempt);
-    writeRetryEntry(buffer, attempt, retryError, delay);
-    await sleep(delay);
-  }
-}
-
-async function executeWithRetry5<Ctx extends OpContext, S, E, A1, A2, A3, A4, A5>(
-  buffer: SpanBuffer<Ctx['logSchema']>,
-  fn: (ctx: SpanContext<Ctx>, a1: A1, a2: A2, a3: A3, a4: A4, a5: A5) => Result<S, E> | Promise<Result<S, E>>,
-  ctx: SpanContext<Ctx>,
-  a1: A1,
-  a2: A2,
-  a3: A3,
-  a4: A4,
-  a5: A5,
-): Promise<Result<S, E>> {
-  let attempt = 0;
-  while (true) {
-    attempt++;
-    const result = await fn(ctx, a1, a2, a3, a4, a5);
-    const retryError = getRetryableError(result, attempt, ctx);
-    if (!retryError) return result;
-    const delay = calculateDelay(retryError.policy, attempt);
-    writeRetryEntry(buffer, attempt, retryError, delay);
-    await sleep(delay);
-  }
-}
-
-async function executeWithRetry6<Ctx extends OpContext, S, E, A1, A2, A3, A4, A5, A6>(
-  buffer: SpanBuffer<Ctx['logSchema']>,
-  fn: (ctx: SpanContext<Ctx>, a1: A1, a2: A2, a3: A3, a4: A4, a5: A5, a6: A6) => Result<S, E> | Promise<Result<S, E>>,
-  ctx: SpanContext<Ctx>,
-  a1: A1,
-  a2: A2,
-  a3: A3,
-  a4: A4,
-  a5: A5,
-  a6: A6,
-): Promise<Result<S, E>> {
-  let attempt = 0;
-  while (true) {
-    attempt++;
-    const result = await fn(ctx, a1, a2, a3, a4, a5, a6);
-    const retryError = getRetryableError(result, attempt, ctx);
-    if (!retryError) return result;
-    const delay = calculateDelay(retryError.policy, attempt);
-    writeRetryEntry(buffer, attempt, retryError, delay);
-    await sleep(delay);
-  }
-}
-
-async function executeWithRetry7<Ctx extends OpContext, S, E, A1, A2, A3, A4, A5, A6, A7>(
-  buffer: SpanBuffer<Ctx['logSchema']>,
-  fn: (
-    ctx: SpanContext<Ctx>,
-    a1: A1,
-    a2: A2,
-    a3: A3,
-    a4: A4,
-    a5: A5,
-    a6: A6,
-    a7: A7,
-  ) => Result<S, E> | Promise<Result<S, E>>,
-  ctx: SpanContext<Ctx>,
-  a1: A1,
-  a2: A2,
-  a3: A3,
-  a4: A4,
-  a5: A5,
-  a6: A6,
-  a7: A7,
-): Promise<Result<S, E>> {
-  let attempt = 0;
-  while (true) {
-    attempt++;
-    const result = await fn(ctx, a1, a2, a3, a4, a5, a6, a7);
-    const retryError = getRetryableError(result, attempt, ctx);
-    if (!retryError) return result;
-    const delay = calculateDelay(retryError.policy, attempt);
-    writeRetryEntry(buffer, attempt, retryError, delay);
-    await sleep(delay);
-  }
-}
-
-async function executeWithRetry8<Ctx extends OpContext, S, E, A1, A2, A3, A4, A5, A6, A7, A8>(
-  buffer: SpanBuffer<Ctx['logSchema']>,
-  fn: (
-    ctx: SpanContext<Ctx>,
-    a1: A1,
-    a2: A2,
-    a3: A3,
-    a4: A4,
-    a5: A5,
-    a6: A6,
-    a7: A7,
-    a8: A8,
-  ) => Result<S, E> | Promise<Result<S, E>>,
-  ctx: SpanContext<Ctx>,
-  a1: A1,
-  a2: A2,
-  a3: A3,
-  a4: A4,
-  a5: A5,
-  a6: A6,
-  a7: A7,
-  a8: A8,
-): Promise<Result<S, E>> {
-  let attempt = 0;
-  while (true) {
-    attempt++;
-    const result = await fn(ctx, a1, a2, a3, a4, a5, a6, a7, a8);
-    const retryError = getRetryableError(result, attempt, ctx);
-    if (!retryError) return result;
-    const delay = calculateDelay(retryError.policy, attempt);
-    writeRetryEntry(buffer, attempt, retryError, delay);
-    await sleep(delay);
-  }
-}
-//#endregion smoo/lmao!n/op-retry.loop
-
-//#region smoo/lmao!n/lmao-entry-span-lifecycle-entry-types.end
-/**
- * Write span-end entry to buffer at row 1.
- *
- * Called by span methods after fn() returns to write:
- * - entry_type (SPAN_OK or SPAN_ERR based on result instanceof)
- * - timestamp
- * - error_code (for Err only)
- * - result row attributes already written eagerly by the fixed-position ResultWriter
- *
- * @param buffer - SpanBuffer to write to
- * @param result - The result returned by the span function
- */
-function writeSpanEndEntry<T extends LogSchema>(buffer: SpanBuffer<T>, entryType: number): void {
-  buffer._appenders.writeSpanEnd(buffer, entryType);
-}
-
 export function writeSpanEnd<T extends LogSchema, S, E>(buffer: SpanBuffer<T>, result: Result<S, E>): void {
-  if (result instanceof Ok) {
-    writeSpanEndEntry(buffer, ENTRY_TYPE_SPAN_OK);
-  } else if (result instanceof Err) {
-    writeSpanEndEntry(buffer, ENTRY_TYPE_SPAN_ERR);
-    const code = errorCodeOf(result.error);
-    if (code !== undefined) buffer.error_code(1, code);
-  }
+  writeSpanEndBuffer(buffer, result);
 }
-//#endregion smoo/lmao!n/lmao-entry-span-lifecycle-entry-types.end
 
 // =============================================================================
 // SpanContext Class Types
@@ -1291,7 +940,7 @@ export function createSpanContextClass<Ctx extends OpContext>(
       buffer: SpanBuffer<Ctx['logSchema']>,
       op: Op<Ctx, [], S, E>,
       first: Result<S, E> | PromiseLike<Result<S, E>>,
-      firstRetryError: TransientError<string, unknown> | undefined,
+      firstRetryError: RetryTrigger | undefined,
     ): Promise<Result<S, E>> {
       try {
         let attempt = 1;
@@ -1352,7 +1001,7 @@ export function createSpanContextClass<Ctx extends OpContext>(
       buffer: SpanBuffer<Ctx['logSchema']>,
       op: Op<Ctx, [A1], S, E>,
       first: Result<S, E> | PromiseLike<Result<S, E>>,
-      firstRetryError: TransientError<string, unknown> | undefined,
+      firstRetryError: RetryTrigger | undefined,
       a1: A1,
     ): Promise<Result<S, E>> {
       try {
@@ -1414,7 +1063,7 @@ export function createSpanContextClass<Ctx extends OpContext>(
       buffer: SpanBuffer<Ctx['logSchema']>,
       op: Op<Ctx, [A1, A2], S, E>,
       first: Result<S, E> | PromiseLike<Result<S, E>>,
-      firstRetryError: TransientError<string, unknown> | undefined,
+      firstRetryError: RetryTrigger | undefined,
       a1: A1,
       a2: A2,
     ): Promise<Result<S, E>> {
@@ -1478,7 +1127,7 @@ export function createSpanContextClass<Ctx extends OpContext>(
       buffer: SpanBuffer<Ctx['logSchema']>,
       op: Op<Ctx, [A1, A2, A3], S, E>,
       first: Result<S, E> | PromiseLike<Result<S, E>>,
-      firstRetryError: TransientError<string, unknown> | undefined,
+      firstRetryError: RetryTrigger | undefined,
       a1: A1,
       a2: A2,
       a3: A3,
@@ -1544,7 +1193,7 @@ export function createSpanContextClass<Ctx extends OpContext>(
       buffer: SpanBuffer<Ctx['logSchema']>,
       op: Op<Ctx, [A1, A2, A3, A4], S, E>,
       first: Result<S, E> | PromiseLike<Result<S, E>>,
-      firstRetryError: TransientError<string, unknown> | undefined,
+      firstRetryError: RetryTrigger | undefined,
       a1: A1,
       a2: A2,
       a3: A3,
@@ -1612,7 +1261,7 @@ export function createSpanContextClass<Ctx extends OpContext>(
       buffer: SpanBuffer<Ctx['logSchema']>,
       op: Op<Ctx, [A1, A2, A3, A4, A5], S, E>,
       first: Result<S, E> | PromiseLike<Result<S, E>>,
-      firstRetryError: TransientError<string, unknown> | undefined,
+      firstRetryError: RetryTrigger | undefined,
       a1: A1,
       a2: A2,
       a3: A3,
@@ -1682,7 +1331,7 @@ export function createSpanContextClass<Ctx extends OpContext>(
       buffer: SpanBuffer<Ctx['logSchema']>,
       op: Op<Ctx, [A1, A2, A3, A4, A5, A6], S, E>,
       first: Result<S, E> | PromiseLike<Result<S, E>>,
-      firstRetryError: TransientError<string, unknown> | undefined,
+      firstRetryError: RetryTrigger | undefined,
       a1: A1,
       a2: A2,
       a3: A3,
@@ -1754,7 +1403,7 @@ export function createSpanContextClass<Ctx extends OpContext>(
       buffer: SpanBuffer<Ctx['logSchema']>,
       op: Op<Ctx, [A1, A2, A3, A4, A5, A6, A7], S, E>,
       first: Result<S, E> | PromiseLike<Result<S, E>>,
-      firstRetryError: TransientError<string, unknown> | undefined,
+      firstRetryError: RetryTrigger | undefined,
       a1: A1,
       a2: A2,
       a3: A3,
@@ -1828,7 +1477,7 @@ export function createSpanContextClass<Ctx extends OpContext>(
       buffer: SpanBuffer<Ctx['logSchema']>,
       op: Op<Ctx, [A1, A2, A3, A4, A5, A6, A7, A8], S, E>,
       first: Result<S, E> | PromiseLike<Result<S, E>>,
-      firstRetryError: TransientError<string, unknown> | undefined,
+      firstRetryError: RetryTrigger | undefined,
       a1: A1,
       a2: A2,
       a3: A3,
