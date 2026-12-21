@@ -106,6 +106,7 @@
         token="$(printf '%s' "$broker_resp" | jq -r 'if .ok == true and (.token | type == "string") then .token else "" end' 2>/dev/null || true)"
       fi
     }
+    try_broker_sock /run/smoothpeer/broker.sock
     if [ -n "${XDG_STATE_HOME:-}" ]; then
       xdg_broker="${XDG_STATE_HOME}/smoothpeer/broker.sock"
       try_broker_sock "$xdg_broker"
@@ -119,6 +120,9 @@
       if [ -n "${HOME:-}" ] && [ "${HOME}/.local/state/smoothpeer/broker.sock" != "${owner_home}/.local/state/smoothpeer/broker.sock" ]; then
         try_broker_sock "${HOME}/.local/state/smoothpeer/broker.sock"
       fi
+    fi
+    if [ -z "$token" ] && [ -r /run/smoothpeer/cas-token ]; then
+      token="$(tr -d '\r\n' < /run/smoothpeer/cas-token 2>/dev/null || true)"
     fi
   fi
   if [ -z "$token" ]; then
