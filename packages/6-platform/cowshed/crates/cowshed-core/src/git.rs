@@ -3355,7 +3355,12 @@ impl GitRepository {
         // producer to resolve against.
         match repository {
             WorkspaceRepository::LinkedWorktree => {
-                timed_async("fork", "links", self.restore_inherited_links(origin.source)).await?;
+                timed_async(
+                    "fork",
+                    "links",
+                    self.restore_inherited_links_with_cache(origin.source, !clean && !resuming),
+                )
+                .await?;
                 // Registration may have replaced the cloned `.git` directory with a pointer
                 // before a kill. Resume that state machine before preparing workspace Git.
                 let source_head = Self::from_root(&self.store_root, origin.source)
@@ -3372,8 +3377,15 @@ impl GitRepository {
                 .await?;
             }
             WorkspaceRepository::Standalone => {
-                self.prepare_workspace(name, origin.main, origin.source, start, resuming)
-                    .await?;
+                self.prepare_workspace_inner(
+                    name,
+                    origin.main,
+                    origin.source,
+                    start,
+                    !clean && !resuming,
+                    resuming,
+                )
+                .await?;
             }
         }
         // A sandboxed child reads this file as its whole global Git configuration. Capturing at
@@ -3413,12 +3425,26 @@ impl GitRepository {
     /// Configure local-only workspace Git. A fresh preparation refuses an existing branch; it
     /// continues this clone's branch only when `resuming` proves the canonical image came from
     /// the pending lifecycle record. `source` is the repository the clone was taken from.
+    #[cfg(test)]
     async fn prepare_workspace(
         &self,
         name: &str,
         main_mount: &Path,
         source: &Path,
         start: Option<&str>,
+        resuming: bool,
+    ) -> Result<MainRemote> {
+        self.prepare_workspace_inner(name, main_mount, source, start, false, resuming)
+            .await
+    }
+
+    async fn prepare_workspace_inner(
+        &self,
+        name: &str,
+        main_mount: &Path,
+        source: &Path,
+        start: Option<&str>,
+        use_link_cache: bool,
         resuming: bool,
     ) -> Result<MainRemote> {
         if !main_mount.is_absolute() {
@@ -3436,7 +3462,12 @@ impl GitRepository {
             self.strip_inherited_worktree_registrations(),
         )
         .await?;
-        timed_async("fork", "links", self.restore_inherited_links(source)).await?;
+        timed_async(
+            "fork",
+            "links",
+            self.restore_inherited_links_with_cache(source, use_link_cache),
+        )
+        .await?;
 
         let retry = format!("remove or rename cowshed/{name}, then retry: cowshed fork {name}");
         let (branch, branch_ready) = self
@@ -3638,14 +3669,33 @@ impl GitRepository {
         &self,
         source_root: &Path,
     ) -> Result<crate::inherited_links::LinkPlan> {
+        self.restore_inherited_links_with_cache(source_root, false)
+            .await
+    }
+
+    pub(crate) async fn restore_inherited_links_with_cache(
+        &self,
+        source_root: &Path,
+        use_cache: bool,
+    ) -> Result<crate::inherited_links::LinkPlan> {
         let root = self.root.clone();
         let source = source_root.to_path_buf();
+        let cache_dir = self.store_root.join("link-plan-cache");
         let plan = tokio::task::spawn_blocking(move || {
-            crate::inherited_links::restore(
-                &root,
-                &source,
-                crate::inherited_links::RestoreScope::Inherited,
-            )
+            if use_cache {
+                crate::inherited_links::restore_cached(
+                    &root,
+                    &source,
+                    crate::inherited_links::RestoreScope::Inherited,
+                    &cache_dir,
+                )
+            } else {
+                crate::inherited_links::restore(
+                    &root,
+                    &source,
+                    crate::inherited_links::RestoreScope::Inherited,
+                )
+            }
         })
         .await
         .map_err(|source| {

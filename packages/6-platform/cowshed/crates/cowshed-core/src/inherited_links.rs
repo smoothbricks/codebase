@@ -33,6 +33,9 @@
 
 use std::ffi::CString;
 use std::fs;
+use std::process::Command;
+
+use serde::{Deserialize, Serialize};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
@@ -123,7 +126,7 @@ pub fn resolve_in_source(source_root: &Path, link_parent: &Path, target: &Path) 
 
 /// A link whose inherited target means something else in this tree, and the target that
 /// restores its source-tree meaning.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Rewrite {
     /// The link itself, relative to the tree root.
     pub at: PathBuf,
@@ -490,6 +493,165 @@ pub fn restore(tree_root: &Path, source_root: &Path, scope: RestoreScope) -> Res
     let plan = plan(tree_root, source_root, scope)?;
     if plan.refusals.is_empty() {
         apply(tree_root, &plan)?;
+    }
+    Ok(plan)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct CachedLinkPlan {
+    version: u32,
+    dataset: String,
+    source_root: PathBuf,
+    snapshot: String,
+    snapshot_guid: String,
+    symlinks_seen: usize,
+    rewrites: Vec<Rewrite>,
+}
+
+const LINK_PLAN_CACHE_VERSION: u32 = 1;
+
+fn zfs_property(target: &str, property: &str) -> Option<String> {
+    let mut command = Command::new("zfs");
+    command.args(["get", "-Hp", "-o", "value", property, target]);
+    let deadline = cowshed_os::deadline::start(
+        "inherited-links zfs property",
+        cowshed_os::deadline::Bound::new(
+            cowshed_os::deadline::LatencyClass::Ffi,
+            std::time::Duration::from_secs(5),
+        ),
+    );
+    let output = cowshed_os::deadline::output_within(
+        "inherited-links zfs property",
+        &mut command,
+        &deadline,
+    )
+    .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let value = String::from_utf8(output.stdout).ok()?.trim().to_owned();
+    if value.is_empty() || value == "-" {
+        None
+    } else {
+        Some(value)
+    }
+}
+
+fn zfs_origin_info(tree_root: &Path) -> Option<(String, String, String)> {
+    let target = tree_root.to_str()?;
+    let full_origin = zfs_property(target, "origin")?;
+    let (dataset, _snap) = full_origin.split_once('@')?;
+    let guid = zfs_property(&full_origin, "guid")?;
+    Some((dataset.to_owned(), full_origin, guid))
+}
+
+fn cache_file_for(cache_dir: &Path, dataset: &str, source_root: &Path) -> PathBuf {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(dataset.as_bytes());
+    hasher.update(&[0]);
+    hasher.update(source_root.as_os_str().as_bytes());
+    cache_dir.join(format!("{}.json", hasher.finalize().to_hex()))
+}
+
+fn verify_cached_rewrites(tree_root: &Path, rewrites: &[Rewrite]) -> bool {
+    for rewrite in rewrites {
+        let Ok(current) = fs::read_link(tree_root.join(&rewrite.at)) else {
+            return false;
+        };
+        if current != rewrite.inherited {
+            return false;
+        }
+        let parent = rewrite.at.parent().unwrap_or_else(|| Path::new(""));
+        if classify(parent, &rewrite.inherited) == Targeting::Escapes
+            && fs::symlink_metadata(&rewrite.restored).is_err()
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn save_cached_link_plan(cache_file: &Path, entry: &CachedLinkPlan) {
+    let Some(parent) = cache_file.parent() else {
+        return;
+    };
+    if fs::create_dir_all(parent).is_err() {
+        return;
+    }
+    let tmp = cache_file.with_extension(format!("json.tmp.{}", std::process::id()));
+    if write_json(&tmp, entry).is_ok() {
+        let _ = fs::rename(&tmp, cache_file);
+    }
+}
+
+/// Restore inherited links, reusing a cached [LinkPlan] when tree_root is a ZFS clone whose
+/// origin snapshot has zero written bytes since the cached snapshot of the same source dataset.
+/// Falls back to a full walk whenever the snapshot has diverged, verification fails, or the tree
+/// is not on ZFS.
+pub fn restore_cached(
+    tree_root: &Path,
+    source_root: &Path,
+    scope: RestoreScope,
+    cache_dir: &Path,
+) -> Result<LinkPlan> {
+    if scope != RestoreScope::Inherited {
+        return restore(tree_root, source_root, scope);
+    }
+    let Some((dataset, full_origin, origin_guid)) = zfs_origin_info(tree_root) else {
+        return restore(tree_root, source_root, scope);
+    };
+    let cache_file = cache_file_for(cache_dir, &dataset, source_root);
+    if let Ok(bytes) = fs::read(&cache_file)
+        && let Ok(cached) = serde_json::from_slice::<CachedLinkPlan>(&bytes)
+        && cached.version == LINK_PLAN_CACHE_VERSION
+        && cached.dataset == dataset
+        && cached.source_root == source_root
+    {
+        let zero_diff = if cached.snapshot == full_origin && cached.snapshot_guid == origin_guid {
+            true
+        } else if let Some((_, cached_snap)) = cached.snapshot.split_once('@') {
+            zfs_property(&cached.snapshot, "guid").as_deref() == Some(cached.snapshot_guid.as_str())
+                && zfs_property(&full_origin, &format!("written@{cached_snap}")).as_deref()
+                    == Some("0")
+        } else {
+            false
+        };
+        if zero_diff && verify_cached_rewrites(tree_root, &cached.rewrites) {
+            let plan = LinkPlan {
+                rewrites: cached.rewrites,
+                refusals: Vec::new(),
+                symlinks_seen: cached.symlinks_seen,
+            };
+            apply(tree_root, &plan)?;
+            if cached.snapshot != full_origin {
+                let updated = CachedLinkPlan {
+                    version: LINK_PLAN_CACHE_VERSION,
+                    dataset,
+                    source_root: source_root.to_path_buf(),
+                    snapshot: full_origin,
+                    snapshot_guid: origin_guid,
+                    symlinks_seen: plan.symlinks_seen,
+                    rewrites: plan.rewrites.clone(),
+                };
+                save_cached_link_plan(&cache_file, &updated);
+            }
+            return Ok(plan);
+        }
+    }
+
+    let plan = plan(tree_root, source_root, scope)?;
+    if plan.refusals.is_empty() {
+        apply(tree_root, &plan)?;
+        let entry = CachedLinkPlan {
+            version: LINK_PLAN_CACHE_VERSION,
+            dataset,
+            source_root: source_root.to_path_buf(),
+            snapshot: full_origin,
+            snapshot_guid: origin_guid,
+            symlinks_seen: plan.symlinks_seen,
+            rewrites: plan.rewrites.clone(),
+        };
+        save_cached_link_plan(&cache_file, &entry);
     }
     Ok(plan)
 }
