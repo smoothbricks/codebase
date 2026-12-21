@@ -11,6 +11,7 @@ import {
   CARGO_DENY_WARNINGS,
   CARGO_LINT_CLIPPY_COMMAND,
   CARGO_LINUX_TRIPLE,
+  cargoCrossLintClippyCommand,
   cargoFrozen,
   CROSS_CHECK_SCRIPT_COMMAND,
   CROSS_CHECK_SCRIPT_NAME,
@@ -205,6 +206,17 @@ describe('Linux cross-check policy', () => {
     } finally {
       await rm(root, { recursive: true, force: true });
     }
+  });
+
+  it('isolates CARGO_ZIGBUILD_CACHE_DIR per package scope to prevent parallel wrapper init races', () => {
+    const a = cargoCrossLintClippyCommand(['crate-a']);
+    const b = cargoCrossLintClippyCommand(['crate-b']);
+    expect(a).toContain('CARGO_ZIGBUILD_CACHE_DIR="$PWD/target/cargo-lint-cross/.zigbuild-cache/crate-a"');
+    expect(b).toContain('CARGO_ZIGBUILD_CACHE_DIR="$PWD/target/cargo-lint-cross/.zigbuild-cache/crate-b"');
+    expect(CARGO_CROSS_LINT_COMMAND).toContain(
+      'CARGO_ZIGBUILD_CACHE_DIR="$PWD/target/cargo-lint-cross/.zigbuild-cache/workspace"',
+    );
+    expect(a).not.toBe(b);
   });
 
   it('pins clippy to the committed lockfile and local cache', () => {

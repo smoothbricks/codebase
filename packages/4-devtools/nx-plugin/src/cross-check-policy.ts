@@ -177,7 +177,8 @@ export const CARGO_DENY_WARNINGS = `--config 'build.warnings="deny"'`;
  */
 export function cargoCrossLintClippyCommand(packages: readonly string[]): string {
   const scope = packages.length > 0 ? packages.map((pkg) => `-p ${pkg}`).join(' ') : '--workspace';
-  return `${CARGO_CROSS_LINT_GUARD}; ${CARGO_ZIGBUILD_CLIPPY_FROZEN_PREFIX}${scope} --all-targets --target ${CARGO_LINUX_TRIPLE} --target-dir target/cargo-lint-cross ${CARGO_DENY_WARNINGS}`;
+  const cacheSubdir = packages.length > 0 ? packages.join('__') : 'workspace';
+  return `${CARGO_CROSS_LINT_GUARD}; CARGO_ZIGBUILD_CACHE_DIR="$PWD/target/cargo-lint-cross/.zigbuild-cache/${cacheSubdir}" ${CARGO_ZIGBUILD_CLIPPY_FROZEN_PREFIX}${scope} --all-targets --target ${CARGO_LINUX_TRIPLE} --target-dir target/cargo-lint-cross ${CARGO_DENY_WARNINGS}`;
 }
 
 export function cargoLintPackageTargetName(packageName: string): string {
@@ -188,7 +189,7 @@ export function cargoCrossLintPackageTargetName(packageName: string): string {
   return `${CARGO_CROSS_LINT_TARGET}-${packageName}`;
 }
 
-export const CARGO_CROSS_LINT_COMMAND = `${CARGO_CROSS_LINT_GUARD}; ${CARGO_ZIGBUILD_CLIPPY_FROZEN_PREFIX}--workspace --all-targets --target ${CARGO_LINUX_TRIPLE} --target-dir target/cargo-lint-cross ${CARGO_DENY_WARNINGS}`;
+export const CARGO_CROSS_LINT_COMMAND = cargoCrossLintClippyCommand([]);
 
 /**
  * `target/cargo-lint`: clippy writes a directory of its own, as the cross lint
