@@ -1025,43 +1025,57 @@ pub fn snoc_f(mut q_784: Rc<List<Fx>>, mut x_785: Fx) -> Rc<List<Fx>> {
 }
 
 pub fn admit(
-    ws_874: Rc<List<Wt>>,
-    c_875: Cls,
-    cap_876: u64,
-    now_877: u64,
-    hs_878: Rc<List<Hd>>,
-    m_879: u64,
-    fx_880: Rc<List<Fx>>,
-    adm_881: bool,
-    room_882: bool,
+    mut ws_874: Rc<List<Wt>>,
+    mut c_875: Cls,
+    mut cap_876: u64,
+    mut now_877: u64,
+    mut hs_878: Rc<List<Hd>>,
+    mut m_879: u64,
+    mut fx_880: Rc<List<Fx>>,
+    mut adm_881: bool,
+    mut room_882: bool,
 ) -> Adm {
-    match &*ws_874 {
-        List::Nil => {
-            return Adm::Adm(hs_878.clone(), m_879, Rc::new(List::Nil), fx_880.clone());
-        }
-        List::Con(h__, t__) => {
-            let head_973: Wt = h__.clone();
-            let tail_974: Rc<List<Wt>> = t__.clone();
-            match &head_973 {
-                Wt::Wt(f0__, f1__, f2__) => {
-                    let ticket_978: u64 = f0__.clone();
-                    let cls_979: Cls = f1__.clone();
-                    let share_980: Shr = f2__.clone();
-                    if adm_881 {
-                        if room_882 {
-                            return admit(
-                                tail_974.clone(),
-                                c_875.clone(),
-                                cap_876,
-                                now_877,
-                                Rc::new(List::Con(
+    let mut __trmc_h_2: Vec<Wt> = Vec::new();
+    loop {
+        match &*ws_874.clone() {
+            List::Nil => {
+                let __res: Adm =
+                    Adm::Adm(hs_878.clone(), m_879, Rc::new(List::Nil), fx_880.clone());
+                if __trmc_h_2.is_empty() {
+                    return __res;
+                }
+                match __res {
+                    Adm::Adm(__rf0, __rf1, __rf2, __rf3) => {
+                        let mut __list_2 = __rf2;
+                        while let Some(__h) = __trmc_h_2.pop() {
+                            __list_2 = Rc::new(List::Con(__h, __list_2));
+                        }
+                        return Adm::Adm(__rf0, __rf1, __list_2, __rf3);
+                    }
+                }
+            }
+            List::Con(h__, t__) => {
+                let head_973: Wt = h__.clone();
+                let tail_974: Rc<List<Wt>> = t__.clone();
+                match &head_973.clone() {
+                    Wt::Wt(f0__, f1__, f2__) => {
+                        let ticket_978: u64 = f0__.clone();
+                        let cls_979: Cls = f1__.clone();
+                        let share_980: Shr = f2__.clone();
+                        if adm_881 {
+                            if room_882 {
+                                let __t0 = tail_974.clone();
+                                let __t1 = c_875.clone();
+                                let __t2 = cap_876;
+                                let __t3 = now_877;
+                                let __t4 = Rc::new(List::Con(
                                     Hd::Hd(ticket_978, cls_979.clone(), share_980.clone(), now_877),
                                     hs_878.clone(),
-                                )),
-                                nat_add(m_879, 1u64),
-                                snoc_f(fx_880.clone(), Fx::FxGrant(ticket_978)),
-                                head_adm(c_875.clone(), tail_974.clone()),
-                                head_room(
+                                ));
+                                let __t5 = nat_add(m_879, 1u64);
+                                let __t6 = snoc_f(fx_880.clone(), Fx::FxGrant(ticket_978));
+                                let __t7 = head_adm(c_875.clone(), tail_974.clone());
+                                let __t8 = head_room(
                                     Rc::new(List::Con(
                                         Hd::Hd(
                                             ticket_978,
@@ -1073,34 +1087,62 @@ pub fn admit(
                                     )),
                                     tail_974.clone(),
                                     cap_876,
-                                ),
-                            );
+                                );
+                                ws_874 = __t0;
+                                c_875 = __t1;
+                                cap_876 = __t2;
+                                now_877 = __t3;
+                                hs_878 = __t4;
+                                m_879 = __t5;
+                                fx_880 = __t6;
+                                adm_881 = __t7;
+                                room_882 = __t8;
+                                continue;
+                            } else {
+                                let __res: Adm = Adm::Adm(
+                                    hs_878.clone(),
+                                    m_879,
+                                    Rc::new(List::Con(
+                                        Wt::Wt(ticket_978, cls_979.clone(), share_980.clone()),
+                                        tail_974.clone(),
+                                    )),
+                                    fx_880.clone(),
+                                );
+                                if __trmc_h_2.is_empty() {
+                                    return __res;
+                                }
+                                match __res {
+                                    Adm::Adm(__rf0, __rf1, __rf2, __rf3) => {
+                                        let mut __list_2 = __rf2;
+                                        while let Some(__h) = __trmc_h_2.pop() {
+                                            __list_2 = Rc::new(List::Con(__h, __list_2));
+                                        }
+                                        return Adm::Adm(__rf0, __rf1, __list_2, __rf3);
+                                    }
+                                }
+                            }
                         } else {
-                            return Adm::Adm(
-                                hs_878.clone(),
-                                m_879,
-                                Rc::new(List::Con(
-                                    Wt::Wt(ticket_978, cls_979.clone(), share_980.clone()),
-                                    tail_974.clone(),
-                                )),
-                                fx_880.clone(),
-                            );
+                            __trmc_h_2.push(Wt::Wt(ticket_978, cls_979.clone(), share_980.clone()));
+                            let __t0 = tail_974.clone();
+                            let __t1 = c_875.clone();
+                            let __t2 = cap_876;
+                            let __t3 = now_877;
+                            let __t4 = hs_878.clone();
+                            let __t5 = m_879;
+                            let __t6 = fx_880.clone();
+                            let __t7 = head_adm(c_875.clone(), tail_974.clone());
+                            let __t8 = head_room(hs_878.clone(), tail_974.clone(), cap_876);
+                            ws_874 = __t0;
+                            c_875 = __t1;
+                            cap_876 = __t2;
+                            now_877 = __t3;
+                            hs_878 = __t4;
+                            m_879 = __t5;
+                            fx_880 = __t6;
+                            adm_881 = __t7;
+                            room_882 = __t8;
+                            continue;
                         }
-                    } else {
-                        return admit_skip(
-                            Wt::Wt(ticket_978, cls_979.clone(), share_980.clone()),
-                            admit(
-                                tail_974.clone(),
-                                c_875.clone(),
-                                cap_876,
-                                now_877,
-                                hs_878.clone(),
-                                m_879,
-                                fx_880.clone(),
-                                head_adm(c_875.clone(), tail_974.clone()),
-                                head_room(hs_878.clone(), tail_974.clone(), cap_876),
-                            ),
-                        );
                     }
                 }
             }
@@ -1745,28 +1787,80 @@ pub fn evict_if(h_521: Hd, c_522: Cls, o_523: Cls, now_524: u64, r_525: Ev, b_52
     }
 }
 
-pub fn evict(hs_358: Rc<List<Hd>>, c_359: Cls, o_360: Cls, bound_361: u64, now_362: u64) -> Ev {
-    match &*hs_358 {
-        List::Nil => {
-            return Ev::Ev(Rc::new(List::Nil), 0u64, Rc::new(List::Nil));
-        }
-        List::Con(h__, t__) => {
-            let head_513: Hd = h__.clone();
-            let tail_514: Rc<List<Hd>> = t__.clone();
-            return evict_if(
-                head_513.clone(),
-                c_359.clone(),
-                o_360.clone(),
-                now_362,
-                evict(
-                    tail_514.clone(),
-                    c_359.clone(),
-                    o_360.clone(),
-                    bound_361,
-                    now_362,
-                ),
-                (bound_361 <= nat_sub(now_362, hd_granted(head_513.clone()))),
-            );
+pub fn evict(
+    mut hs_358: Rc<List<Hd>>,
+    mut c_359: Cls,
+    mut o_360: Cls,
+    mut bound_361: u64,
+    mut now_362: u64,
+) -> Ev {
+    let mut __trmc_h_0: Vec<Hd> = Vec::new();
+    let mut __trmc_h_2: Vec<Fx> = Vec::new();
+    let mut __trmc_a_1: u64 = 0;
+    loop {
+        match &*hs_358.clone() {
+            List::Nil => {
+                let __res: Ev = Ev::Ev(Rc::new(List::Nil), 0u64, Rc::new(List::Nil));
+                if __trmc_h_0.is_empty() && __trmc_h_2.is_empty() && __trmc_a_1 == 0 {
+                    return __res;
+                }
+                match __res {
+                    Ev::Ev(__rf0, __rf1, __rf2) => {
+                        let mut __list_0 = __rf0;
+                        while let Some(__h) = __trmc_h_0.pop() {
+                            __list_0 = Rc::new(List::Con(__h, __list_0));
+                        }
+                        let mut __list_2 = __rf2;
+                        while let Some(__h) = __trmc_h_2.pop() {
+                            __list_2 = Rc::new(List::Con(__h, __list_2));
+                        }
+                        let __sum_1 = if __trmc_a_1 == 0 {
+                            __rf1
+                        } else {
+                            nat_add(__trmc_a_1, __rf1)
+                        };
+                        return Ev::Ev(__list_0, __sum_1, __list_2);
+                    }
+                }
+            }
+            List::Con(h__, t__) => {
+                let head_513: Hd = h__.clone();
+                let tail_514: Rc<List<Hd>> = t__.clone();
+                let __mc_0: bool = (bound_361 <= nat_sub(now_362, hd_granted(head_513.clone())));
+                if __mc_0 {
+                    __trmc_h_2.push(Fx::FxEvict(
+                        hd_ticket(head_513.clone()),
+                        c_359.clone(),
+                        nat_sub(now_362, hd_granted(head_513.clone())),
+                        o_360.clone(),
+                    ));
+                    __trmc_a_1 = nat_add(__trmc_a_1, 1u64);
+                    let __t0 = tail_514.clone();
+                    let __t1 = c_359.clone();
+                    let __t2 = o_360.clone();
+                    let __t3 = bound_361;
+                    let __t4 = now_362;
+                    hs_358 = __t0;
+                    c_359 = __t1;
+                    o_360 = __t2;
+                    bound_361 = __t3;
+                    now_362 = __t4;
+                    continue;
+                } else {
+                    __trmc_h_0.push(head_513.clone());
+                    let __t0 = tail_514.clone();
+                    let __t1 = c_359.clone();
+                    let __t2 = o_360.clone();
+                    let __t3 = bound_361;
+                    let __t4 = now_362;
+                    hs_358 = __t0;
+                    c_359 = __t1;
+                    o_360 = __t2;
+                    bound_361 = __t3;
+                    now_362 = __t4;
+                    continue;
+                }
+            }
         }
     }
 }

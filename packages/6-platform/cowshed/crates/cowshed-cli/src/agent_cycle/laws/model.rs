@@ -237,18 +237,35 @@ pub fn blockers_q(mut ts_33: Rc<List<RT>>, mut rest_34: Rc<List<u64>>) -> Rc<Lis
     }
 }
 
-pub fn blockers(qs_5: Rc<List<RQ>>) -> Rc<List<u64>> {
-    match &*qs_5 {
-        List::Nil => {
-            return Rc::new(List::Nil);
-        }
-        List::Con(h__, t__) => {
-            let head_25: RQ = h__.clone();
-            let tail_26: Rc<List<RQ>> = t__.clone();
-            match &head_25 {
-                RQ::RQ(_f0__, f1__) => {
-                    let tickets_30: Rc<List<RT>> = f1__.clone();
-                    return blockers_q(tickets_30.clone(), blockers(tail_26.clone()));
+pub fn blockers(mut qs_5: Rc<List<RQ>>) -> Rc<List<u64>> {
+    let mut __trmc_acc: Vec<u64> = Vec::new();
+    loop {
+        match &*qs_5.clone() {
+            List::Nil => {
+                let mut __res: Rc<List<u64>> = Rc::new(List::Nil);
+                while let Some(__h) = __trmc_acc.pop() {
+                    __res = Rc::new(List::Con(__h, __res));
+                }
+                return __res;
+            }
+            List::Con(h__, t__) => {
+                let head_25: RQ = h__.clone();
+                let tail_26: Rc<List<RQ>> = t__.clone();
+                match &head_25.clone() {
+                    RQ::RQ(_f0__, f1__) => {
+                        let tickets_30: Rc<List<RT>> = f1__.clone();
+                        {
+                            let mut __c = blockers_q(tickets_30.clone(), Rc::new(List::Nil));
+                            while let List::Con(__h, __t) = &*__c {
+                                __trmc_acc.push(__h.clone());
+                                let __n = __t.clone();
+                                __c = __n;
+                            }
+                        }
+                        let __t0 = tail_26.clone();
+                        qs_5 = __t0;
+                        continue;
+                    }
                 }
             }
         }

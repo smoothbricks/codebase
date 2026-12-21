@@ -383,19 +383,52 @@ pub fn main_tail(xs_64: Rc<List<u64>>) -> bool {
     }
 }
 
-pub fn root_of(d_30: Rc<List<u64>>) -> Found {
-    match &*d_30 {
-        List::Nil => {
-            return Found::Nothing;
-        }
-        List::Con(h__, t__) => {
-            let head_55: u64 = h__.clone();
-            let tail_56: Rc<List<u64>> = t__.clone();
-            let __mc_0: bool = main_tail(tail_56.clone());
-            if __mc_0 {
-                return Found::Named(Rc::new(List::Con(head_55, Rc::new(List::Nil))));
-            } else {
-                return pre(head_55, root_of(tail_56.clone()));
+pub fn root_of(mut d_30: Rc<List<u64>>) -> Found {
+    let mut __trmc_acc: Vec<u64> = Vec::new();
+    loop {
+        match &*d_30.clone() {
+            List::Nil => {
+                let __res: Found = Found::Nothing;
+                if __trmc_acc.is_empty() {
+                    return __res;
+                }
+                match __res {
+                    Found::Nothing => return Found::Nothing,
+                    Found::Named(__rf0) => {
+                        let mut __list = __rf0;
+                        while let Some(__h) = __trmc_acc.pop() {
+                            __list = Rc::new(List::Con(__h, __list));
+                        }
+                        return Found::Named(__list);
+                    }
+                }
+            }
+            List::Con(h__, t__) => {
+                let head_55: u64 = h__.clone();
+                let tail_56: Rc<List<u64>> = t__.clone();
+                let __mc_0: bool = main_tail(tail_56.clone());
+                if __mc_0 {
+                    let __res: Found =
+                        Found::Named(Rc::new(List::Con(head_55, Rc::new(List::Nil))));
+                    if __trmc_acc.is_empty() {
+                        return __res;
+                    }
+                    match __res {
+                        Found::Nothing => return Found::Nothing,
+                        Found::Named(__rf0) => {
+                            let mut __list = __rf0;
+                            while let Some(__h) = __trmc_acc.pop() {
+                                __list = Rc::new(List::Con(__h, __list));
+                            }
+                            return Found::Named(__list);
+                        }
+                    }
+                } else {
+                    __trmc_acc.push(head_55);
+                    let __t0 = tail_56.clone();
+                    d_30 = __t0;
+                    continue;
+                }
             }
         }
     }

@@ -546,14 +546,25 @@ export function deps_of(id_704: number, g_705: List<Tgt>): List<number> {
 }
 
 export function step(g_531: List<Tgt>, ids_532: List<number>): List<number> {
-  switch (ids_532.$) {
-    case "Nil": {
-      return NIL;
-    }
-    case "Con": {
-      const head_698 = ids_532.head;
-      const tail_699 = ids_532.tail;
-      return cat(deps_of(head_698, g_531), step(g_531, tail_699));
+  let __trmc_head: List<number> = NIL;
+  let __trmc_last: { $: "Con"; head: number; tail: List<number> } | null = null;
+  tail: for (;;) {
+    switch (ids_532.$) {
+      case "Nil": {
+        const __res: List<number> = NIL;
+        if (__trmc_last !== null) { __trmc_last.tail = __res; return __trmc_head; }
+        return __res;
+      }
+      case "Con": {
+        const head_698 = ids_532.head;
+        const tail_699 = ids_532.tail;
+        for (let __c: List<number> = deps_of(head_698, g_531); __c.$ === "Con"; __c = __c.tail) { const __node: { $: "Con"; head: number; tail: List<number> } = { $: "Con", head: __c.head, tail: NIL }; if (__trmc_last !== null) { __trmc_last.tail = __node; } else { __trmc_head = __node; } __trmc_last = __node; }
+        const __t0: List<Tgt> = g_531;
+        const __t1: List<number> = tail_699;
+        g_531 = __t0;
+        ids_532 = __t1;
+        continue tail;
+      }
     }
   }
 }
@@ -986,14 +997,27 @@ export function deps_t(t_412: Tgt): List<number> {
 }
 
 export function b_viol_t(g_279: List<Tgt>, ts_280: List<Tgt>, ps_281: List<number>): List<Viol> {
-  switch (ts_280.$) {
-    case "Nil": {
-      return NIL;
-    }
-    case "Con": {
-      const head_395 = ts_280.head;
-      const tail_396 = ts_280.tail;
-      return catv(b_viol_p(g_279, head_395, reach_t(g_279, deps_t(head_395)), ps_281), b_viol_t(g_279, tail_396, ps_281));
+  let __trmc_head: List<Viol> = NIL;
+  let __trmc_last: { $: "Con"; head: Viol; tail: List<Viol> } | null = null;
+  tail: for (;;) {
+    switch (ts_280.$) {
+      case "Nil": {
+        const __res: List<Viol> = NIL;
+        if (__trmc_last !== null) { __trmc_last.tail = __res; return __trmc_head; }
+        return __res;
+      }
+      case "Con": {
+        const head_395 = ts_280.head;
+        const tail_396 = ts_280.tail;
+        for (let __c: List<Viol> = b_viol_p(g_279, head_395, reach_t(g_279, deps_t(head_395)), ps_281); __c.$ === "Con"; __c = __c.tail) { const __node: { $: "Con"; head: Viol; tail: List<Viol> } = { $: "Con", head: __c.head, tail: NIL }; if (__trmc_last !== null) { __trmc_last.tail = __node; } else { __trmc_head = __node; } __trmc_last = __node; }
+        const __t0: List<Tgt> = g_279;
+        const __t1: List<Tgt> = tail_396;
+        const __t2: List<number> = ps_281;
+        g_279 = __t0;
+        ts_280 = __t1;
+        ps_281 = __t2;
+        continue tail;
+      }
     }
   }
 }
@@ -1057,14 +1081,27 @@ export function u_viol_p(g_424: List<Tgt>, t_425: Tgt, dt_426: List<number>, ps_
 }
 
 export function u_viol_t(g_286: List<Tgt>, ts_287: List<Tgt>, ps_288: List<number>): List<Viol> {
-  switch (ts_287.$) {
-    case "Nil": {
-      return NIL;
-    }
-    case "Con": {
-      const head_416 = ts_287.head;
-      const tail_417 = ts_287.tail;
-      return catv(u_viol_p(g_286, head_416, reach_t(g_286, deps_t(head_416)), ps_288), u_viol_t(g_286, tail_417, ps_288));
+  let __trmc_head: List<Viol> = NIL;
+  let __trmc_last: { $: "Con"; head: Viol; tail: List<Viol> } | null = null;
+  tail: for (;;) {
+    switch (ts_287.$) {
+      case "Nil": {
+        const __res: List<Viol> = NIL;
+        if (__trmc_last !== null) { __trmc_last.tail = __res; return __trmc_head; }
+        return __res;
+      }
+      case "Con": {
+        const head_416 = ts_287.head;
+        const tail_417 = ts_287.tail;
+        for (let __c: List<Viol> = u_viol_p(g_286, head_416, reach_t(g_286, deps_t(head_416)), ps_288); __c.$ === "Con"; __c = __c.tail) { const __node: { $: "Con"; head: Viol; tail: List<Viol> } = { $: "Con", head: __c.head, tail: NIL }; if (__trmc_last !== null) { __trmc_last.tail = __node; } else { __trmc_head = __node; } __trmc_last = __node; }
+        const __t0: List<Tgt> = g_286;
+        const __t1: List<Tgt> = tail_417;
+        const __t2: List<number> = ps_288;
+        g_286 = __t0;
+        ts_287 = __t1;
+        ps_288 = __t2;
+        continue tail;
+      }
     }
   }
 }
@@ -1195,14 +1232,27 @@ export function a_viol_p(g_442: List<Tgt>, t_443: Tgt, dt_444: List<number>, ps_
 }
 
 export function a_viol_t(g_293: List<Tgt>, ts_294: List<Tgt>, ps_295: List<number>): List<Viol> {
-  switch (ts_294.$) {
-    case "Nil": {
-      return NIL;
-    }
-    case "Con": {
-      const head_434 = ts_294.head;
-      const tail_435 = ts_294.tail;
-      return catv(a_viol_p(g_293, head_434, reach_t(g_293, deps_t(head_434)), ps_295), a_viol_t(g_293, tail_435, ps_295));
+  let __trmc_head: List<Viol> = NIL;
+  let __trmc_last: { $: "Con"; head: Viol; tail: List<Viol> } | null = null;
+  tail: for (;;) {
+    switch (ts_294.$) {
+      case "Nil": {
+        const __res: List<Viol> = NIL;
+        if (__trmc_last !== null) { __trmc_last.tail = __res; return __trmc_head; }
+        return __res;
+      }
+      case "Con": {
+        const head_434 = ts_294.head;
+        const tail_435 = ts_294.tail;
+        for (let __c: List<Viol> = a_viol_p(g_293, head_434, reach_t(g_293, deps_t(head_434)), ps_295); __c.$ === "Con"; __c = __c.tail) { const __node: { $: "Con"; head: Viol; tail: List<Viol> } = { $: "Con", head: __c.head, tail: NIL }; if (__trmc_last !== null) { __trmc_last.tail = __node; } else { __trmc_head = __node; } __trmc_last = __node; }
+        const __t0: List<Tgt> = g_293;
+        const __t1: List<Tgt> = tail_435;
+        const __t2: List<number> = ps_295;
+        g_293 = __t0;
+        ts_294 = __t1;
+        ps_295 = __t2;
+        continue tail;
+      }
     }
   }
 }
