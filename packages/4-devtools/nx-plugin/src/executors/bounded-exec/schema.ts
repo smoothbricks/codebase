@@ -31,6 +31,10 @@ export type BoundedExecBounds =
 export interface BoundedExecCommand {
   command: string;
   cwd?: string;
+  /** Output paths (relative to `cwd`) removed recursively before the command runs. */
+  cleanOutputs?: string[];
+  /** Output directories (relative to `cwd`) ensured with `mkdir -p` before the command runs (after `cleanOutputs`). */
+  prepareOutputDirs?: string[];
   /**
    * The mutation tool whose report this run captures (`mutation-report.ts`): a private directory per spawn, named by
    * `BOUNDED_EXEC_MUTATION_REPORT_DIR` inside the executor's scratch, and its report handed to Nx as the execution's

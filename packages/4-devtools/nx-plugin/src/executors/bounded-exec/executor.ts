@@ -13,6 +13,7 @@ import {
   processGroupHasMembers,
   signalProcessGroup,
 } from '../../process-group.js';
+import { prepareTaskOutputs } from '../output-prep.js';
 import { AdmissionObservation, type QueueHost } from './admission-queue.js';
 import { atClockDeadline, openAwakeClock } from './awake-clock.js';
 import {
@@ -533,6 +534,21 @@ async function runCommand(
   });
   if (runtime !== null) {
     return refuseUnstarted(describeRuntimePinRefusal(runtime, context.record?.task.id));
+  }
+  if (
+    (options.cleanOutputs !== undefined && options.cleanOutputs.length > 0) ||
+    (options.prepareOutputDirs !== undefined && options.prepareOutputDirs.length > 0)
+  ) {
+    try {
+      await prepareTaskOutputs(context.root, cwd, {
+        ...(options.cleanOutputs === undefined ? {} : { cleanOutputs: options.cleanOutputs }),
+        ...(options.prepareOutputDirs === undefined ? {} : { prepareOutputDirs: options.prepareOutputDirs }),
+      });
+    } catch (error) {
+      return refuseUnstarted(
+        `bounded-exec: failed to prepare outputs: ${error instanceof Error ? error.message : String(error)}\n`,
+      );
+    }
   }
   if (inherited !== null && lastPeak !== null && !lastPeak.ok) {
     return refuseUnstarted(

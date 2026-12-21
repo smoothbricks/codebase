@@ -16,6 +16,7 @@ import {
   packageNxProjectName,
   type ResolvedProjectTargets,
 } from './package-target-policy.js';
+import { NO_SERIAL_HEAVY_TARGET_CHAIN, validateSerialHeavyTargetChain } from './serial-heavy-chain-policy.js';
 
 describe('package target policy', () => {
   it('reads the object form of workspaces, catalogs beside it, as it reads the array', async () => {
@@ -1253,3 +1254,115 @@ async function writeJson(path: string, value: unknown): Promise<void> {
 function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
+
+describe('NO_SERIAL_HEAVY_TARGET_CHAIN tightened compile+run and multi-bun policy', () => {
+  it('rejects compiler + script/test chains with actionable leaf target + dependsOn split hints', () => {
+    const ttscManifestIssues = validateSerialHeavyTargetChain(
+      {
+        executor: 'nx:run-commands',
+        options: {
+          command: 'ttsc -p tsconfig.wire-corpus-manifest.json --emit && bun --config=/dev/null src/generate.ts',
+        },
+      },
+      'packages/wire/package.json',
+      'generate-wire-corpus',
+    );
+    expect(ttscManifestIssues).toHaveLength(1);
+    expect(ttscManifestIssues[0]?.message).toContain(NO_SERIAL_HEAVY_TARGET_CHAIN);
+    expect(ttscManifestIssues[0]?.message).toContain('tsc-wire-corpus-manifest');
+    expect(ttscManifestIssues[0]?.message).toContain('dependsOn');
+    expect(ttscManifestIssues[0]?.message).toContain('nx:noop');
+
+    const compileRunCases: Array<{ readonly name: string; readonly command: string }> = [
+      {
+        name: 'stsc + node',
+        command: 'stsc build src/kernel.ts --emit=obj --out dist/kernel.o && node scripts/post.mjs',
+      },
+      {
+        name: 'cargo + sh',
+        command: 'cargo build --release && sh scripts/package.sh',
+      },
+      {
+        name: 'rustc + bun',
+        command: 'rustc src/main.rs -o dist/main && bun scripts/verify.ts',
+      },
+      {
+        name: 'tsc + bash',
+        command: 'tsc -p tsconfig.producer-validators.json && bash scripts/gen.sh',
+      },
+      {
+        name: 'go build + bun',
+        command: 'go build ./... && bun scripts/check.ts',
+      },
+      {
+        name: 'zig cc + node',
+        command: 'zig cc -c src/a.c -o dist/a.o && node scripts/wrap.mjs',
+      },
+      {
+        name: 'bend-emit + bun',
+        command: 'bend-emit src/k.bend --ts-module dist/k.ts && bun scripts/check.ts',
+      },
+      {
+        name: 'semicolon ttsc + bun',
+        command: 'ttsc -p tsconfig.tree.json --emit; bun src/run.ts',
+      },
+    ];
+
+    for (const testCase of compileRunCases) {
+      const issues = validateSerialHeavyTargetChain(
+        {
+          executor: '@smoothbricks/nx-plugin:bounded-exec',
+          options: { command: testCase.command },
+        },
+        'packages/example/package.json',
+        'build',
+      );
+      expect(issues, testCase.name).toHaveLength(1);
+      expect(issues[0]?.message, testCase.name).toContain(NO_SERIAL_HEAVY_TARGET_CHAIN);
+      expect(issues[0]?.message, testCase.name).toContain('dependsOn');
+      expect(issues[0]?.message, testCase.name).toContain('nx:noop');
+    }
+  });
+
+  it('rejects serial multi-bun script and test chains while allowing single script or compiler invocations', () => {
+    const multiBunCases: Array<{ readonly name: string; readonly command: string }> = [
+      { name: 'two bun scripts &&', command: 'bun src/step1.ts && bun src/step2.ts' },
+      { name: 'two bun test &&', command: 'bun test src/a.test.ts && bun test src/b.test.ts' },
+      { name: 'bun script then bun test ;', command: 'bun src/gen.ts; bun test src/gen.test.ts' },
+    ];
+
+    for (const testCase of multiBunCases) {
+      const issues = validateSerialHeavyTargetChain(
+        {
+          executor: 'nx:run-commands',
+          options: { command: testCase.command },
+        },
+        'packages/example/package.json',
+        'test',
+      );
+      expect(issues, testCase.name).toHaveLength(1);
+      expect(issues[0]?.message, testCase.name).toContain(NO_SERIAL_HEAVY_TARGET_CHAIN);
+      expect(issues[0]?.message, testCase.name).toContain('nx:noop');
+    }
+
+    const allowedSingleCommands: readonly string[] = [
+      'bun --config=/dev/null src/generate.ts',
+      'node scripts/generate.mjs',
+      'sh scripts/copy-assets.sh',
+      'ttsc -p tsconfig.wire-corpus-manifest.json --emit',
+      'stsc build src/kernel.ts --emit=obj --out dist/kernel.o',
+    ];
+
+    for (const command of allowedSingleCommands) {
+      const issues = validateSerialHeavyTargetChain(
+        {
+          executor: 'nx:run-commands',
+          options: { command },
+        },
+        'packages/example/package.json',
+        'leaf',
+      );
+      expect(issues, command).toEqual([]);
+    }
+  });
+});

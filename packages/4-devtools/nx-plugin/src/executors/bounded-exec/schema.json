@@ -7,9 +7,15 @@
   "outputCapture": "pipe",
   "additionalProperties": true,
   "anyOf": [
-    { "required": ["nativeTest"] },
-    { "required": ["command", "timeoutMs"] },
-    { "required": ["command", "idleTimeoutMs"] }
+    {
+      "required": ["nativeTest"]
+    },
+    {
+      "required": ["command", "timeoutMs"]
+    },
+    {
+      "required": ["command", "idleTimeoutMs"]
+    }
   ],
   "properties": {
     "command": {
@@ -22,9 +28,25 @@
       "required": ["cargoArgs"],
       "additionalProperties": false,
       "properties": {
-        "cargoArgs": { "type": "array", "minItems": 1, "items": { "type": "string" } },
-        "selectionArgs": { "type": "array", "items": { "type": "string" } },
-        "runArgs": { "type": "array", "items": { "type": "string" } }
+        "cargoArgs": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "string"
+          }
+        },
+        "selectionArgs": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "runArgs": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
       }
     },
     "cwd": {
@@ -120,6 +142,22 @@
         "$source": "unparsed"
       },
       "x-priority": "internal"
+    },
+    "cleanOutputs": {
+      "type": "array",
+      "description": "Output paths (relative to cwd) removed recursively before running the command.",
+      "items": {
+        "type": "string"
+      },
+      "uniqueItems": true
+    },
+    "prepareOutputDirs": {
+      "type": "array",
+      "description": "Output directories (relative to cwd) created via mkdir -p before running the command (after cleanOutputs).",
+      "items": {
+        "type": "string"
+      },
+      "uniqueItems": true
     }
   }
 }

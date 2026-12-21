@@ -4,7 +4,10 @@ import type { NxPolicyIssue } from './workspace-config-policy.js';
 export const NO_SERIAL_HEAVY_TARGET_CHAIN = 'NO_SERIAL_HEAVY_TARGET_CHAIN';
 
 const CHECKED_EXECUTORS = new Set(['nx:run-commands', '@smoothbricks/nx-plugin:bounded-exec']);
-const CARGO_HEAVY_SUBCOMMANDS = new Set(['build', 'test', 'nextest', 'clippy', 'check', 'rustc']);
+const CARGO_HEAVY_SUBCOMMANDS = new Set(['build', 'test', 'nextest', 'clippy', 'check', 'rustc', 'zigbuild']);
+const GO_HEAVY_SUBCOMMANDS = new Set(['build', 'test', 'vet', 'generate']);
+const STSC_NON_HEAVY_SUBCOMMANDS = new Set(['version', 'help', '--version', '-v', '--help', '-h']);
+const SHELL_INTERPRETERS = new Set(['sh', 'bash', 'dash', 'zsh']);
 
 interface RunCommandEntry {
   command: string;
@@ -31,16 +34,25 @@ interface ShellToken {
   value: string;
 }
 
+type InvocationCategory = 'compiler' | 'script' | 'test';
+
 interface HeavyInvocation {
   label: string;
+  category: InvocationCategory;
   outputs: string[];
   inputs: string[];
+  tsConfigRole?: string | null;
+}
+
+interface ChainViolation {
+  kind: 'compile-and-run' | 'multi-bun' | 'multi-heavy';
+  invocations: HeavyInvocation[];
 }
 
 interface BlockAnalysis {
   heavy: HeavyInvocation[];
   loopViolations: string[];
-  branchViolations: HeavyInvocation[][];
+  branchViolations: ChainViolation[];
 }
 
 function stripQuotes(token: string): string {
@@ -253,7 +265,7 @@ function unwrapSubshellCommand(words: readonly string[]): string | null {
     return null;
   }
   const cmd = basename(stripQuotes(first));
-  if (cmd !== 'sh' && cmd !== 'bash' && cmd !== 'dash' && cmd !== 'zsh') {
+  if (!SHELL_INTERPRETERS.has(cmd)) {
     return null;
   }
   for (let i = 1; i < words.length - 1; i++) {
@@ -265,6 +277,34 @@ function unwrapSubshellCommand(words: readonly string[]): string | null {
     const flag = stripQuotes(rawFlag);
     if (flag === '-c' || /^-[a-zA-Z]*c[a-zA-Z]*$/.test(flag)) {
       return stripQuotes(nextArg);
+    }
+  }
+  return null;
+}
+
+function extractTsConfigRole(words: readonly string[], startIndex: number): string | null {
+  for (let i = startIndex; i < words.length; i++) {
+    const raw = words[i];
+    if (raw === undefined) continue;
+    const clean = stripQuotes(raw);
+    let configPath: string | null = null;
+    if (clean === '-p' || clean === '--project') {
+      const next = words[i + 1];
+      if (next !== undefined) {
+        configPath = stripQuotes(next);
+        i++;
+      }
+    } else if (clean.startsWith('--project=')) {
+      configPath = clean.slice('--project='.length);
+    } else if (clean.startsWith('-p=')) {
+      configPath = clean.slice('-p='.length);
+    }
+    if (configPath !== null) {
+      const file = basename(configPath);
+      const match = /^tsconfig\.([A-Za-z0-9._-]+)\.json$/.exec(file);
+      if (match?.[1] !== undefined) {
+        return match[1];
+      }
     }
   }
   return null;
@@ -294,7 +334,7 @@ function extractOutputsAndInputs(
       outputs.push(normalizePathToken(clean.slice(1)));
       continue;
     }
-    if (clean === '--out' || clean === '-o' || clean === '--sts-module') {
+    if (clean === '--out' || clean === '-o' || clean === '--sts-module' || clean === '--out-dir') {
       const next = words[i + 1];
       if (next !== undefined) {
         outputs.push(normalizePathToken(next));
@@ -304,6 +344,10 @@ function extractOutputsAndInputs(
     }
     if (clean.startsWith('--out=')) {
       outputs.push(normalizePathToken(clean.slice('--out='.length)));
+      continue;
+    }
+    if (clean.startsWith('--out-dir=')) {
+      outputs.push(normalizePathToken(clean.slice('--out-dir='.length)));
       continue;
     }
     if (clean.startsWith('--sts-module=')) {
@@ -387,13 +431,32 @@ function classifySimpleCommand(
 
   if (cmd === 'bun' || cmd === 'node' || cmd === 'npx' || cmd === 'bunx') {
     let probe = argStart;
+    let hasEvalFlag = false;
     while (probe < words.length) {
       const probeWord = words[probe];
       if (probeWord === undefined) {
         break;
       }
       const arg = stripQuotes(probeWord);
-      if (arg === '--preload' || arg === '-r' || arg === '--cwd' || arg === '--config') {
+      if (arg === '-e' || arg === '--eval' || arg === '-p' || arg === '--print') {
+        hasEvalFlag = true;
+        probe += 2;
+        continue;
+      }
+      if (arg.startsWith('--eval=') || arg.startsWith('--print=')) {
+        hasEvalFlag = true;
+        probe++;
+        continue;
+      }
+      if (
+        arg === '--preload' ||
+        arg === '-r' ||
+        arg === '--cwd' ||
+        arg === '--config' ||
+        arg === '--env-file' ||
+        arg === '--conditions' ||
+        arg === '-C'
+      ) {
         probe += 2;
         continue;
       }
@@ -408,15 +471,26 @@ function classifySimpleCommand(
       const subRaw = stripQuotes(subWord);
       if (cmd === 'bun' && subRaw === 'test') {
         const { outputs, inputs } = extractOutputsAndInputs(words, probe + 1);
-        return { label: 'bun test', outputs, inputs };
+        return { label: 'bun test', category: 'test', outputs, inputs };
       }
       const subBase = basename(subRaw);
-      if (subBase === 'bend-emit' || subBase === 'tsc' || subBase === 'ttsc' || subBase === 'scriptc') {
+      if (
+        subBase === 'bend-emit' ||
+        subBase === 'tsc' ||
+        subBase === 'ttsc' ||
+        subBase === 'stsc' ||
+        subBase === 'scriptc' ||
+        subBase === 'rustc'
+      ) {
         cmd = subBase;
         argStart = probe + 1;
       } else {
-        return null;
+        const { outputs, inputs } = extractOutputsAndInputs(words, probe);
+        return { label: cmd, category: 'script', outputs, inputs };
       }
+    } else if (hasEvalFlag) {
+      const { outputs, inputs } = extractOutputsAndInputs(words, argStart);
+      return { label: cmd, category: 'script', outputs, inputs };
     } else {
       return null;
     }
@@ -427,9 +501,23 @@ function classifySimpleCommand(
     const sub = subWord !== undefined ? stripQuotes(subWord) : null;
     if (sub === 'build') {
       const { outputs, inputs } = extractOutputsAndInputs(words, argStart + 1);
-      return { label: `${cmd} build`, outputs, inputs };
+      return { label: `${cmd} build`, category: 'compiler', outputs, inputs };
     }
     return null;
+  }
+
+  if (cmd === 'stsc') {
+    const subWord = words[argStart];
+    const sub = subWord !== undefined ? stripQuotes(subWord) : null;
+    if (sub !== null && STSC_NON_HEAVY_SUBCOMMANDS.has(sub)) {
+      return null;
+    }
+    const { outputs, inputs } = extractOutputsAndInputs(
+      words,
+      sub !== null && !sub.startsWith('-') ? argStart + 1 : argStart,
+    );
+    const label = sub !== null && !sub.startsWith('-') ? `stsc ${sub}` : 'stsc';
+    return { label, category: 'compiler', outputs, inputs };
   }
 
   if (cmd === 'cargo') {
@@ -445,37 +533,76 @@ function classifySimpleCommand(
     const sub = subWord !== undefined ? stripQuotes(subWord) : null;
     if (sub !== null && CARGO_HEAVY_SUBCOMMANDS.has(sub)) {
       const { outputs, inputs } = extractOutputsAndInputs(words, probe + 1);
-      return { label: `cargo ${sub}`, outputs, inputs };
+      return { label: `cargo ${sub}`, category: 'compiler', outputs, inputs };
     }
     return null;
   }
 
-  if (cmd === 'tsc' || cmd === 'ttsc' || cmd === 'bend-emit') {
+  if (cmd === 'rustc') {
     const { outputs, inputs } = extractOutputsAndInputs(words, argStart);
-    return { label: cmd, outputs, inputs };
+    return { label: 'rustc', category: 'compiler', outputs, inputs };
+  }
+
+  if (cmd === 'tsc' || cmd === 'ttsc') {
+    const { outputs, inputs } = extractOutputsAndInputs(words, argStart);
+    return {
+      label: cmd,
+      category: 'compiler',
+      outputs,
+      inputs,
+      tsConfigRole: extractTsConfigRole(words, argStart),
+    };
+  }
+
+  if (cmd === 'bend-emit') {
+    const { outputs, inputs } = extractOutputsAndInputs(words, argStart);
+    return { label: cmd, category: 'compiler', outputs, inputs };
   }
 
   if (cmd === 'zig') {
     const subWord = words[argStart];
     const sub = subWord !== undefined ? stripQuotes(subWord) : null;
-    if (sub === 'cc' || sub === 'c++') {
+    if (sub === 'cc' || sub === 'c++' || sub === 'build') {
       const { outputs, inputs } = extractOutputsAndInputs(words, argStart + 1);
-      return { label: `zig ${sub}`, outputs, inputs };
+      return { label: `zig ${sub}`, category: 'compiler', outputs, inputs };
     }
     return null;
   }
 
   if (cmd === 'clang' || cmd === 'clang++' || cmd.endsWith('-clang') || cmd.endsWith('-clang++')) {
     const { outputs, inputs } = extractOutputsAndInputs(words, argStart);
-    return { label: cmd, outputs, inputs };
+    return { label: cmd, category: 'compiler', outputs, inputs };
   }
 
   if (cmd === 'go') {
     const subWord = words[argStart];
     const sub = subWord !== undefined ? stripQuotes(subWord) : null;
-    if (sub === 'build') {
+    if (sub !== null && GO_HEAVY_SUBCOMMANDS.has(sub)) {
       const { outputs, inputs } = extractOutputsAndInputs(words, argStart + 1);
-      return { label: 'go build', outputs, inputs };
+      return { label: `go ${sub}`, category: 'compiler', outputs, inputs };
+    }
+    return null;
+  }
+
+  if (SHELL_INTERPRETERS.has(cmd)) {
+    let probe = argStart;
+    while (probe < words.length) {
+      const w = words[probe];
+      if (w === undefined) break;
+      const arg = stripQuotes(w);
+      if (arg === '--') {
+        probe++;
+        break;
+      }
+      if (arg.startsWith('-')) {
+        probe++;
+        continue;
+      }
+      break;
+    }
+    if (words[probe] !== undefined) {
+      const { outputs, inputs } = extractOutputsAndInputs(words, probe);
+      return { label: cmd, category: 'script', outputs, inputs };
     }
     return null;
   }
@@ -497,6 +624,67 @@ function findIndependentHeavyRoots(invocations: readonly HeavyInvocation[]): Hea
     }
   }
   return independentRoots;
+}
+
+function detectSequenceViolation(invocations: readonly HeavyInvocation[]): ChainViolation | null {
+  if (invocations.length < 2) {
+    return null;
+  }
+
+  const compilers = invocations.filter((inv) => inv.category === 'compiler');
+  const scriptsAndTests = invocations.filter((inv) => inv.category === 'script' || inv.category === 'test');
+  if (compilers.length >= 1 && scriptsAndTests.length >= 1) {
+    return {
+      kind: 'compile-and-run',
+      invocations: [...invocations],
+    };
+  }
+
+  const bunInvocations = invocations.filter((inv) => inv.label === 'bun' || inv.label === 'bun test');
+  if (bunInvocations.length >= 2) {
+    return {
+      kind: 'multi-bun',
+      invocations: bunInvocations,
+    };
+  }
+
+  const heavyOnly = invocations.filter((inv) => inv.category === 'compiler' || inv.category === 'test');
+  const independentRoots = findIndependentHeavyRoots(heavyOnly);
+  if (independentRoots.length >= 2) {
+    return {
+      kind: 'multi-heavy',
+      invocations: independentRoots,
+    };
+  }
+
+  return null;
+}
+
+function formatChainViolationMessage(violation: ChainViolation, targetLabel: string): string {
+  const labels = violation.invocations.map((inv) => inv.label).join(', ');
+  if (violation.kind === 'compile-and-run') {
+    const tsCompilerWithRole = violation.invocations.find(
+      (inv) => inv.category === 'compiler' && typeof inv.tsConfigRole === 'string' && inv.tsConfigRole.length > 0,
+    );
+    const leafHint =
+      tsCompilerWithRole?.tsConfigRole !== undefined && tsCompilerWithRole.tsConfigRole !== null
+        ? `Split the emit step into its own cached leaf target (e.g. "tsc-${tsCompilerWithRole.tsConfigRole}", inferred from tsconfig.${tsCompilerWithRole.tsConfigRole}.json) and declare dependsOn: ["tsc-${tsCompilerWithRole.tsConfigRole}"] on ${targetLabel} (or aggregate via dependsOn + nx:noop).`
+        : `Split the compiler step into its own cached leaf target and declare dependsOn on that leaf from ${targetLabel} (or aggregate via dependsOn + nx:noop).`;
+    return (
+      `[${NO_SERIAL_HEAVY_TARGET_CHAIN}] ${targetLabel} chains compiler and script/test invocations serially (${labels}). ` +
+      leafHint
+    );
+  }
+  if (violation.kind === 'multi-bun') {
+    return (
+      `[${NO_SERIAL_HEAVY_TARGET_CHAIN}] ${targetLabel} chains ${violation.invocations.length} serial Bun invocations (${labels}). ` +
+      'Split them into separate parallel Nx leaf targets aggregated via dependsOn + nx:noop (or a single runner script).'
+    );
+  }
+  return (
+    `[${NO_SERIAL_HEAVY_TARGET_CHAIN}] ${targetLabel} chains ${violation.invocations.length} independent heavy invocations serially (${labels}). ` +
+    'Split them into parallel Nx leaf targets aggregated via dependsOn + nx:noop (or a bounded parallel worker script).'
+  );
 }
 
 const STOP_KEYWORDS = new Set(['then', 'elif', 'else', 'fi', 'do', 'done', 'esac', '}']);
@@ -532,9 +720,9 @@ function parseBlock(
       const innerAnalysis = analyzeShellCommand(inner, new Map(varAliases));
       analysis.loopViolations.push(...innerAnalysis.loopViolations);
       analysis.branchViolations.push(...innerAnalysis.branchViolations);
-      const innerRoots = findIndependentHeavyRoots(innerAnalysis.heavy);
-      if (innerRoots.length >= 2) {
-        analysis.branchViolations.push(innerRoots);
+      const innerViolation = detectSequenceViolation(innerAnalysis.heavy);
+      if (innerViolation !== null) {
+        analysis.branchViolations.push(innerViolation);
       } else {
         analysis.heavy.push(...innerAnalysis.heavy);
       }
@@ -636,9 +824,9 @@ function parseIfBlock(
     const body = parseBlock(tokens, i, new Set(['elif', 'else', 'fi']), new Map(varAliases));
     result.loopViolations.push(...body.analysis.loopViolations);
     result.branchViolations.push(...body.analysis.branchViolations);
-    const bodyRoots = findIndependentHeavyRoots(body.analysis.heavy);
-    if (bodyRoots.length >= 2) {
-      result.branchViolations.push(bodyRoots);
+    const bodyViolation = detectSequenceViolation(body.analysis.heavy);
+    if (bodyViolation !== null) {
+      result.branchViolations.push(bodyViolation);
     } else if (body.analysis.heavy.length > 0) {
       branchHeavies.push(body.analysis.heavy);
     }
@@ -654,9 +842,9 @@ function parseIfBlock(
       const elseBody = parseBlock(tokens, i, new Set(['fi']), new Map(varAliases));
       result.loopViolations.push(...elseBody.analysis.loopViolations);
       result.branchViolations.push(...elseBody.analysis.branchViolations);
-      const elseRoots = findIndependentHeavyRoots(elseBody.analysis.heavy);
-      if (elseRoots.length >= 2) {
-        result.branchViolations.push(elseRoots);
+      const elseViolation = detectSequenceViolation(elseBody.analysis.heavy);
+      if (elseViolation !== null) {
+        result.branchViolations.push(elseViolation);
       } else if (elseBody.analysis.heavy.length > 0) {
         branchHeavies.push(elseBody.analysis.heavy);
       }
@@ -698,7 +886,9 @@ function parseLoopBlock(
   result.loopViolations.push(...body.analysis.loopViolations);
   result.branchViolations.push(...body.analysis.branchViolations);
   for (const inv of body.analysis.heavy) {
-    result.loopViolations.push(inv.label);
+    if (inv.category === 'compiler' || inv.category === 'test' || inv.label === 'bun') {
+      result.loopViolations.push(inv.label);
+    }
   }
 
   i = body.nextIndex;
@@ -742,22 +932,18 @@ function validateCommandSource(command: string, packagePath: string, targetLabel
     });
   }
 
-  for (const branchRoots of analysis.branchViolations) {
+  for (const branchViolation of analysis.branchViolations) {
     issues.push({
       path: packagePath,
-      message:
-        `[${NO_SERIAL_HEAVY_TARGET_CHAIN}] ${targetLabel} chains ${branchRoots.length} independent heavy invocations serially (${branchRoots.map((r) => r.label).join(', ')}). ` +
-        'Split them into parallel Nx leaf targets aggregated via dependsOn + nx:noop (or a bounded parallel worker script).',
+      message: formatChainViolationMessage(branchViolation, targetLabel),
     });
   }
 
-  const topRoots = findIndependentHeavyRoots(analysis.heavy);
-  if (topRoots.length >= 2) {
+  const topViolation = detectSequenceViolation(analysis.heavy);
+  if (topViolation !== null) {
     issues.push({
       path: packagePath,
-      message:
-        `[${NO_SERIAL_HEAVY_TARGET_CHAIN}] ${targetLabel} chains ${topRoots.length} independent heavy invocations serially (${topRoots.map((r) => r.label).join(', ')}). ` +
-        'Split them into parallel Nx leaf targets aggregated via dependsOn + nx:noop (or a bounded parallel worker script).',
+      message: formatChainViolationMessage(topViolation, targetLabel),
     });
   }
 

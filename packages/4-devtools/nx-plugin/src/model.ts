@@ -427,7 +427,27 @@ export interface UngatedTargetMetadata {
   readonly workflow: string;
 }
 
+export type TargetArtifactRole = 'codegen' | 'ts-types' | 'native-lib' | 'wasm' | 'cli-bin';
+
+export interface AuxiliaryTsconfigSpec {
+  readonly role: string;
+  readonly configFile: string;
+  readonly outDir: string;
+  readonly artifactRoles: readonly TargetArtifactRole[];
+}
+
+export interface AuxiliaryTsconfigInferenceFacts {
+  readonly projectRoot: string;
+  readonly configs: readonly AuxiliaryTsconfigSpec[];
+  readonly hasCargoWasm?: boolean;
+  readonly toolchainInputs: readonly TaskInputSpec[];
+  readonly compileEnvInputs: readonly TaskInputSpec[];
+  readonly extraDependsOn?: readonly TaskDependencySpec[];
+  readonly declaredTargetNames?: ReadonlySet<string>;
+}
+
 export interface InferredTargetMetadata {
+  artifactRoles?: readonly TargetArtifactRole[];
   platform?: string;
   targetTriple?: string;
   /**

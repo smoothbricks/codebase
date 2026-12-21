@@ -16,6 +16,7 @@ import {
   writeBuildInputs,
 } from '@smoothbricks/build-inputs';
 import { readJsonFile } from 'nx/src/devkit-exports.js';
+import { prepareTaskOutputs } from '../output-prep.js';
 import { EMIT_OVERRIDES } from './emit-overrides.js';
 import type { TypeScriptEmitOptions } from './schema.js';
 
@@ -69,7 +70,14 @@ export async function runTypeScriptEmit(
 
   // Taken before the emit, so a source edited while it runs is recorded with its earlier bytes and reads as changed.
   const inputs = outputDirectory === null ? null : typeScriptInputs(tsConfigPath, tsConfig, producer);
-  const previous = outputDirectory === null ? null : await snapshotOutput(outputDirectory);
+  let previous = outputDirectory === null ? null : await snapshotOutput(outputDirectory);
+  if (options.cleanOutputs === true && outputDirectory !== null) {
+    await prepareTaskOutputs(context.root, cwd, {
+      cleanOutputs: [outputDirectory],
+      prepareOutputDirs: [outputDirectory],
+    });
+    previous = { root: await realpath(outputDirectory), files: new Set(), directories: [] };
+  }
   const compiled = await runner({
     command: 'ttsc',
     args: ['-p', tsConfigPath, '--emit', '--verbose', ...EMIT_OVERRIDES],

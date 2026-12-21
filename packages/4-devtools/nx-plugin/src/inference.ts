@@ -19,6 +19,8 @@ import {
   ALL_VERDICTS_EXECUTOR,
   type AllVerdictsOptions,
   archiveRunnerPlatform,
+  type AuxiliaryTsconfigInferenceFacts,
+  type AuxiliaryTsconfigSpec,
   BOUNDED_EXEC_EXECUTOR,
   BOUNDED_TEST_IDLE_TIMEOUT_MS,
   BOUNDED_TEST_KILL_AFTER_MS,
@@ -110,6 +112,7 @@ import {
   runsFrozenCargo,
   runtimeInput,
   SCRIPTC_NATIVE_EXECUTOR,
+  type TargetArtifactRole,
   type TargetOptionsSpec,
   type TaskDependencySpec,
   type TaskInputSpec,
@@ -613,6 +616,189 @@ export function inferTypescriptTargets(facts: TsProjectInferenceFacts): {
 
   return { targets, validationTargets };
 }
+
+const RESERVED_AUXILIARY_TSCONFIG_ROLES: ReadonlySet<string> = new Set([
+  'lib',
+  'test',
+  'tests',
+  'spec',
+  'typecheck',
+  'eslint',
+  'base',
+]);
+
+const CODEGEN_TSCONFIG_ROLE_RE =
+  /^(?:.*[-_.])?(?:manifest|validator|validators|codegen|schema|gen|generated)(?:[-_.].*)?$/i;
+
+function stripJsoncForTsconfig(raw: string): string {
+  let out = '';
+  let inString = false;
+  let escape = false;
+  let i = 0;
+  while (i < raw.length) {
+    const ch = raw.charAt(i);
+    if (inString) {
+      out += ch;
+      if (escape) {
+        escape = false;
+      } else if (ch === '\\') {
+        escape = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      i++;
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+      out += ch;
+      i++;
+      continue;
+    }
+    if (ch === '/' && raw.charAt(i + 1) === '/') {
+      i += 2;
+      while (i < raw.length && raw.charAt(i) !== '\n') i++;
+      continue;
+    }
+    if (ch === '/' && raw.charAt(i + 1) === '*') {
+      i += 2;
+      while (i < raw.length && !(raw.charAt(i) === '*' && raw.charAt(i + 1) === '/')) i++;
+      i += 2;
+      continue;
+    }
+    out += ch;
+    i++;
+  }
+  return out.replace(/,(\s*[}\]])/g, '$1');
+}
+
+interface ParsedAuxiliaryTsconfig {
+  readonly outDir: string;
+}
+
+function parseAuxiliaryTsconfig(rawJson: string): ParsedAuxiliaryTsconfig | null {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(stripJsoncForTsconfig(rawJson));
+  } catch {
+    return null;
+  }
+  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+  const compilerOptions: unknown = Reflect.get(parsed, 'compilerOptions');
+  if (compilerOptions === null || typeof compilerOptions !== 'object' || Array.isArray(compilerOptions)) {
+    return null;
+  }
+  if (Reflect.get(compilerOptions, 'noEmit') === true) return null;
+  const rawOutDir: unknown = Reflect.get(compilerOptions, 'outDir');
+  if (typeof rawOutDir !== 'string' || rawOutDir.trim().length === 0) return null;
+  const normalized = posixNormalize(rawOutDir.trim().replaceAll('\\', '/')).replace(/\/$/, '');
+  if (
+    normalized.length === 0 ||
+    normalized === '.' ||
+    normalized === '..' ||
+    normalized.startsWith('../') ||
+    normalized.startsWith('/')
+  ) {
+    return null;
+  }
+  return { outDir: normalized };
+}
+
+/**
+ * Infer artifact roles for an auxiliary `tsconfig.<role>.json` emit target.
+ */
+export function inferAuxiliaryTsconfigArtifactRoles(role: string): readonly TargetArtifactRole[] {
+  return CODEGEN_TSCONFIG_ROLE_RE.test(role) ? ['ts-types', 'codegen'] : ['ts-types'];
+}
+
+/**
+ * Discover auxiliary emit `tsconfig.<role>.json` files under `projectRoot` via {@link WorkspaceFs}.
+ * Skips reserved roles (`lib`, `test`, `spec`, `typecheck`, `eslint`, `base`), any config in
+ * `excludeFiles` (such as the active `libTsconfigFile`), `noEmit: true` configs, and configs
+ * without a safe project-local `compilerOptions.outDir`.
+ */
+export function discoverAuxiliaryTsconfigsFromFs(
+  fs: WorkspaceFs,
+  projectRoot: string,
+  excludeFiles: readonly string[] = [],
+): AuxiliaryTsconfigSpec[] {
+  let entries: readonly { readonly name: string; readonly isFile: boolean }[];
+  try {
+    entries = fs.readdir(projectRoot);
+  } catch {
+    return [];
+  }
+  const excluded = new Set(excludeFiles);
+  const specs: AuxiliaryTsconfigSpec[] = [];
+  for (const entry of entries) {
+    if (!entry.isFile) continue;
+    if (excluded.has(entry.name)) continue;
+    const match = /^tsconfig\.([A-Za-z0-9._-]+)\.json$/.exec(entry.name);
+    const role = match?.[1];
+    if (role === undefined || RESERVED_AUXILIARY_TSCONFIG_ROLES.has(role)) continue;
+    let rawText: string;
+    try {
+      rawText = fs.readText(posixJoin(projectRoot, entry.name));
+    } catch {
+      continue;
+    }
+    const parsedTsconfig = parseAuxiliaryTsconfig(rawText);
+    if (parsedTsconfig === null) continue;
+    specs.push({
+      role,
+      configFile: entry.name,
+      outDir: parsedTsconfig.outDir,
+      artifactRoles: inferAuxiliaryTsconfigArtifactRoles(role),
+    });
+  }
+  specs.sort((a, b) => a.role.localeCompare(b.role));
+  return specs;
+}
+
+/**
+ * Infer cached `tsc-<role>` emit leaf targets for auxiliary `tsconfig.<role>.json` configs so
+ * downstream codegen/validator scripts can `dependsOn` the leaf instead of chaining `ttsc && bun`.
+ */
+export function inferAuxiliaryTypescriptTargets(
+  facts: AuxiliaryTsconfigInferenceFacts,
+): Record<string, InferredTargetConfig> {
+  const targets: Record<string, InferredTargetConfig> = {};
+  for (const spec of facts.configs) {
+    const targetName = `tsc-${spec.role}`;
+    if (facts.declaredTargetNames?.has(targetName)) continue;
+    targets[targetName] = {
+      executor: TYPESCRIPT_EMIT_EXECUTOR,
+      cache: true,
+      inputs: [
+        'production',
+        '^production',
+        ...facts.toolchainInputs,
+        TYPECHECK_COMPILER_INPUT,
+        ...facts.compileEnvInputs,
+        `{projectRoot}/${spec.configFile}`,
+      ],
+      outputs: inferTypescriptOutputs(spec.outDir),
+      dependsOn: ['^*-js', ...(facts.hasCargoWasm === true ? ['cargo-wasm'] : []), ...(facts.extraDependsOn ?? [])],
+      metadata: {
+        artifactRoles: spec.artifactRoles,
+      },
+      options: {
+        tsConfig: spec.configFile,
+        cwd: facts.projectRoot,
+      },
+    };
+  }
+  return targets;
+}
+
+export {
+  inferStscLeafTargets,
+  type StscLeafInferenceFacts,
+  type StscLeafKind,
+  type StscLeafTargetSpec,
+  type StscMetadataConfig,
+  type StscMetadataInput,
+} from './stsc-inference.js';
 
 /**
  * Pure Go module discovery over {@link WorkspaceFs}.
@@ -1413,6 +1599,7 @@ export const TTSC_PREPARE_HOST_OUTPUT_GLOBS: readonly string[] = [
   '**/dist/host-cores.js',
   '**/dist/runner-sizing.js',
   '**/dist/sizing-kernel.js',
+  '**/dist/stsc-inference.js',
 ];
 
 /**

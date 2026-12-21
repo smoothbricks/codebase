@@ -20,6 +20,10 @@
     "tsConfig": {
       "type": "string",
       "description": "TypeScript project config, relative to cwd"
+    },
+    "cleanOutputs": {
+      "type": "boolean",
+      "description": "Remove and recreate compilerOptions.outDir before invoking ttsc."
     }
   },
   "required": ["cwd", "tsConfig"],

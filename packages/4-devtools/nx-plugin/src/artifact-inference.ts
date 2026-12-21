@@ -142,7 +142,12 @@ interface UngatedMetadataShape {
 
 const isParsedPackageManifest = typia.createIs<ParsedPackageManifest>();
 const isArtifactTargetOptions = typia.createIs<ArtifactTargetOptions>();
+interface ArtifactRolesMetadataShape {
+  readonly artifactRoles?: readonly ArtifactRole[];
+}
+
 const isUngatedMetadata = typia.createIs<UngatedMetadataShape>();
+const isArtifactRolesMetadata = typia.createIs<ArtifactRolesMetadataShape>();
 
 /**
  * Normalize a POSIX workspace-relative path (collapsing `.` / `..`, trimming leading `./` and trailing `/`).
@@ -654,6 +659,12 @@ export function classifyProducerArtifactRoles(input: ClassifyProducerInput): rea
     if (!roles.includes(role)) roles.push(role);
   };
 
+  if (isArtifactRolesMetadata(target.metadata) && target.metadata.artifactRoles !== undefined) {
+    for (const role of target.metadata.artifactRoles) {
+      add(role);
+    }
+  }
+
   const hasNativeArchive = normOutputs.some(
     (o) => o.endsWith('.a') || o.endsWith('.o') || o.endsWith('.so') || o.endsWith('.dylib'),
   );
@@ -746,8 +757,20 @@ export function classifyProducerArtifactRoles(input: ClassifyProducerInput): rea
     add('cli-bin');
   }
 
-  if (isDedicatedTsTypesTargetName(targetName) || target.executor === '@smoothbricks/nx-plugin:typescript-emit') {
+  if (
+    isDedicatedTsTypesTargetName(targetName) ||
+    targetName.startsWith('tsc-') ||
+    target.executor === '@smoothbricks/nx-plugin:typescript-emit'
+  ) {
     add('ts-types');
+    if (
+      targetName.startsWith('tsc-') &&
+      /^(?:.*[-_.])?(?:manifest|validator|validators|codegen|schema|gen|generated)(?:[-_.].*)?$/i.test(
+        targetName.slice('tsc-'.length),
+      )
+    ) {
+      add('codegen');
+    }
   } else if (roles.length === 0) {
     const emitsTsc =
       !cmd.includes('--noEmit') &&
@@ -755,6 +778,8 @@ export function classifyProducerArtifactRoles(input: ClassifyProducerInput): rea
         cmd.includes(' tsc ') ||
         cmd.startsWith('ttsc ') ||
         cmd.includes(' ttsc ') ||
+        cmd.startsWith('stsc emit ') ||
+        cmd.includes(' stsc emit ') ||
         cmd.includes('SMOO_TYPECHECK_TSC'));
     const hasDts = normOutputs.some(
       (o) => (o.includes('/dist') || o.startsWith('dist')) && (o.includes('d.ts') || o.includes('d.mts')),
