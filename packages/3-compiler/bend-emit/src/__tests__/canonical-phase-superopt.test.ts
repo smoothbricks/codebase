@@ -1274,9 +1274,10 @@ def collect_empty():
       claimMode: 'proven-kernel',
     });
     const rsEm = book.emit({
-      target: { kind: 'rust-module', modelName: 'wave8_canonical.bend', flags: ['--rust-module'] },
+      target: { kind: 'rust-module', modelName: 'wave8_canonical.bend', flags: ['--rust-module', '--proven-kernel'] },
       functions: fns,
       laws,
+      claimMode: 'proven-kernel',
     });
     if (stsEm.kind !== 'module' || rsEm.kind !== 'module') throw new Error('expected module emission');
 

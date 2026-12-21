@@ -282,7 +282,7 @@ export function pkg_pieces(shards_114: number, has_exc_115: boolean, has_timed_1
     if (pred_250 === 0) {
       return { $: "Con", head: { $: "OrdUnsharded", excl_ser: excl_ser_117 } as const, tail: NIL };
     } else {
-      return cat_p(ord_shards(shards_114, has_exc_115, has_timed_116, excl_ser_117), exc_pieces(shards_114, has_exc_115, has_timed_116, excl_ser_117));
+      return list_append(ord_shards(shards_114, has_exc_115, has_timed_116, excl_ser_117), exc_pieces(shards_114, has_exc_115, has_timed_116, excl_ser_117));
     }
   }
 }

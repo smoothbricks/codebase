@@ -136,7 +136,7 @@ export function infer_t(t_154: Tgt): Tgt {
       const runs_483 = t_154.runs;
       const reads_484 = t_154.reads;
       const deps_485 = t_154.deps;
-      return { $: "Tgt", id: id_479, lang: lang_480, out: out_481, srcs: srcs_482, runs: runs_483, reads: reads_484, deps: cat(reads_484, deps_485), sels: infer_sels(reads_484) } as const;
+      return { $: "Tgt", id: id_479, lang: lang_480, out: out_481, srcs: srcs_482, runs: runs_483, reads: reads_484, deps: list_append(reads_484, deps_485), sels: infer_sels(reads_484) } as const;
     }
   }
 }
@@ -611,7 +611,7 @@ export function items(g_57: List<Tgt>, t_58: Tgt): List<Item> {
       const runs_192 = t_58.runs;
       const deps_194 = t_58.deps;
       const sels_195 = t_58.sels;
-      return cati(src_items(srcs_191), cati(run_items(runs_192), out_items(g_57, deps_194, reach_t(g_57, deps_194), sels_195, ids(g_57))));
+      return list_append(src_items(srcs_191), list_append(run_items(runs_192), out_items(g_57, deps_194, reach_t(g_57, deps_194), sels_195, ids(g_57))));
     }
   }
 }

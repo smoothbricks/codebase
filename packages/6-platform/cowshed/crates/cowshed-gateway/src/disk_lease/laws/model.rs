@@ -1008,20 +1008,11 @@ pub fn admit(
     loop {
         match &*ws_874 {
             List::Nil => {
-                let __res: Adm =
-                    Adm::Adm(hs_878.clone(), m_879, Rc::new(List::Nil), fx_880.clone());
-                if __trmc_h_2.is_empty() {
-                    return __res;
+                let mut __list_2 = Rc::new(List::Nil);
+                while let Some(__h) = __trmc_h_2.pop() {
+                    __list_2 = Rc::new(List::Con(__h, __list_2));
                 }
-                match __res {
-                    Adm::Adm(__rf0, __rf1, __rf2, __rf3) => {
-                        let mut __list_2 = __rf2;
-                        while let Some(__h) = __trmc_h_2.pop() {
-                            __list_2 = Rc::new(List::Con(__h, __list_2));
-                        }
-                        return Adm::Adm(__rf0, __rf1, __list_2, __rf3);
-                    }
-                }
+                return Adm::Adm(hs_878.clone(), m_879, __list_2, fx_880.clone());
             }
             List::Con(h__, t__) => {
                 let head_973: Wt = h__.clone();
@@ -1062,30 +1053,15 @@ pub fn admit(
                                 room_882 = __t8;
                                 continue;
                             } else {
-                                let __res: Adm = Adm::Adm(
-                                    hs_878.clone(),
-                                    m_879,
-                                    Rc::new(List::Con(
-                                        Wt::Wt(ticket_978, cls_979.clone(), share_980.clone()),
-                                        tail_974.clone(),
-                                    )),
-                                    fx_880.clone(),
-                                );
-                                if __trmc_h_2.is_empty() {
-                                    return __res;
+                                let mut __list_2 =
+                                    Rc::new(List::Con(head_973.clone(), tail_974.clone()));
+                                while let Some(__h) = __trmc_h_2.pop() {
+                                    __list_2 = Rc::new(List::Con(__h, __list_2));
                                 }
-                                match __res {
-                                    Adm::Adm(__rf0, __rf1, __rf2, __rf3) => {
-                                        let mut __list_2 = __rf2;
-                                        while let Some(__h) = __trmc_h_2.pop() {
-                                            __list_2 = Rc::new(List::Con(__h, __list_2));
-                                        }
-                                        return Adm::Adm(__rf0, __rf1, __list_2, __rf3);
-                                    }
-                                }
+                                return Adm::Adm(hs_878.clone(), m_879, __list_2, fx_880.clone());
                             }
                         } else {
-                            __trmc_h_2.push(Wt::Wt(ticket_978, cls_979.clone(), share_980.clone()));
+                            __trmc_h_2.push(head_973.clone());
                             let __t0 = tail_974.clone();
                             let __t7 = head_adm(c_875.clone(), tail_974.clone());
                             let __t8 = head_room(hs_878.clone(), tail_974.clone(), cap_876);
@@ -1223,11 +1199,7 @@ pub fn settle_live(
                     Lg::Lg(
                         cap_803,
                         bound_804,
-                        Ph::PhRun(
-                            pc_805.clone(),
-                            Mt::Mt(started_838, members_839, evicted_840),
-                            hs_807.clone(),
-                        ),
+                        Ph::PhRun(pc_805.clone(), mt_806.clone(), hs_807.clone()),
                         ws_808.clone(),
                     ),
                     fx_810,
@@ -1720,28 +1692,15 @@ pub fn evict(mut hs_358: Rc<List<Hd>>, c_359: Cls, o_360: Cls, bound_361: u64, n
     loop {
         match &*hs_358 {
             List::Nil => {
-                let __res: Ev = Ev::Ev(Rc::new(List::Nil), 0u64, Rc::new(List::Nil));
-                if __trmc_h_0.is_empty() && __trmc_h_2.is_empty() && __trmc_a_1 == 0 {
-                    return __res;
+                let mut __list_0 = Rc::new(List::Nil);
+                while let Some(__h) = __trmc_h_0.pop() {
+                    __list_0 = Rc::new(List::Con(__h, __list_0));
                 }
-                match __res {
-                    Ev::Ev(__rf0, __rf1, __rf2) => {
-                        let mut __list_0 = __rf0;
-                        while let Some(__h) = __trmc_h_0.pop() {
-                            __list_0 = Rc::new(List::Con(__h, __list_0));
-                        }
-                        let mut __list_2 = __rf2;
-                        while let Some(__h) = __trmc_h_2.pop() {
-                            __list_2 = Rc::new(List::Con(__h, __list_2));
-                        }
-                        let __sum_1 = if __trmc_a_1 == 0 {
-                            __rf1
-                        } else {
-                            nat_add(__trmc_a_1, __rf1)
-                        };
-                        return Ev::Ev(__list_0, __sum_1, __list_2);
-                    }
+                let mut __list_2 = Rc::new(List::Nil);
+                while let Some(__h) = __trmc_h_2.pop() {
+                    __list_2 = Rc::new(List::Con(__h, __list_2));
                 }
+                return Ev::Ev(__list_0, __trmc_a_1, __list_2);
             }
             List::Con(h__, t__) => {
                 let head_513: Hd = h__.clone();

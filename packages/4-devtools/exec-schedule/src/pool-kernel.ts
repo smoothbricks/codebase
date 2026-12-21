@@ -453,11 +453,7 @@ function find_liveness_go(
 ): number {
   tail: for (;;) {
     if (remaining_772 === 0) {
-      if (done_773) {
-        return cur_776;
-      } else {
-        return cur_776;
-      }
+      return cur_776;
     } else {
       const pred_1288: number = remaining_772 - 1;
       if (done_773) {
@@ -651,11 +647,7 @@ export function lease_remaining_ms(due_666: number, now_667: number): number {
 
 export function lease_look_at(at_658: number, now_659: number, looked_660: number): number {
   return (now_659 > looked_660 ? now_659 - looked_660 : 0) > 20000
-    ? at_658 > (now_659 > 10000 ? now_659 - 10000 : 0)
-      ? at_658
-      : now_659 > 10000
-        ? now_659 - 10000
-        : 0
+    ? Math.max(at_658, now_659 > 10000 ? now_659 - 10000 : 0)
     : at_658;
 }
 
@@ -842,52 +834,30 @@ function stage_after(
         switch (st_882.$) {
           case 'StageStop': {
             const reason_1383: StageWait = st_882.reason;
-            const __res: StageResult = {
+            return {
               $: 'StageResult',
-              grants: NIL,
+              grants: __trmc_head_0,
               waiting: reason_1383,
               free_slots: free_slots_883,
               held_kib: held_kib_886,
             };
-            if (__trmc_last_0 !== null) {
-              __trmc_last_0.tail = __res.grants;
-              return {
-                $: 'StageResult',
-                grants: __trmc_head_0,
-                waiting: __res.waiting,
-                free_slots: __res.free_slots,
-                held_kib: __res.held_kib,
-              };
-            }
-            return __res;
           }
           case 'StageTake': {
             const grant_1389: StageGrant = st_882.grant;
-            const id_1393: number = grant_1389.id;
             const slots_1394: number = grant_1389.slots;
             const mem_kib_1395: number = grant_1389.mem_kib;
-            const __res: StageResult = {
+            let __out_0: List<StageGrant> = { $: 'Con', head: grant_1389, tail: NIL };
+            if (__trmc_last_0 !== null) {
+              __trmc_last_0.tail = __out_0;
+              __out_0 = __trmc_head_0;
+            }
+            return {
               $: 'StageResult',
-              grants: {
-                $: 'Con',
-                head: { $: 'StageGrant', id: id_1393, slots: slots_1394, mem_kib: mem_kib_1395 },
-                tail: NIL,
-              },
+              grants: __out_0,
               waiting: { $: 'StageWaitNone' },
               free_slots: free_slots_883 > slots_1394 ? free_slots_883 - slots_1394 : 0,
               held_kib: nat_add(held_kib_886, mem_kib_1395),
             };
-            if (__trmc_last_0 !== null) {
-              __trmc_last_0.tail = __res.grants;
-              return {
-                $: 'StageResult',
-                grants: __trmc_head_0,
-                waiting: __res.waiting,
-                free_slots: __res.free_slots,
-                held_kib: __res.held_kib,
-              };
-            }
-            return __res;
           }
         }
       }
@@ -897,33 +867,21 @@ function stage_after(
         switch (st_882.$) {
           case 'StageStop': {
             const reason_1406: StageWait = st_882.reason;
-            const __res: StageResult = {
+            return {
               $: 'StageResult',
-              grants: NIL,
+              grants: __trmc_head_0,
               waiting: reason_1406,
               free_slots: free_slots_883,
               held_kib: held_kib_886,
             };
-            if (__trmc_last_0 !== null) {
-              __trmc_last_0.tail = __res.grants;
-              return {
-                $: 'StageResult',
-                grants: __trmc_head_0,
-                waiting: __res.waiting,
-                free_slots: __res.free_slots,
-                held_kib: __res.held_kib,
-              };
-            }
-            return __res;
           }
           case 'StageTake': {
             const grant_1412: StageGrant = st_882.grant;
-            const id_1416: number = grant_1412.id;
             const slots_1417: number = grant_1412.slots;
             const mem_kib_1418: number = grant_1412.mem_kib;
             const __node_0: { $: 'Con'; head: StageGrant; tail: List<StageGrant> } = {
               $: 'Con',
-              head: { $: 'StageGrant', id: id_1416, slots: slots_1417, mem_kib: mem_kib_1418 },
+              head: grant_1412,
               tail: NIL,
             };
             if (__trmc_last_0 !== null) {
@@ -997,24 +955,7 @@ export function release_holder(
   tail: for (;;) {
     switch (hs_511.$) {
       case 'Nil': {
-        const __res: ReleaseResult = {
-          $: 'ReleaseResult',
-          released: false,
-          free: free_509,
-          held_kib: held_kib_510,
-          holders: NIL,
-        };
-        if (__trmc_last_3 !== null) {
-          __trmc_last_3.tail = __res.holders;
-          return {
-            $: 'ReleaseResult',
-            released: __res.released,
-            free: __res.free,
-            held_kib: __res.held_kib,
-            holders: __trmc_head_3,
-          };
-        }
-        return __res;
+        return { $: 'ReleaseResult', released: false, free: free_509, held_kib: held_kib_510, holders: __trmc_head_3 };
       }
       case 'Con': {
         const head_952: Holder = hs_511.head;
@@ -1022,33 +963,22 @@ export function release_holder(
         const id_958: number = head_952.id;
         const tokens_959: number = head_952.tokens;
         const charge_kib_960: number = head_952.charge_kib;
-        const exclusive_961: boolean = head_952.exclusive;
         const __mc_0: boolean = id_508 === id_958;
         if (__mc_0) {
-          const __res: ReleaseResult = {
+          let __out_3: List<Holder> = tail_953;
+          if (__trmc_last_3 !== null) {
+            __trmc_last_3.tail = __out_3;
+            __out_3 = __trmc_head_3;
+          }
+          return {
             $: 'ReleaseResult',
             released: true,
             free: nat_add(free_509, tokens_959),
             held_kib: held_kib_510 > charge_kib_960 ? held_kib_510 - charge_kib_960 : 0,
-            holders: tail_953,
+            holders: __out_3,
           };
-          if (__trmc_last_3 !== null) {
-            __trmc_last_3.tail = __res.holders;
-            return {
-              $: 'ReleaseResult',
-              released: __res.released,
-              free: __res.free,
-              held_kib: __res.held_kib,
-              holders: __trmc_head_3,
-            };
-          }
-          return __res;
         } else {
-          const __node_3: { $: 'Con'; head: Holder; tail: List<Holder> } = {
-            $: 'Con',
-            head: { $: 'Holder', id: id_958, tokens: tokens_959, charge_kib: charge_kib_960, exclusive: exclusive_961 },
-            tail: NIL,
-          };
+          const __node_3: { $: 'Con'; head: Holder; tail: List<Holder> } = { $: 'Con', head: head_952, tail: NIL };
           if (__trmc_last_3 !== null) {
             __trmc_last_3.tail = __node_3;
           } else {
@@ -1106,10 +1036,6 @@ function locks_disjoint(a_238: List<number>, b_239: List<number>): boolean {
       }
     }
   }
-}
-
-function locks_union(a_1038: List<number>, b_1039: List<number>): List<number> {
-  return list_append_Nat(a_1038, b_1039);
 }
 
 function ceil_div(num_2093: number, denom_2094: number): number {
@@ -1214,9 +1140,7 @@ function fit_flat(f_1937: number, most_1938: number, room_kib_1939: number): num
 
 function fit_prop_pos(p1_2084: number, m1_2085: number, most_2086: number, room_kib_2087: number): number {
   return nat_add(p1_2084, 1) <= room_kib_2087
-    ? most_2086 < nat_div(nat_mul(room_kib_2087, nat_add(m1_2085, 1)), nat_add(p1_2084, 1))
-      ? most_2086
-      : nat_div(nat_mul(room_kib_2087, nat_add(m1_2085, 1)), nat_add(p1_2084, 1))
+    ? Math.min(most_2086, nat_div(nat_mul(room_kib_2087, nat_add(m1_2085, 1)), nat_add(p1_2084, 1)))
     : 0;
 }
 
@@ -1647,88 +1571,43 @@ function admit_after(
         switch (st_1524.$) {
           case 'Stop': {
             const reason_1727: WaitReason = st_1524.reason;
-            const __res: AdmitResult = {
+            return {
               $: 'AdmitResult',
-              grants: NIL,
+              grants: __trmc_head_0,
               waiting: first_wait(wait_acc_1533, reason_1727),
               needs_cpu: reason_needs_cpu(reason_1727),
               free: free_1525,
               held_kib: held_kib_1528,
             };
-            if (__trmc_last_0 !== null) {
-              __trmc_last_0.tail = __res.grants;
-              return {
-                $: 'AdmitResult',
-                grants: __trmc_head_0,
-                waiting: __res.waiting,
-                needs_cpu: __res.needs_cpu,
-                free: __res.free,
-                held_kib: __res.held_kib,
-              };
-            }
-            return __res;
           }
           case 'Skip': {
             const reason_1741: WaitReason = st_1524.reason;
-            const __res: AdmitResult = {
+            return {
               $: 'AdmitResult',
-              grants: NIL,
+              grants: __trmc_head_0,
               waiting: first_wait(wait_acc_1533, reason_1741),
               needs_cpu: false,
               free: free_1525,
               held_kib: held_kib_1528,
             };
-            if (__trmc_last_0 !== null) {
-              __trmc_last_0.tail = __res.grants;
-              return {
-                $: 'AdmitResult',
-                grants: __trmc_head_0,
-                waiting: __res.waiting,
-                needs_cpu: __res.needs_cpu,
-                free: __res.free,
-                held_kib: __res.held_kib,
-              };
-            }
-            return __res;
           }
           case 'Take': {
             const grant_1753: Grant = st_1524.grant;
-            const id_1761: number = grant_1753.id;
             const tokens_1762: number = grant_1753.tokens;
             const charge_kib_1763: number = grant_1753.charge_kib;
-            const oversized_1764: boolean = grant_1753.oversized;
-            const locks_1765: List<number> = grant_1753.locks;
-            const __res: AdmitResult = {
+            let __out_0: List<Grant> = { $: 'Con', head: grant_1753, tail: NIL };
+            if (__trmc_last_0 !== null) {
+              __trmc_last_0.tail = __out_0;
+              __out_0 = __trmc_head_0;
+            }
+            return {
               $: 'AdmitResult',
-              grants: {
-                $: 'Con',
-                head: {
-                  $: 'Grant',
-                  id: id_1761,
-                  tokens: tokens_1762,
-                  charge_kib: charge_kib_1763,
-                  oversized: oversized_1764,
-                  locks: locks_1765,
-                },
-                tail: NIL,
-              },
+              grants: __out_0,
               waiting: wait_acc_1533,
               needs_cpu: false,
               free: free_1525 > tokens_1762 ? free_1525 - tokens_1762 : 0,
               held_kib: nat_add(held_kib_1528, charge_kib_1763),
             };
-            if (__trmc_last_0 !== null) {
-              __trmc_last_0.tail = __res.grants;
-              return {
-                $: 'AdmitResult',
-                grants: __trmc_head_0,
-                waiting: __res.waiting,
-                needs_cpu: __res.needs_cpu,
-                free: __res.free,
-                held_kib: __res.held_kib,
-              };
-            }
-            return __res;
           }
         }
       }
@@ -1740,48 +1619,24 @@ function admit_after(
             const reason_1808: WaitReason = st_1524.reason;
             switch (reason_1808.$) {
               case 'WaitNone': {
-                const __res: AdmitResult = {
+                return {
                   $: 'AdmitResult',
-                  grants: NIL,
+                  grants: __trmc_head_0,
                   waiting: first_wait(wait_acc_1533, { $: 'WaitNone' }),
                   needs_cpu: false,
                   free: free_1525,
                   held_kib: held_kib_1528,
                 };
-                if (__trmc_last_0 !== null) {
-                  __trmc_last_0.tail = __res.grants;
-                  return {
-                    $: 'AdmitResult',
-                    grants: __trmc_head_0,
-                    waiting: __res.waiting,
-                    needs_cpu: __res.needs_cpu,
-                    free: __res.free,
-                    held_kib: __res.held_kib,
-                  };
-                }
-                return __res;
               }
               case 'WaitCpu': {
-                const __res: AdmitResult = {
+                return {
                   $: 'AdmitResult',
-                  grants: NIL,
+                  grants: __trmc_head_0,
                   waiting: first_wait(wait_acc_1533, { $: 'WaitCpu' }),
                   needs_cpu: true,
                   free: free_1525,
                   held_kib: held_kib_1528,
                 };
-                if (__trmc_last_0 !== null) {
-                  __trmc_last_0.tail = __res.grants;
-                  return {
-                    $: 'AdmitResult',
-                    grants: __trmc_head_0,
-                    waiting: __res.waiting,
-                    needs_cpu: __res.needs_cpu,
-                    free: __res.free,
-                    held_kib: __res.held_kib,
-                  };
-                }
-                return __res;
               }
               case 'WaitMemory': {
                 if (allow_backfill_1532) {
@@ -1806,93 +1661,45 @@ function admit_after(
                   wait_acc_1533 = __t10;
                   continue tail;
                 } else {
-                  const __res: AdmitResult = {
+                  return {
                     $: 'AdmitResult',
-                    grants: NIL,
+                    grants: __trmc_head_0,
                     waiting: first_wait(wait_acc_1533, { $: 'WaitMemory' }),
                     needs_cpu: false,
                     free: free_1525,
                     held_kib: held_kib_1528,
                   };
-                  if (__trmc_last_0 !== null) {
-                    __trmc_last_0.tail = __res.grants;
-                    return {
-                      $: 'AdmitResult',
-                      grants: __trmc_head_0,
-                      waiting: __res.waiting,
-                      needs_cpu: __res.needs_cpu,
-                      free: __res.free,
-                      held_kib: __res.held_kib,
-                    };
-                  }
-                  return __res;
                 }
               }
               case 'WaitAlone': {
-                const __res: AdmitResult = {
+                return {
                   $: 'AdmitResult',
-                  grants: NIL,
+                  grants: __trmc_head_0,
                   waiting: first_wait(wait_acc_1533, { $: 'WaitAlone' }),
                   needs_cpu: false,
                   free: free_1525,
                   held_kib: held_kib_1528,
                 };
-                if (__trmc_last_0 !== null) {
-                  __trmc_last_0.tail = __res.grants;
-                  return {
-                    $: 'AdmitResult',
-                    grants: __trmc_head_0,
-                    waiting: __res.waiting,
-                    needs_cpu: __res.needs_cpu,
-                    free: __res.free,
-                    held_kib: __res.held_kib,
-                  };
-                }
-                return __res;
               }
               case 'WaitSettle': {
-                const __res: AdmitResult = {
+                return {
                   $: 'AdmitResult',
-                  grants: NIL,
+                  grants: __trmc_head_0,
                   waiting: first_wait(wait_acc_1533, { $: 'WaitSettle' }),
                   needs_cpu: false,
                   free: free_1525,
                   held_kib: held_kib_1528,
                 };
-                if (__trmc_last_0 !== null) {
-                  __trmc_last_0.tail = __res.grants;
-                  return {
-                    $: 'AdmitResult',
-                    grants: __trmc_head_0,
-                    waiting: __res.waiting,
-                    needs_cpu: __res.needs_cpu,
-                    free: __res.free,
-                    held_kib: __res.held_kib,
-                  };
-                }
-                return __res;
               }
               case 'WaitLock': {
-                const __res: AdmitResult = {
+                return {
                   $: 'AdmitResult',
-                  grants: NIL,
+                  grants: __trmc_head_0,
                   waiting: first_wait(wait_acc_1533, { $: 'WaitLock' }),
                   needs_cpu: false,
                   free: free_1525,
                   held_kib: held_kib_1528,
                 };
-                if (__trmc_last_0 !== null) {
-                  __trmc_last_0.tail = __res.grants;
-                  return {
-                    $: 'AdmitResult',
-                    grants: __trmc_head_0,
-                    waiting: __res.waiting,
-                    needs_cpu: __res.needs_cpu,
-                    free: __res.free,
-                    held_kib: __res.held_kib,
-                  };
-                }
-                return __res;
               }
             }
           }
@@ -1923,57 +1730,25 @@ function admit_after(
             const grant_1875: Grant = st_1524.grant;
             const stop_after_1876: boolean = st_1524.stop_after;
             const stop_reason_1877: WaitReason = st_1524.stop_reason;
-            const id_1883: number = grant_1875.id;
             const tokens_1884: number = grant_1875.tokens;
             const charge_kib_1885: number = grant_1875.charge_kib;
-            const oversized_1886: boolean = grant_1875.oversized;
             const locks_1887: List<number> = grant_1875.locks;
             if (stop_after_1876) {
-              const __res: AdmitResult = {
+              let __out_0: List<Grant> = { $: 'Con', head: grant_1875, tail: NIL };
+              if (__trmc_last_0 !== null) {
+                __trmc_last_0.tail = __out_0;
+                __out_0 = __trmc_head_0;
+              }
+              return {
                 $: 'AdmitResult',
-                grants: {
-                  $: 'Con',
-                  head: {
-                    $: 'Grant',
-                    id: id_1883,
-                    tokens: tokens_1884,
-                    charge_kib: charge_kib_1885,
-                    oversized: oversized_1886,
-                    locks: locks_1887,
-                  },
-                  tail: NIL,
-                },
+                grants: __out_0,
                 waiting: first_wait(wait_acc_1533, stop_reason_1877),
                 needs_cpu: false,
                 free: free_1525 > tokens_1884 ? free_1525 - tokens_1884 : 0,
                 held_kib: nat_add(held_kib_1528, charge_kib_1885),
               };
-              if (__trmc_last_0 !== null) {
-                __trmc_last_0.tail = __res.grants;
-                return {
-                  $: 'AdmitResult',
-                  grants: __trmc_head_0,
-                  waiting: __res.waiting,
-                  needs_cpu: __res.needs_cpu,
-                  free: __res.free,
-                  held_kib: __res.held_kib,
-                };
-              }
-              return __res;
             } else {
-              const c1__: List<number> = locks_union(locks_1887, active_locks_1530);
-              const __node_0: { $: 'Con'; head: Grant; tail: List<Grant> } = {
-                $: 'Con',
-                head: {
-                  $: 'Grant',
-                  id: id_1883,
-                  tokens: tokens_1884,
-                  charge_kib: charge_kib_1885,
-                  oversized: oversized_1886,
-                  locks: locks_1887,
-                },
-                tail: NIL,
-              };
+              const __node_0: { $: 'Con'; head: Grant; tail: List<Grant> } = { $: 'Con', head: grant_1875, tail: NIL };
               if (__trmc_last_0 !== null) {
                 __trmc_last_0.tail = __node_0;
               } else {
@@ -1988,13 +1763,13 @@ function admit_after(
                 cap_kib_1527,
                 nat_add(held_kib_1528, charge_kib_1885),
                 nat_add(holders_1529, 1),
-                c1__,
+                list_append_Nat(locks_1887, active_locks_1530),
                 lendable_1531,
               );
               const __t2: number = free_1525 > tokens_1884 ? free_1525 - tokens_1884 : 0;
               const __t5: number = nat_add(held_kib_1528, charge_kib_1885);
               const __t6: number = nat_add(holders_1529, 1);
-              const __t7: List<number> = c1__;
+              const __t7: List<number> = list_append_Nat(locks_1887, active_locks_1530);
               rest_1523 = __t0;
               st_1524 = __t1;
               free_1525 = __t2;

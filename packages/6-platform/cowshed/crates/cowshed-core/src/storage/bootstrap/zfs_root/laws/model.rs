@@ -449,7 +449,7 @@ pub fn root_names(r_64: R) -> Rc<List<u64>> {
             let parents_154: Rc<List<u64>> = f1__.clone();
             return Rc::new(List::Con(
                 pool_153,
-                cat(parents_154, Rc::new(List::Con(0u64, Rc::new(List::Nil)))),
+                list_append(&parents_154, Rc::new(List::Con(0u64, Rc::new(List::Nil)))),
             ));
         }
     }
@@ -507,7 +507,7 @@ pub fn parent(c_28: Named, d_29: Named) -> Parent {
             let root_48: R = f0__.clone();
             match &d_29 {
                 Named::Unnamed => {
-                    return Parent::Agreed(Named::Name(root_48.clone()));
+                    return Parent::Agreed(c_28.clone());
                 }
                 Named::Name(f0__) => {
                     let root_52: R = f0__.clone();

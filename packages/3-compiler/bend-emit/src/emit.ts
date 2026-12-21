@@ -24,13 +24,10 @@ import {
   type AdtTy,
   BEND_REVISION,
   calls,
-  children,
   collectNatOps,
   collectU32Ops,
   type CompiledMachine,
   compilerState,
-  type Expr,
-  exprDirectCalls,
   type Fn,
   type H,
   id,
@@ -44,19 +41,12 @@ import {
   Refused,
   resetCompilerState,
   showRawTy,
-  type Stmt,
   type Ty,
   tyName,
   type U32Op,
   type Val,
 } from './phases/ir.js';
-import {
-  lower,
-  matchOptionTrmcStep,
-  matchRecordTrmcStmt,
-  matchRightFoldStep,
-  pruneLiveLoweredFns,
-} from './phases/loop-superopt.js';
+import { lower, pruneLiveLoweredFns } from './phases/loop-superopt.js';
 import type { StsNatRepr } from './phases/sts-analysis.js';
 import {
   generateSkeletons,
@@ -742,8 +732,6 @@ function emitBook({
       refuse(`${targetLabel} requires at least one exported function (--fns)`);
     }
     const exported = new Set<string>();
-    const reachable = new Set<string>();
-    const q: string[] = [];
     for (const fnName of functions) {
       if (INTRINSIC.has(fnName)) {
         refuse(`${targetLabel} cannot export intrinsic ${fnName} directly (wrap it in a def)`);
@@ -752,80 +740,10 @@ function emitBook({
         refuse(`${targetLabel}: function ${fnName} not found`);
       }
       exported.add(fnName);
-      if (!reachable.has(fnName)) {
-        reachable.add(fnName);
-        q.push(fnName);
-      }
     }
     const supportsRecTrmc =
       target.kind === 'sts-module' || target.kind === 'ts-module' || target.kind === 'rust-module';
-    const runtimeCallsOf = (fnItem: Fn): Set<string> => {
-      if (
-        !supportsRecTrmc ||
-        (fnItem.recordTrmc === undefined && fnItem.optionTrmc === undefined && fnItem.rightFold === undefined)
-      ) {
-        return new Set(calls(fnItem.body));
-      }
-      const acc = new Set<string>();
-      const walkE = (e: Expr): void => {
-        if (e.k === 'call') acc.add(e.f);
-        for (const ch of children(e)) walkE(ch);
-      };
-      const walkS = (st: Stmt): void => {
-        if (fnItem.recordTrmc !== undefined) {
-          const step = matchRecordTrmcStmt(st, fnItem.name, fnItem.recordTrmc);
-          if (step !== null) {
-            for (const u of step.updates) {
-              if (u.k === 'cons') walkE(u.elem);
-              else if (u.k === 'add') walkE(u.delta);
-            }
-            for (const arg of step.selfArgs) walkE(arg);
-            return;
-          }
-        }
-        if (st.k === 'ret') {
-          if (fnItem.optionTrmc !== undefined) {
-            const step = matchOptionTrmcStep(st.e, fnItem.name, fnItem.optionTrmc);
-            if (step !== null) {
-              walkE(step.elem);
-              for (const arg of step.selfArgs) walkE(arg);
-              return;
-            }
-          }
-          if (fnItem.rightFold !== undefined) {
-            const step = matchRightFoldStep(st.e, fnItem.name, fnItem.rightFold);
-            if (step !== null) {
-              if (fnItem.rightFold.k === 'call') acc.add(fnItem.rightFold.stepFn);
-              for (const ce of step.capturedExprs) walkE(ce);
-              for (const arg of step.selfArgs) walkE(arg);
-              return;
-            }
-          }
-          walkE(st.e);
-        } else if (st.k === 'let') {
-          walkE(st.e);
-          walkS(st.body);
-        } else if (st.k === 'match') {
-          for (const a of st.arms) walkS(a.body);
-          if (st.dflt !== null) walkS(st.dflt);
-        }
-      };
-      walkS(fnItem.body);
-      return acc;
-    };
-    while (q.length > 0) {
-      const k = q.pop();
-      if (k === undefined) continue;
-      const f = loweredMap.get(k);
-      if (f === undefined) continue;
-      for (const callee of runtimeCallsOf(f)) {
-        if (!reachable.has(callee) && loweredMap.has(callee)) {
-          reachable.add(callee);
-          q.push(callee);
-        }
-      }
-    }
-    const kFns = lowered.filter((f) => reachable.has(f.name));
+    const kFns = pruneLiveLoweredFns(lowered, exported, supportsRecTrmc);
     const kTypes = collectTypes({ fns: kFns, laws: [], cases: new Map() });
     const kNatOps = collectNatOps({ fns: kFns, laws: [] });
     const kU32Ops = collectU32Ops({ fns: kFns, laws: [] });
@@ -871,28 +789,7 @@ function emitBook({
           u32Ops: k.u32Ops,
         };
       })()
-    : (() => {
-        const supportsExtTrmc = target.kind === 'rust-module' || target.kind === 'ts-module';
-        const lawDirectCalls = new Set<string>();
-        for (const l of laws) {
-          for (const h of l.hyps) {
-            for (const fn of exprDirectCalls(h.a)) lawDirectCalls.add(fn);
-            for (const fn of exprDirectCalls(h.b)) lawDirectCalls.add(fn);
-          }
-          for (const fn of exprDirectCalls(l.a)) lawDirectCalls.add(fn);
-          for (const fn of exprDirectCalls(l.b)) lawDirectCalls.add(fn);
-        }
-        const seeds = new Set<string>([...functions, ...machineFns, ...lawDirectCalls]);
-        if (seeds.size === 0) return prog;
-        const liveFns = pruneLiveLoweredFns(lowered, seeds, supportsExtTrmc);
-        const liveBase = { fns: liveFns, laws, cases };
-        return {
-          ...prog,
-          fns: liveFns,
-          natOps: collectNatOps(liveBase),
-          u32Ops: collectU32Ops(liveBase),
-        };
-      })();
+    : prog;
 
   if (target.kind === 'go-module') {
     const source = emitGo(emitProg, `// ${model}// ${emittedBy}`);

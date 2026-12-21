@@ -445,7 +445,7 @@ pub fn root_names(r_109: R) -> Rc<List<u64>> {
             let parents_156: Rc<List<u64>> = f1__.clone();
             return Rc::new(List::Con(
                 pool_155,
-                cat(parents_156, Rc::new(List::Con(0u64, Rc::new(List::Nil)))),
+                list_append(&parents_156, Rc::new(List::Con(0u64, Rc::new(List::Nil)))),
             ));
         }
     }
