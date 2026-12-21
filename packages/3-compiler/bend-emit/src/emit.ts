@@ -623,7 +623,7 @@ function ctorFieldsForScrut(k: string, scrut: Ty): CtorField[] {
 type Rel = '==' | '!=' | '<=' | '<' | '>=' | '>';
 type NatBinOp =
   'add' | 'sub' | 'mul' | 'div' | 'mod' | 'min' | 'max' | 'bit_and' | 'bit_or' | 'bit_xor' | 'shl' | 'shr' | 'pow';
-type NatUnOp = 'double' | 'tri' | 'popcount' | 'ctz_z0' | 'ctz_z64';
+type NatUnOp = 'double' | 'tri' | 'popcount' | 'ctz_z0' | 'ctz_z64' | 'bit_len' | 'log2';
 type U32BinOp = 'add' | 'sub' | 'mul' | 'div' | 'mod' | 'bit_and' | 'bit_or' | 'bit_xor' | 'min' | 'max';
 type U32UnOp = 'inc' | 'not' | 'shl1' | 'shr1';
 type U32ShiftOp = 'shl' | 'shr';
@@ -657,6 +657,17 @@ type Stmt =
   | { k: 'unreachable' }
   | { k: 'match'; scrut: string; ty: Ty; arms: Arm[]; dflt: Stmt | null };
 
+type RecordTrmcWrapper = { readonly elemIdx: number; readonly recIdx: number };
+type RecordTrmcSpec = {
+  readonly adt: AdtTy;
+  readonly ctor: string;
+  readonly fields: readonly { readonly name: string; readonly ty: Ty }[];
+  readonly listFieldIdx: number;
+  readonly listFieldName: string;
+  readonly elTy: Ty;
+  readonly wrappers: ReadonlyMap<string, RecordTrmcWrapper>;
+};
+
 type Fn = {
   name: string;
   params: Param[];
@@ -665,6 +676,7 @@ type Fn = {
   recursive: boolean;
   tailRecursive: boolean;
   trmc?: boolean;
+  recordTrmc?: RecordTrmcSpec;
   additiveAcc?: { name: string; rawName: string; ty: Ty };
   gooseBody?: Stmt;
 };
@@ -1160,6 +1172,26 @@ function evalNatBin(op: NatBinOp, a: number, b: number): number {
 function evalNatUn(op: NatUnOp, a: number): number {
   if (op === 'double') return a + a;
   if (op === 'tri') return a <= 1 ? 0 : Number((BigInt(a) * BigInt(a - 1)) / 2n);
+  if (op === 'bit_len') {
+    if (a === 0) return 0;
+    let x = BigInt(a);
+    let c = 0;
+    while (x > 0n) {
+      x >>= 1n;
+      c += 1;
+    }
+    return c;
+  }
+  if (op === 'log2') {
+    if (a <= 1) return 0;
+    let x = BigInt(a);
+    let c = 0;
+    while (x > 1n) {
+      x >>= 1n;
+      c += 1;
+    }
+    return c;
+  }
   if (op === 'popcount') {
     let x = BigInt(a);
     let c = 0;
@@ -2284,8 +2316,6 @@ function structuralNatUnary(f: Fn): Expr | undefined {
     }
     return undefined;
   }
-  if (zVal !== 0) return undefined;
-
   const readZeroSucc = (st: Stmt, scrutName: string): { readonly zeroBody: Stmt; readonly succArm: Arm } | null => {
     if (st.k !== 'match' || st.scrut !== scrutName || !isExhaustiveNatMatch(st)) return null;
     let zeroBody: Stmt | undefined;
@@ -2298,35 +2328,67 @@ function structuralNatUnary(f: Fn): Expr | undefined {
     return { zeroBody, succArm };
   };
 
+  const baseConsts: number[] = [zVal];
   let curStmt: Stmt = s0.body;
   let curScrut: string = p0.n;
-  let step = 1;
-  let allZero = true;
-  let allIdentityRem = true;
-  while (step <= 64) {
+  while (baseConsts.length < 64) {
     const zs = readZeroSucc(curStmt, curScrut);
     if (zs === null) return undefined;
     const pk = zs.succArm.binds[0];
     const armConst = stmtConstNat(zs.zeroBody);
-    if (armConst === null || pk === undefined) return undefined;
-    if (armConst !== 0) allZero = false;
-    if (armConst !== step) allIdentityRem = false;
-    if (!allZero && !allIdentityRem) return undefined;
-    step += 1;
+    if (armConst === null || armConst < 0 || pk === undefined) return undefined;
+    baseConsts.push(armConst);
     if (zs.succArm.body.k === 'ret') {
       const pc = extractPlusConst(zs.succArm.body.e);
-      if (allZero && pc !== null && pc.offset === 1 && isSelfCallOn(pc.base, pk.n)) {
-        if ((step & (step - 1)) === 0) {
-          const shift = 31 - Math.clz32(step);
-          return { k: 'natbin', op: 'shr', a: { k: 'var', n: a.name, ty: NAT }, b: { k: 'nat', v: shift } };
+      if (pc === null || !isSelfCallOn(pc.base, pk.n)) return undefined;
+      const k = baseConsts.length;
+      const m = pc.offset;
+      const c0 = baseConsts[0] ?? 0;
+      const xVar: Expr = { k: 'var', n: a.name, ty: NAT };
+      const mkQuot = (num: Expr): Expr =>
+        (k & (k - 1)) === 0
+          ? { k: 'natbin', op: 'shr', a: num, b: { k: 'nat', v: 31 - Math.clz32(k) } }
+          : { k: 'natbin', op: 'div', a: num, b: { k: 'nat', v: k } };
+      const mkRem = (num: Expr): Expr =>
+        (k & (k - 1)) === 0
+          ? { k: 'natbin', op: 'bit_and', a: num, b: { k: 'nat', v: k - 1 } }
+          : { k: 'natbin', op: 'mod', a: num, b: { k: 'nat', v: k } };
+      const scaleAdd = (base: number, factor: number, core: Expr): Expr => {
+        const scaled: Expr =
+          factor === 1
+            ? core
+            : factor === 2
+              ? { k: 'natun', op: 'double', a: core }
+              : { k: 'natbin', op: 'mul', a: { k: 'nat', v: factor }, b: core };
+        return base === 0 ? scaled : { k: 'natbin', op: 'add', a: { k: 'nat', v: base }, b: scaled };
+      };
+      if (m >= 1) {
+        if (baseConsts.every((v) => v === c0)) {
+          return scaleAdd(c0, m, mkQuot(xVar));
         }
-        return { k: 'natbin', op: 'div', a: { k: 'var', n: a.name, ty: NAT }, b: { k: 'nat', v: step } };
+        const split = baseConsts.findIndex((v) => v !== c0);
+        if (split >= 1 && split < k && baseConsts.slice(split).every((v) => v === c0 + m)) {
+          const bias = k - split;
+          return scaleAdd(c0, m, mkQuot({ k: 'natbin', op: 'add', a: xVar, b: { k: 'nat', v: bias } }));
+        }
+        return undefined;
       }
-      if (allIdentityRem && pc !== null && pc.offset === 0 && isSelfCallOn(pc.base, pk.n)) {
-        if ((step & (step - 1)) === 0) {
-          return { k: 'natbin', op: 'bit_and', a: { k: 'var', n: a.name, ty: NAT }, b: { k: 'nat', v: step - 1 } };
+      if (m === 0 && k >= 2) {
+        const d = (baseConsts[1] ?? c0) - c0;
+        if (d > 0 && baseConsts.every((v, idx) => v === c0 + d * idx)) {
+          return scaleAdd(c0, d, mkRem(xVar));
         }
-        return { k: 'natbin', op: 'mod', a: { k: 'var', n: a.name, ty: NAT }, b: { k: 'nat', v: step } };
+        if (d < 0 && baseConsts.every((v, idx) => v === c0 + d * idx)) {
+          const absD = -d;
+          const rem = mkRem(xVar);
+          const scaled: Expr =
+            absD === 1
+              ? rem
+              : absD === 2
+                ? { k: 'natun', op: 'double', a: rem }
+                : { k: 'natbin', op: 'mul', a: { k: 'nat', v: absD }, b: rem };
+          return { k: 'natbin', op: 'sub', a: { k: 'nat', v: c0 }, b: scaled };
+        }
       }
       return undefined;
     }
@@ -2412,8 +2474,8 @@ function verifyBinCandidate(fns: ReadonlyMap<string, Fn>, f: Fn, op: NatBinOp, s
 
 function verifyUnCandidate(fns: ReadonlyMap<string, Fn>, f: Fn, op: NatUnOp): boolean {
   const values: number[] = [];
-  for (let u = 0; u <= 64; u++) values.push(u);
-  for (const [x] of pairs(900004n, 64, 256n)) values.push(x);
+  for (let u = 0; u <= 128; u++) values.push(u);
+  for (const [x] of pairs(900004n, 64, 512n)) values.push(x);
   try {
     for (const u of values) {
       if (evalFn(fns, f, [u]) !== evalNatUn(op, u)) return false;
@@ -2422,6 +2484,188 @@ function verifyUnCandidate(fns: ReadonlyMap<string, Fn>, f: Fn, op: NatUnOp): bo
   } catch {
     return false;
   }
+}
+
+function isPureFuelHalvingHelper(
+  fns: ReadonlyMap<string, Fn>,
+  helper: Fn,
+  fuelIdx: number,
+  valIdx: number,
+  accIdx: number,
+): boolean {
+  const fuelParam = helper.params[fuelIdx];
+  const valParam = helper.params[valIdx];
+  const accParam = accIdx >= 0 ? helper.params[accIdx] : undefined;
+  if (fuelParam === undefined || valParam === undefined || (accIdx >= 0 && accParam === undefined)) return false;
+
+  const isSafeHalvingSubtree = (e: Expr, allowedVars: ReadonlySet<string>): boolean => {
+    switch (e.k) {
+      case 'var':
+        return allowedVars.has(e.n);
+      case 'nat':
+        return e.v >= 0 && e.v <= 2;
+      case 'natun':
+        return e.op === 'double' && isSafeHalvingSubtree(e.a, allowedVars);
+      case 'natbin':
+        if (e.op === 'add' || e.op === 'sub' || e.op === 'shr' || e.op === 'div') {
+          return isSafeHalvingSubtree(e.a, allowedVars) && isSafeHalvingSubtree(e.b, allowedVars);
+        }
+        return false;
+      case 'call': {
+        if (e.f === helper.name) return false;
+        const callee = fns.get(e.f);
+        if (callee === undefined || callee.recursive || callee.params.length !== 1 || callee.ret.k !== 'nat') {
+          return false;
+        }
+        const arg0 = e.args[0];
+        if (arg0 === undefined || !isSafeHalvingSubtree(arg0, allowedVars)) return false;
+        const pName = callee.params[0]?.name;
+        return pName !== undefined && callee.body.k === 'ret' && isSafeHalvingSubtree(callee.body.e, new Set([pName]));
+      }
+      default:
+        return false;
+    }
+  };
+
+  const isBaseLeafStmt = (st: Stmt): boolean => {
+    if (st.k !== 'ret') return false;
+    if (exprCalls(st.e, helper.name)) return false;
+    if (accParam === undefined) return stmtConstNat(st) !== null;
+    const pc = extractPlusConst(st.e);
+    return (pc !== null && pc.base.k === 'var' && pc.base.n === accParam.name) || stmtConstNat(st) !== null;
+  };
+
+  if (helper.body.k !== 'match' || helper.body.scrut !== fuelParam.name || !isExhaustiveNatMatch(helper.body)) {
+    return false;
+  }
+  const fuelZero = helper.body.arms.find((x) => x.ctor === 'Zero')?.body;
+  const fuelSucc = helper.body.arms.find((x) => x.ctor === 'Succ');
+  const fPred = fuelSucc?.binds[0];
+  if (fuelZero === undefined || !isBaseLeafStmt(fuelZero) || fuelSucc === undefined || fPred === undefined) {
+    return false;
+  }
+
+  const checkRecStep = (
+    retStmt: Stmt,
+    peelDepth: number,
+    bindChain: readonly string[],
+    lastPredName: string,
+  ): boolean => {
+    if (retStmt.k !== 'ret') return false;
+    let recCall: Expr;
+    if (accParam === undefined) {
+      const pc = extractPlusConst(retStmt.e);
+      if (pc === null || pc.offset !== 1) return false;
+      recCall = pc.base;
+    } else {
+      recCall = retStmt.e;
+    }
+    if (recCall.k !== 'call' || recCall.f !== helper.name || recCall.args.length !== helper.params.length) {
+      return false;
+    }
+    const nextFuel = recCall.args[fuelIdx];
+    const nextVal = recCall.args[valIdx];
+    if (nextFuel === undefined || nextFuel.k !== 'var' || nextFuel.n !== fPred.n || nextVal === undefined) {
+      return false;
+    }
+    if (accParam !== undefined) {
+      const nextAcc = recCall.args[accIdx];
+      if (nextAcc === undefined) return false;
+      const pcAcc = extractPlusConst(nextAcc);
+      if (
+        pcAcc === null ||
+        pcAcc.offset !== 1 ||
+        pcAcc.base.k !== 'var' ||
+        pcAcc.base.n === '' ||
+        pcAcc.base.n !== accParam.name
+      ) {
+        return false;
+      }
+    }
+    const allowed = new Set<string>([valParam.name, ...bindChain]);
+    if (!isSafeHalvingSubtree(nextVal, allowed)) return false;
+    try {
+      for (let pVal = 0; pVal <= 16; pVal++) {
+        const origVal = pVal + peelDepth;
+        const env = new Map<string, V>([
+          [valParam.name, origVal],
+          [lastPredName, pVal],
+        ]);
+        if (peelDepth === 2 && bindChain[0] !== undefined) {
+          env.set(bindChain[0], pVal + 1);
+        }
+        if (evalExpr(fns, nextVal, env) !== Math.floor(origVal / 2)) return false;
+      }
+      return true;
+    } catch {
+      return false;
+    }
+  };
+
+  const m1 = fuelSucc.body;
+  if (m1.k !== 'match' || m1.scrut !== valParam.name || !isExhaustiveNatMatch(m1)) return false;
+  const z1 = m1.arms.find((x) => x.ctor === 'Zero')?.body;
+  const s1 = m1.arms.find((x) => x.ctor === 'Succ');
+  const p1 = s1?.binds[0];
+  if (z1 === undefined || !isBaseLeafStmt(z1) || s1 === undefined || p1 === undefined) return false;
+  if (checkRecStep(s1.body, 1, [p1.n], p1.n)) return true;
+
+  const m2 = s1.body;
+  if (m2.k !== 'match' || m2.scrut !== p1.n || !isExhaustiveNatMatch(m2)) return false;
+  const z2 = m2.arms.find((x) => x.ctor === 'Zero')?.body;
+  const s2 = m2.arms.find((x) => x.ctor === 'Succ');
+  const p2 = s2?.binds[0];
+  if (z2 === undefined || !isBaseLeafStmt(z2) || s2 === undefined || p2 === undefined) return false;
+  return checkRecStep(s2.body, 2, [p1.n, p2.n], p2.n);
+}
+
+function structuralNatFuelHalvingLog(fns: ReadonlyMap<string, Fn>, f: Fn): 'bit_len' | 'log2' | undefined {
+  const [a] = f.params;
+  if (f.recursive || f.params.length !== 1 || a === undefined || a.ty.k !== 'nat' || f.ret.k !== 'nat') {
+    return undefined;
+  }
+  const unwrapSimpleRet = (st: Stmt, env: ReadonlyMap<string, Expr>): Expr | null => {
+    if (st.k === 'ret') return substExpr(st.e, env);
+    if (st.k === 'let') {
+      const bound = substExpr(st.e, env);
+      const next = new Map(env);
+      next.set(st.n, bound);
+      return unwrapSimpleRet(st.body, next);
+    }
+    return null;
+  };
+  const callExpr = unwrapSimpleRet(f.body, new Map());
+  if (callExpr === null || callExpr.k !== 'call') return undefined;
+  const helper = fns.get(callExpr.f);
+  if (
+    helper === undefined ||
+    !helper.recursive ||
+    helper.ret.k !== 'nat' ||
+    (helper.params.length !== 2 && helper.params.length !== 3) ||
+    !helper.params.every((p) => p.ty.k === 'nat') ||
+    callExpr.args.length !== helper.params.length
+  ) {
+    return undefined;
+  }
+  for (let fuelIdx = 0; fuelIdx < helper.params.length; fuelIdx++) {
+    for (let valIdx = 0; valIdx < helper.params.length; valIdx++) {
+      if (fuelIdx === valIdx) continue;
+      const accIdx = helper.params.length === 3 ? 3 - fuelIdx - valIdx : -1;
+      const valArg = callExpr.args[valIdx];
+      const fuelArg = callExpr.args[fuelIdx];
+      if (valArg === undefined || valArg.k !== 'var' || valArg.n !== a.name || fuelArg === undefined) continue;
+      if (accIdx >= 0) {
+        const accArg = callExpr.args[accIdx];
+        if (accArg === undefined || accArg.k !== 'nat' || accArg.v !== 0) continue;
+      }
+      const lin = extractLinearNatTerms(fuelArg, new Set([a.name]), null);
+      if (lin === null || lin.constOffset < 0 || (lin.coeffs.get(a.name) ?? 0) < 1) continue;
+      if (!isPureFuelHalvingHelper(fns, helper, fuelIdx, valIdx, accIdx)) continue;
+      if (verifyUnCandidate(fns, f, 'bit_len')) return 'bit_len';
+      if (verifyUnCandidate(fns, f, 'log2')) return 'log2';
+    }
+  }
+  return undefined;
 }
 
 function verifyUnaryExprCandidate(fns: ReadonlyMap<string, Fn>, f: Fn, paramName: string, cand: Expr): boolean {
@@ -2870,6 +3114,14 @@ function lowerNatOp(fns: ReadonlyMap<string, Fn>, f: Fn): Fn {
     const structUnary = structuralNatUnary(f);
     if (structUnary !== undefined && verifyUnaryExprCandidate(fns, f, a.name, structUnary)) {
       return { ...f, recursive: false, body: { k: 'ret', e: structUnary } };
+    }
+    const fuelLogOp = structuralNatFuelHalvingLog(fns, f);
+    if (fuelLogOp !== undefined) {
+      return {
+        ...f,
+        recursive: false,
+        body: { k: 'ret', e: { k: 'natun', op: fuelLogOp, a: { k: 'var', n: a.name, ty: NAT } } },
+      };
     }
     const bn = bareName(f.name);
     if (bn === 'popcount' && verifyUnCandidate(fns, f, 'popcount')) {
@@ -3915,6 +4167,397 @@ function tryPromoteAdditiveTailRec(f: Fn): Fn {
   };
 }
 
+type AdtScalarBumpHelper = {
+  readonly adtName: string;
+  readonly hitCtor: string;
+  readonly scalarTy: Ty;
+  readonly delta: number;
+};
+
+function detectAdtScalarBumpHelpers(fns: ReadonlyMap<string, Fn>): Map<string, AdtScalarBumpHelper> {
+  const out = new Map<string, AdtScalarBumpHelper>();
+  for (const f of fns.values()) {
+    const p0 = f.params[0];
+    if (
+      f.recursive ||
+      f.params.length !== 1 ||
+      p0 === undefined ||
+      p0.ty.k !== 'adt' ||
+      f.ret.k !== 'adt' ||
+      tyName(p0.ty) !== tyName(f.ret)
+    ) {
+      continue;
+    }
+    const ctors = adtCtors(f.ret);
+    if (ctors.length < 2) continue;
+    const adtN = tyName(f.ret);
+    if (ctors.some((c) => c.fields.some((fl) => fl.ty.k === 'adt' && tyName(fl.ty) === adtN))) continue;
+    if (
+      f.body.k !== 'match' ||
+      f.body.scrut !== p0.name ||
+      f.body.dflt !== null ||
+      f.body.arms.length !== ctors.length
+    ) {
+      continue;
+    }
+    const armByCtor = new Map(f.body.arms.map((a) => [a.ctor, a]));
+    let hitCtor: string | null = null;
+    let scalarTy: Ty | null = null;
+    let delta = 0;
+    let valid = true;
+    for (const ctorInfo of ctors) {
+      const arm = armByCtor.get(ctorInfo.name);
+      if (arm === undefined || arm.binds.length !== ctorInfo.fields.length || arm.body.k !== 'ret') {
+        valid = false;
+        break;
+      }
+      const retE = arm.body.e;
+      if (retE.k !== 'ctor' || retE.ctor !== ctorInfo.name || retE.args.length !== ctorInfo.fields.length) {
+        valid = false;
+        break;
+      }
+      const isIdentity = retE.args.every((arg, i) => arg.k === 'var' && arg.n === arm.binds[i]?.n);
+      if (isIdentity) continue;
+      if (hitCtor !== null || ctorInfo.fields.length !== 1) {
+        valid = false;
+        break;
+      }
+      const fTy = ctorInfo.fields[0]?.ty;
+      const rBind = arm.binds[0];
+      const arg0 = retE.args[0];
+      if (fTy === undefined || rBind === undefined || arg0 === undefined) {
+        valid = false;
+        break;
+      }
+      if (fTy.k === 'nat') {
+        const pc = extractPlusConst(arg0);
+        if (pc === null || pc.offset < 1 || pc.offset > 65536 || pc.base.k !== 'var' || pc.base.n !== rBind.n) {
+          valid = false;
+          break;
+        }
+        hitCtor = ctorInfo.name;
+        scalarTy = NAT;
+        delta = pc.offset;
+      } else if (fTy.k === 'u32') {
+        let uDelta = 0;
+        if (arg0.k === 'u32un' && arg0.op === 'inc' && arg0.a.k === 'var' && arg0.a.n === rBind.n) {
+          uDelta = 1;
+        } else if (arg0.k === 'u32bin' && arg0.op === 'add') {
+          if (arg0.a.k === 'var' && arg0.a.n === rBind.n && arg0.b.k === 'u32') uDelta = arg0.b.v >>> 0;
+          else if (arg0.b.k === 'var' && arg0.b.n === rBind.n && arg0.a.k === 'u32') uDelta = arg0.a.v >>> 0;
+        }
+        if (uDelta < 1) {
+          valid = false;
+          break;
+        }
+        hitCtor = ctorInfo.name;
+        scalarTy = U32;
+        delta = uDelta;
+      } else {
+        valid = false;
+        break;
+      }
+    }
+    if (valid && hitCtor !== null && scalarTy !== null && delta >= 1) {
+      out.set(f.name, { adtName: adtN, hitCtor, scalarTy, delta });
+    }
+  }
+  return out;
+}
+
+function tryPromoteAdtAdditiveTailRec(bumpHelpers: ReadonlyMap<string, AdtScalarBumpHelper>, f: Fn): Fn {
+  if (!f.recursive || f.tailRecursive || f.params[0] === undefined || f.ret.k !== 'adt') return f;
+  if (bumpHelpers.size === 0) return f;
+  const adtN = tyName(f.ret);
+  const findBumpTarget = (s: Stmt): AdtScalarBumpHelper | null => {
+    if (s.k === 'let') return findBumpTarget(s.body);
+    if (s.k === 'match') {
+      for (const a of s.arms) {
+        const hit = findBumpTarget(a.body);
+        if (hit !== null) return hit;
+      }
+      return s.dflt !== null ? findBumpTarget(s.dflt) : null;
+    }
+    if (s.k === 'ret' && s.e.k === 'call' && s.e.args.length === 1) {
+      const b = bumpHelpers.get(s.e.f);
+      const inner = s.e.args[0];
+      if (b !== undefined && b.adtName === adtN && inner?.k === 'call' && inner.f === f.name) {
+        return b;
+      }
+    }
+    return null;
+  };
+  const foundTarget = findBumpTarget(f.body);
+  if (foundTarget === null) return f;
+  const hitCtor = foundTarget.hitCtor;
+  const scalarTy = foundTarget.scalarTy;
+  const isNat = scalarTy.k === 'nat';
+  const accName = '__acc__';
+  const accParam: { name: string; rawName: string; ty: Ty } = { name: accName, rawName: accName, ty: scalarTy };
+  const accVar: Expr = { k: 'var', n: accName, ty: scalarTy };
+  const isZero = (e: Expr): boolean => (e.k === 'nat' || e.k === 'u32') && e.v === 0;
+  const mkAdd = (a: Expr, b: Expr): Expr =>
+    isNat ? { k: 'natbin', op: 'add', a, b } : { k: 'u32bin', op: 'add', a, b };
+
+  let sawBumpStep = false;
+  const rewrite = (s: Stmt): Stmt | null => {
+    switch (s.k) {
+      case 'unreachable':
+        return s;
+      case 'let': {
+        if (exprCalls(s.e, f.name) || s.n === accName) return null;
+        const b = rewrite(s.body);
+        return b === null ? null : { ...s, body: b };
+      }
+      case 'match': {
+        if (s.scrut === accName) return null;
+        const arms: Arm[] = [];
+        for (const a of s.arms) {
+          if (a.binds.some((b) => b.n === accName)) return null;
+          const b = rewrite(a.body);
+          if (b === null) return null;
+          arms.push({ ...a, body: b });
+        }
+        let dflt: Stmt | null = null;
+        if (s.dflt !== null) {
+          dflt = rewrite(s.dflt);
+          if (dflt === null) return null;
+        }
+        return { ...s, arms, dflt };
+      }
+      case 'ret': {
+        if (!exprCalls(s.e, f.name)) {
+          if (s.e.k !== 'ctor') return null;
+          if (s.e.ctor === hitCtor) {
+            const payload = s.e.args[0];
+            if (s.e.args.length !== 1 || payload === undefined) return null;
+            return {
+              k: 'ret',
+              e: { ...s.e, args: [isZero(payload) ? accVar : mkAdd(accVar, payload)] },
+            };
+          }
+          return s;
+        }
+        if (s.e.k === 'call' && s.e.f === f.name && !s.e.args.some((a) => exprCalls(a, f.name))) {
+          return { k: 'ret', e: { k: 'call', f: f.name, args: [...s.e.args, accVar] } };
+        }
+        if (s.e.k === 'call' && s.e.args.length === 1) {
+          const bInfo = bumpHelpers.get(s.e.f);
+          const inner = s.e.args[0];
+          if (
+            bInfo !== undefined &&
+            bInfo.adtName === adtN &&
+            bInfo.hitCtor === hitCtor &&
+            inner !== undefined &&
+            inner.k === 'call' &&
+            inner.f === f.name &&
+            !inner.args.some((a) => exprCalls(a, f.name))
+          ) {
+            sawBumpStep = true;
+            const deltaExpr: Expr = isNat ? { k: 'nat', v: bInfo.delta } : { k: 'u32', v: bInfo.delta };
+            return { k: 'ret', e: { k: 'call', f: f.name, args: [...inner.args, mkAdd(accVar, deltaExpr)] } };
+          }
+        }
+        return null;
+      }
+    }
+  };
+  const nextBody = rewrite(f.body);
+  if (nextBody === null || !sawBumpStep) return f;
+  return {
+    ...f,
+    gooseBody: f.body,
+    body: nextBody,
+    tailRecursive: true,
+    additiveAcc: accParam,
+  };
+}
+
+type DetectedRecordConsWrapper = {
+  readonly fnName: string;
+  readonly adt: AdtTy;
+  readonly adtName: string;
+  readonly ctor: string;
+  readonly fields: readonly { readonly name: string; readonly ty: Ty }[];
+  readonly listFieldIdx: number;
+  readonly listFieldName: string;
+  readonly elTy: Ty;
+  readonly elemIdx: number;
+  readonly recIdx: number;
+};
+
+function detectRecordConsWrappers(fns: ReadonlyMap<string, Fn>): Map<string, DetectedRecordConsWrapper> {
+  const out = new Map<string, DetectedRecordConsWrapper>();
+  for (const f of fns.values()) {
+    const [p0, p1] = f.params;
+    if (f.recursive || f.params.length !== 2 || p0 === undefined || p1 === undefined || f.ret.k !== 'adt') continue;
+    const adtN = tyName(f.ret);
+    const ctors = adtCtors(f.ret);
+    const onlyCtor = ctors[0];
+    if (ctors.length !== 1 || onlyCtor === undefined || onlyCtor.fields.length === 0) continue;
+    if (onlyCtor.fields.some((fl) => fl.ty.k === 'adt' && tyName(fl.ty) === adtN)) continue;
+
+    const p0IsRec = p0.ty.k === 'adt' && tyName(p0.ty) === adtN;
+    const p1IsRec = p1.ty.k === 'adt' && tyName(p1.ty) === adtN;
+    if (p0IsRec === p1IsRec) continue;
+    const recIdx = p0IsRec ? 0 : 1;
+    const elemIdx = 1 - recIdx;
+    const recParam = recIdx === 0 ? p0 : p1;
+    const elemParam = elemIdx === 0 ? p0 : p1;
+
+    if (f.body.k !== 'match' || f.body.scrut !== recParam.name || f.body.dflt !== null || f.body.arms.length !== 1) {
+      continue;
+    }
+    const arm = f.body.arms[0];
+    if (
+      arm === undefined ||
+      arm.ctor !== onlyCtor.name ||
+      arm.binds.length !== onlyCtor.fields.length ||
+      arm.body.k !== 'ret' ||
+      arm.body.e.k !== 'ctor' ||
+      arm.body.e.ctor !== onlyCtor.name ||
+      arm.body.e.args.length !== onlyCtor.fields.length
+    ) {
+      continue;
+    }
+    let listFieldIdx = -1;
+    let valid = true;
+    for (let i = 0; i < onlyCtor.fields.length; i++) {
+      const argExpr = arm.body.e.args[i];
+      const bind = arm.binds[i];
+      const fieldInfo = onlyCtor.fields[i];
+      if (argExpr === undefined || bind === undefined || fieldInfo === undefined) {
+        valid = false;
+        break;
+      }
+      if (argExpr.k === 'var' && argExpr.n === bind.n) continue;
+      if (
+        listFieldIdx === -1 &&
+        fieldInfo.ty.k === 'list' &&
+        tyName(fieldInfo.ty.el) === tyName(elemParam.ty) &&
+        argExpr.k === 'cons' &&
+        argExpr.h.k === 'var' &&
+        argExpr.h.n === elemParam.name &&
+        argExpr.t.k === 'var' &&
+        argExpr.t.n === bind.n
+      ) {
+        listFieldIdx = i;
+      } else {
+        valid = false;
+        break;
+      }
+    }
+    const listField = listFieldIdx >= 0 ? onlyCtor.fields[listFieldIdx] : undefined;
+    if (valid && listField !== undefined && listField.ty.k === 'list') {
+      out.set(f.name, {
+        fnName: f.name,
+        adt: f.ret,
+        adtName: adtN,
+        ctor: onlyCtor.name,
+        fields: onlyCtor.fields,
+        listFieldIdx,
+        listFieldName: listField.name,
+        elTy: listField.ty.el,
+        elemIdx,
+        recIdx,
+      });
+    }
+  }
+  return out;
+}
+
+function matchRecordTrmcStep(
+  e: Expr,
+  selfName: string,
+  spec: RecordTrmcSpec,
+): { readonly elem: Expr; readonly selfArgs: readonly Expr[] } | null {
+  if (e.k !== 'call' || e.args.length !== 2) return null;
+  const w = spec.wrappers.get(e.f);
+  if (w === undefined) return null;
+  const elem = e.args[w.elemIdx];
+  const rec = e.args[w.recIdx];
+  if (
+    elem === undefined ||
+    rec === undefined ||
+    rec.k !== 'call' ||
+    rec.f !== selfName ||
+    exprCalls(elem, selfName) ||
+    rec.args.some((a) => exprCalls(a, selfName))
+  ) {
+    return null;
+  }
+  return { elem, selfArgs: rec.args };
+}
+
+function tryDetectRecordTrmc(
+  wrappers: ReadonlyMap<string, DetectedRecordConsWrapper>,
+  f: Fn,
+): RecordTrmcSpec | undefined {
+  if (!f.recursive || f.tailRecursive || f.params[0] === undefined || f.ret.k !== 'adt' || wrappers.size === 0) {
+    return undefined;
+  }
+  const adtN = tyName(f.ret);
+  let chosenFieldIdx = -1;
+  const protos: DetectedRecordConsWrapper[] = [];
+  const matchingWrappers = new Map<string, RecordTrmcWrapper>();
+  let sawConsStep = false;
+
+  const check = (s: Stmt): boolean => {
+    switch (s.k) {
+      case 'unreachable':
+        return true;
+      case 'let':
+        return !exprCalls(s.e, f.name) && check(s.body);
+      case 'match':
+        return s.arms.every((a) => check(a.body)) && (s.dflt === null || check(s.dflt));
+      case 'ret': {
+        if (!exprCalls(s.e, f.name)) return true;
+        if (s.e.k === 'call' && s.e.f === f.name) {
+          return !s.e.args.some((a) => exprCalls(a, f.name));
+        }
+        if (s.e.k === 'call' && s.e.args.length === 2) {
+          const w = wrappers.get(s.e.f);
+          if (w === undefined || w.adtName !== adtN) return false;
+          const elem = s.e.args[w.elemIdx];
+          const rec = s.e.args[w.recIdx];
+          if (
+            elem === undefined ||
+            rec === undefined ||
+            rec.k !== 'call' ||
+            rec.f !== f.name ||
+            exprCalls(elem, f.name) ||
+            rec.args.some((a) => exprCalls(a, f.name))
+          ) {
+            return false;
+          }
+          if (chosenFieldIdx === -1) {
+            chosenFieldIdx = w.listFieldIdx;
+            protos.push(w);
+          } else if (chosenFieldIdx !== w.listFieldIdx) {
+            return false;
+          }
+          matchingWrappers.set(w.fnName, { elemIdx: w.elemIdx, recIdx: w.recIdx });
+          sawConsStep = true;
+          return true;
+        }
+        return false;
+      }
+    }
+  };
+  const ok = check(f.body);
+  const p = protos[0];
+  if (!ok || !sawConsStep || p === undefined) return undefined;
+  return {
+    adt: p.adt,
+    ctor: p.ctor,
+    fields: p.fields,
+    listFieldIdx: p.listFieldIdx,
+    listFieldName: p.listFieldName,
+    elTy: p.elTy,
+    wrappers: matchingWrappers,
+  };
+}
+
 function lower(order: readonly Fn[]): Fn[] {
   const fns = new Map(order.map((f) => [f.name, f]));
   let cur = order.map((f) => lowerNatRelation(fns, f));
@@ -3928,11 +4571,16 @@ function lower(order: readonly Fn[]): Fn[] {
   const muxMap = new Map(cur.map((f) => [f.name, f]));
   cur = cur.map((f) => inlineLazyBoolMuxCalls(muxMap, f));
   const lowered = new Map(cur.map((f) => [f.name, f]));
+  const bumpHelpers = detectAdtScalarBumpHelpers(lowered);
+  const recConsWrappers = detectRecordConsWrappers(lowered);
   return cur.map((f) => {
     const shared = shareCalls(lowered, f);
     const withTco = { ...shared, tailRecursive: isSelfTailRecursive(shared) };
-    const promoted = tryPromoteAdditiveTailRec(withTco);
-    return isSelfTrmc(promoted) ? { ...promoted, trmc: true } : promoted;
+    const promotedScalar = tryPromoteAdditiveTailRec(withTco);
+    const promoted = tryPromoteAdtAdditiveTailRec(bumpHelpers, promotedScalar);
+    if (isSelfTrmc(promoted)) return { ...promoted, trmc: true };
+    const recTrmc = tryDetectRecordTrmc(recConsWrappers, promoted);
+    return recTrmc !== undefined ? { ...promoted, recordTrmc: recTrmc } : promoted;
   });
 }
 
@@ -4301,7 +4949,13 @@ function collectNatOps(p: Pick<Program, 'fns' | 'laws'>): Set<NatBinOp | NatUnOp
 
 // ---------- Rust
 
-type TcoCtx = { name: string; params: readonly { name: string; rawName: string; ty: Ty }[]; trmcElTy?: string };
+type TcoCtx = {
+  name: string;
+  params: readonly { name: string; rawName: string; ty: Ty }[];
+  trmcElTy?: string;
+  recordTrmc?: RecordTrmcSpec;
+  recordRetTy?: string;
+};
 
 function rsTy(t: Ty): string {
   switch (t.k) {
@@ -4376,6 +5030,31 @@ function rsStmt(s: Stmt, ind: string, tco: TcoCtx | null): string {
         const temps = s.e.args.map((a, i) => `${ind}let __t${i} = ${rsExpr(a)};\n`).join('');
         const assigns = tco.params.map((p, i) => `${ind}${p.name} = __t${i};\n`).join('');
         return `${temps}${assigns}${ind}continue;\n`;
+      }
+      if (tco?.trmcElTy !== undefined) {
+        if (s.e.k === 'cons' && s.e.t.k === 'call' && s.e.t.f === tco.name) {
+          const pushCode = `${ind}__trmc_acc.push(${rsExpr(s.e.h)});\n`;
+          const temps = s.e.t.args.map((a, i) => `${ind}let __t${i} = ${rsExpr(a)};\n`).join('');
+          const assigns = tco.params.map((p, i) => `${ind}${p.name} = __t${i};\n`).join('');
+          return `${pushCode}${temps}${assigns}${ind}continue;\n`;
+        }
+        return `${ind}let mut __res: Rc<List<${tco.trmcElTy}>> = ${rsExpr(s.e)};\n${ind}while let Some(__h) = __trmc_acc.pop() { __res = Rc::new(List::Con(__h, __res)); }\n${ind}return __res;\n`;
+      }
+      if (tco?.recordTrmc !== undefined) {
+        const spec = tco.recordTrmc;
+        const step = matchRecordTrmcStep(s.e, tco.name, spec);
+        if (step !== null) {
+          const pushCode = `${ind}__trmc_acc.push(${rsExpr(step.elem)});\n`;
+          const temps = step.selfArgs.map((a, i) => `${ind}let __t${i} = ${rsExpr(a)};\n`).join('');
+          const assigns = tco.params.map((p, i) => `${ind}${p.name} = __t${i};\n`).join('');
+          return `${pushCode}${temps}${assigns}${ind}continue;\n`;
+        }
+        const an = tyName(spec.adt);
+        const cn = id(spec.ctor);
+        const fVars = spec.fields.map((_, i) => `__rf${i}`);
+        const listVar = fVars[spec.listFieldIdx] ?? '__rf0';
+        const rebuilt = fVars.map((v, i) => (i === spec.listFieldIdx ? '__list' : v)).join(', ');
+        return `${ind}let __res: ${an} = ${rsExpr(s.e)};\n${ind}if __trmc_acc.is_empty() { return __res; }\n${ind}match __res { ${an}::${cn}(${fVars.join(', ')}) => { let mut __list = ${listVar}; while let Some(__h) = __trmc_acc.pop() { __list = Rc::new(List::Con(__h, __list)); } return ${an}::${cn}(${rebuilt}); } }\n`;
       }
       return `${ind}return ${rsExpr(s.e)};\n`;
     case 'let':
@@ -4469,6 +5148,9 @@ function rsNatHelpers(ops: ReadonlySet<NatBinOp | NatUnOp>): string {
     o += `fn ${rtId('nat_ctz_z0')}(a: u64) -> u64 { if a == 0 { 0 } else { a.trailing_zeros() as u64 } }\n`;
   if (ops.has('ctz_z64'))
     o += `fn ${rtId('nat_ctz_z64')}(a: u64) -> u64 { if a == 0 { 64 } else { a.trailing_zeros() as u64 } }\n`;
+  if (ops.has('bit_len')) o += `fn ${rtId('nat_bit_len')}(a: u64) -> u64 { (64 - a.leading_zeros()) as u64 }\n`;
+  if (ops.has('log2'))
+    o += `fn ${rtId('nat_log2')}(a: u64) -> u64 { if a == 0 { 0 } else { (63 - a.leading_zeros()) as u64 } }\n`;
   return o;
 }
 
@@ -4550,6 +5232,16 @@ function emitRust(p: Program, module: string | null = null): string {
         f.additiveAcc !== undefined ? `  let mut ${f.additiveAcc.name}: ${rsTy(f.additiveAcc.ty)} = 0;\n` : '';
       const tco: TcoCtx = { name: f.name, params: tcoParams };
       o += `\npub fn ${id(f.name)}(${params}) -> ${rsTy(f.ret)} {\n${accDecl}  loop {\n${rsStmt(f.body, '    ', tco)}  }\n}\n`;
+    } else if (f.trmc === true && f.ret.k === 'list') {
+      const params = f.params.map((x) => `mut ${x.name}: ${rsTy(x.ty)}`).join(', ');
+      const elTy = rsTy(f.ret.el);
+      const tco: TcoCtx = { name: f.name, params: f.params, trmcElTy: elTy };
+      o += `\npub fn ${id(f.name)}(${params}) -> ${rsTy(f.ret)} {\n  let mut __trmc_acc: Vec<${elTy}> = Vec::new();\n  loop {\n${rsStmt(f.body, '    ', tco)}  }\n}\n`;
+    } else if (f.recordTrmc !== undefined) {
+      const params = f.params.map((x) => `mut ${x.name}: ${rsTy(x.ty)}`).join(', ');
+      const elTy = rsTy(f.recordTrmc.elTy);
+      const tco: TcoCtx = { name: f.name, params: f.params, recordTrmc: f.recordTrmc };
+      o += `\npub fn ${id(f.name)}(${params}) -> ${rsTy(f.ret)} {\n  let mut __trmc_acc: Vec<${elTy}> = Vec::new();\n  loop {\n${rsStmt(f.body, '    ', tco)}  }\n}\n`;
     } else {
       o += `\npub fn ${id(f.name)}(${f.params.map((x) => `${x.name}: ${rsTy(x.ty)}`).join(', ')}) -> ${rsTy(f.ret)} {\n${rsStmt(f.body, '  ', null)}}\n`;
     }
@@ -4797,6 +5489,10 @@ function gsNatHelpers(ops: ReadonlySet<NatBinOp | NatUnOp>): string {
     o += `fn ${rtId('nat_ctz_z0')}(a: i64) -> i64 { if a == 0 { return 0; } var x = a; var c = 0; while (x & 1) == 0 { x = x >> 1; c = c + 1; } return c; }\n`;
   if (ops.has('ctz_z64'))
     o += `fn ${rtId('nat_ctz_z64')}(a: i64) -> i64 { if a == 0 { return 64; } var x = a; var c = 0; while (x & 1) == 0 { x = x >> 1; c = c + 1; } return c; }\n`;
+  if (ops.has('bit_len'))
+    o += `fn ${rtId('nat_bit_len')}(a: i64) -> i64 { var x = a; var c = 0; while x > 0 { x = x >> 1; c = c + 1; } return c; }\n`;
+  if (ops.has('log2'))
+    o += `fn ${rtId('nat_log2')}(a: i64) -> i64 { var x = a; var c = 0; while x > 1 { x = x >> 1; c = c + 1; } return c; }\n`;
   return `${o}\n`;
 }
 
@@ -4987,6 +5683,27 @@ function tsStmt(s: Stmt, ind: string, tco: TcoCtx | null): string {
         }
         return `${ind}const __res: List<${tco.trmcElTy}> = ${tsExpr(s.e)};\n${ind}if (__trmc_last !== null) { __trmc_last.tail = __res; return __trmc_head; }\n${ind}return __res;\n`;
       }
+      if (tco?.recordTrmc !== undefined && tco.recordRetTy !== undefined) {
+        const spec = tco.recordTrmc;
+        const step = matchRecordTrmcStep(s.e, tco.name, spec);
+        const elTy = tsTy(spec.elTy);
+        if (step !== null) {
+          const nodeDecl = `${ind}const __node: { $: "Con"; head: ${elTy}; tail: List<${elTy}> } = { $: "Con", head: ${tsExpr(step.elem)}, tail: NIL };\n`;
+          const linkCode = `${ind}if (__trmc_last !== null) { __trmc_last.tail = __node; } else { __trmc_head = __node; }\n${ind}__trmc_last = __node;\n`;
+          const temps = step.selfArgs
+            .map(
+              (a, i) =>
+                `${ind}const __t${i}: ${tsTy(tco.params[i]?.ty ?? refuse('tail call arity'))} = ${tsExpr(a)};\n`,
+            )
+            .join('');
+          const assigns = tco.params.map((p, i) => `${ind}${p.name} = __t${i};\n`).join('');
+          return `${nodeDecl}${linkCode}${temps}${assigns}${ind}continue tail;\n`;
+        }
+        const rebuildFields = spec.fields
+          .map((fl, i) => `, ${fl.name}: ${i === spec.listFieldIdx ? '__trmc_head' : `__res.${fl.name}`}`)
+          .join('');
+        return `${ind}const __res: ${tco.recordRetTy} = ${tsExpr(s.e)};\n${ind}if (__trmc_last !== null) { __trmc_last.tail = __res.${spec.listFieldName}; return { $: "${spec.ctor}"${rebuildFields} }; }\n${ind}return __res;\n`;
+      }
       return `${ind}return ${tsExpr(s.e)};\n`;
     case 'let':
       return `${ind}const ${s.n} = ${tsExpr(s.e)};\n${tsStmt(s.body, ind, tco)}`;
@@ -5069,6 +5786,10 @@ function tsNatHelpers(ops: ReadonlySet<NatBinOp | NatUnOp>, ex: string): string 
     o += `${ex}function ${rtId('nat_ctz_z0')}(a: number): number { if (a === 0) return 0; let x = BigInt(a); let c = 0; while ((x & 1n) === 0n) { x >>= 1n; c++; } return c; }\n`;
   if (ops.has('ctz_z64'))
     o += `${ex}function ${rtId('nat_ctz_z64')}(a: number): number { if (a === 0) return 64; let x = BigInt(a); let c = 0; while ((x & 1n) === 0n) { x >>= 1n; c++; } return c; }\n`;
+  if (ops.has('bit_len'))
+    o += `${ex}function ${rtId('nat_bit_len')}(a: number): number { if (a === 0) return 0; const hi = Math.floor(a / 4294967296) >>> 0; return hi !== 0 ? 64 - Math.clz32(hi) : 32 - Math.clz32(a >>> 0); }\n`;
+  if (ops.has('log2'))
+    o += `${ex}function ${rtId('nat_log2')}(a: number): number { if (a <= 1) return 0; const hi = Math.floor(a / 4294967296) >>> 0; return hi !== 0 ? 63 - Math.clz32(hi) : 31 - Math.clz32(a >>> 0); }\n`;
   return o;
 }
 
@@ -5297,6 +6018,10 @@ function stsNatHelpers(ops: ReadonlySet<NatBinOp | NatUnOp>, natRepr: StsNatRepr
       o += `${cf}function ${rtId('nat_ctz_z0')}(a: ${u32T}): ${rU} { const x = a >>> 0; return x === 0 ? 0 : (31 - Math.clz32((x & (-x | 0)) >>> 0)); }\n`;
     if (ops.has('ctz_z64'))
       o += `${cf}function ${rtId('nat_ctz_z64')}(a: ${u32T}): ${rU} { const x = a >>> 0; return x === 0 ? 64 : (31 - Math.clz32((x & (-x | 0)) >>> 0)); }\n`;
+    if (ops.has('bit_len'))
+      o += `${cf}function ${rtId('nat_bit_len')}(a: ${u32T}): ${rU} { return (32 - Math.clz32(a >>> 0)) >>> 0; }\n`;
+    if (ops.has('log2'))
+      o += `${cf}function ${rtId('nat_log2')}(a: ${u32T}): ${rU} { const x = a >>> 0; return x === 0 ? 0 : ((31 - Math.clz32(x)) >>> 0); }\n`;
     return o;
   }
   const rN = ret('number');
@@ -5334,6 +6059,10 @@ function stsNatHelpers(ops: ReadonlySet<NatBinOp | NatUnOp>, natRepr: StsNatRepr
     o += `${cf}function ${rtId('nat_ctz_z0')}(a: number): ${rN} { if (a === 0) return 0; const lo = (a % 16777216) >>> 0; if (lo !== 0) return 31 - Math.clz32((lo & (-lo | 0)) >>> 0); const hi = Math.floor(a / 16777216) >>> 0; return 24 + (31 - Math.clz32((hi & (-hi | 0)) >>> 0)); }\n`;
   if (ops.has('ctz_z64'))
     o += `${cf}function ${rtId('nat_ctz_z64')}(a: number): ${rN} { if (a === 0) return 64; const lo = (a % 16777216) >>> 0; if (lo !== 0) return 31 - Math.clz32((lo & (-lo | 0)) >>> 0); const hi = Math.floor(a / 16777216) >>> 0; return 24 + (31 - Math.clz32((hi & (-hi | 0)) >>> 0)); }\n`;
+  if (ops.has('bit_len'))
+    o += `${cf}function ${rtId('nat_bit_len')}(a: number): ${rN} { if (a === 0) return 0; const hi = Math.floor(a / 4294967296) >>> 0; return hi !== 0 ? 64 - Math.clz32(hi) : 32 - Math.clz32(a >>> 0); }\n`;
+  if (ops.has('log2'))
+    o += `${cf}function ${rtId('nat_log2')}(a: number): ${rN} { if (a <= 1) return 0; const hi = Math.floor(a / 4294967296) >>> 0; return hi !== 0 ? 63 - Math.clz32(hi) : 31 - Math.clz32(a >>> 0); }\n`;
   return o;
 }
 
@@ -5491,6 +6220,14 @@ function stsNatMaxBound(
       }
       if (e.op === 'popcount') return 48;
       if (e.op === 'ctz_z0') return 47;
+      if (e.op === 'bit_len') {
+        const ba = stsNatMaxBound(e.a, varBounds, condRules);
+        return ba <= 0 ? 0 : Math.min(48, Math.floor(Math.log2(ba)) + 1);
+      }
+      if (e.op === 'log2') {
+        const ba = stsNatMaxBound(e.a, varBounds, condRules);
+        return ba <= 1 ? 0 : Math.min(47, Math.floor(Math.log2(ba)));
+      }
       return 64;
     case 'natbin': {
       const ba = stsNatMaxBound(e.a, varBounds, condRules);
@@ -6003,6 +6740,13 @@ function stsExpr(e: Expr, ctx: StsEmitCtx): string {
       if (ctx.natRepr === 'u32' && e.op === 'double') {
         return `((${stsU32Operand(e.a, ctx)} << 1) >>> 0)`;
       }
+      if (ctx.natRepr === 'u32' && e.op === 'bit_len') {
+        return `((32 - Math.clz32(${stsU32Operand(e.a, ctx)})) >>> 0)`;
+      }
+      if (ctx.natRepr === 'u32' && e.op === 'log2' && isStsCheapAtom(e.a)) {
+        const ua = stsU32Operand(e.a, ctx);
+        return `(${ua} === 0 ? 0 : ((31 - Math.clz32(${ua})) >>> 0))`;
+      }
       if (ctx.natRepr === 'u32' && e.op === 'tri' && isStsCheapAtom(e.a)) {
         const ua = stsU32Operand(e.a, ctx);
         return `((((${ua} & 1) === 0 ? Math.imul(${ua} >>> 1, (${ua} - 1) | 0) : Math.imul(${ua} | 0, (${ua} - 1) >>> 1)) >>> 0))`;
@@ -6166,6 +6910,27 @@ function stsStmt(s: Stmt, ind: string, tco: TcoCtx | null, ctx: StsEmitCtx): str
           return `${nodeDecl}${linkCode}${temps}${assigns}${ind}continue tail;\n`;
         }
         return `${ind}const __res: List<${tco.trmcElTy}> = ${stsExpr(s.e, ctx)};\n${ind}if (__trmc_last !== null) { __trmc_last.tail = __res; return __trmc_head; }\n${ind}return __res;\n`;
+      }
+      if (tco?.recordTrmc !== undefined && tco.recordRetTy !== undefined) {
+        const spec = tco.recordTrmc;
+        const step = matchRecordTrmcStep(s.e, tco.name, spec);
+        const elTy = stsTy(spec.elTy, ctx);
+        if (step !== null) {
+          const nodeDecl = `${ind}const __node: { $: "Con"; head: ${elTy}; tail: List<${elTy}> } = { $: "Con", head: ${stsExpr(step.elem, ctx)}, tail: NIL };\n`;
+          const linkCode = `${ind}if (__trmc_last !== null) { __trmc_last.tail = __node; } else { __trmc_head = __node; }\n${ind}__trmc_last = __node;\n`;
+          const temps = step.selfArgs
+            .map(
+              (a, i) =>
+                `${ind}const __t${i}: ${stsTy(tco.params[i]?.ty ?? refuse('tail call arity'), ctx)} = ${stsExpr(a, ctx)};\n`,
+            )
+            .join('');
+          const assigns = tco.params.map((p, i) => `${ind}${p.name} = __t${i};\n`).join('');
+          return `${nodeDecl}${linkCode}${temps}${assigns}${ind}continue tail;\n`;
+        }
+        const rebuildFields = spec.fields
+          .map((fl, i) => `, ${fl.name}: ${i === spec.listFieldIdx ? '__trmc_head' : `__res.${fl.name}`}`)
+          .join('');
+        return `${ind}const __res: ${tco.recordRetTy} = ${stsExpr(s.e, ctx)};\n${ind}if (__trmc_last !== null) { __trmc_last.tail = __res.${spec.listFieldName}; return { $: "${spec.ctor}"${rebuildFields} }; }\n${ind}return __res;\n`;
       }
       if (
         ctx.natRepr !== 'u32' &&
@@ -6478,31 +7243,44 @@ function computeNoThrowFns(
   const mayThrowStmt = (
     s: Stmt,
     current: ReadonlySet<string>,
-    selfName: string,
-    isTco: boolean,
+    fnItem: Fn,
+    isLoop: boolean,
     varBounds: ReadonlyMap<string, number>,
   ): boolean => {
     switch (s.k) {
       case 'unreachable':
         return true;
-      case 'ret':
-        if (isTco && s.e.k === 'call' && s.e.f === selfName) {
+      case 'ret': {
+        if (isLoop && s.e.k === 'call' && s.e.f === fnItem.name) {
           return s.e.args.some((a) => mayThrowExpr(a, current, varBounds));
         }
+        if (fnItem.trmc === true && s.e.k === 'cons' && s.e.t.k === 'call' && s.e.t.f === fnItem.name) {
+          return mayThrowExpr(s.e.h, current, varBounds) || s.e.t.args.some((a) => mayThrowExpr(a, current, varBounds));
+        }
+        if (fnItem.recordTrmc !== undefined) {
+          const step = matchRecordTrmcStep(s.e, fnItem.name, fnItem.recordTrmc);
+          if (step !== null) {
+            return (
+              mayThrowExpr(step.elem, current, varBounds) ||
+              step.selfArgs.some((a) => mayThrowExpr(a, current, varBounds))
+            );
+          }
+        }
         return mayThrowExpr(s.e, current, varBounds);
+      }
       case 'let': {
         if (mayThrowExpr(s.e, current, varBounds)) return true;
         const nextBounds = new Map(varBounds);
         if (s.ty.k === 'u32') nextBounds.set(s.n, 0xffffffff);
         else if (s.ty.k === 'nat')
           nextBounds.set(s.n, Math.min(MAX_SAFE_NAT, stsNatMaxBound(s.e, varBounds, condRules)));
-        return mayThrowStmt(s.body, current, selfName, isTco, nextBounds);
+        return mayThrowStmt(s.body, current, fnItem, isLoop, nextBounds);
       }
       case 'match': {
         for (const a of s.arms) {
-          if (mayThrowStmt(a.body, current, selfName, isTco, varBounds)) return true;
+          if (mayThrowStmt(a.body, current, fnItem, isLoop, varBounds)) return true;
         }
-        if (s.dflt !== null && mayThrowStmt(s.dflt, current, selfName, isTco, varBounds)) return true;
+        if (s.dflt !== null && mayThrowStmt(s.dflt, current, fnItem, isLoop, varBounds)) return true;
         return false;
       }
     }
@@ -6512,9 +7290,10 @@ function computeNoThrowFns(
     changed = false;
     for (const f of fns) {
       if (noThrow.has(f.name)) continue;
-      if (f.recursive && !f.tailRecursive) continue;
+      const isLoop = f.tailRecursive || f.trmc === true || f.recordTrmc !== undefined;
+      if (f.recursive && !isLoop) continue;
       if (f.params.some((p) => isHeapAdtTy(p.ty, nullaryAdts))) continue;
-      if (!mayThrowStmt(f.body, noThrow, f.name, f.tailRecursive, initialFnVarBounds(f))) {
+      if (!mayThrowStmt(f.body, noThrow, f, isLoop, initialFnVarBounds(f))) {
         noThrow.add(f.name);
         changed = true;
       }
@@ -6617,21 +7396,30 @@ function emitSts(
     }
     for (const ch of children(e)) markCallsInExpr(ch);
   };
-  const markCallsInStmt = (s: Stmt): void => {
-    if (s.k === 'ret') markCallsInExpr(s.e);
-    else if (s.k === 'let') {
+  const markCallsInStmt = (s: Stmt, ownerFn: Fn): void => {
+    if (s.k === 'ret') {
+      if (ownerFn.recordTrmc !== undefined) {
+        const step = matchRecordTrmcStep(s.e, ownerFn.name, ownerFn.recordTrmc);
+        if (step !== null) {
+          markCallsInExpr(step.elem);
+          for (const arg of step.selfArgs) markCallsInExpr(arg);
+          return;
+        }
+      }
       markCallsInExpr(s.e);
-      markCallsInStmt(s.body);
+    } else if (s.k === 'let') {
+      markCallsInExpr(s.e);
+      markCallsInStmt(s.body, ownerFn);
     } else if (s.k === 'match') {
-      for (const a of s.arms) markCallsInStmt(a.body);
-      if (s.dflt !== null) markCallsInStmt(s.dflt);
+      for (const a of s.arms) markCallsInStmt(a.body, ownerFn);
+      if (s.dflt !== null) markCallsInStmt(s.dflt, ownerFn);
     }
   };
   while (reachQueue.length > 0) {
     const nextName = reachQueue.pop();
     if (nextName === undefined) continue;
     const fn = fnByName.get(nextName);
-    if (fn !== undefined) markCallsInStmt(fn.body);
+    if (fn !== undefined) markCallsInStmt(fn.body, fn);
   }
   const emittedFns = hoistedFns.filter((f) => liveFnNames.has(f.name));
 
@@ -6786,6 +7574,17 @@ function emitSts(
         const trmcTco: TcoCtx = { name: f.name, params: f.params, trmcElTy: elTy };
         const trmcDecls = `  let __trmc_head: List<${elTy}> = NIL;\n  let __trmc_last: { $: "Con"; head: ${elTy}; tail: List<${elTy}> } | null = null;\n`;
         fnOut += `\n${checkFreeDoc}${exp}function ${id(f.name)}(${paramsStr}): ${retTy} {\n${trmcDecls}  tail: for (;;) {\n${stsStmt(f.body, '    ', trmcTco, trmcCtx)}  }\n}\n`;
+      } else if (customBody === null && f.recordTrmc !== undefined) {
+        const elTy = stsTy(f.recordTrmc.elTy, tyCtx);
+        const trmcCtx: StsEmitCtx = { ...fnCtx, u32VarMap: new Map() };
+        const trmcTco: TcoCtx = {
+          name: f.name,
+          params: f.params,
+          recordTrmc: f.recordTrmc,
+          recordRetTy: rawRet,
+        };
+        const trmcDecls = `  let __trmc_head: List<${elTy}> = NIL;\n  let __trmc_last: { $: "Con"; head: ${elTy}; tail: List<${elTy}> } | null = null;\n`;
+        fnOut += `\n${checkFreeDoc}${exp}function ${id(f.name)}(${paramsStr}): ${retTy} {\n${trmcDecls}  tail: for (;;) {\n${stsStmt(f.body, '    ', trmcTco, trmcCtx)}  }\n}\n`;
       } else {
         fnOut += `\n${checkFreeDoc}${exp}function ${id(f.name)}(${paramsStr}): ${retTy} {\n${hoisted}${customBody ?? stsStmt(f.body, '  ', null, fnCtx)}}\n`;
       }
@@ -6888,6 +7687,12 @@ function emitTs(p: Program, module: string | null = null): string {
       const tco: TcoCtx = { name: f.name, params: f.params, trmcElTy: elTy };
       const trmcDecls = `  let __trmc_head: List<${elTy}> = NIL;\n  let __trmc_last: { $: "Con"; head: ${elTy}; tail: List<${elTy}> } | null = null;\n`;
       o += `\nexport function ${id(f.name)}(${f.params.map((x) => `${x.name}: ${tsTy(x.ty)}`).join(', ')}): ${tsTy(f.ret)} {\n${trmcDecls}  tail: for (;;) {\n${tsStmt(f.body, '    ', tco)}  }\n}\n`;
+    } else if (f.recordTrmc !== undefined) {
+      const elTy = tsTy(f.recordTrmc.elTy);
+      const retTs = tsTy(f.ret);
+      const tco: TcoCtx = { name: f.name, params: f.params, recordTrmc: f.recordTrmc, recordRetTy: retTs };
+      const trmcDecls = `  let __trmc_head: List<${elTy}> = NIL;\n  let __trmc_last: { $: "Con"; head: ${elTy}; tail: List<${elTy}> } | null = null;\n`;
+      o += `\nexport function ${id(f.name)}(${f.params.map((x) => `${x.name}: ${tsTy(x.ty)}`).join(', ')}): ${retTs} {\n${trmcDecls}  tail: for (;;) {\n${tsStmt(f.body, '    ', tco)}  }\n}\n`;
     } else {
       o += `\nexport function ${id(f.name)}(${f.params.map((x) => `${x.name}: ${tsTy(x.ty)}`).join(', ')}): ${tsTy(f.ret)} {\n${tsStmt(f.body, '  ', null)}}\n`;
     }
@@ -7002,6 +7807,10 @@ function goNatUnFn(op: NatUnOp): string {
       return 'natCtzZ0';
     case 'ctz_z64':
       return 'natCtzZ64';
+    case 'bit_len':
+      return 'natBitLen';
+    case 'log2':
+      return 'natLog2';
   }
 }
 
@@ -7191,6 +8000,9 @@ function goNatHelpers(ops: ReadonlySet<NatBinOp | NatUnOp>): string {
     out += 'func natCtzZ0(a uint64) uint64 { if a == 0 { return 0 }; return uint64(bits.TrailingZeros64(a)) }\n';
   if (ops.has('ctz_z64'))
     out += 'func natCtzZ64(a uint64) uint64 { if a == 0 { return 64 }; return uint64(bits.TrailingZeros64(a)) }\n';
+  if (ops.has('bit_len')) out += 'func natBitLen(a uint64) uint64 { return uint64(bits.Len64(a)) }\n';
+  if (ops.has('log2'))
+    out += 'func natLog2(a uint64) uint64 { if a == 0 { return 0 }; return uint64(bits.Len64(a) - 1) }\n';
   return out;
 }
 
@@ -7372,6 +8184,8 @@ function emitGo(p: Program, module: string | null = null): string {
     p.natOps.has('popcount') ||
     p.natOps.has('ctz_z0') ||
     p.natOps.has('ctz_z64') ||
+    p.natOps.has('bit_len') ||
+    p.natOps.has('log2') ||
     p.u32Ops.has('popcount') ||
     p.u32Ops.has('ctz') ||
     p.u32Ops.has('log2');
@@ -8050,12 +8864,42 @@ function emitBook({
         q.push(fnName);
       }
     }
+    const supportsRecTrmc =
+      target.kind === 'sts-module' || target.kind === 'ts-module' || target.kind === 'rust-module';
+    const runtimeCallsOf = (fnItem: Fn): Set<string> => {
+      if (!supportsRecTrmc || fnItem.recordTrmc === undefined) return new Set(calls(fnItem.body));
+      const spec = fnItem.recordTrmc;
+      const acc = new Set<string>();
+      const walkE = (e: Expr): void => {
+        if (e.k === 'call') acc.add(e.f);
+        for (const ch of children(e)) walkE(ch);
+      };
+      const walkS = (st: Stmt): void => {
+        if (st.k === 'ret') {
+          const step = matchRecordTrmcStep(st.e, fnItem.name, spec);
+          if (step !== null) {
+            walkE(step.elem);
+            for (const arg of step.selfArgs) walkE(arg);
+            return;
+          }
+          walkE(st.e);
+        } else if (st.k === 'let') {
+          walkE(st.e);
+          walkS(st.body);
+        } else if (st.k === 'match') {
+          for (const a of st.arms) walkS(a.body);
+          if (st.dflt !== null) walkS(st.dflt);
+        }
+      };
+      walkS(fnItem.body);
+      return acc;
+    };
     while (q.length > 0) {
       const k = q.pop();
       if (k === undefined) continue;
       const f = loweredMap.get(k);
       if (f === undefined) continue;
-      for (const callee of calls(f.body)) {
+      for (const callee of runtimeCallsOf(f)) {
         if (!reachable.has(callee) && loweredMap.has(callee)) {
           reachable.add(callee);
           q.push(callee);

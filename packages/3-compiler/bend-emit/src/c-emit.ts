@@ -17,7 +17,7 @@ export type CTy = { k: 'nat' } | { k: 'u32' } | { k: 'bool' } | { k: 'list'; el:
 export type CRel = '==' | '!=' | '<=' | '<' | '>=' | '>';
 export type CNatBinOp =
   'add' | 'sub' | 'mul' | 'div' | 'mod' | 'min' | 'max' | 'bit_and' | 'bit_or' | 'bit_xor' | 'shl' | 'shr' | 'pow';
-export type CNatUnOp = 'double' | 'tri' | 'popcount' | 'ctz_z0' | 'ctz_z64';
+export type CNatUnOp = 'double' | 'tri' | 'popcount' | 'ctz_z0' | 'ctz_z64' | 'bit_len' | 'log2';
 export type CU32BinOp = 'add' | 'sub' | 'mul' | 'div' | 'mod' | 'bit_and' | 'bit_or' | 'bit_xor' | 'min' | 'max';
 export type CU32UnOp = 'inc' | 'not' | 'shl1' | 'shr1';
 export type CU32ShiftOp = 'shl' | 'shr';
@@ -513,6 +513,62 @@ function cNatHelpers(ops: ReadonlySet<CNatBinOp | CNatUnOp>): string {
   uint64_t x = a;
   uint64_t c = UINT64_C(0);
   while ((x & UINT64_C(1)) == UINT64_C(0)) {
+    x >>= UINT64_C(1);
+    c += UINT64_C(1);
+  }
+  return c;
+#endif
+}`);
+  }
+  if (ops.has('bit_len')) {
+    parts.push(`static inline uint64_t bend_nat_bit_len(uint64_t a) {
+  if (a == UINT64_C(0)) {
+    return UINT64_C(0);
+  }
+#if defined(__has_builtin)
+#if __has_builtin(__builtin_clzll)
+  return UINT64_C(64) - (uint64_t)__builtin_clzll((unsigned long long)a);
+#else
+  uint64_t x = a;
+  uint64_t c = UINT64_C(0);
+  while (x > UINT64_C(0)) {
+    x >>= UINT64_C(1);
+    c += UINT64_C(1);
+  }
+  return c;
+#endif
+#else
+  uint64_t x = a;
+  uint64_t c = UINT64_C(0);
+  while (x > UINT64_C(0)) {
+    x >>= UINT64_C(1);
+    c += UINT64_C(1);
+  }
+  return c;
+#endif
+}`);
+  }
+  if (ops.has('log2')) {
+    parts.push(`static inline uint64_t bend_nat_log2(uint64_t a) {
+  if (a <= UINT64_C(1)) {
+    return UINT64_C(0);
+  }
+#if defined(__has_builtin)
+#if __has_builtin(__builtin_clzll)
+  return UINT64_C(63) - (uint64_t)__builtin_clzll((unsigned long long)a);
+#else
+  uint64_t x = a;
+  uint64_t c = UINT64_C(0);
+  while (x > UINT64_C(1)) {
+    x >>= UINT64_C(1);
+    c += UINT64_C(1);
+  }
+  return c;
+#endif
+#else
+  uint64_t x = a;
+  uint64_t c = UINT64_C(0);
+  while (x > UINT64_C(1)) {
     x >>= UINT64_C(1);
     c += UINT64_C(1);
   }

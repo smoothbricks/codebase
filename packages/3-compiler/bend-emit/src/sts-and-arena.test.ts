@@ -2659,3 +2659,445 @@ test('k-Bool decision-tree lazy-mux inlining, universal list_append lowering, an
     }
   });
 });
+
+test('folds k-step Peano ceil/floor quotients, affine mod, and fuel-halving bit_len/log2 while failing closed on mutants', async () => {
+  await withTempDir(async (dir) => {
+    const bendPath = join(dir, 'kstep_and_log.bend');
+    const stsU32Path = join(dir, 'kstep_and_log_u32.sts.ts');
+    const stsF64Path = join(dir, 'kstep_and_log_f64.sts.ts');
+    writeFileSync(
+      bendPath,
+      [
+        'import Base',
+        '',
+        'def half(+n: Nat) -> Nat:',
+        '  match n:',
+        '    case 0n:',
+        '      0n',
+        '    case 1n:',
+        '      0n',
+        '    case 2n+r:',
+        '      1n+half(r)',
+        '',
+        'def ceil_div_4(+n: Nat) -> Nat:',
+        '  match n:',
+        '    case 0n:',
+        '      0n',
+        '    case 1n:',
+        '      1n',
+        '    case 2n:',
+        '      1n',
+        '    case 3n:',
+        '      1n',
+        '    case 4n+r:',
+        '      1n+ceil_div_4(r)',
+        '',
+        'def ceil_div_5(+n: Nat) -> Nat:',
+        '  match n:',
+        '    case 0n:',
+        '      0n',
+        '    case 1n:',
+        '      1n',
+        '    case 2n:',
+        '      1n',
+        '    case 3n:',
+        '      1n',
+        '    case 4n:',
+        '      1n',
+        '    case 5n+r:',
+        '      1n+ceil_div_5(r)',
+        '',
+        'def affine_mod_4(+n: Nat) -> Nat:',
+        '  match n:',
+        '    case 0n:',
+        '      3n',
+        '    case 1n:',
+        '      5n',
+        '    case 2n:',
+        '      7n',
+        '    case 3n:',
+        '      9n',
+        '    case 4n+r:',
+        '      affine_mod_4(r)',
+        '',
+        'def inv_mod_4(+n: Nat) -> Nat:',
+        '  match n:',
+        '    case 0n:',
+        '      3n',
+        '    case 1n:',
+        '      2n',
+        '    case 2n:',
+        '      1n',
+        '    case 3n:',
+        '      0n',
+        '    case 4n+r:',
+        '      inv_mod_4(r)',
+        '',
+        'def msb_go(+fuel: Nat, +n: Nat) -> Nat:',
+        '  match fuel:',
+        '    case 0n:',
+        '      0n',
+        '    case 1n+f:',
+        '      match n:',
+        '        case 0n:',
+        '          0n',
+        '        case 1n+p:',
+        '          1n+msb_go(f, half(1n+p))',
+        '',
+        'def msb_width(+n: Nat) -> Nat:',
+        '  msb_go(n, n)',
+        '',
+        'def lg_go(+fuel: Nat, +n: Nat) -> Nat:',
+        '  match fuel:',
+        '    case 0n:',
+        '      0n',
+        '    case 1n+f:',
+        '      match n:',
+        '        case 0n:',
+        '          0n',
+        '        case 1n:',
+        '          0n',
+        '        case 2n+p:',
+        '          1n+lg_go(f, 1n+half(p))',
+        '',
+        'def floor_lg(+n: Nat) -> Nat:',
+        '  lg_go(n, n)',
+        '',
+        'def mutant_capped_width(+n: Nat) -> Nat:',
+        '  msb_go(5n, n)',
+        '',
+        'def mutant_zigzag_4(+n: Nat) -> Nat:',
+        '  match n:',
+        '    case 0n:',
+        '      0n',
+        '    case 1n:',
+        '      1n',
+        '    case 2n:',
+        '      0n',
+        '    case 3n:',
+        '      1n',
+        '    case 4n+r:',
+        '      1n+mutant_zigzag_4(r)',
+        '',
+        'law kstep_sanity:',
+        '  {(ceil_div_4(5n), ceil_div_5(6n), affine_mod_4(6n), inv_mod_4(5n), msb_width(8n), floor_lg(8n), mutant_capped_width(64n), mutant_zigzag_4(6n)) == (2n, 2n, 7n, 2n, 4n, 3n, 5n, 1n) : Nat & Nat & Nat & Nat & Nat & Nat & Nat & Nat}',
+        '',
+        'def kstep_sanity():',
+        '  {==}',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+
+    const fnsArg =
+      'ceil_div_4,ceil_div_5,affine_mod_4,inv_mod_4,msb_width,floor_lg,mutant_capped_width,mutant_zigzag_4';
+    await run([
+      bendPath,
+      '--proven-kernel',
+      '--nat-repr',
+      'u32',
+      '--sts-module',
+      stsU32Path,
+      '--fns',
+      fnsArg,
+      '--laws',
+      'kstep_sanity',
+    ]);
+    await run([bendPath, '--proven-kernel', '--sts-module', stsF64Path, '--fns', fnsArg, '--laws', 'kstep_sanity']);
+
+    const u32Src = readFileSync(stsU32Path, 'utf8');
+    const msbBody = u32Src.split('export function msb_width(')[1]?.split('\n}\n')[0] ?? '';
+    expect(msbBody).toContain('Math.clz32');
+    expect(msbBody).not.toContain('msb_go');
+    const lgBody = u32Src.split('export function floor_lg(')[1]?.split('\n}\n')[0] ?? '';
+    expect(lgBody).toContain('Math.clz32');
+    expect(lgBody).not.toContain('lg_go');
+    const ceil4Body = u32Src.split('export function ceil_div_4(')[1]?.split('\n}\n')[0] ?? '';
+    expect(ceil4Body).toContain('>>> 2');
+    expect(ceil4Body).not.toContain('ceil_div_4(');
+
+    const u32Mod: unknown = await import(stsU32Path);
+    const f64Mod: unknown = await import(stsF64Path);
+    const ceil4U32 = getExportFn(u32Mod, 'ceil_div_4');
+    const ceil5U32 = getExportFn(u32Mod, 'ceil_div_5');
+    const affMod4U32 = getExportFn(u32Mod, 'affine_mod_4');
+    const invMod4U32 = getExportFn(u32Mod, 'inv_mod_4');
+    const msbU32 = getExportFn(u32Mod, 'msb_width');
+    const lgU32 = getExportFn(u32Mod, 'floor_lg');
+    const mutCapped = getExportFn(u32Mod, 'mutant_capped_width');
+    const mutZigzag = getExportFn(u32Mod, 'mutant_zigzag_4');
+    const msbF64 = getExportFn(f64Mod, 'msb_width');
+    const lgF64 = getExportFn(f64Mod, 'floor_lg');
+    const ceil4F64 = getExportFn(f64Mod, 'ceil_div_4');
+
+    for (let n = 0; n <= 96; n++) {
+      const wantCeil4 = Math.ceil(n / 4);
+      const wantCeil5 = Math.ceil(n / 5);
+      const wantAff = 3 + 2 * (n % 4);
+      const wantInv = 3 - (n % 4);
+      const wantMsb = n === 0 ? 0 : Math.floor(Math.log2(n)) + 1;
+      const wantLg = n <= 1 ? 0 : Math.floor(Math.log2(n));
+      expect(ceil4U32(n)).toBe(wantCeil4);
+      expect(ceil4F64(n)).toBe(wantCeil4);
+      expect(ceil5U32(n)).toBe(wantCeil5);
+      expect(affMod4U32(n)).toBe(wantAff);
+      expect(invMod4U32(n)).toBe(wantInv);
+      expect(msbU32(n)).toBe(wantMsb);
+      expect(msbF64(n)).toBe(wantMsb);
+      expect(lgU32(n)).toBe(wantLg);
+      expect(lgF64(n)).toBe(wantLg);
+    }
+
+    expect(msbU32(1_000_000_000)).toBe(30);
+    expect(lgU32(1_000_000_000)).toBe(29);
+    expect(msbF64(2 ** 47 - 1)).toBe(47);
+    expect(msbF64(2 ** 47)).toBe(48);
+    expect(lgF64(2 ** 47)).toBe(47);
+    expect(ceil4U32(1_000_001)).toBe(250_001);
+
+    expect(mutCapped(64)).toBe(5);
+    expect(mutCapped(4)).toBe(3);
+    expect(mutZigzag(0)).toBe(0);
+    expect(mutZigzag(1)).toBe(1);
+    expect(mutZigzag(2)).toBe(0);
+    expect(mutZigzag(6)).toBe(1);
+
+    const scriptc = findTool('scriptc');
+    if (scriptc !== null) {
+      const pureStsPath = join(dir, 'kstep_pure.sts.ts');
+      await run([
+        bendPath,
+        '--proven-kernel',
+        '--nat-repr',
+        'u32',
+        '--sts-module',
+        pureStsPath,
+        '--fns',
+        'ceil_div_4,ceil_div_5,affine_mod_4,inv_mod_4,msb_width,floor_lg',
+        '--laws',
+        'kstep_sanity',
+      ]);
+      const llPath = join(dir, 'kstep_pure.ll');
+      const sc = spawnSync(
+        scriptc,
+        ['build', pureStsPath, '--tier', 'static-only', '--keep-exports', '--emit=llvm', '-o', llPath],
+        { encoding: 'utf8' },
+      );
+      expect(sc.status).toBe(0);
+      expect(sc.stderr).not.toContain('SC6101');
+      expect(sc.stderr).not.toContain('SC6001');
+    }
+  });
+});
+
+test('promotes ADT-wrapped additive tail recurrences (rank_if_present) and Record-Field TRMC (rel_cons) to O(1)-stack loops', async () => {
+  await withTempDir(async (dir) => {
+    const bendPath = join(dir, 'adt_and_record_trmc.bend');
+    const stsPath = join(dir, 'adt_and_record_trmc.sts.ts');
+    writeFileSync(
+      bendPath,
+      [
+        'import Base',
+        '',
+        'type RankHit is Data:',
+        '  Miss{}',
+        '  Hit{rank: Nat}',
+        '',
+        'type RelOut is Data:',
+        '  RelOut{found: Bool, left_free: Nat, items: +List<Nat>}',
+        '',
+        'def eq_n(+a: Nat, +b: Nat) -> Bool:',
+        '  match a b:',
+        '    case 0n 0n:',
+        '      True{}',
+        '    case 0n 1n+q:',
+        '      False{}',
+        '    case 1n+p 0n:',
+        '      False{}',
+        '    case 1n+p 1n+q:',
+        '      eq_n(p, q)',
+        '',
+        'def lt_n(+a: Nat, +b: Nat) -> Bool:',
+        '  match a b:',
+        '    case 0n 0n:',
+        '      False{}',
+        '    case 0n 1n+q:',
+        '      True{}',
+        '    case 1n+p 0n:',
+        '      False{}',
+        '    case 1n+p 1n+q:',
+        '      lt_n(p, q)',
+        '',
+        'def bump_hit(+m: RankHit) -> RankHit:',
+        '  match m:',
+        '    case Miss{}:',
+        '      Miss{}',
+        '    case Hit{r}:',
+        '      Hit{1n+r}',
+        '',
+        'def rip_step(+e: Bool, +l: Bool, rest: RankHit) -> RankHit:',
+        '  match e:',
+        '    case True{}:',
+        '      Hit{0n}',
+        '    case False{}:',
+        '      match l:',
+        '        case True{}:',
+        '          bump_hit(rest)',
+        '        case False{}:',
+        '          Miss{}',
+        '',
+        'def rank_if_present(+xs: +List<Nat>, +v: Nat) -> RankHit:',
+        '  match xs:',
+        '    case []:',
+        '      Miss{}',
+        '    case +x<>+t:',
+        '      rip_step(eq_n(x, v), lt_n(x, v), rank_if_present(t, v))',
+        '',
+        'def bad_bump(+m: RankHit) -> RankHit:',
+        '  match m:',
+        '    case Miss{}:',
+        '      Hit{0n}',
+        '    case Hit{r}:',
+        '      Hit{1n+r}',
+        '',
+        'def bad_rank(+xs: +List<Nat>) -> RankHit:',
+        '  match xs:',
+        '    case []:',
+        '      Miss{}',
+        '    case +x<>+t:',
+        '      bad_bump(bad_rank(t))',
+        '',
+        'def rel_cons(+h: Nat, +r: RelOut) -> RelOut:',
+        '  match r:',
+        '    case RelOut{found, left_free, items}:',
+        '      RelOut{found, left_free, h<>items}',
+        '',
+        'def rel_step(+hit: Bool, +skip: Bool, +h: Nat, +free: Nat, +t: +List<Nat>, keep_rest: RelOut, skip_rest: RelOut) -> RelOut:',
+        '  match hit:',
+        '    case True{}:',
+        '      RelOut{True{}, 1n+free, t}',
+        '    case False{}:',
+        '      match skip:',
+        '        case True{}:',
+        '          skip_rest',
+        '        case False{}:',
+        '          rel_cons(h, keep_rest)',
+        '',
+        'def release_and_compact(+target: Nat, +drop_val: Nat, +free: Nat, +xs: +List<Nat>) -> RelOut:',
+        '  match xs:',
+        '    case []:',
+        '      RelOut{False{}, free, []}',
+        '    case +h<>+t:',
+        '      rel_step(',
+        '        eq_n(h, target),',
+        '        eq_n(h, drop_val),',
+        '        h,',
+        '        free,',
+        '        t,',
+        '        release_and_compact(target, drop_val, free, t),',
+        '        release_and_compact(target, drop_val, free, t))',
+        '',
+        'law trmc_adt_sanity:',
+        '  {(rank_if_present([2n, 4n, 6n], 6n), rank_if_present([2n, 4n, 6n], 5n), bad_rank([9n]), release_and_compact(6n, 4n, 10n, [2n, 4n, 6n, 8n])) == (Hit{2n}, Miss{}, Hit{0n}, RelOut{True{}, 11n, [2n, 8n]}) : RankHit & RankHit & RankHit & RelOut}',
+        '',
+        'def trmc_adt_sanity():',
+        '  {==}',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+
+    await run([
+      bendPath,
+      '--proven-kernel',
+      '--nat-repr',
+      'u32',
+      '--sts-module',
+      stsPath,
+      '--fns',
+      'rank_if_present,bad_rank,release_and_compact',
+      '--laws',
+      'trmc_adt_sanity',
+    ]);
+
+    const stsSrc = readFileSync(stsPath, 'utf8');
+    const ripBody = stsSrc.split('export function rank_if_present(')[1]?.split('\n}\n')[0] ?? '';
+    expect(ripBody).toContain('let __acc__');
+    expect(ripBody).toContain('tail: for (;;)');
+    expect(ripBody).not.toContain('bump_hit(');
+    expect(ripBody).not.toContain('rank_if_present(');
+    expect(stsSrc).not.toContain('function bump_hit(');
+
+    const relBody = stsSrc.split('export function release_and_compact(')[1]?.split('\n}\n')[0] ?? '';
+    expect(relBody).toContain('__trmc_head');
+    expect(relBody).toContain('__trmc_last');
+    expect(relBody).toContain('tail: for (;;)');
+    expect(relBody).not.toContain('rel_cons(');
+    expect(relBody).not.toContain('release_and_compact(');
+    expect(stsSrc).not.toContain('function rel_cons(');
+
+    const badBody = stsSrc.split('export function bad_rank(')[1]?.split('\n}\n')[0] ?? '';
+    expect(badBody).not.toContain('let __acc__');
+
+    const mod: unknown = await import(stsPath);
+    const rankIfPresent = getExportFn(mod, 'rank_if_present');
+    const badRank = getExportFn(mod, 'bad_rank');
+    const relCompact = getExportFn(mod, 'release_and_compact');
+
+    expect(badRank({ $: 'Nil' })).toEqual({ $: 'Miss' });
+    expect(badRank({ $: 'Con', head: 1, tail: { $: 'Nil' } })).toEqual({ $: 'Hit', rank: 0 });
+    expect(badRank({ $: 'Con', head: 1, tail: { $: 'Con', head: 2, tail: { $: 'Nil' } } })).toEqual({
+      $: 'Hit',
+      rank: 1,
+    });
+
+    type NatList = { readonly $: 'Nil' } | { readonly $: 'Con'; readonly head: number; readonly tail: NatList };
+    let big: NatList = { $: 'Nil' };
+    for (let i = 100_000; i >= 1; i--) {
+      big = { $: 'Con', head: i * 2, tail: big };
+    }
+    expect(rankIfPresent(big, 200_000)).toEqual({ $: 'Hit', rank: 99_999 });
+    expect(rankIfPresent(big, 199_999)).toEqual({ $: 'Miss' });
+    expect(rankIfPresent(big, 200_002)).toEqual({ $: 'Miss' });
+
+    const relOut = asObject(relCompact(200_000, 4, 7, big), 'RelOut');
+    expect(Reflect.get(relOut, 'found')).toBe(true);
+    expect(Reflect.get(relOut, 'left_free')).toBe(8);
+    let keptCount = 0;
+    const firstTwo: number[] = [];
+    let curNode = asObject(Reflect.get(relOut, 'items'), 'RelOut.items');
+    while (Reflect.get(curNode, '$') === 'Con') {
+      if (firstTwo.length < 2) firstTwo.push(Number(Reflect.get(curNode, 'head')));
+      keptCount += 1;
+      curNode = asObject(Reflect.get(curNode, 'tail'), 'RelOut.items.tail');
+    }
+    expect(firstTwo).toEqual([2, 6]);
+    expect(keptCount).toBe(99_998);
+
+    const scriptc = findTool('scriptc');
+    if (scriptc !== null) {
+      const pureStsPath = join(dir, 'adt_record_trmc_pure.sts.ts');
+      await run([
+        bendPath,
+        '--proven-kernel',
+        '--nat-repr',
+        'u32',
+        '--sts-module',
+        pureStsPath,
+        '--fns',
+        'rank_if_present,release_and_compact',
+        '--laws',
+        'trmc_adt_sanity',
+      ]);
+      const llPath = join(dir, 'adt_record_trmc_pure.ll');
+      const sc = spawnSync(
+        scriptc,
+        ['build', pureStsPath, '--tier', 'static-only', '--keep-exports', '--emit=llvm', '-o', llPath],
+        { encoding: 'utf8' },
+      );
+      expect(sc.status).toBe(0);
+      expect(sc.stderr).not.toContain('SC6101');
+      expect(sc.stderr).not.toContain('SC6001');
+    }
+  });
+});
