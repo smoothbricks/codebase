@@ -327,6 +327,7 @@ it('wakes a waiter with the slot of a helper that died holding a lease, failing 
     // The one slot is taken, so this waits for it.
     const waiting = leases.acquire([leaseTask('queued')]);
     process.kill(helper, 'SIGKILL');
+    await reaped(helper);
     await expect(release()).rejects.toThrow('worker exited (code null, signal SIGKILL)');
     // The helper's exit freed its slot: the waiter forks a successor rather than waiting for a release no one can send.
     const releaseQueued = await guardEvent(waiting, "a waiter for a dead helper's slot", () => 'no successor helper');
