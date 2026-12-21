@@ -10,6 +10,7 @@ import {
   type NullaryAdtEqRule,
 } from '../phases/interproc-superopt.js';
 import {
+  analyzeAdtMatchCollapse,
   type Arm,
   compilerState,
   type CtorInfo,
@@ -595,8 +596,10 @@ function tsStmt(s: Stmt, ind: string, tco: TcoCtx | null): string {
               { name: 'Con', fields: [{ name: 'head' }, { name: 'tail' }] },
             ]
           : adtCtors(t);
+      const collapse = t.k === 'adt' ? analyzeAdtMatchCollapse(s, ctors) : null;
+      const iterCtors = collapse !== null ? collapse.explicitCtors : ctors;
       let out = `${ind}switch (${s.scrut}.$) {\n`;
-      for (const c of ctors) {
+      for (const c of iterCtors) {
         const a = arm(c.name);
         out += `${ind}  case "${c.name}": {\n`;
         const arms = body(a, `${ind}    `);
@@ -606,6 +609,9 @@ function tsStmt(s: Stmt, ind: string, tco: TcoCtx | null): string {
             out += `${ind}    const ${b.n} = ${s.scrut}.${c.fields[i]?.name ?? refuse('field')};\n`;
         });
         out += `${arms}${ind}  }\n`;
+      }
+      if (collapse !== null) {
+        out += `${ind}  default: {\n${tsStmt(collapse.majorityStmt, `${ind}    `, tco)}${ind}  }\n`;
       }
       return `${out}${ind}}\n`;
     }

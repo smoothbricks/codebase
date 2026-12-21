@@ -211,7 +211,8 @@ def accum_trmc_two():
     const rsHasMode = rsEm.source.split('pub fn has_matching_mode(')[1]?.split('\n}\n')[0] ?? '';
     expect(rsHasMode).not.toContain('mode_same');
     expect(rsHasMode).not.toMatch(/target_\d+\.clone\(\)/);
-    expect(rsHasMode).toContain('&Rc<List<Item>> = t__;');
+    expect(rsHasMode).toContain('&List<Item> = &**t__;');
+    expect(rsHasMode).not.toContain('.clone()');
 
     // 3. Constructor-ANF + 2-pass share+hoist promotes accum_trmc to an iterative Record-TRMC loop with zero self-recursion and deduplicates split_one!
     const rsAccum = rsEm.source.split('pub fn accum_trmc(')[1]?.split('\n}\n')[0] ?? '';
@@ -396,6 +397,205 @@ def preserve_front_law():
       );
       if (rc.status !== 0) throw new Error(rc.stderr);
       expect(rc.status).toBe(0);
+    }
+  });
+});
+
+test('Wave 19: derives Copy on nested scalar ADTs, emits zero-clone __ro_ list slice workers, shares dominator calls across lets, and collapses majority switch arms across backends', async () => {
+  const src = `import Base
+
+type Tag is Data:
+  TagNone{}
+  TagCpu{}
+  TagMem{}
+  TagAlone{}
+  TagLock{}
+
+type PairScalar is Data:
+  MkPair{+tag: Tag, +weight: Nat}
+
+def nat_add_p(+a: Nat, +b: Nat) -> Nat:
+  match a:
+    case 0n:
+      b
+    case 1n+p:
+      1n+nat_add_p(p, b)
+
+def first_tag(+prev: Tag, +next: Tag) -> Tag:
+  match prev:
+    case TagNone{}:
+      next
+    case TagCpu{}:
+      TagCpu{}
+    case TagMem{}:
+      TagMem{}
+    case TagAlone{}:
+      TagAlone{}
+    case TagLock{}:
+      TagLock{}
+
+def sum_weights(xs: +List<PairScalar>) -> Nat:
+  match xs:
+    case []:
+      0n
+    case p<>rest:
+      match p:
+        case MkPair{t, w}:
+          nat_add_p(w, sum_weights(rest))
+
+def count_items(xs: +List<PairScalar>) -> Nat:
+  match xs:
+    case []:
+      0n
+    case _<>rest:
+      1n+count_items(rest)
+
+def pair_tag(+p: PairScalar) -> Tag:
+  match p:
+    case MkPair{pt, pw}:
+      pt
+
+def pair_weight(+p: PairScalar) -> Nat:
+  match p:
+    case MkPair{pt, pw}:
+      pw
+
+def choose_metric(+t1: Tag, +base: Nat, +cnt: Nat, +repeat_base: Nat, +w2: Nat) -> Nat:
+  match t1:
+    case TagNone{}:
+      nat_add_p(base, cnt)
+    case TagCpu{}:
+      nat_add_p(repeat_base, w2)
+    case TagMem{}:
+      nat_add_p(repeat_base, w2)
+    case TagAlone{}:
+      nat_add_p(repeat_base, w2)
+    case TagLock{}:
+      nat_add_p(repeat_base, w2)
+
+def combine_metrics(+xs: +List<PairScalar>, +p: PairScalar, +fallback_tag: Tag) -> Nat:
+  base = sum_weights(xs)
+  cnt = count_items(xs)
+  t1 = first_tag(pair_tag(p), fallback_tag)
+  w2 = pair_weight(p)
+  repeat_base = sum_weights(xs)
+  choose_metric(t1, base, cnt, repeat_base, w2)
+
+law metrics_empty:
+  {combine_metrics([], MkPair{TagNone{}, 7n}, TagCpu{}) == 7n : Nat}
+
+def metrics_empty():
+  {==}
+`;
+
+  await withTempDir(async (dir) => {
+    const bendPath = join(dir, 'wave19_superopt.bend');
+    writeFileSync(bendPath, src);
+    const book = await checkBendFile(bendPath);
+    const fns = [
+      'nat_add_p',
+      'first_tag',
+      'sum_weights',
+      'count_items',
+      'pair_tag',
+      'pair_weight',
+      'choose_metric',
+      'combine_metrics',
+    ];
+    const laws = ['metrics_empty'];
+
+    const stsEm = book.emit({
+      target: {
+        kind: 'sts-module',
+        natRepr: 'u32',
+        modelName: 'wave19_superopt.bend',
+        flags: ['--sts-module', '--proven-kernel', '--nat-repr', 'u32'],
+      },
+      claimMode: 'proven-kernel',
+      functions: fns,
+      laws,
+    });
+    const rsEm = book.emit({
+      target: {
+        kind: 'rust-module',
+        modelName: 'wave19_superopt.bend',
+        flags: ['--rust-module'],
+      },
+      claimMode: 'claimed',
+      functions: fns,
+      laws,
+    });
+    const goEm = book.emit({
+      target: {
+        kind: 'go-module',
+        modelName: 'wave19_superopt.bend',
+        flags: ['--go-module', '--proven-kernel'],
+      },
+      claimMode: 'proven-kernel',
+      functions: fns,
+      laws,
+    });
+    const cEm = book.emit({
+      target: {
+        kind: 'c-module',
+        modelName: 'wave19_superopt.bend',
+        flags: ['--c-module', '--c-arena', '--proven-kernel'],
+        prefix: 'w19',
+        arena: true,
+      },
+      claimMode: 'proven-kernel',
+      functions: fns,
+      laws,
+    });
+    if (stsEm.kind !== 'module' || rsEm.kind !== 'module' || goEm.kind !== 'module' || cEm.kind !== 'c-module') {
+      throw new Error('unexpected emission kind');
+    }
+
+    // 1. Both Tag and nested PairScalar derive Copy, and combine_metrics + workers have ZERO .clone() calls!
+    expect(rsEm.source).toContain('#[derive(Copy, Clone, PartialEq)]\npub enum Tag');
+    expect(rsEm.source).toContain('#[derive(Copy, Clone, PartialEq)]\npub enum PairScalar');
+    expect(rsEm.source).toContain('fn __ro_sum_weights<');
+    expect(rsEm.source).toContain('fn __ro_count_items<');
+    const rsCombine = rsEm.source.split('pub fn combine_metrics(')[1]?.split('\n}\n')[0] ?? '';
+    expect(rsCombine).not.toContain('.clone()');
+
+    // 2. Dominator shareCalls deduplicates sum_weights(xs) across let bindings (called at most once in combine_metrics)!
+    const stsCombine = stsEm.source.split('export function combine_metrics(')[1]?.split('\n}\n')[0] ?? '';
+    expect((stsCombine.match(/sum_weights\(/g) ?? []).length).toBe(1);
+
+    // 3. Majority-arm collapse collapses 4 duplicate TagCpu..TagLock arms into default / _ across STS, Rust, Go, and C11!
+    const stsFirst = stsEm.source.split('export function first_tag(')[1]?.split('\n}\n')[0] ?? '';
+    expect((stsFirst.match(/case /g) ?? []).length).toBe(1);
+    expect(stsFirst).toContain('default:');
+    const rsFirst = rsEm.source.split('pub fn first_tag(')[1]?.split('\n}\n')[0] ?? '';
+    expect(rsFirst).toContain('_ =>');
+    const goFirst = goEm.source.split('func Fn_first_tag(')[1]?.split('\n}\n')[0] ?? '';
+    expect((goFirst.match(/case /g) ?? []).length).toBe(1);
+    const cFirst = cEm.source.split('w19_first_tag(')[2]?.split('\n}\n')[0] ?? '';
+    expect((cFirst.match(/case /g) ?? []).length).toBe(1);
+
+    const rustc = findTool('rustc');
+    if (rustc !== null) {
+      const rsFile = join(dir, 'wave19.rs');
+      writeFileSync(
+        rsFile,
+        `${rsEm.source}
+fn main() {
+  let stats = check_metrics_empty_definedness();
+  assert!(stats.passed());
+  let xs = Rc::new(List::Con(PairScalar::MkPair(Tag::TagMem, 10), Rc::new(List::Con(PairScalar::MkPair(Tag::TagLock, 5), Rc::new(List::Nil)))));
+  assert_eq!(combine_metrics(xs.clone(), PairScalar::MkPair(Tag::TagNone, 7), Tag::TagCpu), 22);
+  assert_eq!(combine_metrics(xs, PairScalar::MkPair(Tag::TagNone, 7), Tag::TagNone), 17);
+}
+`,
+      );
+      const binFile = join(dir, 'wave19_bin');
+      const rc = spawnSync(rustc, ['--edition', '2024', '-D', 'warnings', rsFile, '-o', binFile], {
+        encoding: 'utf8',
+      });
+      if (rc.status !== 0) throw new Error(`rustc -D warnings failed:\n${rc.stderr}`);
+      const run = spawnSync(binFile, [], { encoding: 'utf8' });
+      expect(run.status).toBe(0);
     }
   });
 });

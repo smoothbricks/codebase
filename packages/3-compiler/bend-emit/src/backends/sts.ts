@@ -9,6 +9,7 @@ import {
   type NullaryAdtEqRule,
 } from '../phases/interproc-superopt.js';
 import {
+  analyzeAdtMatchCollapse,
   type Arm,
   BEND_REVISION,
   children,
@@ -876,7 +877,16 @@ function stsStmt(s: Stmt, ind: string, tco: TcoCtx | null, ctx: StsEmitCtx): str
         const nullaryMap = ctx.nullaryAdts.get(tyName(t));
         if (nullaryMap !== undefined) {
           const ctors = adtCtors(t);
+          const collapse = analyzeAdtMatchCollapse(s, ctors);
           let out = `${ind}switch (${scrutExpr}) {\n`;
+          if (collapse !== null) {
+            for (const c of collapse.explicitCtors) {
+              const tag = nullaryMap.get(c.name) ?? 0;
+              out += `${ind}  case ${tag}: {\n${body(arm(c.name), `${ind}    `)}${ind}  }\n`;
+            }
+            out += `${ind}  default: {\n${stsStmt(collapse.majorityStmt, `${ind}    `, tco, ctx)}${ind}  }\n`;
+            return `${out}${ind}}\n`;
+          }
           ctors.forEach((c, ci) => {
             const tag = nullaryMap.get(c.name) ?? 0;
             const label = ci === ctors.length - 1 ? 'default' : `case ${tag}`;
@@ -904,8 +914,10 @@ function stsStmt(s: Stmt, ind: string, tco: TcoCtx | null, ctx: StsEmitCtx): str
         });
         return `${out}${arms}`;
       }
+      const collapse = t.k === 'adt' ? analyzeAdtMatchCollapse(s, ctors) : null;
+      const iterCtors = collapse !== null ? collapse.explicitCtors : ctors;
       let out = `${ind}switch (${scrutExpr}.$) {\n`;
-      for (const c of ctors) {
+      for (const c of iterCtors) {
         const a = arm(c.name);
         out += `${ind}  case "${c.name}": {\n`;
         const arms = body(a, `${ind}    `);
@@ -914,6 +926,9 @@ function stsStmt(s: Stmt, ind: string, tco: TcoCtx | null, ctx: StsEmitCtx): str
             out += `${ind}    const ${b.n}: ${stsTy(b.ty, ctx)} = ${scrutExpr}.${c.fields[i]?.name ?? refuse('field')};\n`;
         });
         out += `${arms}${ind}  }\n`;
+      }
+      if (collapse !== null) {
+        out += `${ind}  default: {\n${stsStmt(collapse.majorityStmt, `${ind}    `, tco, ctx)}${ind}  }\n`;
       }
       return `${out}${ind}}\n`;
     }

@@ -1123,9 +1123,9 @@ def wave6_loop_sanity():
     expect(cFind).toContain('(void)unused_tag_');
 
     expect(rsSrc).toMatch(
-      /pub fn find_or_fallback\(mut xs_\d+: Rc<List<Entry>>, want_\d+: u32, fallback_\d+: Entry, unused_tag_\d+: Entry\)/,
+      /pub fn find_or_fallback\(xs_\d+: Rc<List<Entry>>, want_\d+: u32, fallback_\d+: Entry, unused_tag_\d+: Entry\)/,
     );
-    expect(rsSrc).toMatch(/pub fn keep_matching\(mut xs_\d+: Rc<List<Entry>>, want_\d+: u32\)/);
+    expect(rsSrc).toMatch(/pub fn keep_matching\(xs_\d+: Rc<List<Entry>>, want_\d+: u32\)/);
     expect(rsSrc).not.toContain('.clone() {');
     const rsFind = rsSrc.split('pub fn find_or_fallback(')[1]?.split('\n}\n')[0] ?? '';
     expect(rsFind).not.toContain('__t1');
@@ -1651,9 +1651,9 @@ def clamp_check():
     expect(rsWeights).not.toContain('h__.clone()');
     expect(rsWeights).not.toContain('f0__.clone()');
 
-    // 3. Left-to-right final-use move consumption: 2-use parameter xs clones once on first arg and MOVES on second arg!
+    // 3. Interprocedural read-only &List<u64> workers: 2-use parameter xs borrows &List<u64> across both read-only calls with ZERO .clone()s!
     const rsDouble = rsEm.source.split('pub fn double_len(')[1]?.split('\n}\n')[0] ?? '';
-    expect((rsDouble.match(/\.clone\(\)/g) ?? []).length).toBe(1);
+    expect((rsDouble.match(/\.clone\(\)/g) ?? []).length).toBe(0);
 
     // 4. Single-use Bool let-if fusion in C11 and Go: direct if (x < floor) without intermediate bool local or double parens!
     const cClamp = cEm.source.split('w12_clamp_low(')[2]?.split('\n}\n')[0] ?? '';

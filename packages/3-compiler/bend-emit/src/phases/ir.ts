@@ -1051,3 +1051,49 @@ export function nextTempUidForFn(f: Fn): number {
   walkStmt(f.body);
   return max + 1;
 }
+
+export interface AdtMatchCollapsePlan<TCtor extends { readonly name: string }> {
+  readonly explicitCtors: readonly TCtor[];
+  readonly majorityStmt: Stmt;
+  readonly majorityCount: number;
+}
+
+export function analyzeAdtMatchCollapse<TCtor extends { readonly name: string }>(
+  s: Stmt & { readonly k: 'match' },
+  ctors: readonly TCtor[],
+): AdtMatchCollapsePlan<TCtor> | null {
+  if (ctors.length < 3) return null;
+  const armByName = new Map(s.arms.map((a) => [a.ctor, a]));
+  const groups: { stmt: Stmt; ctors: TCtor[] }[] = [];
+  for (const c of ctors) {
+    const a = armByName.get(c.name);
+    const eff = a !== undefined ? a.body : s.dflt;
+    if (eff === null || eff.k === 'unreachable') continue;
+    if (a !== undefined && a.binds.some((b) => stmtReadsVar(a.body, b.n))) continue;
+    let placed = false;
+    for (const g of groups) {
+      if (stmtStructEq(g.stmt, eff)) {
+        g.ctors.push(c);
+        placed = true;
+        break;
+      }
+    }
+    if (!placed) {
+      groups.push({ stmt: eff, ctors: [c] });
+    }
+  }
+  let best: { stmt: Stmt; ctors: TCtor[] } | undefined;
+  for (const g of groups) {
+    if (g.ctors.length >= 2 && (best === undefined || g.ctors.length > best.ctors.length)) {
+      best = g;
+    }
+  }
+  if (best === undefined) return null;
+  const majNames = new Set(best.ctors.map((c) => c.name));
+  const explicitCtors = ctors.filter((c) => !majNames.has(c.name));
+  return {
+    explicitCtors,
+    majorityStmt: best.stmt,
+    majorityCount: best.ctors.length,
+  };
+}

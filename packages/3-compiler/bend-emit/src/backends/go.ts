@@ -11,6 +11,7 @@ import {
 } from '../phases/interproc-superopt.js';
 import {
   type AdtTy,
+  analyzeAdtMatchCollapse,
   children,
   compilerState,
   type CtorInfo,
@@ -347,7 +348,10 @@ function goStmt(s: Stmt, used: ReadonlySet<string>, ind: string, tco: TcoCtx | n
               ? x
               : `${bindVariant ? 'variant := ' : ''}${x}.(type)`;
       let out = `${ind}switch ${on} {\n`;
+      const goCollapse = s.ty.k === 'adt' ? analyzeAdtMatchCollapse(s, adtCtors(s.ty)) : null;
+      const explicitSet = goCollapse !== null ? new Set(goCollapse.explicitCtors.map((c) => c.name)) : null;
       for (const a of s.arms) {
+        if (explicitSet !== null && !explicitSet.has(a.ctor)) continue;
         const pattern = s.ty.k === 'adt' ? goCtorName(s.ty, a.ctor) : String(['Zero', 'True', 'Nil'].includes(a.ctor));
         out += `${ind}case ${pattern}:\n`;
         a.binds.forEach((b, i) => {
@@ -358,7 +362,8 @@ function goStmt(s: Stmt, used: ReadonlySet<string>, ind: string, tco: TcoCtx | n
         });
         out += goStmt(a.body, used, `${ind}\t`, tco);
       }
-      return `${out}${ind}default:\n${goStmt(s.dflt ?? { k: 'unreachable' }, used, `${ind}\t`, tco)}${ind}}\n`;
+      const goDflt = goCollapse !== null ? goCollapse.majorityStmt : (s.dflt ?? { k: 'unreachable' });
+      return `${out}${ind}default:\n${goStmt(goDflt, used, `${ind}\t`, tco)}${ind}}\n`;
     }
   }
 }

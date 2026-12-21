@@ -723,10 +723,107 @@ function compileSpine(t0: H, args: H[], env: Map<string, Ty>, ret: Ty): Stmt {
     const dflt = tail.$ === 'Efq' ? null : compileSpine(tail, args, env, ret);
     return { k: 'match', scrut, ty: sty, arms, dflt };
   }
+  if (t.$ === 'Let') {
+    const vars: H[] = [];
+    const bindings: Array<{ n: string; ty: Ty; e: Expr }> = [];
+    const envNext = new Map(env);
+    for (let j = 0; j < t.k.length; j++) {
+      const rawName = t.k[j];
+      const valTerm = t.v[j];
+      const quant = t.q[j];
+      if (rawName === undefined || valTerm === undefined) return refuse('malformed Let binding');
+      if (quant?.$ === 'None') {
+        vars.push(valTerm);
+        continue;
+      }
+      const v = mkVar(rawName);
+      const name = varName(v);
+      const ty = inferTermTy(valTerm, env);
+      const val = expr(valTerm, env, ty);
+      vars.push(v);
+      bindings.push({ n: name, ty, e: val });
+      envNext.set(name, ty);
+    }
+    let body = compileSpine(t.f(vars), args, envNext, ret);
+    for (let j = bindings.length - 1; j >= 0; j--) {
+      const b = bindings[j];
+      if (b !== undefined) {
+        body = { k: 'let', n: b.n, ty: b.ty, e: b.e, body };
+      }
+    }
+    return body;
+  }
   if (t.$ === 'Efq') return { k: 'unreachable' };
   let e: H = t;
   for (const a of args) e = Bend.App(e, a);
   return { k: 'ret', e: expr(e, env, ret) };
+}
+
+function inferTermTy(t0: H, env: Map<string, Ty>): Ty {
+  const t = Bend.term_force(t0);
+  switch (t.$) {
+    case 'Var': {
+      const ty = env.get(t.k);
+      if (ty === undefined) return refuse(`free variable ${t.k}`);
+      return ty;
+    }
+    case 'Ann':
+      return tyOf(t.T);
+    case 'Lit':
+      if (t.k === 'Nat') return NAT;
+      if (t.k === 'U32') return U32;
+      return refuse(`${t.k} literal`);
+    case 'Ctr': {
+      if (t.k === 'Zero' || t.k === 'Succ') return NAT;
+      if (t.k === 'U32') return U32;
+      if (t.k === 'True' || t.k === 'False') return BOOL;
+      if (t.k === 'Nil' || t.k === 'Con') {
+        const elTerm = t.x[1];
+        if (elTerm !== undefined) return { k: 'list', el: tyOf(elTerm) };
+        if (t.k === 'Con' && t.x.length >= 2) {
+          const headTerm = t.x[t.x.length - 2];
+          if (headTerm !== undefined) return { k: 'list', el: inferTermTy(headTerm, env) };
+        }
+        return refuse('untyped list constructor in Let binding');
+      }
+      const c = compilerState.book.ctrs[t.k];
+      if (c === undefined) return refuse(`unknown constructor ${t.k}`);
+      const adtDef = compilerState.book.tlds[c.f];
+      if (adtDef === undefined || adtDef.$ !== 'ADT') return refuse(`${c.f} is not a datatype`);
+      return named(c.f, t.x.slice(0, adtDef.n));
+    }
+    case 'App':
+    case 'Ref': {
+      const [head, all] = Bend.term_unapply(t);
+      const h = Bend.term_force(head);
+      if (h.$ !== 'Ref') return refuse(`a call whose head is ${h.$}`);
+      if (BASE_NAT_BIN.has(h.k) || BASE_NAT_UN.has(h.k) || BASE_U32_TO_NAT.has(h.k)) return NAT;
+      if (
+        BASE_U32_BIN.has(h.k) ||
+        BASE_U32_UN.has(h.k) ||
+        BASE_U32_SHIFT.has(h.k) ||
+        h.k === 'U32.from_nat' ||
+        h.k === 'U32.clamp'
+      ) {
+        return U32;
+      }
+      if (BASE_NAT_CMP.has(h.k) || BASE_U32_CMP.has(h.k) || h.k === 'U32.is_zero' || h.k === 'U32.is_even') {
+        return BOOL;
+      }
+      if (h.k === 'List.append') {
+        const elTerm = all[1];
+        if (elTerm !== undefined) return { k: 'list', el: tyOf(elTerm) };
+        const fst = all[all.length - 2];
+        if (fst !== undefined) return inferTermTy(fst, env);
+        return refuse('List.append arity');
+      }
+      const { s } = resolveCall(h.k, all);
+      if (s.ret === null) return refuse(`${h.k} is a law, not a function`);
+      return s.ret;
+    }
+    default:
+      return refuse(`term form ${t.$} in Let binding`);
+  }
 }
 
 function expr(t0: H, env: Map<string, Ty>, want: Ty): Expr {
@@ -738,7 +835,7 @@ function expr(t0: H, env: Map<string, Ty>, want: Ty): Expr {
       return { k: 'var', n: t.k, ty };
     }
     case 'Ann':
-      return expr(t.x, env, want);
+      return expr(t.x, env, tyOf(t.T));
     case 'Lit':
       if (t.k === 'Nat') return { k: 'nat', v: t.v };
       if (t.k === 'U32') {
