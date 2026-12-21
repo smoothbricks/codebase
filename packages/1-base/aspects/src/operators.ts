@@ -401,24 +401,57 @@ function popcountU32Raw(x0: number): number {
   return Math.imul(((x + (x >>> 4)) & 0x0f0f_0f0f) >>> 0, 0x0101_0101) >>> 24;
 }
 
+const U32_MOD = 0x1_0000_0000;
+
+/**
+ * Closed-form O(1) 32-bit unsigned prefix XOR `0 ^ 1 ^ ... ^ (n - 1)` for `0 <= n <= 2^32`.
+ * Uses the 4-periodic binary XOR identity (`n mod 4`: `0 -> 0`, `1 -> n - 1`, `2 -> 1`, `3 -> n`).
+ */
+export function prefixXorU32(n: number): number {
+  const n0 = n + 0;
+  if (!Number.isSafeInteger(n) || n0 < 0 || n0 > U32_MOD) {
+    throw new RangeError('prefixXorU32 requires a safe integer n in 0..2^32');
+  }
+  return prefixXorU32Raw(n0);
+}
+
+function prefixXorU32Raw(n: number): number {
+  if (n <= 0 || n === U32_MOD) return 0;
+  const r = n & 3;
+  if (r === 0) return 0;
+  if (r === 1) return (n - 1) >>> 0;
+  if (r === 2) return 1;
+  return n >>> 0;
+}
+
+function unitStepXorU32Raw(start: number, count: number): number {
+  const rem = count % U32_MOD;
+  if (rem === 0) return 0;
+  const s = ((start % U32_MOD) + U32_MOD) % U32_MOD;
+  const end = (s + rem) % U32_MOD;
+  return (prefixXorU32Raw(end) ^ prefixXorU32Raw(s)) >>> 0;
+}
+
 function strideBitStatsRaw(
   start: number,
   step: number,
   count: number,
-): { readonly summary: BitSummaryQuotient; readonly popTotal: number } {
+): { readonly summary: BitSummaryQuotient; readonly popTotal: number; readonly xorAll: number } {
   if (count <= 0) {
-    return { summary: EMPTY_BIT_SUMMARY, popTotal: 0 };
+    return { summary: EMPTY_BIT_SUMMARY, popTotal: 0, xorAll: 0 };
   }
   if (count === 1 || step === 0) {
     const v = start | 0;
     return {
       summary: { orAll: v, andAll: v, varyMask: 0, constVal: v },
       popTotal: count * popcountU32Raw(v),
+      xorAll: (count & 1) !== 0 ? v >>> 0 : 0,
     };
   }
   let orAll = 0;
   let andAll = 0;
   let popTotal = 0;
+  let xorAll = 0;
   if (count <= 2_097_151) {
     // Unboxed f64 Euclidean lattice floor-sum for bits 0..30 (m = 2^(k+1) <= 2^31, a*n+b < 2^52)
     for (let k = 0; k <= 30; k++) {
@@ -430,6 +463,7 @@ function strideBitStatsRaw(
       const bit = 1 << k;
       if (ck > 0) orAll |= bit;
       if (ck === count) andAll |= bit;
+      if (ck % 2 !== 0) xorAll |= bit;
       popTotal += ck;
     }
     const nBig = BigInt(count);
@@ -440,6 +474,7 @@ function strideBitStatsRaw(
     const c31 = Number(floorSumBig(nBig, h31, a31, b31) - 2n * floorSumBig(nBig, m31, a31, b31));
     if (c31 > 0) orAll |= 1 << 31;
     if (c31 === count) andAll |= 1 << 31;
+    if (c31 % 2 !== 0) xorAll |= 1 << 31;
     popTotal += c31;
   } else {
     const nBig = BigInt(count);
@@ -455,6 +490,7 @@ function strideBitStatsRaw(
       const bit = 1 << k;
       if (ck > 0n) orAll |= bit;
       if (ck === nBig) andAll |= bit;
+      if ((ck & 1n) !== 0n) xorAll |= bit;
       popBig += ck;
     }
     popTotal = Number(popBig);
@@ -463,7 +499,7 @@ function strideBitStatsRaw(
   andAll |= 0;
   const varyMask = (orAll ^ andAll) | 0;
   const constVal = (andAll & ~varyMask) | 0;
-  return { summary: { orAll, andAll, varyMask, constVal }, popTotal };
+  return { summary: { orAll, andAll, varyMask, constVal }, popTotal, xorAll: xorAll >>> 0 };
 }
 
 /**
@@ -945,6 +981,142 @@ export function stridePopcountTotal(start: number, step: number, count: number):
     throw new RangeError('stridePopcountTotal exceeds Number.MAX_SAFE_INTEGER');
   }
   return tot;
+}
+
+const FROZEN_XOR_SUMMARIES = new WeakMap<readonly number[], number>();
+
+/**
+ * Closed-form O(1) (on `step === 0` / `|step| === 1`) and O(log^2 2^32) (on general `step`)
+ * 32-bit unsigned bitwise XOR `xor_{i=0}^{count-1} ((start + i * step) >>> 0)` over an arithmetic
+ * progression without materializing elements.
+ */
+/**
+ * Unboxed f64 parity of `sum_{i=0}^{n-1} floor((a * i + b) / m)` for `0 <= n < 2^32`,
+ * `1 <= m <= 2^31`, `0 <= a, b < 2 * m <= 2^32`. Zero BigInt / heap allocations:
+ * uses 16-bit split division whenever `a * n + b > 2^52`.
+ */
+function floorSumMod2U32(n0: number, m0: number, a0: number, b0: number): number {
+  let n = n0;
+  let m = m0;
+  let a = a0;
+  let b = b0;
+  let parity = 0;
+  for (;;) {
+    if (a >= m) {
+      const qa = Math.floor(a / m);
+      // (n * (n - 1) / 2) mod 2 === floor(n / 2) mod 2
+      parity ^= Math.floor(n / 2) & qa & 1;
+      a -= qa * m;
+    }
+    if (b >= m) {
+      const qb = Math.floor(b / m);
+      parity ^= n & qb & 1;
+      b -= qb * m;
+    }
+    if (a === 0) return parity;
+    // Compute floor((a * n + b) / m) and (a * n + b) % m without exceeding 2^53
+    if (a * n + b <= 4_503_599_627_370_495) {
+      const yMax = a * n + b;
+      if (yMax < m) return parity;
+      const q = Math.floor(yMax / m);
+      b = yMax - q * m;
+      n = q;
+    } else {
+      const nHi = Math.floor(n / 65536);
+      const nLo = n - nHi * 65536;
+      const pHi = a * nHi;
+      const qHi = Math.floor(pHi / m);
+      const rHi = pHi - qHi * m;
+      const pLo = rHi * 65536 + a * nLo + b;
+      const qLo = Math.floor(pLo / m);
+      const rLo = pLo - qLo * m;
+      const q = qHi * 65536 + qLo;
+      if (q === 0) return parity;
+      n = q;
+      b = rLo;
+    }
+    const tmp = m;
+    m = a;
+    a = tmp;
+  }
+}
+
+export function strideXorSummary(start: number, step: number, count: number): number {
+  const s0 = start + 0;
+  const d0 = step + 0;
+  const n0 = count + 0;
+  if (!Number.isSafeInteger(start) || !Number.isSafeInteger(step) || !Number.isSafeInteger(count) || count < 0) {
+    throw new RangeError('strideXorSummary requires safe integers start, step, and non-negative safe integer count');
+  }
+  if (n0 === 0) return 0;
+  if (n0 === 1 || d0 === 0) return (n0 & 1) !== 0 ? s0 >>> 0 : 0;
+  // Every full cycle of 2^32 elements in Z/2^32Z XORs identically to 0.
+  const nMod = n0 % U32_MOD;
+  if (nMod === 0) return 0;
+  const sMod = ((s0 % U32_MOD) + U32_MOD) % U32_MOD;
+  const dMod = ((d0 % U32_MOD) + U32_MOD) % U32_MOD;
+  if (dMod === 0) return (nMod & 1) !== 0 ? sMod >>> 0 : 0;
+  if (dMod === 1) return unitStepXorU32Raw(sMod, nMod);
+  if (dMod === U32_MOD - 1) {
+    const lowMod = (((sMod - nMod + 1) % U32_MOD) + U32_MOD) % U32_MOD;
+    return unitStepXorU32Raw(lowMod, nMod);
+  }
+  // Bit 0 parity: sum_{i=0}^{nMod-1} (sMod + i * dMod) mod 2
+  let xorAll = ((nMod & sMod & 1) ^ (Math.floor(nMod / 2) & dMod & 1)) & 1;
+  for (let k = 1; k <= 31; k++) {
+    const h = 2 ** k;
+    const m2 = h * 2;
+    const ak = dMod % m2;
+    const bk = sMod % m2;
+    if (floorSumMod2U32(nMod, h, ak, bk) !== 0) {
+      xorAll |= 1 << k;
+    }
+  }
+  return xorAll >>> 0;
+}
+
+/**
+ * Aspect-dispatched 32-bit unsigned XOR reduction over `xs`:
+ * - O(1) WeakMap lookup on frozen arrays
+ * - O(1) on `ASPECT_CONSTANT_RUN` and `ASPECT_DENSE_INTERVAL`
+ * - O(log^2 2^32) Euclidean floor-sum on `ASPECT_STRIDE` (`n >= 64`)
+ * - Single-pass fallback otherwise.
+ */
+export function computeXorSummary(xs: readonly number[]): number {
+  const n = xs.length;
+  if (n === 0) return 0;
+  const cached = FROZEN_XOR_SUMMARIES.get(xs);
+  if (cached !== undefined) return cached;
+  const mask = getAspectMask(xs);
+  let res: number | null = null;
+  if ((mask & ASPECT_CONSTANT_RUN) !== 0) {
+    res = (n & 1) !== 0 ? (xs[0] ?? 0) >>> 0 : 0;
+  } else if ((mask & ASPECT_DENSE_INTERVAL) !== 0) {
+    const x0 = xs[0];
+    const s0 = (x0 ?? 0) + 0;
+    if (x0 !== undefined && Number.isSafeInteger(x0)) {
+      res = unitStepXorU32Raw(s0, n);
+    }
+  } else if ((mask & ASPECT_STRIDE) !== 0 && n >= 64) {
+    const x0 = xs[0];
+    const x1 = xs[1];
+    const s0 = (x0 ?? 0) + 0;
+    const s1 = (x1 ?? 0) + 0;
+    if (x0 !== undefined && x1 !== undefined && Number.isSafeInteger(x0) && Number.isSafeInteger(x1)) {
+      res = strideXorSummary(s0, s1 - s0, n);
+    }
+  }
+  if (res === null) {
+    let acc = 0;
+    for (let i = 0; i < n; i++) {
+      acc ^= (xs[i] ?? 0) | 0;
+    }
+    res = acc >>> 0;
+  }
+  if (Object.isFrozen(xs)) {
+    FROZEN_XOR_SUMMARIES.set(xs, res);
+  }
+  return res;
 }
 
 function strideRankRaw(start: number, step: number, count: number, target: number): number {

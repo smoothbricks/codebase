@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test';
 import type { Aspect } from './brands.js';
-import type { SortedDesc, UniqueKeys } from './bytes.js';
+import { type ConstantValue, isDenseIntervalI32, type SortedAsc, type SortedDesc, type UniqueKeys } from './bytes.js';
 import './globals.js';
 import {
   ASPECT_ARRAY_DEFAULT,
@@ -25,12 +25,15 @@ import {
   aspectsAfterTake,
   bitSummaryMayContain,
   computeBitSummary,
+  computeXorSummary,
   isConstantRun,
   isPrefixSum,
   isStride,
+  prefixXorU32,
   strideContains,
   strideIndexOf,
   strideSum,
+  strideXorSummary,
 } from './operators.js';
 
 describe('@smoothbricks/aspects operator & sequence predicates', () => {
@@ -407,4 +410,123 @@ test('strideBitSummary, stridePopcountTotal, strideRank, strideSeek, and strideI
   expect(
     strideIntersection({ start: 2, step: 6, count: 1_000_000_000 }, { start: 5, step: 9, count: 1_000_000_000 }),
   ).toEqual({ start: 14, step: 18, count: 333_333_333 });
+});
+
+function isAspectFilterGen<T>(g: Generator<T, void, unknown>): g is AspectFilterGenerator<T> {
+  return typeof g.next === 'function';
+}
+
+function isSortedFloat64<B extends ArrayBufferLike>(
+  a: Float64Array<B>,
+): a is Aspect<Float64Array<B>, SortedAsc | 'Finite'> {
+  for (let i = 0; i < a.length; i++) {
+    const v = a[i];
+    if (v === undefined || !Number.isFinite(v)) return false;
+    if (i > 0) {
+      const prev = a[i - 1];
+      if (prev !== undefined && v < prev) return false;
+    }
+  }
+  return true;
+}
+
+test('globals.ts preserves ConstantValue across slice/filter/toReversed, TypedArray slice/subarray/filter, and AspectFilterGenerator', () => {
+  const constRun = [9, 9, 9, 9].fill(9);
+  const slicedConst: Aspect<number[], ConstantValue | SortedAsc | SortedDesc> = constRun.slice(1, 3);
+  expect<readonly number[]>(slicedConst).toEqual([9, 9]);
+  const filteredConst: Aspect<number[], ConstantValue | SortedAsc | SortedDesc> = constRun.filter((x) => x > 0);
+  expect<readonly number[]>(filteredConst).toEqual([9, 9, 9, 9]);
+  const revConst: Aspect<number[], ConstantValue | SortedAsc | SortedDesc> = constRun.toReversed();
+  expect<readonly number[]>(revConst).toEqual([9, 9, 9, 9]);
+
+  const rawDense: readonly number[] = [10, 11, 12, 13, 14];
+  expect(isDenseIntervalI32(rawDense)).toBe(true);
+  if (isDenseIntervalI32(rawDense)) {
+    const filteredDense: Aspect<number[], SortedAsc | UniqueKeys> = rawDense.filter((x) => x % 2 === 0);
+    expect<readonly number[]>(filteredDense).toEqual([10, 12, 14]);
+  }
+
+  const rawStride: readonly number[] = [2, 8, 14, 20];
+  expect(isStride(rawStride, 2, 6)).toBe(true);
+  if (isStride(rawStride, 2, 6)) {
+    const filteredStride: Aspect<number[], SortedAsc> = rawStride.filter((x) => x > 5);
+    expect<readonly number[]>(filteredStride).toEqual([8, 14, 20]);
+  }
+
+  const i32 = new Int32Array([4, 1, 3, 2]).sort();
+  const i32Sub: Aspect<Int32Array, SortedAsc | 'Int32'> = i32.subarray(1, 3);
+  const i32Filt: Aspect<Int32Array, SortedAsc | 'Int32'> = i32.filter((x) => x >= 2);
+  expect(Array.from(i32Sub)).toEqual([2, 3]);
+  expect(Array.from(i32Filt)).toEqual([2, 3, 4]);
+
+  const u32 = new Uint32Array([9, 3, 6]).toSorted();
+  const u32Slice: Aspect<Uint32Array, SortedAsc | 'Uint32'> = u32.slice(0, 2);
+  expect(Array.from(u32Slice)).toEqual([3, 6]);
+
+  const f64 = new Float64Array([1.5, 2.5, 3.5, 4.5]);
+  expect(isSortedFloat64(f64)).toBe(true);
+  if (isSortedFloat64(f64)) {
+    const f64Sub: Aspect<Float64Array, SortedAsc | 'Finite'> = f64.subarray(1, 4);
+    expect(Array.from(f64Sub)).toEqual([2.5, 3.5, 4.5]);
+  }
+
+  function* filterGen(xs: readonly number[], pred: (v: number) => boolean): Generator<number, void, unknown> {
+    for (let i = 0; i < xs.length; i++) {
+      const v = xs[i];
+      if (v !== undefined && pred(v)) yield v;
+    }
+  }
+  const gen = filterGen([1, 2, 3, 4], (v) => v >= 2);
+  expect(isAspectFilterGen(gen)).toBe(true);
+  if (isAspectFilterGen(gen)) {
+    const typedGen: AspectFilterGenerator<number> = gen;
+    expect(Array.from(typedGen)).toEqual([2, 3, 4]);
+  }
+});
+
+test('prefixXorU32, strideXorSummary, and computeXorSummary match brute-force XOR across wrap boundaries and collapse N=10^9', () => {
+  let runningXor = 0;
+  for (let n = 0; n <= 128; n++) {
+    expect(prefixXorU32(n)).toBe(runningXor >>> 0);
+    runningXor ^= n;
+  }
+  expect(prefixXorU32(0x1_0000_0000)).toBe(0);
+  expect(() => prefixXorU32(-1)).toThrow(RangeError);
+
+  for (const start of [-17, -2, -1, 0, 1, 3, 42, 0xffff_fffd]) {
+    for (const step of [-13, -1, 0, 1, 2, 7, 16, 0x9e37_79b9]) {
+      for (const count of [0, 1, 2, 3, 4, 7, 15, 64, 65]) {
+        let want = 0;
+        const arr: number[] = [];
+        for (let i = 0; i < count; i++) {
+          const v = (start + i * step) >>> 0;
+          want = (want ^ v) >>> 0;
+          arr.push(start + i * step);
+        }
+        expect(strideXorSummary(start, step, count)).toBe(want);
+        if (step >= 0 && start >= 0) {
+          expect(isStride(arr, start, step)).toBe(true);
+        }
+        expect(computeXorSummary(Object.freeze(arr))).toBe(want);
+        expect(computeXorSummary(arr)).toBe(want);
+      }
+    }
+  }
+
+  const constOdd = [0xdead_beef, 0xdead_beef, 0xdead_beef].fill(0xdead_beef);
+  const constEven = [0xdead_beef, 0xdead_beef, 0xdead_beef, 0xdead_beef].fill(0xdead_beef);
+  expect(computeXorSummary(constOdd)).toBe(0xdead_beef);
+  expect(computeXorSummary(constEven)).toBe(0);
+
+  // N = 2^30 = 1,073,741,824 unit-step [0 .. 2^30 - 1]: 2^30 mod 4 == 0 -> exact XOR is 0 in O(1)
+  expect(strideXorSummary(0, 1, 1_073_741_824)).toBe(0);
+  expect(strideXorSummary(0, 1, 1_073_741_825)).toBe(1_073_741_824);
+  // N = 1,000,000,000 general stride (start=17, step=37): instant O(log^2 2^32) evaluation
+  const bigXor = strideXorSummary(17, 37, 1_000_000_000);
+  expect(Number.isInteger(bigXor) && bigXor >= 0 && bigXor <= 0xffff_ffff).toBe(true);
+  // Verify split identity: xor(0..N) == xor(0..M) ^ xor(M..N) for M = 400,000,000
+  const mSplit = 400_000_000;
+  const partA = strideXorSummary(17, 37, mSplit);
+  const partB = strideXorSummary(17 + mSplit * 37, 37, 1_000_000_000 - mSplit);
+  expect((partA ^ partB) >>> 0).toBe(bigXor);
 });

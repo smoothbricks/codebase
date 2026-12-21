@@ -2250,4 +2250,52 @@ describe('scriptc/WASM32 kernels match the TypeScript kernels on all 16 exports'
     expect(compiled.length).toBe(16);
     expect([...covered].sort()).toEqual(compiled.sort());
   });
+
+  test('verifies fused 32-bit SWAR sliceValidityBitmapKernel and 4-byte bytesEqualSliceKernel across all word/bit alignments', () => {
+    const totalBits = 200;
+    const src = new Uint8Array(Math.ceil(totalBits / 8) + 2);
+    for (let i = 0; i < src.length; i++) {
+      src[i] = ((i * 73 + 19) ^ (i >>> 1)) & 0xff;
+    }
+    for (let startRow = 0; startRow <= 24; startRow++) {
+      for (let count = 0; count <= 105; count += count < 16 ? 1 : 7) {
+        const dst = new Uint8Array(Math.ceil(Math.max(count, 1) / 8) + 1);
+        dst.fill(0xaa);
+        const nulls = sliceValidityBitmapKernel(src, startRow, count, dst);
+        let expectedNulls = 0;
+        for (let r = 0; r < count; r++) {
+          const wantBit = getValidityBitKernel(src, startRow + r);
+          const gotBit = getValidityBitKernel(dst, r);
+          expect(gotBit).toBe(wantBit);
+          if (wantBit === 0) expectedNulls++;
+        }
+        expect(nulls).toBe(expectedNulls);
+      }
+    }
+
+    const bufA = new Uint8Array(96);
+    const bufB = new Uint8Array(96);
+    for (let i = 0; i < 96; i++) {
+      const v = (i * 41 + 7) & 0xff;
+      bufA[i] = v;
+      bufB[i] = v;
+    }
+    for (const aOff of [0, 1, 2, 3, 5]) {
+      for (const bOff of [0, 1, 2, 3, 7]) {
+        for (let len = 0; len <= 40; len++) {
+          bufB.set(bufA.subarray(aOff, aOff + len), bOff);
+          expect(bytesEqualSliceKernel(bufA, aOff, bufB, bOff, len)).toBe(1);
+          if (len > 0) {
+            const pos = bOff + len - 1;
+            bufB[pos] ^= 1;
+            expect(bytesEqualSliceKernel(bufA, aOff, bufB, bOff, len)).toBe(0);
+            bufB[pos] ^= 1;
+            bufB[bOff] ^= 0x80;
+            expect(bytesEqualSliceKernel(bufA, aOff, bufB, bOff, len)).toBe(0);
+            bufB[bOff] ^= 0x80;
+          }
+        }
+      }
+    }
+  });
 });

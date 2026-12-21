@@ -229,21 +229,68 @@ export function sliceValidityBitmapKernel(
     return 0;
   }
   const fullBytes: Int32 = n >>> 3;
+  const wordLimit: Int32 = fullBytes & ~3;
   const remBits: Int32 = n & 7;
   const srcByteBase: Int32 = s >>> 3;
   const bitShift: Int32 = s & 7;
+  let ones: Int32 = 0;
+  let b: Int32 = 0;
   if (bitShift === 0) {
-    for (let b: Int32 = 0; b < fullBytes; b = (b + 1) | 0) {
-      dst[b] = (src[(srcByteBase + b) | 0] | 0) & 0xff;
+    for (; b < wordLimit; b = (b + 4) | 0) {
+      const sb: Int32 = (srcByteBase + b) | 0;
+      const b0: Int32 = (src[sb] | 0) & 0xff;
+      const b1: Int32 = (src[(sb + 1) | 0] | 0) & 0xff;
+      const b2: Int32 = (src[(sb + 2) | 0] | 0) & 0xff;
+      const b3: Int32 = (src[(sb + 3) | 0] | 0) & 0xff;
+      dst[b] = b0;
+      dst[(b + 1) | 0] = b1;
+      dst[(b + 2) | 0] = b2;
+      dst[(b + 3) | 0] = b3;
+      ones = (ones + popcount32Swar(b0 | (b1 << 8) | (b2 << 16) | (b3 << 24))) | 0;
+    }
+    let tailWord: Int32 = 0;
+    let shift: Int32 = 0;
+    for (; b < fullBytes; b = (b + 1) | 0) {
+      const bv: Int32 = (src[(srcByteBase + b) | 0] | 0) & 0xff;
+      dst[b] = bv;
+      tailWord = tailWord | (bv << shift);
+      shift = (shift + 8) | 0;
     }
     if (remBits !== 0) {
-      dst[fullBytes] = (src[(srcByteBase + fullBytes) | 0] | 0) & (((1 << remBits) - 1) | 0);
+      const mask: Int32 = ((1 << remBits) - 1) | 0;
+      const tb: Int32 = (src[(srcByteBase + fullBytes) | 0] | 0) & mask;
+      dst[fullBytes] = tb;
+      tailWord = tailWord | (tb << shift);
+    }
+    if (tailWord !== 0) {
+      ones = (ones + popcount32Swar(tailWord)) | 0;
     }
   } else {
     const invShift: Int32 = (8 - bitShift) | 0;
-    for (let b: Int32 = 0; b < fullBytes; b = (b + 1) | 0) {
+    const invWordShift: Int32 = (32 - bitShift) | 0;
+    for (; b < wordLimit; b = (b + 4) | 0) {
       const sb: Int32 = (srcByteBase + b) | 0;
-      dst[b] = (((src[sb] | 0) >>> bitShift) | ((src[(sb + 1) | 0] | 0) << invShift)) & 0xff;
+      const rawLo: Int32 =
+        ((src[sb] | 0) & 0xff) |
+        (((src[(sb + 1) | 0] | 0) & 0xff) << 8) |
+        (((src[(sb + 2) | 0] | 0) & 0xff) << 16) |
+        (((src[(sb + 3) | 0] | 0) & 0xff) << 24);
+      const rawHi: Int32 = (src[(sb + 4) | 0] | 0) & 0xff;
+      const w: Int32 = (rawLo >>> bitShift) | (rawHi << invWordShift) | 0;
+      dst[b] = w & 0xff;
+      dst[(b + 1) | 0] = (w >>> 8) & 0xff;
+      dst[(b + 2) | 0] = (w >>> 16) & 0xff;
+      dst[(b + 3) | 0] = (w >>> 24) & 0xff;
+      ones = (ones + popcount32Swar(w)) | 0;
+    }
+    let tailWord: Int32 = 0;
+    let shift: Int32 = 0;
+    for (; b < fullBytes; b = (b + 1) | 0) {
+      const sb: Int32 = (srcByteBase + b) | 0;
+      const bv: Int32 = (((src[sb] | 0) >>> bitShift) | ((src[(sb + 1) | 0] | 0) << invShift)) & 0xff;
+      dst[b] = bv;
+      tailWord = tailWord | (bv << shift);
+      shift = (shift + 8) | 0;
     }
     if (remBits !== 0) {
       const sbTail: Int32 = (srcByteBase + fullBytes) | 0;
@@ -251,10 +298,15 @@ export function sliceValidityBitmapKernel(
         ((bitShift + remBits) | 0) <= 8
           ? (src[sbTail] | 0) >>> bitShift
           : ((src[sbTail] | 0) >>> bitShift) | ((src[(sbTail + 1) | 0] | 0) << invShift);
-      dst[fullBytes] = rawTail & (((1 << remBits) - 1) | 0);
+      const tb: Int32 = rawTail & (((1 << remBits) - 1) | 0);
+      dst[fullBytes] = tb;
+      tailWord = tailWord | (tb << shift);
+    }
+    if (tailWord !== 0) {
+      ones = (ones + popcount32Swar(tailWord)) | 0;
     }
   }
-  return countNullsKernel(dst, n);
+  return (n - ones) | 0;
 }
 
 // ── Entry Type Classifiers ───────────────────────────────────────────────────
@@ -322,7 +374,21 @@ export function bytesEqualSliceKernel(
   const ao: Int32 = aOff | 0;
   const bo: Int32 = bOff | 0;
   const n: Int32 = len | 0;
-  for (let i: Int32 = 0; i < n; i = (i + 1) | 0) {
+  const wordLimit: Int32 = n & ~3;
+  let i: Int32 = 0;
+  for (; i < wordLimit; i = (i + 4) | 0) {
+    const ai: Int32 = (ao + i) | 0;
+    const bi: Int32 = (bo + i) | 0;
+    const diff: Int32 =
+      ((a[ai] | 0) ^ (b[bi] | 0)) |
+      ((a[(ai + 1) | 0] | 0) ^ (b[(bi + 1) | 0] | 0)) |
+      ((a[(ai + 2) | 0] | 0) ^ (b[(bi + 2) | 0] | 0)) |
+      ((a[(ai + 3) | 0] | 0) ^ (b[(bi + 3) | 0] | 0));
+    if (diff !== 0) {
+      return 0;
+    }
+  }
+  for (; i < n; i = (i + 1) | 0) {
     if ((a[(ao + i) | 0] | 0) !== (b[(bo + i) | 0] | 0)) {
       return 0;
     }
