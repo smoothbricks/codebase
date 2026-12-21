@@ -1126,21 +1126,44 @@ pub fn pick_x(now_591: u64, bound_592: u64, x_593: U, free_594: bool, r_595: Pic
     }
 }
 
-pub fn pick(q_183: Rc<List<U>>, h_184: Hold, now_185: u64, bound_186: u64) -> Pick {
-    match &*q_183 {
-        List::Nil => {
-            return Pick::PNone;
-        }
-        List::Con(h__, t__) => {
-            let head_584: U = h__.clone();
-            let tail_585: Rc<List<U>> = t__.clone();
-            return pick_x(
-                now_185,
-                bound_186,
-                head_584.clone(),
-                fits(head_584.clone(), h_184.clone()),
-                pick(tail_585.clone(), h_184.clone(), now_185, bound_186),
-            );
+pub fn pick(mut q_183: Rc<List<U>>, mut h_184: Hold, mut now_185: u64, mut bound_186: u64) -> Pick {
+    let mut __rf_acc: Vec<(u64, u64, U)> = Vec::new();
+    loop {
+        match &*q_183.clone() {
+            List::Nil => {
+                let mut __res: Pick = Pick::PNone;
+                while let Some((__rf_0, __rf_1, __rf_2)) = __rf_acc.pop() {
+                    __res = pick_y(__rf_0, __rf_1, __rf_2, __res);
+                }
+                return __res;
+            }
+            List::Con(h__, t__) => {
+                let head_584: U = h__.clone();
+                let tail_585: Rc<List<U>> = t__.clone();
+                let __mc_0: bool = fits(head_584.clone(), h_184.clone());
+                if __mc_0 {
+                    __rf_acc.push((now_185, bound_186, head_584.clone()));
+                    let __t0 = tail_585.clone();
+                    let __t1 = h_184.clone();
+                    let __t2 = now_185;
+                    let __t3 = bound_186;
+                    q_183 = __t0;
+                    h_184 = __t1;
+                    now_185 = __t2;
+                    bound_186 = __t3;
+                    continue;
+                } else {
+                    let __t0 = tail_585.clone();
+                    let __t1 = h_184.clone();
+                    let __t2 = now_185;
+                    let __t3 = bound_186;
+                    q_183 = __t0;
+                    h_184 = __t1;
+                    now_185 = __t2;
+                    bound_186 = __t3;
+                    continue;
+                }
+            }
         }
     }
 }
@@ -1184,7 +1207,7 @@ pub fn select(mut fuel_356: u64, mut s_357: St, mut p_358: Pick) -> St {
 }
 
 pub fn len(mut xs_178: Rc<List<U>>) -> u64 {
-    let mut __acc__: u64 = 0;
+    let mut __acc__: u64 = 0u64;
     loop {
         match &*xs_178.clone() {
             List::Nil => {
