@@ -1,13 +1,11 @@
 // Generalized Canonical IR Super-Optimizer: algebraic identities, list-append cons-prefix folding,
 // cross-wrapper pure expression inlining, context-sensitive match folding, and constructor eta-reduction.
-import { adtCtors, evalNatBin } from './frontend.js';
+import { adtCtors, ctorInfoFor, evalNatBin } from './frontend.js';
 import {
-  type AdtTy,
   type Arm,
   BOOL,
   children,
   countRawVarUsesExpr,
-  countVarReadsInStmt,
   type Expr,
   exprCalls,
   exprNodeCount,
@@ -15,18 +13,15 @@ import {
   exprStructEq,
   type Fn,
   isExhaustiveBoolMatch,
-  isExhaustiveNatMatch,
   isTotalPureExpr,
   MAX_SAFE_NAT,
   NAT,
   natPowerOfTwoLog,
   powerOfTwoShiftU32,
-  type RecordFieldStepOp,
   type Rel,
   type Stmt,
   stmtNodeCount,
   stmtReadsVar,
-  stmtReturnsSuccOfPredOrOrig,
   stmtStructEq,
   substAndAlphaStmt,
   substExpr,
@@ -38,18 +33,44 @@ import {
 
 export function shareCalls(fns: ReadonlyMap<string, Fn>, f: Fn): Fn {
   let bound = 0;
-  const ret = (e: Expr): Stmt => {
+  const noteName = (name: string): void => {
+    const m = /^c(\d+)__$/.exec(name);
+    if (m?.[1] !== undefined) {
+      const idx = Number(m[1]) + 1;
+      if (idx > bound) bound = idx;
+    }
+  };
+  for (const p of f.params) noteName(p.name);
+  const scanNames = (s: Stmt): void => {
+    if (s.k === 'let') {
+      noteName(s.n);
+      scanNames(s.body);
+    } else if (s.k === 'match') {
+      for (const a of s.arms) {
+        for (const b of a.binds) noteName(b.n);
+        scanNames(a.body);
+      }
+      if (s.dflt !== null) scanNames(s.dflt);
+    }
+  };
+  scanNames(f.body);
+
+  const shareInExpr = (e: Expr, allowSelfCalls: boolean, buildTail: (sharedExpr: Expr) => Stmt): Stmt => {
     const seen = new Map<string, number>();
     const count = (x: Expr): void => {
-      if (x.k === 'call') seen.set(JSON.stringify(x), (seen.get(JSON.stringify(x)) ?? 0) + 1);
+      if (x.k === 'call' && (allowSelfCalls || !exprCalls(x, f.name))) {
+        const key = JSON.stringify(x);
+        seen.set(key, (seen.get(key) ?? 0) + 1);
+      }
       children(x).forEach(count);
     };
     count(e);
-    const lets: { n: string; ty: Ty; e: Expr }[] = [];
+    const nonSelfLets: { n: string; ty: Ty; e: Expr }[] = [];
+    const selfLets: { n: string; ty: Ty; e: Expr }[] = [];
     const names = new Map<string, Expr>();
     const share = (x: Expr): Expr => {
       const y = withChildren(x, share);
-      if (x.k !== 'call') return y;
+      if (x.k !== 'call' || (!allowSelfCalls && exprCalls(x, f.name))) return y;
       const key = JSON.stringify(x);
       if ((seen.get(key) ?? 0) < 2) return y;
       const named = names.get(key);
@@ -57,19 +78,23 @@ export function shareCalls(fns: ReadonlyMap<string, Fn>, f: Fn): Fn {
       const ty = fns.get(x.f)?.ret;
       if (ty === undefined) throw new Error(`no def ${x.f}`);
       const v: Expr = { k: 'var', n: `c${bound++}__`, ty };
-      lets.push({ n: v.n, ty, e: y });
+      if (f.recursive && x.f === f.name) selfLets.push({ n: v.n, ty, e: y });
+      else nonSelfLets.push({ n: v.n, ty, e: y });
       names.set(key, v);
       return v;
     };
     const body = share(e);
-    return lets.reduceRight<Stmt>((s, l) => ({ k: 'let', ...l, body: s }), { k: 'ret', e: body });
+    const lets = [...nonSelfLets, ...selfLets];
+    return lets.reduceRight<Stmt>((s, l) => ({ k: 'let', ...l, body: s }), buildTail(body));
   };
   const stmt = (s: Stmt): Stmt => {
     switch (s.k) {
       case 'ret':
-        return ret(s.e);
-      case 'let':
-        return { ...s, body: stmt(s.body) };
+        return shareInExpr(s.e, true, (body) => ({ k: 'ret', e: body }));
+      case 'let': {
+        const nextBody = stmt(s.body);
+        return shareInExpr(s.e, !f.recursive, (initE) => ({ ...s, e: initE, body: nextBody }));
+      }
       case 'unreachable':
         return s;
       case 'match':
@@ -839,579 +864,6 @@ export function inlineTrivialPrimCalls(fns: ReadonlyMap<string, Fn>, f: Fn): Fn 
   return { ...f, body: inlineStmt(f.body) };
 }
 
-function exprHasWork(e: Expr, fnsMap: ReadonlyMap<string, Fn>): boolean {
-  if (e.k === 'cons' || e.k === 'ctor' || e.k === 'append') return true;
-  if (e.k === 'call') {
-    const callee = fnsMap.get(e.f);
-    if (callee === undefined || callee.recursive) return true;
-    const isScalar = callee.ret.k === 'nat' || callee.ret.k === 'u32' || callee.ret.k === 'bool';
-    if (!isScalar || stmtNodeCount(callee.body) > 5) return true;
-    return e.args.some((a) => exprHasWork(a, fnsMap));
-  }
-  return children(e).some((c) => exprHasWork(c, fnsMap));
-}
-
-type BoolDecisionTree =
-  | { readonly k: 'leaf'; readonly e: Expr }
-  | {
-      readonly k: 'branch';
-      readonly scrutIdx: number;
-      readonly tNode: BoolDecisionTree;
-      readonly fNode: BoolDecisionTree;
-    };
-
-function parseBoolDecisionTree(callee: Fn, s: Stmt): BoolDecisionTree | null {
-  if (s.k === 'ret') return { k: 'leaf', e: s.e };
-  if (s.k !== 'match' || !isExhaustiveBoolMatch(s)) return null;
-  const scrutIdx = callee.params.findIndex((p) => p.ty.k === 'bool' && p.name === s.scrut);
-  if (scrutIdx < 0) return null;
-  const rawT = s.arms.find((a) => a.ctor === 'True')?.body;
-  const rawF = s.arms.find((a) => a.ctor === 'False')?.body;
-  if (rawT === undefined || rawF === undefined) return null;
-  const tNode = parseBoolDecisionTree(callee, rawT);
-  const fNode = parseBoolDecisionTree(callee, rawF);
-  if (tNode === null || fNode === null) return null;
-  return { k: 'branch', scrutIdx, tNode, fNode };
-}
-
-function treeReadsParamOnEveryPath(node: BoolDecisionTree, paramName: string, paramIdx: number): boolean {
-  if (node.k === 'leaf') return countRawVarUsesExpr(node.e, paramName) > 0;
-  if (node.scrutIdx === paramIdx) return true;
-  return (
-    treeReadsParamOnEveryPath(node.tNode, paramName, paramIdx) &&
-    treeReadsParamOnEveryPath(node.fNode, paramName, paramIdx)
-  );
-}
-
-function treeMaxParamReadsOnAnyPath(node: BoolDecisionTree, paramName: string, paramIdx: number): number {
-  if (node.k === 'leaf') return countRawVarUsesExpr(node.e, paramName);
-  const here = node.scrutIdx === paramIdx ? 1 : 0;
-  return (
-    here +
-    Math.max(
-      treeMaxParamReadsOnAnyPath(node.tNode, paramName, paramIdx),
-      treeMaxParamReadsOnAnyPath(node.fNode, paramName, paramIdx),
-    )
-  );
-}
-
-function treeExposesTrmcOnParam(node: BoolDecisionTree, paramName: string, paramIdx: number): boolean {
-  if (node.k === 'branch') {
-    if (node.scrutIdx === paramIdx) return false;
-    return (
-      treeExposesTrmcOnParam(node.tNode, paramName, paramIdx) && treeExposesTrmcOnParam(node.fNode, paramName, paramIdx)
-    );
-  }
-  const uses = countRawVarUsesExpr(node.e, paramName);
-  if (uses === 0) return true;
-  if (uses > 1) return false;
-  if (node.e.k === 'var' && node.e.n === paramName) return true;
-  if (
-    node.e.k === 'cons' &&
-    countRawVarUsesExpr(node.e.h, paramName) === 0 &&
-    node.e.t.k === 'var' &&
-    node.e.t.n === paramName
-  ) {
-    return true;
-  }
-  return (
-    node.e.k === 'append' &&
-    countRawVarUsesExpr(node.e.a, paramName) === 0 &&
-    node.e.b.k === 'var' &&
-    node.e.b.n === paramName
-  );
-}
-
-export type RecordProjectionInfo = {
-  readonly adtName: string;
-  readonly ctor: string;
-  readonly fieldIdx: number;
-};
-
-export function detectRecordProjections(fns: ReadonlyMap<string, Fn>): Map<string, RecordProjectionInfo> {
-  const out = new Map<string, RecordProjectionInfo>();
-  for (const fn of fns.values()) {
-    const p0 = fn.params[0];
-    if (fn.recursive || fn.params.length !== 1 || p0 === undefined || p0.ty.k !== 'adt') continue;
-    const adtN = tyName(p0.ty);
-    const ctors = adtCtors(p0.ty);
-    const onlyCtor = ctors[0];
-    if (ctors.length !== 1 || onlyCtor === undefined || onlyCtor.fields.length === 0) continue;
-    if (onlyCtor.fields.some((fl) => fl.ty.k === 'adt' && tyName(fl.ty) === adtN)) continue;
-    if (fn.body.k !== 'match' || fn.body.scrut !== p0.name || fn.body.dflt !== null || fn.body.arms.length !== 1) {
-      continue;
-    }
-    const arm = fn.body.arms[0];
-    if (
-      arm === undefined ||
-      arm.ctor !== onlyCtor.name ||
-      arm.binds.length !== onlyCtor.fields.length ||
-      arm.body.k !== 'ret' ||
-      arm.body.e.k !== 'var'
-    ) {
-      continue;
-    }
-    const retVar = arm.body.e.n;
-    const fieldIdx = arm.binds.findIndex((b) => b.n === retVar);
-    if (fieldIdx >= 0) {
-      out.set(fn.name, { adtName: adtN, ctor: onlyCtor.name, fieldIdx });
-    }
-  }
-  return out;
-}
-
-export function extractCtorFieldStepUpdates(
-  ctorExpr: Expr,
-  expectedAdt: AdtTy,
-  isFieldRef: (e: Expr, fieldIdx: number) => boolean,
-  forbidInPayload: (e: Expr) => boolean,
-): RecordFieldStepOp[] | null {
-  const adtN = tyName(expectedAdt);
-  const ctors = adtCtors(expectedAdt);
-  const onlyCtor = ctors[0];
-  if (
-    ctors.length !== 1 ||
-    onlyCtor === undefined ||
-    onlyCtor.fields[0] === undefined ||
-    onlyCtor.fields.some((fl) => fl.ty.k === 'adt' && tyName(fl.ty) === adtN)
-  ) {
-    return null;
-  }
-  if (
-    ctorExpr.k !== 'ctor' ||
-    tyName(ctorExpr.ty) !== adtN ||
-    ctorExpr.ctor !== onlyCtor.name ||
-    ctorExpr.args.length !== onlyCtor.fields.length
-  ) {
-    return null;
-  }
-  const updates: RecordFieldStepOp[] = [];
-  for (let i = 0; i < onlyCtor.fields.length; i++) {
-    const fe = ctorExpr.args[i];
-    const fi = onlyCtor.fields[i];
-    if (fe === undefined || fi === undefined) return null;
-    if (isFieldRef(fe, i)) {
-      updates.push({ k: 'id' });
-      continue;
-    }
-    if (fi.ty.k === 'list' && fe.k === 'cons' && isFieldRef(fe.t, i) && !forbidInPayload(fe.h)) {
-      updates.push({ k: 'cons', elem: fe.h });
-      continue;
-    }
-    if (fi.ty.k === 'nat' || fi.ty.k === 'u32') {
-      const sk = fi.ty.k;
-      const addK = sk === 'nat' ? 'natbin' : 'u32bin';
-      if (fe.k === addK && fe.op === 'add') {
-        if (isFieldRef(fe.a, i) && !forbidInPayload(fe.b)) {
-          updates.push({ k: 'add', delta: fe.b, scalarKind: sk });
-          continue;
-        }
-        if (isFieldRef(fe.b, i) && !forbidInPayload(fe.a)) {
-          updates.push({ k: 'add', delta: fe.a, scalarKind: sk });
-          continue;
-        }
-      }
-    }
-    return null;
-  }
-  return updates;
-}
-
-function treeExposesRecordTrmcOnParam(
-  node: BoolDecisionTree,
-  paramName: string,
-  paramIdx: number,
-  retAdt: AdtTy,
-  projs: ReadonlyMap<string, RecordProjectionInfo>,
-): { readonly ok: boolean; readonly sawMod: boolean } {
-  if (node.k === 'branch') {
-    if (node.scrutIdx === paramIdx) return { ok: false, sawMod: false };
-    const tRes = treeExposesRecordTrmcOnParam(node.tNode, paramName, paramIdx, retAdt, projs);
-    if (!tRes.ok) return { ok: false, sawMod: false };
-    const fRes = treeExposesRecordTrmcOnParam(node.fNode, paramName, paramIdx, retAdt, projs);
-    if (!fRes.ok) return { ok: false, sawMod: false };
-    return { ok: true, sawMod: tRes.sawMod || fRes.sawMod };
-  }
-  const uses = countRawVarUsesExpr(node.e, paramName);
-  if (uses === 0) return { ok: true, sawMod: false };
-  if (node.e.k === 'var' && node.e.n === paramName) return { ok: true, sawMod: false };
-  const adtN = tyName(retAdt);
-  const updates = extractCtorFieldStepUpdates(
-    node.e,
-    retAdt,
-    (x, fieldIdx) => {
-      if (x.k !== 'call' || x.args.length !== 1) return false;
-      const pInfo = projs.get(x.f);
-      return (
-        pInfo !== undefined &&
-        pInfo.adtName === adtN &&
-        pInfo.fieldIdx === fieldIdx &&
-        x.args[0]?.k === 'var' &&
-        x.args[0].n === paramName
-      );
-    },
-    (payload) => countRawVarUsesExpr(payload, paramName) > 0,
-  );
-  if (updates === null) return { ok: false, sawMod: false };
-  return { ok: true, sawMod: updates.some((u) => u.k !== 'id') };
-}
-
-export function inlineLazyBoolMuxCalls(
-  fnsMap: ReadonlyMap<string, Fn>,
-  recordProjs: ReadonlyMap<string, RecordProjectionInfo>,
-  f: Fn,
-): Fn {
-  const uid = { n: 0 };
-  const expandStmt = (s: Stmt, depth: number): Stmt => {
-    if (depth > 4) return s;
-    switch (s.k) {
-      case 'unreachable':
-        return s;
-      case 'let':
-        return { ...s, body: expandStmt(s.body, depth) };
-      case 'match':
-        return {
-          ...s,
-          arms: s.arms.map((a) => ({ ...a, body: expandStmt(a.body, depth) })),
-          dflt: s.dflt !== null ? expandStmt(s.dflt, depth) : null,
-        };
-      case 'ret': {
-        const callExpr = s.e;
-        if (callExpr.k !== 'call' || callExpr.f === f.name) return s;
-        const callArgs = callExpr.args;
-        const callee = fnsMap.get(callExpr.f);
-        if (callee === undefined || callee.recursive || callee.params.length !== callArgs.length) return s;
-        if (stmtNodeCount(callee.body) > 40) return s;
-
-        const tree = parseBoolDecisionTree(callee, callee.body);
-        if (tree !== null && tree.k === 'branch') {
-          const avoidsEagerWork =
-            stmtNodeCount(callee.body) <= 24 &&
-            callArgs.some((arg, idx) => {
-              const p = callee.params[idx];
-              if (p === undefined) return false;
-              return (
-                treeMaxParamReadsOnAnyPath(tree, p.name, idx) > 0 &&
-                !treeReadsParamOnEveryPath(tree, p.name, idx) &&
-                exprHasWork(arg, fnsMap)
-              );
-            });
-          const exposesListTrmc =
-            f.recursive &&
-            f.ret.k === 'list' &&
-            callArgs.some((arg, idx) => {
-              const p = callee.params[idx];
-              if (p === undefined || arg.k !== 'call' || arg.f !== f.name) return false;
-              if (arg.args.some((a) => exprCalls(a, f.name))) return false;
-              return (
-                treeMaxParamReadsOnAnyPath(tree, p.name, idx) > 0 &&
-                treeExposesTrmcOnParam(tree, p.name, idx) &&
-                callArgs.every((other, j) => j === idx || !exprCalls(other, f.name))
-              );
-            });
-          const fRetAdt = f.ret.k === 'adt' ? f.ret : null;
-          const exposesRecordTrmc =
-            f.recursive &&
-            fRetAdt !== null &&
-            callArgs.some((arg, idx) => {
-              const p = callee.params[idx];
-              if (p === undefined || arg.k !== 'call' || arg.f !== f.name) return false;
-              if (arg.args.some((a) => exprCalls(a, f.name))) return false;
-              const checkRes = treeExposesRecordTrmcOnParam(tree, p.name, idx, fRetAdt, recordProjs);
-              return (
-                checkRes.ok && checkRes.sawMod && callArgs.every((other, j) => j === idx || !exprCalls(other, f.name))
-              );
-            });
-          const treeExposesRightFoldOnParam = (
-            node: BoolDecisionTree,
-            paramName: string,
-            paramIdx: number,
-          ): { readonly ok: boolean; readonly sawId: boolean; readonly sawStep: boolean } => {
-            if (node.k === 'branch') {
-              if (node.scrutIdx === paramIdx) return { ok: false, sawId: false, sawStep: false };
-              const tR = treeExposesRightFoldOnParam(node.tNode, paramName, paramIdx);
-              if (!tR.ok) return { ok: false, sawId: false, sawStep: false };
-              const fR = treeExposesRightFoldOnParam(node.fNode, paramName, paramIdx);
-              if (!fR.ok) return { ok: false, sawId: false, sawStep: false };
-              return { ok: true, sawId: tR.sawId || fR.sawId, sawStep: tR.sawStep || fR.sawStep };
-            }
-            const uses = countRawVarUsesExpr(node.e, paramName);
-            if (uses === 0) return { ok: true, sawId: false, sawStep: false };
-            if (uses !== 1) return { ok: false, sawId: false, sawStep: false };
-            if (node.e.k === 'var' && node.e.n === paramName) {
-              return { ok: true, sawId: true, sawStep: false };
-            }
-            if (node.e.k === 'call') {
-              const hitIdx = node.e.args.findIndex((a) => countRawVarUsesExpr(a, paramName) > 0);
-              const hitArg = hitIdx >= 0 ? node.e.args[hitIdx] : undefined;
-              if (hitArg !== undefined && hitArg.k === 'var' && hitArg.n === paramName) {
-                return { ok: true, sawId: false, sawStep: true };
-              }
-            }
-            if (node.e.k === 'natbin' || node.e.k === 'u32bin') {
-              const aIsVar = node.e.a.k === 'var' && node.e.a.n === paramName;
-              const bIsVar = node.e.b.k === 'var' && node.e.b.n === paramName;
-              if (aIsVar || bIsVar) return { ok: true, sawId: false, sawStep: true };
-            }
-            return { ok: false, sawId: false, sawStep: false };
-          };
-          const exposesRightFold =
-            f.recursive &&
-            callArgs.some((arg, idx) => {
-              const p = callee.params[idx];
-              if (p === undefined || arg.k !== 'call' || arg.f !== f.name) return false;
-              if (arg.args.some((a) => exprCalls(a, f.name))) return false;
-              const rf = treeExposesRightFoldOnParam(tree, p.name, idx);
-              return (
-                rf.ok && rf.sawId && rf.sawStep && callArgs.every((other, j) => j === idx || !exprCalls(other, f.name))
-              );
-            });
-          if (!avoidsEagerWork && !exposesListTrmc && !exposesRecordTrmc && !exposesRightFold) return s;
-
-          const preLets: { n: string; ty: Ty; e: Expr }[] = [];
-          const baseSubst = new Map<string, Expr>();
-          callee.params.forEach((param, idx) => {
-            const arg = callArgs[idx];
-            if (arg === undefined) return;
-            const isCheap = arg.k === 'var' || arg.k === 'nat' || arg.k === 'u32' || arg.k === 'bool';
-            if (isCheap) {
-              baseSubst.set(param.name, arg);
-            } else if (
-              !(f.recursive && arg.k === 'call' && arg.f === f.name) &&
-              treeReadsParamOnEveryPath(tree, param.name, idx) &&
-              treeMaxParamReadsOnAnyPath(tree, param.name, idx) > 1
-            ) {
-              const v = `__ma_${uid.n++}`;
-              preLets.push({ n: v, ty: param.ty, e: arg });
-              baseSubst.set(param.name, { k: 'var', n: v, ty: param.ty });
-            }
-          });
-
-          const buildNode = (node: BoolDecisionTree, subst: ReadonlyMap<string, Expr>): Stmt => {
-            if (node.k === 'leaf') {
-              const leafLets: { n: string; ty: Ty; e: Expr }[] = [];
-              const leafSubst = new Map(subst);
-              callee.params.forEach((param, idx) => {
-                if (leafSubst.has(param.name)) return;
-                const arg = callArgs[idx];
-                if (arg === undefined) return;
-                const uses = countRawVarUsesExpr(node.e, param.name);
-                if (uses === 1) {
-                  leafSubst.set(param.name, arg);
-                } else if (uses > 1) {
-                  const v = `__ml_${uid.n++}`;
-                  leafLets.push({ n: v, ty: param.ty, e: arg });
-                  leafSubst.set(param.name, { k: 'var', n: v, ty: param.ty });
-                }
-              });
-              const retStmt: Stmt = expandStmt({ k: 'ret', e: substExpr(node.e, leafSubst) }, depth + 1);
-              return leafLets.reduceRight<Stmt>(
-                (acc, b) => ({ k: 'let', n: b.n, ty: b.ty, e: b.e, body: acc }),
-                retStmt,
-              );
-            }
-            const scrutParam = callee.params[node.scrutIdx];
-            const rawCond =
-              scrutParam !== undefined ? (subst.get(scrutParam.name) ?? callArgs[node.scrutIdx]) : undefined;
-            if (scrutParam === undefined || rawCond === undefined) return s;
-            let condName: string;
-            const branchLets: { n: string; ty: Ty; e: Expr }[] = [];
-            const nextSubst = new Map(subst);
-            if (rawCond.k === 'var') {
-              condName = rawCond.n;
-              nextSubst.set(scrutParam.name, rawCond);
-            } else {
-              condName = `__mc_${uid.n++}`;
-              branchLets.push({ n: condName, ty: BOOL, e: rawCond });
-              nextSubst.set(scrutParam.name, { k: 'var', n: condName, ty: BOOL });
-            }
-            const mStmt: Stmt = {
-              k: 'match',
-              scrut: condName,
-              ty: BOOL,
-              arms: [
-                { ctor: 'True', binds: [], body: buildNode(node.tNode, nextSubst) },
-                { ctor: 'False', binds: [], body: buildNode(node.fNode, nextSubst) },
-              ],
-              dflt: null,
-            };
-            return branchLets.reduceRight<Stmt>((acc, b) => ({ k: 'let', n: b.n, ty: b.ty, e: b.e, body: acc }), mStmt);
-          };
-
-          const built = buildNode(tree, baseSubst);
-          return preLets.reduceRight<Stmt>((acc, b) => ({ k: 'let', n: b.n, ty: b.ty, e: b.e, body: acc }), built);
-        }
-
-        const calleeBody = callee.body;
-        if (calleeBody.k === 'match' && isExhaustiveNatMatch(calleeBody) && stmtNodeCount(calleeBody) <= 20) {
-          const natScrutIdx = callee.params.findIndex((p) => p.ty.k === 'nat' && p.name === calleeBody.scrut);
-          const natScrutParam = callee.params[natScrutIdx];
-          const natCondArg = callArgs[natScrutIdx];
-          const rawZero = calleeBody.arms.find((a) => a.ctor === 'Zero')?.body;
-          const succArm = calleeBody.arms.find((a) => a.ctor === 'Succ');
-          const predBind = succArm?.binds[0];
-          const rawSucc = succArm?.body;
-          if (
-            natScrutIdx >= 0 &&
-            natScrutParam !== undefined &&
-            natCondArg !== undefined &&
-            rawZero !== undefined &&
-            rawSucc !== undefined
-          ) {
-            const natCounts = callee.params.map((p) => ({
-              z: countVarReadsInStmt(rawZero, p.name),
-              s: countVarReadsInStmt(rawSucc, p.name),
-            }));
-            const avoidsNatEagerWork = callArgs.some((arg, idx) => {
-              if (idx === natScrutIdx) return false;
-              const c = natCounts[idx];
-              return c !== undefined && (c.z === 0 || c.s === 0) && exprHasWork(arg, fnsMap);
-            });
-            if (avoidsNatEagerWork) {
-              let condName: string;
-              const preLets: { n: string; ty: Ty; e: Expr }[] = [];
-              if (natCondArg.k === 'var') condName = natCondArg.n;
-              else {
-                condName = `__mn_${uid.n++}`;
-                preLets.push({ n: condName, ty: NAT, e: natCondArg });
-              }
-              const condRef: Expr = { k: 'var', n: condName, ty: NAT };
-              const substZ = new Map<string, Expr>([[natScrutParam.name, condRef]]);
-              const substS = new Map<string, Expr>([[natScrutParam.name, condRef]]);
-              const letsZ: { n: string; ty: Ty; e: Expr }[] = [];
-              const letsS: { n: string; ty: Ty; e: Expr }[] = [];
-              callee.params.forEach((param, idx) => {
-                if (idx === natScrutIdx) return;
-                const arg = callArgs[idx];
-                const c = natCounts[idx];
-                if (arg === undefined || c === undefined) return;
-                const isCheap = arg.k === 'var' || arg.k === 'nat' || arg.k === 'u32' || arg.k === 'bool';
-                if (isCheap) {
-                  substZ.set(param.name, arg);
-                  substS.set(param.name, arg);
-                } else if (c.z > 0 && c.s > 0) {
-                  const v = `__ma_${uid.n++}`;
-                  preLets.push({ n: v, ty: param.ty, e: arg });
-                  const ref: Expr = { k: 'var', n: v, ty: param.ty };
-                  substZ.set(param.name, ref);
-                  substS.set(param.name, ref);
-                } else if (c.z === 1 && c.s === 0) {
-                  substZ.set(param.name, arg);
-                } else if (c.z > 1 && c.s === 0) {
-                  const v = `__mz_${uid.n++}`;
-                  letsZ.push({ n: v, ty: param.ty, e: arg });
-                  substZ.set(param.name, { k: 'var', n: v, ty: param.ty });
-                } else if (c.s === 1 && c.z === 0) {
-                  substS.set(param.name, arg);
-                } else if (c.s > 1 && c.z === 0) {
-                  const v = `__ms_${uid.n++}`;
-                  letsS.push({ n: v, ty: param.ty, e: arg });
-                  substS.set(param.name, { k: 'var', n: v, ty: param.ty });
-                }
-              });
-              const wrap = (ls: readonly { n: string; ty: Ty; e: Expr }[], tail: Stmt): Stmt =>
-                ls.reduceRight<Stmt>((acc, b) => ({ k: 'let', n: b.n, ty: b.ty, e: b.e, body: acc }), tail);
-              const bodyZ = expandStmt(wrap(letsZ, substAndAlphaStmt(rawZero, substZ, uid)), depth + 1);
-              let freshPredBind = predBind;
-              let bodyS: Stmt;
-              if (predBind !== undefined && stmtReturnsSuccOfPredOrOrig(rawSucc, predBind.n, natScrutParam.name)) {
-                freshPredBind = { n: `__mp_${uid.n++}`, ty: NAT };
-                bodyS = wrap(letsS, { k: 'ret', e: condRef });
-              } else {
-                if (predBind !== undefined) {
-                  const freshP = `__mp_${uid.n++}`;
-                  freshPredBind = { n: freshP, ty: predBind.ty };
-                  substS.set(predBind.n, { k: 'var', n: freshP, ty: predBind.ty });
-                }
-                bodyS = expandStmt(wrap(letsS, substAndAlphaStmt(rawSucc, substS, uid)), depth + 1);
-              }
-              return wrap(preLets, {
-                k: 'match',
-                scrut: condName,
-                ty: NAT,
-                arms: [
-                  { ctor: 'Zero', binds: [], body: bodyZ },
-                  { ctor: 'Succ', binds: freshPredBind !== undefined ? [freshPredBind] : [], body: bodyS },
-                ],
-                dflt: null,
-              });
-            }
-          }
-        }
-        if (calleeBody.k !== 'match' || !isExhaustiveBoolMatch(calleeBody)) return s;
-        const scrutIdx = callee.params.findIndex((p) => p.ty.k === 'bool' && p.name === calleeBody.scrut);
-        const condArg = callArgs[scrutIdx];
-        if (scrutIdx < 0 || condArg === undefined) return s;
-        const rawTrue = calleeBody.arms.find((a) => a.ctor === 'True')?.body;
-        const rawFalse = calleeBody.arms.find((a) => a.ctor === 'False')?.body;
-        if (rawTrue === undefined || rawFalse === undefined) return s;
-        const counts = callee.params.map((p) => ({
-          t: countVarReadsInStmt(rawTrue, p.name),
-          f: countVarReadsInStmt(rawFalse, p.name),
-        }));
-        const avoidsEagerWork = callArgs.some((arg, idx) => {
-          if (idx === scrutIdx) return false;
-          const c = counts[idx];
-          return c !== undefined && (c.t === 0 || c.f === 0) && exprHasWork(arg, fnsMap);
-        });
-        if (!avoidsEagerWork) return s;
-
-        let condName: string;
-        const preLets: { n: string; ty: Ty; e: Expr }[] = [];
-        if (condArg.k === 'var') condName = condArg.n;
-        else {
-          condName = `__mc_${uid.n++}`;
-          preLets.push({ n: condName, ty: BOOL, e: condArg });
-        }
-        const substT = new Map<string, Expr>();
-        const substF = new Map<string, Expr>();
-        const letsT: { n: string; ty: Ty; e: Expr }[] = [];
-        const letsF: { n: string; ty: Ty; e: Expr }[] = [];
-        callee.params.forEach((param, idx) => {
-          if (idx === scrutIdx) return;
-          const arg = callArgs[idx];
-          const c = counts[idx];
-          if (arg === undefined || c === undefined) return;
-          const isCheap = arg.k === 'var' || arg.k === 'nat' || arg.k === 'u32' || arg.k === 'bool';
-          if (isCheap) {
-            substT.set(param.name, arg);
-            substF.set(param.name, arg);
-          } else if (c.t > 0 && c.f > 0) {
-            const v = `__ma_${uid.n++}`;
-            preLets.push({ n: v, ty: param.ty, e: arg });
-            const ref: Expr = { k: 'var', n: v, ty: param.ty };
-            substT.set(param.name, ref);
-            substF.set(param.name, ref);
-          } else if (c.t > 0 && c.f === 0) {
-            const v = `__mt_${uid.n++}`;
-            letsT.push({ n: v, ty: param.ty, e: arg });
-            substT.set(param.name, { k: 'var', n: v, ty: param.ty });
-          } else if (c.f > 0 && c.t === 0) {
-            const v = `__mf_${uid.n++}`;
-            letsF.push({ n: v, ty: param.ty, e: arg });
-            substF.set(param.name, { k: 'var', n: v, ty: param.ty });
-          }
-        });
-        const wrap = (ls: readonly { n: string; ty: Ty; e: Expr }[], tail: Stmt): Stmt =>
-          ls.reduceRight<Stmt>((acc, b) => ({ k: 'let', n: b.n, ty: b.ty, e: b.e, body: acc }), tail);
-        const bodyT = expandStmt(wrap(letsT, substAndAlphaStmt(rawTrue, substT, uid)), depth + 1);
-        const bodyF = expandStmt(wrap(letsF, substAndAlphaStmt(rawFalse, substF, uid)), depth + 1);
-        return wrap(preLets, {
-          k: 'match',
-          scrut: condName,
-          ty: BOOL,
-          arms: [
-            { ctor: 'True', binds: [], body: bodyT },
-            { ctor: 'False', binds: [], body: bodyF },
-          ],
-          dflt: null,
-        });
-      }
-    }
-  };
-  return { ...f, body: expandStmt(f.body, 0) };
-}
-
 interface KnownCtorBinding {
   readonly ctor: string;
   readonly args: readonly Expr[];
@@ -1562,6 +1014,112 @@ function trySpecializeKnownCtorCall(
   return substAndAlphaStmt(selectedStmt, subst, uid);
 }
 
+export function extractSingleLeafRecordChain(
+  s: Stmt,
+): { readonly wrap: (inner: Stmt) => Stmt; readonly leaf: Expr } | null {
+  switch (s.k) {
+    case 'ret':
+      return { wrap: (inner) => inner, leaf: s.e };
+    case 'let': {
+      const sub = extractSingleLeafRecordChain(s.body);
+      if (sub === null) return null;
+      return { wrap: (inner) => ({ ...s, body: sub.wrap(inner) }), leaf: sub.leaf };
+    }
+    case 'match': {
+      const onlyArm = s.arms[0];
+      if (
+        s.ty.k !== 'adt' ||
+        s.dflt !== null ||
+        s.arms.length !== 1 ||
+        onlyArm === undefined ||
+        adtCtors(s.ty).length !== 1
+      ) {
+        return null;
+      }
+      const sub = extractSingleLeafRecordChain(onlyArm.body);
+      if (sub === null) return null;
+      return {
+        wrap: (inner) => ({ ...s, arms: [{ ...onlyArm, body: sub.wrap(inner) }] }),
+        leaf: sub.leaf,
+      };
+    }
+    case 'unreachable':
+      return null;
+  }
+}
+
+function countBoolStmtLeaves(
+  s: Stmt,
+): { readonly tConst: number; readonly fConst: number; readonly other: number } | null {
+  switch (s.k) {
+    case 'unreachable':
+      return null;
+    case 'ret':
+      if (s.e.k === 'bool') {
+        return s.e.v ? { tConst: 1, fConst: 0, other: 0 } : { tConst: 0, fConst: 1, other: 0 };
+      }
+      return { tConst: 0, fConst: 0, other: 1 };
+    case 'let':
+      return countBoolStmtLeaves(s.body);
+    case 'match': {
+      let tConst = 0;
+      let fConst = 0;
+      let other = 0;
+      for (const a of s.arms) {
+        const sub = countBoolStmtLeaves(a.body);
+        if (sub === null) return null;
+        tConst += sub.tConst;
+        fConst += sub.fConst;
+        other += sub.other;
+      }
+      if (s.dflt !== null) {
+        const sub = countBoolStmtLeaves(s.dflt);
+        if (sub === null) return null;
+        tConst += sub.tConst;
+        fConst += sub.fConst;
+        other += sub.other;
+      }
+      return { tConst, fConst, other };
+    }
+  }
+}
+
+function spliceBoolStmtIntoBranches(s: Stmt, tBranch: Stmt, fBranch: Stmt, uid: { n: number }): Stmt {
+  const cloneBranch = (b: Stmt): Stmt => substAndAlphaStmt(b, new Map(), uid);
+  switch (s.k) {
+    case 'unreachable':
+      return s;
+    case 'ret': {
+      if (s.e.k === 'bool') return cloneBranch(s.e.v ? tBranch : fBranch);
+      const tmp = `__bc_${uid.n++}`;
+      return {
+        k: 'let',
+        n: tmp,
+        ty: BOOL,
+        e: s.e,
+        body: {
+          k: 'match',
+          scrut: tmp,
+          ty: BOOL,
+          arms: [
+            { ctor: 'True', binds: [], body: cloneBranch(tBranch) },
+            { ctor: 'False', binds: [], body: cloneBranch(fBranch) },
+          ],
+          dflt: null,
+        },
+      };
+    }
+    case 'let':
+      return { ...s, body: spliceBoolStmtIntoBranches(s.body, tBranch, fBranch, uid) };
+    case 'match':
+      return {
+        ...s,
+        arms: s.arms.map((a) => ({ ...a, body: spliceBoolStmtIntoBranches(a.body, tBranch, fBranch, uid) })),
+        dflt: s.dflt !== null ? spliceBoolStmtIntoBranches(s.dflt, tBranch, fBranch, uid) : null,
+      };
+  }
+}
+
 export function simplifyCanonicalFn(f: Fn, fns?: ReadonlyMap<string, Fn>): Fn {
   const uid = { n: 0 };
   const specializeExpr = (
@@ -1577,6 +1135,38 @@ export function simplifyCanonicalFn(f: Fn, fns?: ReadonlyMap<string, Fn>): Fn {
         const nextActive = new Set(active);
         nextActive.add(step.f);
         return specializeExpr(sp.e, known, nextActive);
+      }
+    }
+    return step;
+  };
+  const hoistChainCallsInExpr = (
+    root: Expr,
+    known: ReadonlyMap<string, KnownCtorBinding>,
+    active: ReadonlySet<string>,
+    wrappers: ((inner: Stmt) => Stmt)[],
+  ): Expr => {
+    if (fns === undefined) return root;
+    if (root.k === 'call') {
+      if (f.recursive && (root.f === f.name || root.args.some((a) => exprCalls(a, f.name)))) {
+        return root;
+      }
+      const callee = fns.get(root.f);
+      if (callee !== undefined && callee.body.k === 'match' && isExhaustiveBoolMatch(callee.body)) {
+        const scrutN = callee.body.scrut;
+        if (callee.params.some((p) => p.ty.k === 'bool' && p.name === scrutN)) return root;
+      }
+    }
+    const step = withChildren(root, (ch) => hoistChainCallsInExpr(ch, known, active, wrappers));
+    if (step.k === 'call' && (!f.recursive || !step.args.some((a) => exprCalls(a, f.name)))) {
+      const callee = fns.get(step.f);
+      const sp = trySpecializeKnownCtorCall(active, step, known, fns, uid);
+      if (sp !== null && sp.k !== 'ret' && callee !== undefined) {
+        const chain = extractSingleLeafRecordChain(sp);
+        if (chain !== null) {
+          const tmp = `__sp_${uid.n++}`;
+          wrappers.push((inner) => chain.wrap({ k: 'let', n: tmp, ty: callee.ret, e: chain.leaf, body: inner }));
+          return { k: 'var', n: tmp, ty: callee.ret };
+        }
       }
     }
     return step;
@@ -1600,13 +1190,92 @@ export function simplifyCanonicalFn(f: Fn, fns?: ReadonlyMap<string, Fn>): Fn {
             return simp(sp, known, eta, nextActive);
           }
         }
+        const wrappers: ((inner: Stmt) => Stmt)[] = [];
+        const hoisted = hoistChainCallsInExpr(pre, known, active, wrappers);
+        if (wrappers.length > 0) {
+          const wrapped = wrappers.reduceRight<Stmt>((acc, w) => w(acc), { k: 'ret', e: hoisted });
+          return simp(wrapped, known, eta, active);
+        }
         return { k: 'ret', e: simplifyNatAndU32Expr(specializeExpr(pre, known, active)) };
       }
       case 'let': {
-        const nextE = simplifyNatAndU32Expr(specializeExpr(etaReduceExpr(s.e, eta), known, active));
+        const preLet = etaReduceExpr(s.e, eta);
+        if (
+          s.ty.k === 'bool' &&
+          preLet.k === 'call' &&
+          (!f.recursive || !preLet.args.some((a) => exprCalls(a, f.name))) &&
+          s.body.k === 'match' &&
+          s.body.scrut === s.n &&
+          isExhaustiveBoolMatch(s.body)
+        ) {
+          const tArm = s.body.arms.find((a) => a.ctor === 'True')?.body ?? s.body.dflt;
+          const fArm = s.body.arms.find((a) => a.ctor === 'False')?.body ?? s.body.dflt;
+          if (tArm !== null && fArm !== null && !stmtReadsVar(tArm, s.n) && !stmtReadsVar(fArm, s.n)) {
+            const sp = trySpecializeKnownCtorCall(active, preLet, known, fns, uid);
+            if (sp !== null) {
+              const lc = countBoolStmtLeaves(sp);
+              if (lc !== null) {
+                const tCopies = lc.tConst + lc.other;
+                const fCopies = lc.fConst + lc.other;
+                const extraNodes =
+                  Math.max(0, tCopies - 1) * stmtNodeCount(tArm) + Math.max(0, fCopies - 1) * stmtNodeCount(fArm);
+                if (extraNodes <= 24) {
+                  const nextActive = new Set(active);
+                  nextActive.add(preLet.f);
+                  return simp(spliceBoolStmtIntoBranches(sp, tArm, fArm, uid), known, eta, nextActive);
+                }
+              }
+            }
+          }
+        }
+        if (preLet.k === 'call' && (!f.recursive || !preLet.args.some((a) => exprCalls(a, f.name)))) {
+          const sp = trySpecializeKnownCtorCall(active, preLet, known, fns, uid);
+          if (sp !== null && sp.k !== 'ret') {
+            const chain = extractSingleLeafRecordChain(sp);
+            if (chain !== null) {
+              const nextActive = new Set(active);
+              nextActive.add(preLet.f);
+              return simp(chain.wrap({ ...s, e: chain.leaf }), known, eta, nextActive);
+            }
+          }
+        }
+        const wrappers: ((inner: Stmt) => Stmt)[] = [];
+        const hoisted = hoistChainCallsInExpr(preLet, known, active, wrappers);
+        if (wrappers.length > 0) {
+          const wrapped = wrappers.reduceRight<Stmt>((acc, w) => w(acc), { ...s, e: hoisted });
+          return simp(wrapped, known, eta, active);
+        }
+        const nextE = simplifyNatAndU32Expr(specializeExpr(preLet, known, active));
         if (nextE.k === 'var' || (isCanonicalCheapAtom(nextE) && !stmtMatchesScrut(s.body, s.n))) {
           const subst = new Map<string, Expr>([[s.n, nextE]]);
           return simp(substAndAlphaStmt(s.body, subst, uid), known, eta, active);
+        }
+        if (
+          nextE.k === 'ctor' &&
+          nextE.args.length > 0 &&
+          !nextE.args.every(isCanonicalCheapAtom) &&
+          stmtMatchesScrut(s.body, s.n)
+        ) {
+          const cInfo = ctorInfoFor(nextE.ctor, nextE.ty);
+          if (cInfo.fields.length === nextE.args.length) {
+            const liftedLets: { n: string; ty: Ty; e: Expr }[] = [];
+            const atomArgs = nextE.args.map((arg, idx) => {
+              if (isCanonicalCheapAtom(arg)) return arg;
+              const fTy = cInfo.fields[idx]?.ty;
+              if (fTy === undefined) return arg;
+              const tmp = `__ca_${uid.n++}`;
+              liftedLets.push({ n: tmp, ty: fTy, e: arg });
+              return { k: 'var' as const, n: tmp, ty: fTy };
+            });
+            if (liftedLets.length > 0 && atomArgs.every(isCanonicalCheapAtom)) {
+              const innerLet: Stmt = { ...s, e: { ...nextE, args: atomArgs } };
+              const wrapped = liftedLets.reduceRight<Stmt>(
+                (acc, b) => ({ k: 'let', n: b.n, ty: b.ty, e: b.e, body: acc }),
+                innerLet,
+              );
+              return simp(wrapped, known, eta, active);
+            }
+          }
         }
         const nextKnown = new Map<string, KnownCtorBinding>();
         for (const [k, v] of known) {

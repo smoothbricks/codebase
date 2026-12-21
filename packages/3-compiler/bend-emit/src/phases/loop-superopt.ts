@@ -1,19 +1,14 @@
 // Tail-recursion, Monoid Right-Fold, TRMA, Record-TRMC, Option-TRMC, and Reachability Pruning Phase.
-import {
-  detectRecordProjections,
-  extractCtorFieldStepUpdates,
-  inlineLazyBoolMuxCalls,
-  inlineTrivialPrimCalls,
-  type RecordProjectionInfo,
-  shareCalls,
-  simplifyCanonicalFn,
-  simplifyLinearNatFn,
-} from './canonical-superopt.js';
+import { inlineTrivialPrimCalls, shareCalls, simplifyCanonicalFn, simplifyLinearNatFn } from './canonical-superopt.js';
 import { adtCtors } from './frontend.js';
 import {
   computeProgramRecursiveAdts,
+  detectRecordProjections,
+  extractCtorFieldStepUpdates,
   hoistSingleCtorRecordMatches,
+  inlineLazyBoolMuxCalls,
   inlineSingleUseTailHelpers,
+  type RecordProjectionInfo,
 } from './interproc-superopt.js';
 import {
   type AdtTy,
@@ -1424,7 +1419,13 @@ export function lower(order: readonly Fn[]): Fn[] {
   const recStepWrappers = detectRecordStepWrappers(lowered, recProjs);
   const optConsWrappers = detectOptionConsWrappers(lowered);
   const recAdts = computeProgramRecursiveAdts(cur);
-  const sharedAndHoisted = cur.map((f) => hoistSingleCtorRecordMatches(lowered, recAdts, shareCalls(lowered, f)));
+  let sharedAndHoisted = cur;
+  for (let shPass = 0; shPass < 2; shPass++) {
+    const passMap = new Map(sharedAndHoisted.map((f) => [f.name, f]));
+    sharedAndHoisted = sharedAndHoisted.map((f) =>
+      hoistSingleCtorRecordMatches(passMap, recAdts, shareCalls(passMap, f)),
+    );
+  }
   const postHoistMap = new Map(sharedAndHoisted.map((f) => [f.name, f]));
   return sharedAndHoisted.map((f) => {
     const withTco = { ...f, tailRecursive: isSelfTailRecursive(f) };
@@ -1437,7 +1438,8 @@ export function lower(order: readonly Fn[]): Fn[] {
     const optTrmc = tryDetectOptionTrmc(optConsWrappers, promoted);
     if (optTrmc !== undefined) return { ...promoted, optionTrmc: optTrmc };
     const rf = tryDetectRightFold(postHoistMap, promoted);
-    return rf !== undefined ? { ...promoted, rightFold: rf } : promoted;
+    if (rf !== undefined) return { ...promoted, rightFold: rf };
+    return promoted.recursive ? hoistSingleCtorRecordMatches(postHoistMap, recAdts, promoted, true) : promoted;
   });
 }
 

@@ -1,6 +1,15 @@
 // Go target emitter and multi-target differential conformance runner generator.
 import { adtCtors, baseCtorsOf } from '../phases/frontend.js';
 import {
+  type AdtTagPredRule,
+  collectAdtTagPredRules,
+  collectCondInlineRules,
+  collectNullaryAdtEqRules,
+  type CondInlineRule,
+  expandCondInlineCall,
+  type NullaryAdtEqRule,
+} from '../phases/interproc-superopt.js';
+import {
   type AdtTy,
   children,
   compilerState,
@@ -168,6 +177,18 @@ function goU32OpFn(op: U32Op): string {
   }
 }
 
+type GoInlineRules = {
+  readonly conds: ReadonlyMap<string, CondInlineRule>;
+  readonly tagPreds: ReadonlyMap<string, AdtTagPredRule>;
+  readonly nullaryEqs: ReadonlyMap<string, NullaryAdtEqRule>;
+};
+
+let activeGoRules: GoInlineRules = {
+  conds: new Map(),
+  tagPreds: new Map(),
+  nullaryEqs: new Map(),
+};
+
 function goExpr(e: Expr): string {
   switch (e.k) {
     case 'var':
@@ -204,8 +225,37 @@ function goExpr(e: Expr): string {
       return `listAppend(${goExpr(e.a)}, ${goExpr(e.b)})`;
     case 'ctor':
       return `${goCtorName(e.ty, e.ctor)}{${e.args.map(goExpr).join(', ')}}`;
-    case 'call':
+    case 'call': {
+      const eqRule = activeGoRules.nullaryEqs.get(e.f);
+      if (eqRule !== undefined && e.args.length === 2) {
+        const lhs = e.args[eqRule.lhsIdx];
+        const rhs = e.args[eqRule.rhsIdx];
+        if (lhs !== undefined && rhs !== undefined) {
+          const op = eqRule.invert ? '!=' : '==';
+          return `(${goExpr(lhs)} ${op} ${goExpr(rhs)})`;
+        }
+      }
+      const tpRule = activeGoRules.tagPreds.get(e.f);
+      if (tpRule !== undefined && tpRule.isNullaryAdt && e.args.length === 1 && e.args[0] !== undefined) {
+        const op = tpRule.invert ? '!=' : '==';
+        return `(${goExpr(e.args[0])} ${op} ${goCtorName(tpRule.adt, tpRule.targetCtor)}{})`;
+      }
+      const exp = expandCondInlineCall(e, activeGoRules.conds);
+      if (exp !== null) {
+        const cCode = goExpr(exp.cond);
+        if (exp.trueExpr.k === 'bool' && exp.falseExpr.k === 'bool') {
+          if (!exp.trueExpr.v && exp.falseExpr.v) return `(!${cCode})`;
+          if (exp.trueExpr.v && !exp.falseExpr.v) return cCode;
+        }
+        if (exp.falseExpr.k === 'bool' && !exp.falseExpr.v) {
+          return `(${cCode} && ${goExpr(exp.trueExpr)})`;
+        }
+        if (exp.trueExpr.k === 'bool' && exp.trueExpr.v) {
+          return `(${cCode} || ${goExpr(exp.falseExpr)})`;
+        }
+      }
       return `${goName('Fn', e.f)}(${e.args.map(goExpr).join(', ')})`;
+    }
   }
 }
 
@@ -541,6 +591,23 @@ function goLaw(p: Program, law: Law, index: number, includeDefinedness: boolean)
 }
 
 export function emitGo(p: Program, module: string | null = null): string {
+  const tagPreds = collectAdtTagPredRules(p.fns);
+  const nullaryEqs = collectNullaryAdtEqRules(p.fns, tagPreds);
+  const conds = collectCondInlineRules(p.fns, (fn) => {
+    const fBody = fn.body;
+    if (fn.ret.k !== 'bool' || fBody.k !== 'match') return false;
+    const tArm = fBody.arms.find((a) => a.ctor === 'True')?.body ?? fBody.dflt;
+    const fArm = fBody.arms.find((a) => a.ctor === 'False')?.body ?? fBody.dflt;
+    if (tArm?.k !== 'ret' || fArm?.k !== 'ret') return false;
+    const scrutN = fBody.scrut;
+    const allParamsUsed = fn.params.every((pr) => pr.name === scrutN || tArm.e.k !== 'bool' || fArm.e.k !== 'bool');
+    const isShortCircuit =
+      (tArm.e.k === 'bool' && fArm.e.k === 'bool' && tArm.e.v !== fArm.e.v) ||
+      (fArm.e.k === 'bool' && !fArm.e.v) ||
+      (tArm.e.k === 'bool' && tArm.e.v);
+    return allParamsUsed && isShortCircuit && fn.params.length <= 2;
+  });
+  activeGoRules = { conds, tagPreds, nullaryEqs };
   const needBits =
     p.natOps.has('popcount') ||
     p.natOps.has('ctz_z0') ||

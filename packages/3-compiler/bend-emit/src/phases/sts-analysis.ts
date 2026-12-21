@@ -1,5 +1,6 @@
 // Scoped TypeScript (STS) & proven-kernel TS range bounds, NoThrow analysis, and ternary operand hoisting.
 import { simplifyLinearNatExpr } from './canonical-superopt.js';
+import type { AdtTagPredRule, NullaryAdtEqRule } from './interproc-superopt.js';
 import {
   children,
   countRawVarUsesExpr,
@@ -51,6 +52,8 @@ export interface StsEmitCtx {
   readonly natRepr: StsNatRepr;
   readonly nullaryAdts: ReadonlyMap<string, ReadonlyMap<string, number>>;
   readonly condRules: ReadonlyMap<string, StsCondInlineRule>;
+  readonly tagPredRules?: ReadonlyMap<string, AdtTagPredRule>;
+  readonly nullaryEqRules?: ReadonlyMap<string, NullaryAdtEqRule>;
   readonly u32VarMap: ReadonlyMap<string, string>;
   readonly knownU32Vars: ReadonlySet<string>;
   readonly varMaxBounds: ReadonlyMap<string, number>;
@@ -707,6 +710,7 @@ export function computeNoThrowFns(
   natRepr: StsNatRepr,
   nullaryAdts: ReadonlyMap<string, ReadonlyMap<string, number>>,
   condRules: ReadonlyMap<string, StsCondInlineRule>,
+  inlineBoolCalls?: ReadonlySet<string>,
 ): Set<string> {
   const noThrow = new Set<string>();
   const mayThrowExpr = (e: Expr, current: ReadonlySet<string>, varBounds: ReadonlyMap<string, number>): boolean => {
@@ -740,7 +744,7 @@ export function computeNoThrowFns(
       case 'append':
         return mayThrowExpr(e.a, current, varBounds) || mayThrowExpr(e.b, current, varBounds);
       case 'call':
-        if (!current.has(e.f)) return true;
+        if (!current.has(e.f) && !(inlineBoolCalls?.has(e.f) === true)) return true;
         return e.args.some((a) => mayThrowExpr(a, current, varBounds));
       default:
         return children(e).some((c) => mayThrowExpr(c, current, varBounds));

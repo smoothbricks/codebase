@@ -2,10 +2,16 @@
 import { simplifyLinearNatExpr } from '../phases/canonical-superopt.js';
 import { adtCtors, ctorInfoFor } from '../phases/frontend.js';
 import {
+  type AdtTagPredRule,
+  collectAdtTagPredRules,
+  collectCondInlineRules,
+  collectNullaryAdtEqRules,
+  type NullaryAdtEqRule,
+} from '../phases/interproc-superopt.js';
+import {
   type Arm,
   BEND_REVISION,
   children,
-  countRawVarUsesExpr,
   type Expr,
   exprCalls,
   exprReadsVar,
@@ -545,6 +551,28 @@ function stsExpr(e: Expr, ctx: StsEmitCtx): string {
       return `{ $: "${e.ctor}"${info.fields.map((f, i) => `, ${f.name}: ${stsExpr(e.args[i] ?? refuse('missing field'), ctx)}`).join('')} }`;
     }
     case 'call': {
+      const eqRule = ctx.nullaryEqRules?.get(e.f);
+      if (eqRule !== undefined && e.args.length === 2) {
+        const lhsArg = e.args[eqRule.lhsIdx];
+        const rhsArg = e.args[eqRule.rhsIdx];
+        if (lhsArg !== undefined && rhsArg !== undefined) {
+          const lhs = stsExpr(lhsArg, ctx);
+          const rhs = stsExpr(rhsArg, ctx);
+          const op = eqRule.invert ? '!==' : '===';
+          return ctx.nullaryAdts.has(eqRule.adtName) ? `(${lhs} ${op} ${rhs})` : `((${lhs}).$ ${op} (${rhs}).$)`;
+        }
+      }
+      const tpRule = ctx.tagPredRules?.get(e.f);
+      if (tpRule !== undefined && e.args.length === 1 && e.args[0] !== undefined) {
+        const argCode = stsExpr(e.args[0], ctx);
+        const op = tpRule.invert ? '!==' : '===';
+        const nullaryMap = ctx.nullaryAdts.get(tpRule.adtName);
+        if (nullaryMap !== undefined) {
+          const tag = nullaryMap.get(tpRule.targetCtor);
+          if (tag !== undefined) return `(${argCode} ${op} (${tag} as ${tpRule.adtName}))`;
+        }
+        return `((${argCode}).$ ${op} ${JSON.stringify(tpRule.targetCtor)})`;
+      }
       const rangeCollapsed = tryCollapseStsContiguousEqChain(e, ctx);
       if (rangeCollapsed !== null) return rangeCollapsed;
       const exp = expandStsInlineCall(e, ctx.condRules);
@@ -936,30 +964,14 @@ export function emitSts(
     return f;
   });
   const preparedFns = inlineStsPureScalarFns(preFoldedFns);
-  const condRules = new Map<string, StsCondInlineRule>();
-  let noThrowFns = computeNoThrowFns(preparedFns, natRepr, nullaryAdts, condRules);
-  for (const f of preparedFns) {
-    if (f.recursive || !noThrowFns.has(f.name) || f.body.k !== 'match' || f.body.ty.k !== 'bool') continue;
-    const matchStmt = f.body;
-    const scrutIdx = f.params.findIndex((param) => param.name === matchStmt.scrut && param.ty.k === 'bool');
-    if (scrutIdx < 0) continue;
-    const trueArm = matchStmt.arms.find((a) => a.ctor === 'True')?.body ?? matchStmt.dflt;
-    const falseArm = matchStmt.arms.find((a) => a.ctor === 'False')?.body ?? matchStmt.dflt;
-    if (trueArm === null || falseArm === null || trueArm.k !== 'ret' || falseArm.k !== 'ret') continue;
-    const trueExpr = trueArm.e;
-    const falseExpr = falseArm.e;
-    if (countRawVarUsesExpr(trueExpr, matchStmt.scrut) > 0 || countRawVarUsesExpr(falseExpr, matchStmt.scrut) > 0) {
-      continue;
-    }
-    const linearInOtherParams = f.params.every(
-      (param, idx) =>
-        idx === scrutIdx || countRawVarUsesExpr(trueExpr, param.name) + countRawVarUsesExpr(falseExpr, param.name) <= 1,
-    );
-    if (!linearInOtherParams) continue;
-    condRules.set(f.name, { params: f.params, scrutIdx, trueExpr, falseExpr });
-  }
+  const tagPredRules: ReadonlyMap<string, AdtTagPredRule> = collectAdtTagPredRules(preparedFns);
+  const nullaryEqRules: ReadonlyMap<string, NullaryAdtEqRule> = collectNullaryAdtEqRules(preparedFns, tagPredRules);
+  const inlineBoolCalls = new Set<string>([...tagPredRules.keys(), ...nullaryEqRules.keys()]);
+  let condRules: Map<string, StsCondInlineRule> = new Map();
+  let noThrowFns = computeNoThrowFns(preparedFns, natRepr, nullaryAdts, condRules, inlineBoolCalls);
+  condRules = collectCondInlineRules(preparedFns, (fn) => noThrowFns.has(fn.name));
   if (condRules.size > 0) {
-    noThrowFns = computeNoThrowFns(preparedFns, natRepr, nullaryAdts, condRules);
+    noThrowFns = computeNoThrowFns(preparedFns, natRepr, nullaryAdts, condRules, inlineBoolCalls);
   }
 
   const hoistedFns = preparedFns.map((f) => hoistStsTernaryOperands(f, condRules));
@@ -978,6 +990,10 @@ export function emitSts(
       markCallsInExpr(exp.cond);
       markCallsInExpr(exp.trueExpr);
       markCallsInExpr(exp.falseExpr);
+      return;
+    }
+    if (e.k === 'call' && inlineBoolCalls.has(e.f)) {
+      for (const ch of e.args) markCallsInExpr(ch);
       return;
     }
     if (e.k === 'call' && fnByName.has(e.f) && !liveFnNames.has(e.f)) {
@@ -1081,6 +1097,8 @@ export function emitSts(
         natRepr,
         nullaryAdts,
         condRules,
+        tagPredRules,
+        nullaryEqRules,
         u32VarMap: new Map(),
         knownU32Vars: new Set(
           f.additiveAcc !== undefined && (f.additiveAcc.ty.k === 'u32' || natRepr === 'u32')
@@ -1148,6 +1166,8 @@ export function emitSts(
         natRepr,
         nullaryAdts,
         condRules,
+        tagPredRules,
+        nullaryEqRules,
         u32VarMap,
         knownU32Vars,
         varMaxBounds,
