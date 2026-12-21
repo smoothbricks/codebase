@@ -258,8 +258,7 @@ export function mem(x_668: number, xs_669: List<number>): boolean {
       case "Con": {
         const head_892 = xs_669.head;
         const tail_893 = xs_669.tail;
-        const __mc_0 = (x_668 === head_892);
-        if (__mc_0) {
+        if ((x_668 === head_892)) {
           return true;
         } else {
           const __t1: List<number> = tail_893;
@@ -369,8 +368,7 @@ export function out_of(id_684: number, g_685: List<Tgt>): Out {
           case "Tgt": {
             const id_871 = head_861.id;
             const out_873 = head_861.out;
-            const __mc_0 = (id_684 === id_871);
-            if (__mc_0) {
+            if ((id_684 === id_871)) {
               return out_873;
             } else {
               const __t1: List<Tgt> = tail_862;
@@ -389,8 +387,7 @@ export function sel_hit(g_511: List<Tgt>, d_512: List<number>, dt_513: List<numb
     case "Sel": {
       const glob_662 = s_514.glob;
       const tr_663 = s_514.tr;
-      const __mc_0 = mem(p_515, reach_pick(d_512, dt_513, tr_663));
-      if (__mc_0) {
+      if (mem(p_515, reach_pick(d_512, dt_513, tr_663))) {
         return matches(glob_662, p_515, out_of(p_515, g_511));
       } else {
         return false;
@@ -408,8 +405,7 @@ export function in_key(g_346: List<Tgt>, d_347: List<number>, dt_348: List<numbe
       case "Con": {
         const head_502 = sels_349.head;
         const tail_503 = sels_349.tail;
-        const __mc_0 = sel_hit(g_346, d_347, dt_348, head_502, p_350);
-        if (__mc_0) {
+        if (sel_hit(g_346, d_347, dt_348, head_502, p_350)) {
           return true;
         } else {
           const __t3: List<Sel> = tail_503;
@@ -434,8 +430,7 @@ export function out_items(g_211: List<Tgt>, d_212: List<number>, dt_213: List<nu
       case "Con": {
         const head_333 = ps_215.head;
         const tail_334 = ps_215.tail;
-        const __mc_0 = in_key(g_211, d_212, dt_213, sels_214, head_333);
-        if (__mc_0) {
+        if (in_key(g_211, d_212, dt_213, sels_214, head_333)) {
           const __node: { $: "Con"; head: Item; tail: List<Item> } = { $: "Con", head: { $: "IOut", p: head_333 } as const, tail: NIL };
           if (__trmc_last !== null) { __trmc_last.tail = __node; } else { __trmc_head = __node; }
           __trmc_last = __node;
@@ -500,8 +495,7 @@ export function deps_of(id_704: number, g_705: List<Tgt>): List<number> {
           case "Tgt": {
             const id_843 = head_833.id;
             const deps_849 = head_833.deps;
-            const __mc_0 = (id_704 === id_843);
-            if (__mc_0) {
+            if ((id_704 === id_843)) {
               return deps_849;
             } else {
               const __t1: List<Tgt> = tail_834;
@@ -639,8 +633,7 @@ export function eq_b(xs_41: List<number>, ys_42: List<number>): boolean {
           case "Con": {
             const head_226 = ys_42.head;
             const tail_227 = ys_42.tail;
-            const __mc_0 = (head_224 === head_226);
-            if (__mc_0) {
+            if ((head_224 === head_226)) {
               const __t0: List<number> = tail_225;
               const __t1: List<number> = tail_227;
               xs_41 = __t0;
@@ -779,8 +772,7 @@ export function look(i_250: Item, e_251: List<Row>): number {
           case "Row": {
             const i_381 = head_377.i;
             const h_382 = head_377.h;
-            const __mc_0 = item_eq(i_250, i_381);
-            if (__mc_0) {
+            if (item_eq(i_250, i_381)) {
               return h_382;
             } else {
               const __t1: List<Row> = tail_378;
@@ -803,8 +795,7 @@ export function differs_b(e1_36: List<Row>, e2_37: List<Row>, xs_38: List<Item>)
       case "Con": {
         const head_238 = xs_38.head;
         const tail_239 = xs_38.tail;
-        const __mc_0 = not((look(head_238, e1_36) === look(head_238, e2_37)));
-        if (__mc_0) {
+        if ((look(head_238, e1_36) !== look(head_238, e2_37))) {
           return true;
         } else {
           const __t2: List<Item> = tail_239;
@@ -849,8 +840,7 @@ export function agree_b(e1_20: List<Row>, e2_21: List<Row>, xs_22: List<Item>): 
       case "Con": {
         const head_263 = xs_22.head;
         const tail_264 = xs_22.tail;
-        const __mc_0 = (look(head_263, e1_20) === look(head_263, e2_21));
-        if (__mc_0) {
+        if ((look(head_263, e1_20) === look(head_263, e2_21))) {
           const __t2: List<Item> = tail_264;
           xs_22 = __t2;
           continue tail;
@@ -911,8 +901,7 @@ export function b_viol_p(g_405: List<Tgt>, t_406: Tgt, dt_407: List<number>, ps_
       case "Con": {
         const head_568 = ps_408.head;
         const tail_569 = ps_408.tail;
-        const __mc_0 = b_ok(g_405, t_406, dt_407, head_568);
-        if (__mc_0) {
+        if (b_ok(g_405, t_406, dt_407, head_568)) {
           const __t3: List<number> = tail_569;
           ps_408 = __t3;
           continue tail;
@@ -988,8 +977,7 @@ export function u_viol_p(g_424: List<Tgt>, t_425: Tgt, dt_426: List<number>, ps_
       case "Con": {
         const head_592 = ps_427.head;
         const tail_593 = ps_427.tail;
-        const __mc_0 = u_ok(g_424, t_425, dt_426, head_592);
-        if (__mc_0) {
+        if (u_ok(g_424, t_425, dt_426, head_592)) {
           const __t3: List<number> = tail_593;
           ps_427 = __t3;
           continue tail;
@@ -1081,8 +1069,7 @@ export function lang_of(id_812: number, g_813: List<Tgt>): Lang {
           case "Tgt": {
             const id_910 = head_900.id;
             const lang_911 = head_900.lang;
-            const __mc_0 = (id_812 === id_910);
-            if (__mc_0) {
+            if ((id_812 === id_910)) {
               return lang_911;
             } else {
               const __t1: List<Tgt> = tail_901;
@@ -1121,8 +1108,7 @@ export function a_viol_p(g_442: List<Tgt>, t_443: Tgt, dt_444: List<number>, ps_
       case "Con": {
         const head_615 = ps_445.head;
         const tail_616 = ps_445.tail;
-        const __mc_0 = a_ok(g_442, t_443, dt_444, head_615);
-        if (__mc_0) {
+        if (a_ok(g_442, t_443, dt_444, head_615)) {
           const __t3: List<number> = tail_616;
           ps_445 = __t3;
           continue tail;

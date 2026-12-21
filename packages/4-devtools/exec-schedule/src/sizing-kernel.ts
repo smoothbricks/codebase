@@ -1153,8 +1153,27 @@ export function step_bounds(b_83: BoundsState, limits_84: BoundLimits, ev_85: Bo
     case 'EvReported': {
       const at_305: number = ev_85.at;
       const testing_306: boolean = ev_85.testing;
-      return step_prog_or_rep(
-        b_83,
+      const idle_463_m0: OptNat = b_83.idle;
+      const cpu_active_ceiling_464_m1: OptNat = b_83.cpu_active_ceiling;
+      const cpu_active_remaining_465_m2: OptNat = b_83.cpu_active_remaining;
+      const cpu_extended_466_m3: boolean = b_83.cpu_extended;
+      const fixture_467_m4: OptNat = b_83.fixture;
+      const total_468_m5: OptNat = b_83.total;
+      const queued_469_m6: boolean = b_83.queued;
+      const holds_470_m7: OptNat = b_83.holds;
+      const idle_remaining_471_m8: OptNat = b_83.idle_remaining;
+      const admission_waiting_472_m9: boolean = b_83.admission_waiting;
+      return step_prog_q(
+        queued_469_m6,
+        idle_463_m0,
+        cpu_active_ceiling_464_m1,
+        cpu_active_remaining_465_m2,
+        cpu_extended_466_m3,
+        fixture_467_m4,
+        total_468_m5,
+        holds_470_m7,
+        idle_remaining_471_m8,
+        admission_waiting_472_m9,
         idle_ms_187,
         effective_cpu_active_ms(idle_ms_187, cpu_active_ms_188),
         at_305,

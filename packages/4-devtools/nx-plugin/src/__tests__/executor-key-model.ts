@@ -49,8 +49,7 @@ export function closure_keys(paths_8: List<List<boolean>>): boolean {
       case "Con": {
         const head_10 = paths_8.head;
         const tail_11 = paths_8.tail;
-        const __mc_0 = path_keys(head_10);
-        if (__mc_0) {
+        if (path_keys(head_10)) {
           return true;
         } else {
           const __t0: List<List<boolean>> = tail_11;

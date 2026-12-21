@@ -212,8 +212,7 @@ export function count_selected(pieces_12: List<Piece>, t_13: Test): number {
       case "Con": {
         const head_98 = pieces_12.head;
         const tail_99 = pieces_12.tail;
-        const __mc_0 = selects(head_98, t_13);
-        if (__mc_0) {
+        if (selects(head_98, t_13)) {
           const __t0: List<Piece> = tail_99;
           const __t2: number = nat_add(__acc__, 1);
           pieces_12 = __t0;
@@ -261,13 +260,23 @@ export function exc_hash_shards(n_300: number, excl_ser_301: boolean): List<Piec
 export function exc_pieces(n_263: number, has_exc_264: boolean, has_timed_265: boolean, excl_ser_266: boolean): List<Piece> {
   if (has_exc_264) {
     if (has_timed_265) {
-      return exc_timed_shards(n_263, true, excl_ser_266);
+      if (n_263 === 0) {
+        return NIL;
+      } else {
+        const pred_324_m0 = n_263 - 1;
+        return { $: "Con", head: { $: "ExcTimed", idx: n_263, take_unnamed_exc: true, excl_ser: excl_ser_266 } as const, tail: exc_timed_rest(pred_324_m0, excl_ser_266) };
+      }
     } else {
       return exc_hash_shards(n_263, excl_ser_266);
     }
   } else {
     if (has_timed_265) {
-      return exc_timed_shards(n_263, false, excl_ser_266);
+      if (n_263 === 0) {
+        return NIL;
+      } else {
+        const pred_324_m1 = n_263 - 1;
+        return { $: "Con", head: { $: "ExcTimed", idx: n_263, take_unnamed_exc: false, excl_ser: excl_ser_266 } as const, tail: exc_timed_rest(pred_324_m1, excl_ser_266) };
+      }
     } else {
       return NIL;
     }
@@ -291,7 +300,16 @@ export function plan(shards_18: number, has_exc_19: boolean, has_timed_20: boole
   if (serial_active_21) {
     return { $: "Con", head: { $: "SerialRunner" } as const, tail: pkg_pieces(shards_18, has_exc_19, has_timed_20, true) };
   } else {
-    return pkg_pieces(shards_18, has_exc_19, has_timed_20, false);
+    if (shards_18 === 0) {
+      return NIL;
+    } else {
+      const pred_250_m0 = shards_18 - 1;
+      if (pred_250_m0 === 0) {
+        return { $: "Con", head: { $: "OrdUnsharded", excl_ser: false } as const, tail: NIL };
+      } else {
+        return list_append(ord_shards(shards_18, has_exc_19, has_timed_20, false), exc_pieces(shards_18, has_exc_19, has_timed_20, false));
+      }
+    }
   }
 }
 

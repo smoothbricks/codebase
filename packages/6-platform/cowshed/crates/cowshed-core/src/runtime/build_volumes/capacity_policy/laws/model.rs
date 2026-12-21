@@ -114,12 +114,12 @@ pub fn ge(a_8: u64, b_9: u64) -> bool {
 }
 
 pub fn adopted_capacity_of(landing_25: u64, plan_26: CapacityPlan) -> u64 {
-    match &plan_26 {
+    match plan_26 {
         CapacityPlan::KeepCurrent => {
             return landing_25;
         }
         CapacityPlan::GrowToTarget(f0__) => {
-            let target_32: u64 = *f0__;
+            let target_32: u64 = f0__;
             return target_32;
         }
     }
@@ -142,11 +142,11 @@ pub fn not(a_43: bool) -> bool {
 }
 
 pub fn lt(a_39: u64, b_40: u64) -> bool {
-    return not((a_39 >= b_40));
+    return (a_39 < b_40);
 }
 
 pub fn adoption_capacity_plan(landing_29: u64, target_30: u64) -> CapacityPlan {
-    return adoption_capacity_plan_if(lt(landing_29, target_30), target_30);
+    return adoption_capacity_plan_if((landing_29 < target_30), target_30);
 }
 
 pub fn adopted_capacity(landing_12: u64, target_13: u64) -> u64 {
@@ -166,7 +166,7 @@ pub fn resize_plan_if(grow_52: bool, busy_53: bool, requested_54: u64) -> Resize
 }
 
 pub fn resize_plan(current_46: u64, requested_47: u64, busy_48: bool) -> ResizeDecision {
-    return resize_plan_if(lt(current_46, requested_47), busy_48, requested_47);
+    return resize_plan_if((current_46 < requested_47), busy_48, requested_47);
 }
 
 pub fn law_capacity_policy_check(landing_0: u64, target_1: u64) -> (bool, String) {

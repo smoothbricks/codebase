@@ -223,9 +223,8 @@ function insert_asc(x_1588: number, xs_1589: List<number>): List<number> {
       case 'Con': {
         const head_1995: number = xs_1589.head;
         const tail_1996: List<number> = xs_1589.tail;
-        const __mc_0: boolean = x_1588 <= head_1995;
-        if (__mc_0) {
-          const __res: List<number> = { $: 'Con', head: x_1588, tail: { $: 'Con', head: head_1995, tail: tail_1996 } };
+        if (x_1588 <= head_1995) {
+          const __res: List<number> = { $: 'Con', head: x_1588, tail: xs_1589 };
           if (__trmc_last !== null) {
             __trmc_last.tail = __res;
             return __trmc_head;
@@ -313,11 +312,9 @@ export function suite_wall(walls_desc_707: List<number>, threads_708: number): n
       return 0;
     }
     case 'Con': {
-      const head_709: number = walls_desc_707.head;
-      const tail_710: List<number> = walls_desc_707.tail;
       const __v0: number = threads_708 > 1 ? threads_708 : 1;
-      const __v1: number = nat_list_len({ $: 'Con', head: head_709, tail: tail_710 });
-      return lpt_makespan({ $: 'Con', head: head_709, tail: tail_710 }, __v0 < __v1 ? __v0 : __v1);
+      const __v1: number = nat_list_len(walls_desc_707);
+      return lpt_makespan(walls_desc_707, __v0 < __v1 ? __v0 : __v1);
     }
   }
 }
@@ -385,9 +382,8 @@ function insert_desc(x_1631: number, xs_1632: List<number>): List<number> {
       case 'Con': {
         const head_1981: number = xs_1632.head;
         const tail_1982: List<number> = xs_1632.tail;
-        const __mc_0: boolean = x_1631 >= head_1981;
-        if (__mc_0) {
-          const __res: List<number> = { $: 'Con', head: x_1631, tail: { $: 'Con', head: head_1981, tail: tail_1982 } };
+        if (x_1631 >= head_1981) {
+          const __res: List<number> = { $: 'Con', head: x_1631, tail: xs_1632 };
           if (__trmc_last !== null) {
             __trmc_last.tail = __res;
             return __trmc_head;
@@ -481,18 +477,13 @@ export function suite_minimum(walls_desc_674: List<number>, want_675: number, id
       return 1;
     }
     case 'Con': {
-      const head_765: number = walls_desc_674.head;
-      const tail_766: List<number> = walls_desc_674.tail;
       const __v0: number = want_675 > 1 ? want_675 : 1;
-      const __v1: number = nat_list_len({ $: 'Con', head: head_765, tail: tail_766 });
+      const __v1: number = nat_list_len(walls_desc_674);
       const __v2: number = __v0 < __v1 ? __v0 : __v1;
       return find_liveness_go(
         __v2 > 0 ? __v2 - 1 : 0,
-        keeps_finishing_desc(
-          lpt_ends_desc({ $: 'Con', head: head_765, tail: tail_766 }, replicate_zero(1), NIL),
-          idle_ms_676,
-        ),
-        { $: 'Con', head: head_765, tail: tail_766 },
+        keeps_finishing_desc(lpt_ends_desc(walls_desc_674, replicate_zero(1), NIL), idle_ms_676),
+        walls_desc_674,
         idle_ms_676,
         1,
       );
@@ -584,15 +575,13 @@ export function fewest_threads_within(walls_desc_683: List<number>, want_684: nu
       return 1;
     }
     case 'Con': {
-      const head_739: number = walls_desc_683.head;
-      const tail_740: List<number> = walls_desc_683.tail;
       const __v0: number = want_684 > 1 ? want_684 : 1;
-      const __v1: number = nat_list_len({ $: 'Con', head: head_739, tail: tail_740 });
+      const __v1: number = nat_list_len(walls_desc_683);
       return find_within_go(
         nat_add(nat_double(__v0 < __v1 ? __v0 : __v1), 1),
         true,
         false,
-        { $: 'Con', head: head_739, tail: tail_740 },
+        walls_desc_683,
         target_ms_685,
         1,
         0,
@@ -625,16 +614,12 @@ export function whole_suite_minimum(
       return 1;
     }
     case 'Con': {
-      const head_723: number = walls_desc_698.head;
-      const tail_724: List<number> = walls_desc_698.tail;
-      const __mc_0: boolean = want_699 <= 1;
-      if (__mc_0) {
+      if (want_699 <= 1) {
         return 1;
       } else {
-        const __ml_1: List<number> = { $: 'Con', head: head_723, tail: tail_724 };
-        const c0__: number = nat_list_len(__ml_1);
-        const __v0: number = opt_liveness(has_idle_700, __ml_1, want_699 < c0__ ? want_699 : c0__, idle_ms_701);
-        const __v1: number = opt_floor(has_aging_702, __ml_1, want_699 < c0__ ? want_699 : c0__, aging_ms_703);
+        const c0__: number = nat_list_len(walls_desc_698);
+        const __v0: number = opt_liveness(has_idle_700, walls_desc_698, want_699 < c0__ ? want_699 : c0__, idle_ms_701);
+        const __v1: number = opt_floor(has_aging_702, walls_desc_698, want_699 < c0__ ? want_699 : c0__, aging_ms_703);
         return __v0 > __v1 ? __v0 : __v1;
       }
     }
@@ -697,15 +682,14 @@ function place_alone(queue_837: List<Ask>): number {
         const head_1358: Ask = queue_837.head;
         const tail_1359: List<Ask> = queue_837.tail;
         const alone_1374: boolean = head_1358.alone;
-        const __mc_0: boolean = !alone_1374;
-        if (__mc_0) {
-          return __acc__;
-        } else {
+        if (alone_1374) {
           const __t0: List<Ask> = tail_1359;
           const __t1: number = nat_add(__acc__, 1);
           queue_837 = __t0;
           __acc__ = __t1;
           continue tail;
+        } else {
+          return __acc__;
         }
       }
     }
@@ -749,8 +733,7 @@ function place_lend(queue_842: List<Ask>, new_left_843: number): number {
         const tail_1308: List<Ask> = queue_842.tail;
         const lend_1325: boolean = head_1307.lend;
         const left_1326: number = head_1307.left;
-        const __mc_0: boolean = lend_1325 && left_1326 < new_left_843;
-        if (__mc_0) {
+        if (lend_1325 && left_1326 < new_left_843) {
           return __acc__;
         } else {
           const __t0: List<Ask> = tail_1308;
@@ -963,8 +946,7 @@ export function release_holder(
         const id_958: number = head_952.id;
         const tokens_959: number = head_952.tokens;
         const charge_kib_960: number = head_952.charge_kib;
-        const __mc_0: boolean = id_508 === id_958;
-        if (__mc_0) {
+        if (id_508 === id_958) {
           let __out_3: List<Holder> = tail_953;
           if (__trmc_last_3 !== null) {
             __trmc_last_3.tail = __out_3;
@@ -1003,8 +985,7 @@ function nat_in(x_1470: number, xs_1471: List<number>): boolean {
       case 'Con': {
         const head_1691: number = xs_1471.head;
         const tail_1692: List<number> = xs_1471.tail;
-        const __mc_0: boolean = x_1470 === head_1691;
-        if (__mc_0) {
+        if (x_1470 === head_1691) {
           return true;
         } else {
           const __t1: List<number> = tail_1692;
@@ -1025,13 +1006,12 @@ function locks_disjoint(a_238: List<number>, b_239: List<number>): boolean {
       case 'Con': {
         const head_1463: number = a_238.head;
         const tail_1464: List<number> = a_238.tail;
-        const __mc_0: boolean = !nat_in(head_1463, b_239);
-        if (__mc_0) {
+        if (nat_in(head_1463, b_239)) {
+          return false;
+        } else {
           const __t0: List<number> = tail_1464;
           a_238 = __t0;
           continue tail;
-        } else {
-          return false;
         }
       }
     }

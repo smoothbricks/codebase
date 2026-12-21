@@ -280,20 +280,20 @@ pub fn same(a_44: u64, b_45: u64) -> bool {
 }
 
 pub fn names(o_34: Owner, c_35: u64) -> bool {
-    match &o_34 {
+    match o_34 {
         Owner::Unread => {
             return false;
         }
         Owner::Read(f0__, f1__) => {
-            let value_38: u64 = *f0__;
-            let local_39: bool = *f1__;
+            let value_38: u64 = f0__;
+            let local_39: bool = f1__;
             return and(local_39, (value_38 == c_35));
         }
     }
 }
 
 pub fn planned(p_51: Plan) -> bool {
-    match &p_51 {
+    match p_51 {
         Plan::Refused => {
             return false;
         }
@@ -332,8 +332,7 @@ pub fn below(mut root_60: Rc<List<u64>>, mut d_61: Rc<List<u64>>) -> bool {
                     List::Con(h__, t__) => {
                         let head_102: u64 = *h__;
                         let tail_103: Rc<List<u64>> = t__.clone();
-                        let __mc_0: bool = (head_100 == head_102);
-                        if __mc_0 {
+                        if (head_100 == head_102) {
                             let __t0 = tail_101;
                             let __t1 = tail_103;
                             root_60 = __t0;
@@ -358,8 +357,7 @@ pub fn all_below(root_4: Rc<List<u64>>, mut ds_5: Rc<List<Rc<List<u64>>>>) -> bo
             List::Con(h__, t__) => {
                 let head_54: Rc<List<u64>> = h__.clone();
                 let tail_55: Rc<List<Rc<List<u64>>>> = t__.clone();
-                let __mc_0: bool = below(root_4.clone(), head_54);
-                if __mc_0 {
+                if below(root_4.clone(), head_54) {
                     let __t1 = tail_55;
                     ds_5 = __t1;
                     continue;
@@ -376,10 +374,10 @@ pub fn cat(xs_72: Rc<List<u64>>, ys_73: Rc<List<u64>>) -> Rc<List<u64>> {
 }
 
 pub fn root_names(r_7: R) -> Rc<List<u64>> {
-    match &r_7 {
+    match r_7 {
         R::R(f0__, f1__) => {
-            let pool_68: u64 = *f0__;
-            let parents_69: Rc<List<u64>> = f1__.clone();
+            let pool_68: u64 = f0__;
+            let parents_69: Rc<List<u64>> = f1__;
             return Rc::new(List::Con(
                 pool_68,
                 list_append(&parents_69, Rc::new(List::Con(0u64, Rc::new(List::Nil)))),
@@ -389,63 +387,63 @@ pub fn root_names(r_7: R) -> Rc<List<u64>> {
 }
 
 pub fn args(v_91: Verb) -> Rc<List<Rc<List<u64>>>> {
-    match &v_91 {
+    match v_91 {
         Verb::VCheck => {
             return Rc::new(List::Nil);
         }
         Verb::VCreate(f0__) => {
-            let d_122: Rc<List<u64>> = f0__.clone();
+            let d_122: Rc<List<u64>> = f0__;
             return Rc::new(List::Con(d_122, Rc::new(List::Nil)));
         }
         Verb::VClone(f0__, _f1__, f2__) => {
-            let origin_126: Rc<List<u64>> = f0__.clone();
-            let d_128: Rc<List<u64>> = f2__.clone();
+            let origin_126: Rc<List<u64>> = f0__;
+            let d_128: Rc<List<u64>> = f2__;
             return Rc::new(List::Con(
                 origin_126,
                 Rc::new(List::Con(d_128, Rc::new(List::Nil))),
             ));
         }
         Verb::VSnapshot(f0__, _f1__) => {
-            let d_131: Rc<List<u64>> = f0__.clone();
+            let d_131: Rc<List<u64>> = f0__;
             return Rc::new(List::Con(d_131, Rc::new(List::Nil)));
         }
         Verb::VDestroy(f0__) => {
-            let d_134: Rc<List<u64>> = f0__.clone();
+            let d_134: Rc<List<u64>> = f0__;
             return Rc::new(List::Con(d_134, Rc::new(List::Nil)));
         }
         Verb::VDestroySnap(f0__, _f1__, _f2__) => {
-            let d_138: Rc<List<u64>> = f0__.clone();
+            let d_138: Rc<List<u64>> = f0__;
             return Rc::new(List::Con(d_138, Rc::new(List::Nil)));
         }
         Verb::VRename(f0__, f1__) => {
-            let src_143: Rc<List<u64>> = f0__.clone();
-            let dst_144: Rc<List<u64>> = f1__.clone();
+            let src_143: Rc<List<u64>> = f0__;
+            let dst_144: Rc<List<u64>> = f1__;
             return Rc::new(List::Con(
                 src_143,
                 Rc::new(List::Con(dst_144, Rc::new(List::Nil))),
             ));
         }
         Verb::VRenameSnap(f0__, _f1__, _f2__) => {
-            let d_148: Rc<List<u64>> = f0__.clone();
+            let d_148: Rc<List<u64>> = f0__;
             return Rc::new(List::Con(
                 d_148.clone(),
                 Rc::new(List::Con(d_148.clone(), Rc::new(List::Nil))),
             ));
         }
         Verb::VPromote(f0__) => {
-            let d_152: Rc<List<u64>> = f0__.clone();
+            let d_152: Rc<List<u64>> = f0__;
             return Rc::new(List::Con(d_152, Rc::new(List::Nil)));
         }
         Verb::VMount(f0__) => {
-            let d_154: Rc<List<u64>> = f0__.clone();
+            let d_154: Rc<List<u64>> = f0__;
             return Rc::new(List::Con(d_154, Rc::new(List::Nil)));
         }
         Verb::VUnmount(f0__, _f1__) => {
-            let d_157: Rc<List<u64>> = f0__.clone();
+            let d_157: Rc<List<u64>> = f0__;
             return Rc::new(List::Con(d_157, Rc::new(List::Nil)));
         }
         Verb::VSet(f0__) => {
-            let d_160: Rc<List<u64>> = f0__.clone();
+            let d_160: Rc<List<u64>> = f0__;
             return Rc::new(List::Con(d_160, Rc::new(List::Nil)));
         }
     }
@@ -489,10 +487,7 @@ pub fn build_tail(xs_162: Rc<List<u64>>) -> bool {
                                                 List::Nil => {
                                                     return and(
                                                         (head_173 == 1u64),
-                                                        and(
-                                                            (head_179 == 3u64),
-                                                            not((head_181 == 4u64)),
-                                                        ),
+                                                        and((head_179 == 3u64), (head_181 != 4u64)),
                                                     );
                                                 }
                                                 List::Con(_h__, _t__) => {
@@ -515,7 +510,7 @@ pub fn build_at(mut root_119: Rc<List<u64>>, mut d_120: Rc<List<u64>>) -> bool {
     loop {
         match &*root_119 {
             List::Nil => {
-                return build_tail(d_120.clone());
+                return build_tail(d_120);
             }
             List::Con(h__, t__) => {
                 let head_163: u64 = *h__;
@@ -527,8 +522,7 @@ pub fn build_at(mut root_119: Rc<List<u64>>, mut d_120: Rc<List<u64>>) -> bool {
                     List::Con(h__, t__) => {
                         let head_165: u64 = *h__;
                         let tail_166: Rc<List<u64>> = t__.clone();
-                        let __mc_0: bool = (head_163 == head_165);
-                        if __mc_0 {
+                        if (head_163 == head_165) {
                             let __t0 = tail_164;
                             let __t1 = tail_166;
                             root_119 = __t0;
@@ -545,7 +539,7 @@ pub fn build_at(mut root_119: Rc<List<u64>>, mut d_120: Rc<List<u64>>) -> bool {
 }
 
 pub fn shape(root_94: Rc<List<u64>>, v_95: Verb) -> bool {
-    match &v_95 {
+    match v_95 {
         Verb::VCheck => {
             return true;
         }
@@ -571,7 +565,7 @@ pub fn shape(root_94: Rc<List<u64>>, v_95: Verb) -> bool {
             return true;
         }
         Verb::VPromote(f0__) => {
-            let d_116: Rc<List<u64>> = f0__.clone();
+            let d_116: Rc<List<u64>> = f0__;
             return build_at(root_94, d_116);
         }
         Verb::VMount(_f0__) => {
@@ -587,20 +581,18 @@ pub fn shape(root_94: Rc<List<u64>>, v_95: Verb) -> bool {
 }
 
 pub fn plan(root_12: R, v_13: Verb) -> Plan {
-    let __mc_0: bool = and(
+    if and(
         all_below(root_names(root_12.clone()), args(v_13.clone())),
         shape(root_names(root_12.clone()), v_13.clone()),
-    );
-    if __mc_0 {
-        return Plan::Runs(args(v_13.clone()));
+    ) {
+        return Plan::Runs(args(v_13));
     } else {
         return Plan::Refused;
     }
 }
 
 pub fn admits(root_26: R, o_27: Owner, c_28: u64, v_29: Verb) -> bool {
-    let __mc_0: bool = names(o_27, c_28);
-    if __mc_0 {
+    if names(o_27, c_28) {
         return planned(plan(root_26, v_29));
     } else {
         return false;
@@ -608,12 +600,12 @@ pub fn admits(root_26: R, o_27: Owner, c_28: u64, v_29: Verb) -> bool {
 }
 
 pub fn named(p_9: Plan) -> Rc<List<Rc<List<u64>>>> {
-    match &p_9 {
+    match p_9 {
         Plan::Refused => {
             return Rc::new(List::Nil);
         }
         Plan::Runs(f0__) => {
-            let names_65: Rc<List<Rc<List<u64>>>> = f0__.clone();
+            let names_65: Rc<List<Rc<List<u64>>>> = f0__;
             return names_65;
         }
     }

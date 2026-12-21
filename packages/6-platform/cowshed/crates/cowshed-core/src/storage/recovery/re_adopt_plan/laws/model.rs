@@ -272,7 +272,7 @@ pub fn and(a_4: bool, b_5: bool) -> bool {
 }
 
 pub fn is_create_or_mount(p_11: EmptySlotPlan) -> bool {
-    match &p_11 {
+    match p_11 {
         EmptySlotPlan::CreateEmpty => {
             return true;
         }
@@ -293,7 +293,7 @@ pub fn is_create_or_mount(p_11: EmptySlotPlan) -> bool {
 
 pub fn empty_build_slot_plan(image_exists_14: bool, record_15: RecordState) -> EmptySlotPlan {
     if image_exists_14 {
-        match &record_15 {
+        match record_15 {
             RecordState::RecAbsent => {
                 return EmptySlotPlan::RefuseUnownedImage;
             }
@@ -308,7 +308,7 @@ pub fn empty_build_slot_plan(image_exists_14: bool, record_15: RecordState) -> E
             }
         }
     } else {
-        match &record_15 {
+        match record_15 {
             RecordState::RecAbsent => {
                 return EmptySlotPlan::CreateEmpty;
             }
@@ -327,7 +327,7 @@ pub fn empty_build_slot_plan(image_exists_14: bool, record_15: RecordState) -> E
 
 pub fn is_foreign_or_unowned(image_exists_8: bool, record_9: RecordState) -> bool {
     if image_exists_8 {
-        match &record_9 {
+        match record_9 {
             RecordState::RecAbsent => {
                 return true;
             }
@@ -342,7 +342,7 @@ pub fn is_foreign_or_unowned(image_exists_8: bool, record_9: RecordState) -> boo
             }
         }
     } else {
-        match &record_9 {
+        match record_9 {
             RecordState::RecAbsent => {
                 return false;
             }
@@ -376,7 +376,7 @@ pub fn build_swap_plan(staged_exists_16: bool, published_exists_17: bool) -> Swa
 }
 
 pub fn publish_missing_build(missing_build_48: MissingBuildKind) -> PublishPlan {
-    match &missing_build_48 {
+    match missing_build_48 {
         MissingBuildKind::MissingNone => {
             return PublishPlan::NothingToPublish;
         }
@@ -475,7 +475,7 @@ pub fn retained_build_publication_plan(
     retained_present_23: bool,
     replacement_published_24: bool,
 ) -> PublishPlan {
-    match &main_18 {
+    match main_18 {
         MainKind::RetainedMain => {
             return publish_retained(
                 has_recorded_build_20,
@@ -508,7 +508,7 @@ pub fn missing_main_build_plan(
     recorded_build_60: bool,
     path_lingers_61: bool,
 ) -> MissingBuildPlan {
-    match &linked_59 {
+    match linked_59 {
         LinkedCount::ZeroLinked => {
             return missing_build_zero(recorded_build_60, path_lingers_61);
         }
@@ -522,7 +522,7 @@ pub fn missing_main_build_plan(
 }
 
 pub fn re_adopt_entry(state_66: IntentState) -> EntryAction {
-    match &state_66 {
+    match state_66 {
         IntentState::NoIntent => {
             return EntryAction::StartFresh;
         }

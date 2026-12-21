@@ -202,7 +202,7 @@ pub fn blockers_q(mut ts_33: Rc<List<RT>>, rest_34: Rc<List<u64>>) -> Rc<List<u6
     loop {
         match &*ts_33 {
             List::Nil => {
-                let mut __res: Rc<List<u64>> = rest_34.clone();
+                let mut __res: Rc<List<u64>> = rest_34;
                 while let Some(__h) = __trmc_acc.pop() {
                     __res = Rc::new(List::Con(__h, __res));
                 }
@@ -211,10 +211,10 @@ pub fn blockers_q(mut ts_33: Rc<List<RT>>, rest_34: Rc<List<u64>>) -> Rc<List<u6
             List::Con(h__, t__) => {
                 let head_36: RT = h__.clone();
                 let tail_37: Rc<List<RT>> = t__.clone();
-                match &head_36 {
+                match head_36 {
                     RT::RT(f0__, f1__) => {
-                        let num_40: u64 = *f0__;
-                        let fenced_41: bool = *f1__;
+                        let num_40: u64 = f0__;
+                        let fenced_41: bool = f1__;
                         if fenced_41 {
                             let __t0 = tail_37;
                             ts_33 = __t0;
@@ -246,9 +246,9 @@ pub fn blockers(mut qs_5: Rc<List<RQ>>) -> Rc<List<u64>> {
             List::Con(h__, t__) => {
                 let head_25: RQ = h__.clone();
                 let tail_26: Rc<List<RQ>> = t__.clone();
-                match &head_25 {
+                match head_25 {
                     RQ::RQ(_f0__, f1__) => {
-                        let tickets_30: Rc<List<RT>> = f1__.clone();
+                        let tickets_30: Rc<List<RT>> = f1__;
                         {
                             let mut __c = blockers_q(tickets_30, Rc::new(List::Nil));
                             while let List::Con(__h, __t) = &*__c {
@@ -268,7 +268,7 @@ pub fn blockers(mut qs_5: Rc<List<RQ>>) -> Rc<List<u64>> {
 }
 
 pub fn fenced_now(p_53: IR, f_54: bool) -> bool {
-    match &p_53 {
+    match p_53 {
         IR::IRUnbuilt(_f0__) => {
             return false;
         }
@@ -328,7 +328,33 @@ pub fn refuses(qs_58: Rc<List<RQ>>) -> bool {
 }
 
 pub fn read_fences(qs_50: Rc<List<RQ>>) -> bool {
-    return fenced_now(read_of(refuses(qs_50)), true);
+    let __ms_0: IR = read_of(refuses(qs_50));
+    match __ms_0 {
+        IR::IRUnbuilt(_f0__) => {
+            return false;
+        }
+        IR::IRBuilding => {
+            return false;
+        }
+        IR::IRFree => {
+            return false;
+        }
+        IR::IRHeld => {
+            return false;
+        }
+        IR::IRClear => {
+            return true;
+        }
+        IR::IRRestarted => {
+            return true;
+        }
+        IR::IRDone => {
+            return false;
+        }
+        IR::IRRefused => {
+            return false;
+        }
+    }
 }
 
 pub fn law_a_held_turn_refuses(
