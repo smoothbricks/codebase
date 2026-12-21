@@ -403,6 +403,7 @@ fn dataset_properties() -> String {
 }
 
 /// Read a dataset from the stdout of `zfs get -H -p -o property,value,source <properties>`.
+#[cfg_attr(not(test), allow(dead_code))]
 fn parse_dataset(stdout: &str) -> Result<Dataset, String> {
     let mut properties: BTreeMap<&str, (&str, &str)> = BTreeMap::new();
     for line in stdout.lines() {
@@ -414,6 +415,32 @@ fn parse_dataset(stdout: &str) -> Result<Dataset, String> {
         };
         properties.insert(property, (value, source));
     }
+    dataset_from_properties(&properties)
+}
+
+/// Read datasets from the stdout of `zfs get -H -p -d 1 -o name,property,value,source <properties>`.
+fn parse_datasets_batch(stdout: &str) -> Result<BTreeMap<String, Dataset>, String> {
+    let mut grouped: BTreeMap<&str, BTreeMap<&str, (&str, &str)>> = BTreeMap::new();
+    for line in stdout.lines() {
+        let mut fields = line.split('\t');
+        let (Some(name), Some(property), Some(value), Some(source)) =
+            (fields.next(), fields.next(), fields.next(), fields.next())
+        else {
+            return Err(format!("malformed property line {line:?}"));
+        };
+        grouped
+            .entry(name)
+            .or_default()
+            .insert(property, (value, source));
+    }
+    let mut datasets = BTreeMap::new();
+    for (name, properties) in grouped {
+        datasets.insert(name.to_owned(), dataset_from_properties(&properties)?);
+    }
+    Ok(datasets)
+}
+
+fn dataset_from_properties(properties: &BTreeMap<&str, (&str, &str)>) -> Result<Dataset, String> {
     let value = |property: &str| {
         properties
             .get(property)
@@ -1341,7 +1368,9 @@ fn read_mounts() -> Result<Vec<Mount>, NativeBootstrapError> {
         .map_err(|message| unreadable(io::Error::new(io::ErrorKind::InvalidData, message)))
 }
 
-fn read_dataset(name: &str) -> Result<Option<Dataset>, NativeBootstrapError> {
+fn read_datasets_depth_one(
+    name: &str,
+) -> Result<Option<BTreeMap<String, Dataset>>, NativeBootstrapError> {
     let unreadable = |message: String| NativeBootstrapError::ZfsRead {
         dataset: name.to_owned(),
         message,
@@ -1349,7 +1378,15 @@ fn read_dataset(name: &str) -> Result<Option<Dataset>, NativeBootstrapError> {
     let output = deadline::output_within(
         ZFS,
         Command::new(ZFS)
-            .args(["get", "-H", "-p", "-o", "property,value,source"])
+            .args([
+                "get",
+                "-H",
+                "-p",
+                "-d",
+                "1",
+                "-o",
+                "name,property,value,source",
+            ])
             .arg(dataset_properties())
             .arg(name)
             .env("LC_ALL", "C"),
@@ -1368,12 +1405,16 @@ fn read_dataset(name: &str) -> Result<Option<Dataset>, NativeBootstrapError> {
             )))
         };
     }
-    parse_dataset(&String::from_utf8_lossy(&output.stdout))
+    parse_datasets_batch(&String::from_utf8_lossy(&output.stdout))
         .map(Some)
         .map_err(unreadable)
 }
 
-struct SystemEvidence;
+#[derive(Default)]
+struct SystemEvidence {
+    datasets: BTreeMap<String, Option<Dataset>>,
+    prefetched_roots: std::collections::BTreeSet<String>,
+}
 
 impl EvidenceSource for SystemEvidence {
     fn mounts(&mut self) -> Result<Vec<Mount>, NativeBootstrapError> {
@@ -1388,7 +1429,27 @@ impl EvidenceSource for SystemEvidence {
     }
 
     fn dataset(&mut self, name: &str) -> Result<Option<Dataset>, NativeBootstrapError> {
-        read_dataset(name)
+        if let Some(cached) = self.datasets.get(name) {
+            return Ok(cached.clone());
+        }
+        if let Some((parent, _)) = name.rsplit_once('/')
+            && self.prefetched_roots.contains(parent)
+        {
+            return Ok(None);
+        }
+        match read_datasets_depth_one(name)? {
+            Some(batch) => {
+                self.prefetched_roots.insert(name.to_owned());
+                for (dataset_name, dataset) in batch {
+                    self.datasets.insert(dataset_name, Some(dataset));
+                }
+                Ok(self.datasets.get(name).cloned().flatten())
+            }
+            None => {
+                self.datasets.insert(name.to_owned(), None);
+                Ok(None)
+            }
+        }
     }
 
     fn host_config_missing(
@@ -1867,7 +1928,7 @@ pub async fn bootstrap_system_storage(
     let plan = blocking(move || {
         let configured = declared_substrate(&project_root)?;
         gather(
-            &mut SystemEvidence,
+            &mut SystemEvidence::default(),
             Scope::HostStorage,
             &project_root,
             &home,
@@ -1917,7 +1978,7 @@ pub async fn validate_existing_host_storage(home: &Path) -> crate::Result<Valida
     let gather_home = home.to_owned();
     let plan = blocking(move || {
         gather(
-            &mut SystemEvidence,
+            &mut SystemEvidence::default(),
             Scope::HostStorage,
             &gather_home,
             &gather_home,
@@ -1966,7 +2027,7 @@ async fn gather_setup(
         )?;
         let configured = named.as_ref().map(SubstrateConfig::of_root);
         prepare_setup(
-            &mut SystemEvidence,
+            &mut SystemEvidence::default(),
             &home,
             configured.as_ref(),
             caches_volume,

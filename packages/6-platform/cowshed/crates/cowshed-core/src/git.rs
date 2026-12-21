@@ -767,25 +767,45 @@ impl GitRepository {
 
     /// Return the first in-progress repository operation, if any.
     pub async fn in_progress_operation(&self) -> Result<Option<String>> {
-        for state in [
+        const STATES: [&str; 5] = [
             "MERGE_HEAD",
             "rebase-merge",
             "rebase-apply",
             "CHERRY_PICK_HEAD",
             "REVERT_HEAD",
-        ] {
-            let output = self.run(["rev-parse", "--git-path", state]).await?;
-            if !output.status.success() {
-                return Err(git_internal("resolve repository operation state", &output));
+        ];
+        let mut args = Vec::with_capacity(1 + STATES.len() * 2);
+        args.push("rev-parse");
+        for state in STATES {
+            args.push("--git-path");
+            args.push(state);
+        }
+        let output = self.run(args).await?;
+        if !output.status.success() {
+            return Err(git_internal("resolve repository operation state", &output));
+        }
+        let trimmed = output.stdout.strip_suffix(b"\n").unwrap_or(&output.stdout);
+        let paths: Vec<&[u8]> = trimmed.split(|&byte| byte == b'\n').collect();
+        if paths.len() != STATES.len() {
+            return Err(CowshedError::internal(format!(
+                "git rev-parse returned {} paths for {} operation states",
+                paths.len(),
+                STATES.len()
+            )));
+        }
+        for (state, raw_path) in STATES.iter().zip(paths) {
+            let raw_path = raw_path.strip_suffix(b"\r").unwrap_or(raw_path);
+            if raw_path.is_empty() {
+                return Err(CowshedError::internal("git operation path was empty"));
             }
-            let state_path = parse_one_path(&output.stdout, "git operation path")?;
+            let state_path = PathBuf::from(OsString::from_vec(raw_path.to_vec()));
             let absolute = if state_path.is_absolute() {
                 state_path
             } else {
                 self.root.join(state_path)
             };
             if absolute.exists() {
-                return Ok(Some(state.to_owned()));
+                return Ok(Some((*state).to_owned()));
             }
         }
         Ok(None)

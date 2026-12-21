@@ -537,12 +537,64 @@ fn zfs_property(target: &str, property: &str) -> Option<String> {
     }
 }
 
-fn zfs_origin_info(tree_root: &Path) -> Option<(String, String, String)> {
+fn zfs_origin_dataset(tree_root: &Path) -> Option<(String, String)> {
     let target = tree_root.to_str()?;
     let full_origin = zfs_property(target, "origin")?;
     let (dataset, _snap) = full_origin.split_once('@')?;
-    let guid = zfs_property(&full_origin, "guid")?;
-    Some((dataset.to_owned(), full_origin, guid))
+    Some((dataset.to_owned(), full_origin))
+}
+
+/// Batch-read `(origin_guid, cached_guid, written_since_cached)` for two snapshots in a single
+/// `zfs get` invocation. Returns `None` if either snapshot no longer exists.
+fn zfs_batch_snapshot_check(
+    full_origin: &str,
+    cached_snapshot: &str,
+    cached_snap_name: &str,
+) -> Option<(String, String, String)> {
+    let written_prop = format!("written@{cached_snap_name}");
+    let props = format!("guid,{written_prop}");
+    let mut command = Command::new("zfs");
+    command.args([
+        "get",
+        "-Hp",
+        "-o",
+        "name,property,value",
+        &props,
+        full_origin,
+        cached_snapshot,
+    ]);
+    let deadline = cowshed_os::deadline::start(
+        "inherited-links zfs batch",
+        cowshed_os::deadline::Bound::new(
+            cowshed_os::deadline::LatencyClass::Ffi,
+            std::time::Duration::from_secs(5),
+        ),
+    );
+    let output =
+        cowshed_os::deadline::output_within("inherited-links zfs batch", &mut command, &deadline)
+            .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let stdout = String::from_utf8(output.stdout).ok()?;
+    let mut origin_guid = None;
+    let mut cached_guid = None;
+    let mut written = None;
+    for line in stdout.lines() {
+        let mut fields = line.split('\t');
+        let (Some(name), Some(prop), Some(val)) = (fields.next(), fields.next(), fields.next())
+        else {
+            continue;
+        };
+        if name == full_origin && prop == "guid" {
+            origin_guid = Some(val.to_owned());
+        } else if name == cached_snapshot && prop == "guid" {
+            cached_guid = Some(val.to_owned());
+        } else if name == full_origin && prop == written_prop {
+            written = Some(val.to_owned());
+        }
+    }
+    Some((origin_guid?, cached_guid?, written?))
 }
 
 fn cache_file_for(cache_dir: &Path, dataset: &str, source_root: &Path) -> PathBuf {
@@ -597,22 +649,29 @@ pub fn restore_cached(
     if scope != RestoreScope::Inherited {
         return restore(tree_root, source_root, scope);
     }
-    let Some((dataset, full_origin, origin_guid)) = zfs_origin_info(tree_root) else {
+    let Some((dataset, full_origin)) = zfs_origin_dataset(tree_root) else {
         return restore(tree_root, source_root, scope);
     };
     let cache_file = cache_file_for(cache_dir, &dataset, source_root);
+    let mut origin_guid: Option<String> = None;
     if let Ok(bytes) = fs::read(&cache_file)
         && let Ok(cached) = serde_json::from_slice::<CachedLinkPlan>(&bytes)
         && cached.version == LINK_PLAN_CACHE_VERSION
         && cached.dataset == dataset
         && cached.source_root == source_root
     {
-        let zero_diff = if cached.snapshot == full_origin && cached.snapshot_guid == origin_guid {
-            true
+        let zero_diff = if cached.snapshot == full_origin {
+            origin_guid = zfs_property(&full_origin, "guid");
+            origin_guid.as_deref() == Some(cached.snapshot_guid.as_str())
         } else if let Some((_, cached_snap)) = cached.snapshot.split_once('@') {
-            zfs_property(&cached.snapshot, "guid").as_deref() == Some(cached.snapshot_guid.as_str())
-                && zfs_property(&full_origin, &format!("written@{cached_snap}")).as_deref()
-                    == Some("0")
+            if let Some((orig_guid, cached_guid, written)) =
+                zfs_batch_snapshot_check(&full_origin, &cached.snapshot, cached_snap)
+            {
+                origin_guid = Some(orig_guid);
+                cached_guid == cached.snapshot_guid && written == "0"
+            } else {
+                false
+            }
         } else {
             false
         };
@@ -623,13 +682,15 @@ pub fn restore_cached(
                 symlinks_seen: cached.symlinks_seen,
             };
             apply(tree_root, &plan)?;
-            if cached.snapshot != full_origin {
+            if cached.snapshot != full_origin
+                && let Some(guid) = origin_guid
+            {
                 let updated = CachedLinkPlan {
                     version: LINK_PLAN_CACHE_VERSION,
                     dataset,
                     source_root: source_root.to_path_buf(),
                     snapshot: full_origin,
-                    snapshot_guid: origin_guid,
+                    snapshot_guid: guid,
                     symlinks_seen: plan.symlinks_seen,
                     rewrites: plan.rewrites.clone(),
                 };
@@ -642,16 +703,18 @@ pub fn restore_cached(
     let plan = plan(tree_root, source_root, scope)?;
     if plan.refusals.is_empty() {
         apply(tree_root, &plan)?;
-        let entry = CachedLinkPlan {
-            version: LINK_PLAN_CACHE_VERSION,
-            dataset,
-            source_root: source_root.to_path_buf(),
-            snapshot: full_origin,
-            snapshot_guid: origin_guid,
-            symlinks_seen: plan.symlinks_seen,
-            rewrites: plan.rewrites.clone(),
-        };
-        save_cached_link_plan(&cache_file, &entry);
+        if let Some(guid) = origin_guid.or_else(|| zfs_property(&full_origin, "guid")) {
+            let entry = CachedLinkPlan {
+                version: LINK_PLAN_CACHE_VERSION,
+                dataset,
+                source_root: source_root.to_path_buf(),
+                snapshot: full_origin,
+                snapshot_guid: guid,
+                symlinks_seen: plan.symlinks_seen,
+                rewrites: plan.rewrites.clone(),
+            };
+            save_cached_link_plan(&cache_file, &entry);
+        }
     }
     Ok(plan)
 }

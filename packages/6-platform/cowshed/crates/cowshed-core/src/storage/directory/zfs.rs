@@ -1113,6 +1113,9 @@ impl ZfsPayloads {
     /// The dataset name of the payload at `image` ([`Self::placed`]), its containers made first.
     fn named(&self, image: &Path) -> Result<String, ApfsStorageError> {
         let (containers, name) = self.placed(image)?;
+        if containers.last().is_some_and(|leaf| self.exists(leaf)) {
+            return Ok(name);
+        }
         for container in &containers {
             self.ensure_container(container)?;
         }
@@ -1158,7 +1161,7 @@ impl ZfsPayloads {
             return Ok(None);
         }
         let (_, name) = self.placed(image)?;
-        if !self.exists(&name) || self.property(&name, "mounted")? == "yes" {
+        if self.property(&name, "mounted").ok().as_deref() != Some("no") {
             return Ok(None);
         }
         Dataset::parse(&name)

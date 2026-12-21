@@ -1203,3 +1203,34 @@ fn a_substrate_declaration_is_read_from_the_nearest_cowshed_toml_above() {
     ));
     fs::remove_dir_all(&root).unwrap();
 }
+
+#[test]
+fn parse_datasets_batch_groups_root_and_children() {
+    let stdout = concat!(
+        "tank/cowshed\tguid\t111\t-\n",
+        "tank/cowshed\tused\t4096\t-\n",
+        "tank/cowshed\tcowshed:owner\t1000\tlocal\n",
+        "tank/cowshed\tcowshed:role\t-\t-\n",
+        "tank/cowshed\tcowshed:version\t-\t-\n",
+        "tank/cowshed/store\tguid\t222\t-\n",
+        "tank/cowshed/store\tused\t8192\t-\n",
+        "tank/cowshed/store\tcowshed:owner\t1000\tinherited from tank/cowshed\n",
+        "tank/cowshed/store\tcowshed:role\tstore\tlocal\n",
+        "tank/cowshed/store\tcowshed:version\t2\tlocal\n",
+    );
+    let parsed = parse_datasets_batch(stdout).expect("batch parses");
+    assert_eq!(parsed.len(), 2);
+    let root = parsed.get("tank/cowshed").expect("root dataset");
+    assert_eq!(root.guid, "111");
+    assert_eq!(root.used, 4096);
+    assert_eq!(root.owner.as_deref(), Some("1000"));
+    assert_eq!(root.marker, ExistingMarkerEvidence::Missing);
+
+    let store = parsed.get("tank/cowshed/store").expect("store dataset");
+    assert_eq!(store.guid, "222");
+    assert_eq!(store.used, 8192);
+    assert_eq!(store.owner, None);
+    assert!(matches!(store.marker, ExistingMarkerEvidence::Valid(_)));
+
+    assert!(parse_datasets_batch("malformed\tline\n").is_err());
+}
