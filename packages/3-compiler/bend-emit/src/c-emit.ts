@@ -16,8 +16,21 @@ export type CAdtTy = { k: 'adt'; name: string; args: CTy[] };
 export type CTy = { k: 'nat' } | { k: 'u32' } | { k: 'bool' } | { k: 'list'; el: CTy } | CAdtTy;
 export type CRel = '==' | '!=' | '<=' | '<' | '>=' | '>';
 export type CNatBinOp =
-  'add' | 'sub' | 'mul' | 'div' | 'mod' | 'min' | 'max' | 'bit_and' | 'bit_or' | 'bit_xor' | 'shl' | 'shr' | 'pow';
-export type CNatUnOp = 'double' | 'tri' | 'popcount' | 'ctz_z0' | 'ctz_z64' | 'bit_len' | 'log2';
+  | 'add'
+  | 'sub'
+  | 'mul'
+  | 'div'
+  | 'mod'
+  | 'min'
+  | 'max'
+  | 'bit_and'
+  | 'bit_or'
+  | 'bit_xor'
+  | 'shl'
+  | 'shr'
+  | 'pow'
+  | 'geom';
+export type CNatUnOp = 'double' | 'tri' | 'sum_sq' | 'tetra' | 'popcount' | 'ctz_z0' | 'ctz_z64' | 'bit_len' | 'log2';
 export type CU32BinOp = 'add' | 'sub' | 'mul' | 'div' | 'mod' | 'bit_and' | 'bit_or' | 'bit_xor' | 'min' | 'max';
 export type CU32UnOp = 'inc' | 'not' | 'shl1' | 'shr1';
 export type CU32ShiftOp = 'shl' | 'shr';
@@ -391,6 +404,16 @@ function cNatHelpers(ops: ReadonlySet<CNatBinOp | CNatUnOp>): string {
       'static inline uint64_t bend_nat_tri(uint64_t a) {\n  return a <= UINT64_C(1) ? UINT64_C(0) : ((a & UINT64_C(1)) == UINT64_C(0) ? (a >> 1) * (a - UINT64_C(1)) : a * ((a - UINT64_C(1)) >> 1));\n}',
     );
   }
+  if (ops.has('sum_sq')) {
+    parts.push(
+      'static inline uint64_t bend_nat_sum_sq(uint64_t a) {\n  if (a <= UINT64_C(1)) return UINT64_C(0);\n  uint64_t p = (a & UINT64_C(1)) == UINT64_C(0) ? (a >> 1) * (a - UINT64_C(1)) : a * ((a - UINT64_C(1)) >> 1);\n  uint64_t q = (a << 1) - UINT64_C(1);\n  return (p % UINT64_C(3)) == UINT64_C(0) ? (p / UINT64_C(3)) * q : p * (q / UINT64_C(3));\n}',
+    );
+  }
+  if (ops.has('tetra')) {
+    parts.push(
+      'static inline uint64_t bend_nat_tetra(uint64_t a) {\n  if (a <= UINT64_C(1)) return UINT64_C(0);\n  uint64_t p = (a & UINT64_C(1)) == UINT64_C(0) ? (a >> 1) * (a - UINT64_C(1)) : a * ((a - UINT64_C(1)) >> 1);\n  uint64_t q = a + UINT64_C(1);\n  return (p % UINT64_C(3)) == UINT64_C(0) ? (p / UINT64_C(3)) * q : p * (q / UINT64_C(3));\n}',
+    );
+  }
   if (ops.has('sub')) {
     parts.push(
       'static inline uint64_t bend_nat_sub(uint64_t a, uint64_t b) {\n  return a > b ? a - b : UINT64_C(0);\n}',
@@ -437,6 +460,11 @@ function cNatHelpers(ops: ReadonlySet<CNatBinOp | CNatUnOp>): string {
   if (ops.has('pow')) {
     parts.push(
       'static inline uint64_t bend_nat_pow(uint64_t a, uint64_t b) {\n  if (b == UINT64_C(0) || a == UINT64_C(1)) return UINT64_C(1);\n  if (a == UINT64_C(0)) return UINT64_C(0);\n  uint64_t res = UINT64_C(1), base = a, exp = b;\n  while (exp > UINT64_C(0)) {\n    if ((exp & UINT64_C(1)) != UINT64_C(0)) res *= base;\n    exp >>= 1;\n    if (exp > UINT64_C(0)) base *= base;\n  }\n  return res;\n}',
+    );
+  }
+  if (ops.has('geom')) {
+    parts.push(
+      'static inline uint64_t bend_nat_geom(uint64_t a, uint64_t b) {\n  if (b == UINT64_C(0)) return UINT64_C(0);\n  if (a == UINT64_C(0)) return UINT64_C(1);\n  if (a == UINT64_C(1)) return b;\n  uint64_t acc = UINT64_C(0), bsum = UINT64_C(1), bpow = a, exp = b;\n  for (;;) {\n    if ((exp & UINT64_C(1)) != UINT64_C(0)) acc = acc * bpow + bsum;\n    exp >>= 1;\n    if (exp == UINT64_C(0)) return acc;\n    bsum *= (UINT64_C(1) + bpow);\n    bpow *= bpow;\n  }\n}',
     );
   }
   if (ops.has('popcount')) {

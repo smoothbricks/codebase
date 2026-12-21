@@ -3101,3 +3101,490 @@ test('promotes ADT-wrapped additive tail recurrences (rank_if_present) and Recor
     }
   });
 });
+
+test('folds affine-exponential (ones_mask / geom), degree-3 (sum_sq / tetra), and lazy Nat-coalescing (first) across u32, Safe-Nat, and scriptc', async () => {
+  await withTempDir(async (dir) => {
+    const bendPath = join(dir, 'wave4_poly_geom.bend');
+    const stsU32Path = join(dir, 'wave4_poly_geom_u32.sts.ts');
+    const stsSafePath = join(dir, 'wave4_poly_geom_safe.sts.ts');
+    writeFileSync(
+      bendPath,
+      [
+        'import Base',
+        '',
+        'def add(+a: Nat, +b: Nat) -> Nat:',
+        '  match a:',
+        '    case 0n:',
+        '      b',
+        '    case 1n+p:',
+        '      1n+add(p, b)',
+        '',
+        'def mul(+a: Nat, +b: Nat) -> Nat:',
+        '  match a:',
+        '    case 0n:',
+        '      0n',
+        '    case 1n+p:',
+        '      add(b, mul(p, b))',
+        '',
+        'def tri(+n: Nat) -> Nat:',
+        '  match n:',
+        '    case 0n:',
+        '      0n',
+        '    case 1n+p:',
+        '      add(p, tri(p))',
+        '',
+        '# Tree-recursive O(2^n) ones_mask(n) = 2^n - 1 -> O(1) shift-mask',
+        'def ones_mask(+n: Nat) -> Nat:',
+        '  match n:',
+        '    case 0n:',
+        '      0n',
+        '    case 1n+p:',
+        '      1n+add(ones_mask(p), ones_mask(p))',
+        '',
+        '# Affine base-3 recurrence: f(0) = 2, f(1+p) = 5 + 3*f(p) = 2*3^n + 5*geom(3, n)',
+        'def affine_pow3(+n: Nat) -> Nat:',
+        '  match n:',
+        '    case 0n:',
+        '      2n',
+        '    case 1n+p:',
+        '      add(5n, mul(3n, affine_pow3(p)))',
+        '',
+        '# Degree-3 sum of squares: sum_{i=0}^{n-1} i^2 = (n-1)n(2n-1)/6',
+        'def sum_sq(+n: Nat) -> Nat:',
+        '  match n:',
+        '    case 0n:',
+        '      0n',
+        '    case 1n+p:',
+        '      add(mul(p, p), sum_sq(p))',
+        '',
+        '# Degree-3 tetrahedral sum: sum_{i=0}^{n-1} tri(1+i) = (n-1)n(n+1)/6',
+        'def tetra(+n: Nat) -> Nat:',
+        '  match n:',
+        '    case 0n:',
+        '      0n',
+        '    case 1n+p:',
+        '      add(tri(1n+p), tetra(p))',
+        '',
+        '# Negative mutant: mixed p + 2*self(p) is NOT pure affine-exponential -> must stay unfolded',
+        'def mutant_mixed_exp(+n: Nat) -> Nat:',
+        '  match n:',
+        '    case 0n:',
+        '      1n',
+        '    case 1n+p:',
+        '      add(p, add(mutant_mixed_exp(p), mutant_mixed_exp(p)))',
+        '',
+        '# Lazy Nat Zero/Succ coalescing (as in subtype_routes.bend)',
+        'def first(+a: Nat, b: Nat) -> Nat:',
+        '  match a:',
+        '    case 0n:',
+        '      b',
+        '    case 1n+x:',
+        '      1n+x',
+        '',
+        'def eq_nat(+a: Nat, +b: Nat) -> Bool:',
+        '  match a b:',
+        '    case 0n 0n:',
+        '      True{}',
+        '    case 0n 1n+q:',
+        '      False{}',
+        '    case 1n+p 0n:',
+        '      False{}',
+        '    case 1n+p 1n+q:',
+        '      eq_nat(p, q)',
+        '',
+        'def pick_nat(+b: Bool, x: Nat, y: Nat) -> Nat:',
+        '  match b:',
+        '    case True{}:',
+        '      x',
+        '    case False{}:',
+        '      y',
+        '',
+        'def find_match(+xs: +List<Nat>, +target: Nat) -> Nat:',
+        '  match xs:',
+        '    case Nil{}:',
+        '      0n',
+        '    case Con{h, t}:',
+        '      first(pick_nat(eq_nat(h, target), 1n+h, 0n), find_match(t, target))',
+        '',
+        'law wave4_poly_geom_sanity:',
+        '  {(ones_mask(4n), affine_pow3(2n), sum_sq(5n), tetra(5n), mutant_mixed_exp(3n), find_match([3n, 7n, 9n], 7n)) == (15n, 38n, 30n, 20n, 12n, 8n) : Nat & Nat & Nat & Nat & Nat & Nat}',
+        '',
+        'def wave4_poly_geom_sanity():',
+        '  {==}',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+
+    await run([
+      bendPath,
+      '--proven-kernel',
+      '--nat-repr',
+      'u32',
+      '--sts-module',
+      stsU32Path,
+      '--fns',
+      'ones_mask,affine_pow3,sum_sq,tetra,mutant_mixed_exp,find_match',
+      '--laws',
+      'wave4_poly_geom_sanity',
+    ]);
+    await run([
+      bendPath,
+      '--proven-kernel',
+      '--sts-module',
+      stsSafePath,
+      '--fns',
+      'ones_mask,affine_pow3,sum_sq,tetra,mutant_mixed_exp',
+      '--laws',
+      'wave4_poly_geom_sanity',
+    ]);
+
+    const u32Src = readFileSync(stsU32Path, 'utf8');
+    const onesBody = u32Src.split('export function ones_mask(')[1]?.split('\n}\n')[0] ?? '';
+    expect(onesBody).not.toContain('ones_mask(');
+    expect(onesBody).toContain('4294967295');
+
+    const sumSqBody = u32Src.split('export function sum_sq(')[1]?.split('\n}\n')[0] ?? '';
+    expect(sumSqBody).toContain('nat_sum_sq(');
+    expect(sumSqBody).not.toMatch(/\bsum_sq\(/);
+
+    const tetraBody = u32Src.split('export function tetra(')[1]?.split('\n}\n')[0] ?? '';
+    expect(tetraBody).toContain('nat_tetra(');
+    expect(tetraBody).not.toMatch(/\btetra\(/);
+
+    const mutBody = u32Src.split('export function mutant_mixed_exp(')[1]?.split('\n}\n')[0] ?? '';
+    expect(mutBody).toContain('mutant_mixed_exp(');
+
+    const findBody = u32Src.split('export function find_match(')[1]?.split('\n}\n')[0] ?? '';
+    expect(findBody).toContain('tail: for (;;)');
+    expect(findBody).not.toContain('first(');
+    expect(findBody).not.toContain('find_match(');
+
+    const u32Mod: unknown = await import(stsU32Path);
+    const onesU32 = getExportFn(u32Mod, 'ones_mask');
+    const aff3U32 = getExportFn(u32Mod, 'affine_pow3');
+    const sumSqU32 = getExportFn(u32Mod, 'sum_sq');
+    const tetraU32 = getExportFn(u32Mod, 'tetra');
+    const mutU32 = getExportFn(u32Mod, 'mutant_mixed_exp');
+    const findMatch = getExportFn(u32Mod, 'find_match');
+
+    for (let n = 0; n <= 31; n++) {
+      expect(onesU32(n)).toBe(n === 0 ? 0 : (2 ** n - 1) >>> 0);
+    }
+    expect(onesU32(32)).toBe(0xffffffff);
+    expect(onesU32(1_000_000_000)).toBe(0xffffffff);
+
+    let refAff = 2n;
+    for (let n = 0; n <= 40; n++) {
+      expect(aff3U32(n)).toBe(Number(refAff & 0xffffffffn));
+      refAff = 5n + 3n * refAff;
+    }
+
+    for (const n of [0, 1, 2, 3, 17, 64, 1_000, 1_000_000, 0xffffffff]) {
+      const bn = BigInt(n);
+      const wantSq = n <= 1 ? 0 : Number((((bn - 1n) * bn * (2n * bn - 1n)) / 6n) & 0xffffffffn);
+      const wantTet = n <= 1 ? 0 : Number((((bn - 1n) * bn * (bn + 1n)) / 6n) & 0xffffffffn);
+      expect(sumSqU32(n)).toBe(wantSq);
+      expect(tetraU32(n)).toBe(wantTet);
+    }
+    expect(mutU32(0)).toBe(1);
+    expect(mutU32(4)).toBe(27);
+
+    type NatList = { readonly $: 'Nil' } | { readonly $: 'Con'; readonly head: number; readonly tail: NatList };
+    let bigList: NatList = { $: 'Nil' };
+    for (let i = 100_000; i >= 1; i--) {
+      bigList = { $: 'Con', head: i, tail: bigList };
+    }
+    expect(findMatch(bigList, 1)).toBe(2);
+    expect(findMatch(bigList, 100_000)).toBe(100_001);
+    expect(findMatch(bigList, 999_999)).toBe(0);
+
+    const safeMod: unknown = await import(stsSafePath);
+    const onesSafe = getExportFn(safeMod, 'ones_mask');
+    const sumSqSafe = getExportFn(safeMod, 'sum_sq');
+    const tetraSafe = getExportFn(safeMod, 'tetra');
+
+    expect(onesSafe(0)).toBe(0);
+    expect(onesSafe(48)).toBe(281474976710655);
+    expect(() => onesSafe(49)).toThrow('Nat past 2^48');
+
+    expect(sumSqSafe(94519)).toBe(281468116961859);
+    expect(() => sumSqSafe(94520)).toThrow('Nat past 2^48');
+
+    expect(tetraSafe(119086)).toBe(281469196481495);
+    expect(() => tetraSafe(119087)).toThrow('Nat past 2^48');
+
+    const scriptc = findTool('scriptc');
+    if (scriptc !== null) {
+      const pureStsPath = join(dir, 'wave4_poly_geom_pure.sts.ts');
+      await run([
+        bendPath,
+        '--proven-kernel',
+        '--nat-repr',
+        'u32',
+        '--sts-module',
+        pureStsPath,
+        '--fns',
+        'ones_mask,affine_pow3,sum_sq,tetra,find_match',
+        '--laws',
+        'wave4_poly_geom_sanity',
+      ]);
+      const llPath = join(dir, 'wave4_poly_geom_pure.ll');
+      const sc = spawnSync(
+        scriptc,
+        ['build', pureStsPath, '--tier', 'static-only', '--keep-exports', '--emit=llvm', '-o', llPath],
+        { encoding: 'utf8' },
+      );
+      expect(sc.status).toBe(0);
+      expect(sc.stderr).not.toContain('SC6101');
+      expect(sc.stderr).not.toContain('SC6001');
+    }
+  });
+});
+
+test('compiles TRMA (append & diff-list prefix builders), multi-field Record-TRMC, and Option-TRMC to zero-recursion loops at N=100,000', async () => {
+  await withTempDir(async (dir) => {
+    const bendPath = join(dir, 'wave4_trma_product.bend');
+    const stsPath = join(dir, 'wave4_trma_product.sts.ts');
+    const rsPath = join(dir, 'wave4_trma_product.rs');
+    writeFileSync(
+      bendPath,
+      [
+        'import Base',
+        '',
+        'type Group is Data:',
+        '  Group{items: +List<Nat>}',
+        '',
+        'type Found is Data:',
+        '  Nothing{}',
+        '  Named{path: +List<Nat>}',
+        '',
+        'type Ev is Data:',
+        '  Ev{keep: +List<Nat>, evicted_count: Nat, evicted: +List<Nat>}',
+        '',
+        'def add(+a: Nat, +b: Nat) -> Nat:',
+        '  match a:',
+        '    case 0n:',
+        '      b',
+        '    case 1n+p:',
+        '      1n+add(p, b)',
+        '',
+        'def le(+a: Nat, +b: Nat) -> Bool:',
+        '  match a b:',
+        '    case 0n _:',
+        '      True{}',
+        '    case 1n+p 0n:',
+        '      False{}',
+        '    case 1n+p 1n+q:',
+        '      le(p, q)',
+        '',
+        'def cat(+xs: +List<Nat>, +ys: +List<Nat>) -> +List<Nat>:',
+        '  match xs:',
+        '    case Nil{}:',
+        '      ys',
+        '    case Con{h, t}:',
+        '      Con{h, cat(t, ys)}',
+        '',
+        'def flatten_cat(+gs: +List<Group>) -> +List<Nat>:',
+        '  match gs:',
+        '    case Nil{}:',
+        '      Nil{}',
+        '    case Con{g, tail}:',
+        '      match g:',
+        '        case Group{items}:',
+        '          cat(items, flatten_cat(tail))',
+        '',
+        'def keep_if(+cond: Bool, +h: Nat, +rest: +List<Nat>) -> +List<Nat>:',
+        '  match cond:',
+        '    case True{}:',
+        '      Con{h, rest}',
+        '    case False{}:',
+        '      rest',
+        '',
+        'def keep_ge_into(+xs: +List<Nat>, +bound: Nat, +rest: +List<Nat>) -> +List<Nat>:',
+        '  match xs:',
+        '    case Nil{}:',
+        '      rest',
+        '    case Con{h, t}:',
+        '      keep_if(le(bound, h), h, keep_ge_into(t, bound, rest))',
+        '',
+        'def blockers_like(+gs: +List<Group>, +bound: Nat) -> +List<Nat>:',
+        '  match gs:',
+        '    case Nil{}:',
+        '      Nil{}',
+        '    case Con{g, tail}:',
+        '      match g:',
+        '        case Group{items}:',
+        '          keep_ge_into(items, bound, blockers_like(tail, bound))',
+        '',
+        'def pre_found(+h: Nat, +f: Found) -> Found:',
+        '  match f:',
+        '    case Nothing{}:',
+        '      Nothing{}',
+        '    case Named{p}:',
+        '      Named{Con{h, p}}',
+        '',
+        'def prefix_until_zero(+xs: +List<Nat>) -> Found:',
+        '  match xs:',
+        '    case Nil{}:',
+        '      Nothing{}',
+        '    case Con{h, t}:',
+        '      match h:',
+        '        case 0n:',
+        '          Named{Nil{}}',
+        '        case 1n+p:',
+        '          pre_found(1n+p, prefix_until_zero(t))',
+        '',
+        'def ev_keep(+e: Ev) -> +List<Nat>:',
+        '  match e:',
+        '    case Ev{k, c, x}:',
+        '      k',
+        '',
+        'def ev_count(+e: Ev) -> Nat:',
+        '  match e:',
+        '    case Ev{k, c, x}:',
+        '      c',
+        '',
+        'def ev_fx(+e: Ev) -> +List<Nat>:',
+        '  match e:',
+        '    case Ev{k, c, x}:',
+        '      x',
+        '',
+        'def evict_if(+h: Nat, +r: Ev, +cond: Bool) -> Ev:',
+        '  match cond:',
+        '    case True{}:',
+        '      Ev{ev_keep(r), add(ev_count(r), 1n), Con{h, ev_fx(r)}}',
+        '    case False{}:',
+        '      Ev{Con{h, ev_keep(r)}, ev_count(r), ev_fx(r)}',
+        '',
+        'def partition_evict(+xs: +List<Nat>, +bound: Nat) -> Ev:',
+        '  match xs:',
+        '    case Nil{}:',
+        '      Ev{Nil{}, 0n, Nil{}}',
+        '    case Con{h, t}:',
+        '      evict_if(h, partition_evict(t, bound), le(bound, h))',
+        '',
+        'law wave4_trma_sanity:',
+        '  {(flatten_cat([Group{[1n, 2n]}, Group{[3n]}]), blockers_like([Group{[1n, 5n]}, Group{[6n, 2n]}], 4n), prefix_until_zero([3n, 4n, 0n, 9n]), prefix_until_zero([3n, 4n]), partition_evict([1n, 5n, 2n, 6n], 4n)) == ([1n, 2n, 3n], [5n, 6n], Named{[3n, 4n]}, Nothing{}, Ev{[1n, 2n], 2n, [5n, 6n]}) : +List<Nat> & +List<Nat> & Found & Found & Ev}',
+        '',
+        'def wave4_trma_sanity():',
+        '  {==}',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+
+    await run([
+      bendPath,
+      '--proven-kernel',
+      '--nat-repr',
+      'u32',
+      '--sts-module',
+      stsPath,
+      '--fns',
+      'flatten_cat,blockers_like,prefix_until_zero,partition_evict',
+      '--laws',
+      'wave4_trma_sanity',
+    ]);
+    await run([
+      bendPath,
+      '--rust-module',
+      rsPath,
+      '--fns',
+      'flatten_cat,blockers_like,prefix_until_zero,partition_evict',
+      '--laws',
+      'wave4_trma_sanity',
+    ]);
+
+    const stsSrc = readFileSync(stsPath, 'utf8');
+    const rsSrc = readFileSync(rsPath, 'utf8');
+    for (const fnName of ['flatten_cat', 'blockers_like', 'prefix_until_zero', 'partition_evict']) {
+      const stsFn = stsSrc.split(`export function ${fnName}(`)[1]?.split('\n}\n')[0] ?? '';
+      expect(stsFn).toContain('tail: for (;;)');
+      expect(stsFn).not.toContain(`${fnName}(`);
+
+      const rsFn = rsSrc.split(`pub fn ${fnName}(`)[1]?.split('\n}\n')[0] ?? '';
+      expect(rsFn).toContain('loop {');
+      expect(rsFn).not.toContain(`${fnName}(`);
+    }
+
+    const mod: unknown = await import(stsPath);
+    const flattenCat = getExportFn(mod, 'flatten_cat');
+    const blockersLike = getExportFn(mod, 'blockers_like');
+    const prefixUntilZero = getExportFn(mod, 'prefix_until_zero');
+    const partitionEvict = getExportFn(mod, 'partition_evict');
+
+    type NatList = { readonly $: 'Nil' } | { readonly $: 'Con'; readonly head: number; readonly tail: NatList };
+    type GroupVal = { readonly $: 'Group'; readonly items: NatList };
+    type GroupList = { readonly $: 'Nil' } | { readonly $: 'Con'; readonly head: GroupVal; readonly tail: GroupList };
+
+    const sharedItems: NatList = { $: 'Con', head: 10, tail: { $: 'Con', head: 2, tail: { $: 'Nil' } } };
+    let groups: GroupList = { $: 'Nil' };
+    for (let i = 0; i < 50_000; i++) {
+      groups = { $: 'Con', head: { $: 'Group', items: sharedItems }, tail: groups };
+    }
+    const flatOut = asObject(flattenCat(groups), 'flattenCat');
+    // Verify sharedItems was NOT mutated by TRMA tail-linking!
+    const sharedTail = asObject(Reflect.get(asObject(Reflect.get(sharedItems, 'tail'), 't1'), 'tail'), 't2');
+    expect(Reflect.get(sharedTail, '$')).toBe('Nil');
+
+    let flatLen = 0;
+    let cur: object = flatOut;
+    while (Reflect.get(cur, '$') === 'Con') {
+      flatLen += 1;
+      cur = asObject(Reflect.get(cur, 'tail'), 'tail');
+    }
+    expect(flatLen).toBe(100_000);
+
+    let blkOut: object = asObject(blockersLike(groups, 5), 'blockersLike');
+    let blkLen = 0;
+    while (Reflect.get(blkOut, '$') === 'Con') {
+      expect(Reflect.get(blkOut, 'head')).toBe(10);
+      blkLen += 1;
+      blkOut = asObject(Reflect.get(blkOut, 'tail'), 'tail');
+    }
+    expect(blkLen).toBe(50_000);
+
+    let nzList: NatList = { $: 'Nil' };
+    let zList: NatList = { $: 'Con', head: 0, tail: { $: 'Con', head: 99, tail: { $: 'Nil' } } };
+    for (let i = 100_000; i >= 1; i--) {
+      nzList = { $: 'Con', head: i, tail: nzList };
+      zList = { $: 'Con', head: i, tail: zList };
+    }
+    expect(prefixUntilZero(nzList)).toEqual({ $: 'Nothing' });
+    const foundSome = asObject(prefixUntilZero(zList), 'Named');
+    expect(Reflect.get(foundSome, '$')).toBe('Named');
+    let pCur: object = asObject(Reflect.get(foundSome, 'path'), 'path');
+    expect(Reflect.get(pCur, 'head')).toBe(1);
+    let pLen = 0;
+    while (Reflect.get(pCur, '$') === 'Con') {
+      pLen += 1;
+      pCur = asObject(Reflect.get(pCur, 'tail'), 'tail');
+    }
+    expect(pLen).toBe(100_000);
+
+    const evOut = asObject(partitionEvict(nzList, 50_001), 'Ev');
+    expect(Reflect.get(evOut, 'evicted_count')).toBe(50_000);
+    let keepCur: object = asObject(Reflect.get(evOut, 'keep'), 'keep');
+    expect(Reflect.get(keepCur, 'head')).toBe(1);
+    let keepLen = 0;
+    while (Reflect.get(keepCur, '$') === 'Con') {
+      keepLen += 1;
+      keepCur = asObject(Reflect.get(keepCur, 'tail'), 'tail');
+    }
+    expect(keepLen).toBe(50_000);
+
+    const scriptc = findTool('scriptc');
+    if (scriptc !== null) {
+      const llPath = join(dir, 'wave4_trma_product.ll');
+      const sc = spawnSync(
+        scriptc,
+        ['build', stsPath, '--tier', 'static-only', '--keep-exports', '--emit=llvm', '-o', llPath],
+        { encoding: 'utf8' },
+      );
+      expect(sc.status).toBe(0);
+      expect(sc.stderr).not.toContain('SC6101');
+      expect(sc.stderr).not.toContain('SC6001');
+    }
+  });
+});
