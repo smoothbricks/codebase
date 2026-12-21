@@ -915,9 +915,21 @@ export function staging_slots_grant(
     case 'Con': {
       const head_873: StageAsk = queue_595.head;
       const tail_874: List<StageAsk> = queue_595.tail;
+      const __rp_0_0: number = head_873.id;
+      const __rp_0_1: number = head_873.slots;
+      const __rp_0_2: number = head_873.mem_kib;
       return stage_after(
         tail_874,
-        stage_step(head_873, free_slots_596, has_mem_597, cap_kib_598, held_kib_599),
+        stage_step_mem(
+          __rp_0_0,
+          __rp_0_1,
+          __rp_0_2,
+          free_slots_596,
+          has_mem_597,
+          has_mem_597 &&
+            nat_add(__rp_0_2, held_kib_599) > cap_kib_598 &&
+            !(__rp_0_2 > cap_kib_598 && held_kib_599 === 0),
+        ),
         free_slots_596,
         has_mem_597,
         cap_kib_598,
@@ -1620,9 +1632,22 @@ function admit_after(
               }
               case 'WaitMemory': {
                 if (allow_backfill_1532) {
+                  const __rp_1_0: number = head_1776.id;
+                  const __rp_1_1: number = head_1776.want;
+                  const __rp_1_2: MemoryModel = head_1776.memory;
+                  const __rp_1_3: number = head_1776.floor_kib;
+                  const __rp_1_4: List<number> = head_1776.lock_set;
+                  const __rp_1_5: boolean = head_1776.alone;
+                  const __rp_1_7: boolean = head_1776.lend;
                   const __t0: List<Ask> = tail_1777;
-                  const __t1: Step = admit_step(
-                    head_1776,
+                  const __t1: Step = step_with_alone(
+                    __rp_1_0,
+                    __rp_1_1,
+                    __rp_1_2,
+                    __rp_1_3,
+                    __rp_1_4,
+                    __rp_1_5,
+                    __rp_1_7,
                     free_1525,
                     has_mem_1526,
                     cap_kib_1527,
@@ -1630,6 +1655,7 @@ function admit_after(
                     holders_1529,
                     active_locks_1530,
                     false,
+                    __rp_1_5 && holders_1529 > 0,
                   );
                   const __t8: boolean = false;
                   const __t9: boolean = true;
@@ -1687,9 +1713,22 @@ function admit_after(
             const reason_1780: WaitReason = st_1524.reason;
             const is_lend_1781: boolean = st_1524.is_lend;
             const c0__: boolean = lendable_1531 && is_lend_1781;
+            const __rp_0_0: number = head_1776.id;
+            const __rp_0_1: number = head_1776.want;
+            const __rp_0_2: MemoryModel = head_1776.memory;
+            const __rp_0_3: number = head_1776.floor_kib;
+            const __rp_0_4: List<number> = head_1776.lock_set;
+            const __rp_0_5: boolean = head_1776.alone;
+            const __rp_0_7: boolean = head_1776.lend;
             const __t0: List<Ask> = tail_1777;
-            const __t1: Step = admit_step(
-              head_1776,
+            const __t1: Step = step_with_alone(
+              __rp_0_0,
+              __rp_0_1,
+              __rp_0_2,
+              __rp_0_3,
+              __rp_0_4,
+              __rp_0_5,
+              __rp_0_7,
               free_1525,
               has_mem_1526,
               cap_kib_1527,
@@ -1697,6 +1736,7 @@ function admit_after(
               holders_1529,
               active_locks_1530,
               c0__,
+              __rp_0_5 && holders_1529 > 0,
             );
             const __t8: boolean = c0__;
             const __t10: WaitReason = first_wait(wait_acc_1533, reason_1780);
@@ -1790,10 +1830,23 @@ function admit_loop(
     case 'Con': {
       const head_1510: Ask = queue_1185.head;
       const tail_1511: List<Ask> = queue_1185.tail;
+      const __rp_0_0: number = head_1510.id;
+      const __rp_0_1: number = head_1510.want;
+      const __rp_0_2: MemoryModel = head_1510.memory;
+      const __rp_0_3: number = head_1510.floor_kib;
+      const __rp_0_4: List<number> = head_1510.lock_set;
+      const __rp_0_5: boolean = head_1510.alone;
+      const __rp_0_7: boolean = head_1510.lend;
       return admit_after(
         tail_1511,
-        admit_step(
-          head_1510,
+        step_with_alone(
+          __rp_0_0,
+          __rp_0_1,
+          __rp_0_2,
+          __rp_0_3,
+          __rp_0_4,
+          __rp_0_5,
+          __rp_0_7,
           free_1186,
           has_mem_1187,
           cap_kib_1188,
@@ -1801,6 +1854,7 @@ function admit_loop(
           holders_1190,
           active_locks_1191,
           lendable_1192,
+          __rp_0_5 && holders_1190 > 0,
         ),
         free_1186,
         has_mem_1187,

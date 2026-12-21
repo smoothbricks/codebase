@@ -730,45 +730,6 @@ function step_prog_q(
   }
 }
 
-function step_prog_or_rep(
-  b_288: BoundsState,
-  idle_ms_289: OptNat,
-  max_cpu_290: OptNat,
-  at_291: number,
-  testing_292: boolean,
-  moved_293: boolean,
-  restart_294: boolean,
-): BoundsState {
-  const idle_463: OptNat = b_288.idle;
-  const cpu_active_ceiling_464: OptNat = b_288.cpu_active_ceiling;
-  const cpu_active_remaining_465: OptNat = b_288.cpu_active_remaining;
-  const cpu_extended_466: boolean = b_288.cpu_extended;
-  const fixture_467: OptNat = b_288.fixture;
-  const total_468: OptNat = b_288.total;
-  const queued_469: boolean = b_288.queued;
-  const holds_470: OptNat = b_288.holds;
-  const idle_remaining_471: OptNat = b_288.idle_remaining;
-  const admission_waiting_472: boolean = b_288.admission_waiting;
-  return step_prog_q(
-    queued_469,
-    idle_463,
-    cpu_active_ceiling_464,
-    cpu_active_remaining_465,
-    cpu_extended_466,
-    fixture_467,
-    total_468,
-    holds_470,
-    idle_remaining_471,
-    admission_waiting_472,
-    idle_ms_289,
-    max_cpu_290,
-    at_291,
-    testing_292,
-    moved_293,
-    restart_294,
-  );
-}
-
 function step_cpu_active_ext_go(
   no_gain_1252: boolean,
   cur_idle_1253: number,
@@ -1029,59 +990,6 @@ function step_cpu_active_gate(
   }
 }
 
-function step_cpu_active(b_324: BoundsState, idle_ms_325: OptNat, at_326: number, testing_327: boolean): BoundsState {
-  const idle_417: OptNat = b_324.idle;
-  const cpu_active_ceiling_418: OptNat = b_324.cpu_active_ceiling;
-  const cpu_active_remaining_419: OptNat = b_324.cpu_active_remaining;
-  const cpu_extended_420: boolean = b_324.cpu_extended;
-  const fixture_421: OptNat = b_324.fixture;
-  const total_422: OptNat = b_324.total;
-  const queued_423: boolean = b_324.queued;
-  const holds_424: OptNat = b_324.holds;
-  const idle_remaining_425: OptNat = b_324.idle_remaining;
-  const admission_waiting_426: boolean = b_324.admission_waiting;
-  return step_cpu_active_gate(
-    queued_423,
-    admission_waiting_426,
-    testing_327,
-    idle_417,
-    idle_ms_325,
-    cpu_active_ceiling_418,
-    cpu_active_remaining_419,
-    cpu_extended_420,
-    fixture_421,
-    total_422,
-    holds_424,
-    idle_remaining_425,
-    at_326,
-  );
-}
-
-function step_fixture_done(b_329: BoundsState): BoundsState {
-  const idle_387: OptNat = b_329.idle;
-  const cpu_active_ceiling_388: OptNat = b_329.cpu_active_ceiling;
-  const cpu_active_remaining_389: OptNat = b_329.cpu_active_remaining;
-  const cpu_extended_390: boolean = b_329.cpu_extended;
-  const total_392: OptNat = b_329.total;
-  const queued_393: boolean = b_329.queued;
-  const holds_394: OptNat = b_329.holds;
-  const idle_remaining_395: OptNat = b_329.idle_remaining;
-  const admission_waiting_396: boolean = b_329.admission_waiting;
-  return {
-    $: 'BoundsState',
-    idle: idle_387,
-    cpu_active_ceiling: cpu_active_ceiling_388,
-    cpu_active_remaining: cpu_active_remaining_389,
-    cpu_extended: cpu_extended_390,
-    fixture: { $: 'OptNone' },
-    total: total_392,
-    queued: queued_393,
-    holds: holds_394,
-    idle_remaining: idle_remaining_395,
-    admission_waiting: admission_waiting_396,
-  };
-}
-
 export function step_bounds(b_83: BoundsState, limits_84: BoundLimits, ev_85: BoundEvt): BoundsState {
   const idle_ms_187: OptNat = limits_84.idle_ms;
   const cpu_active_ms_188: OptNat = limits_84.cpu_active_ms;
@@ -1140,8 +1048,27 @@ export function step_bounds(b_83: BoundsState, limits_84: BoundLimits, ev_85: Bo
       const testing_278: boolean = ev_85.testing;
       const was_testing_279: boolean = ev_85.was_testing;
       const finished_280: boolean = ev_85.finished;
-      return step_prog_or_rep(
-        b_83,
+      const __rp_0_0: OptNat = b_83.idle;
+      const __rp_0_1: OptNat = b_83.cpu_active_ceiling;
+      const __rp_0_2: OptNat = b_83.cpu_active_remaining;
+      const __rp_0_3: boolean = b_83.cpu_extended;
+      const __rp_0_4: OptNat = b_83.fixture;
+      const __rp_0_5: OptNat = b_83.total;
+      const __rp_0_6: boolean = b_83.queued;
+      const __rp_0_7: OptNat = b_83.holds;
+      const __rp_0_8: OptNat = b_83.idle_remaining;
+      const __rp_0_9: boolean = b_83.admission_waiting;
+      return step_prog_q(
+        __rp_0_6,
+        __rp_0_0,
+        __rp_0_1,
+        __rp_0_2,
+        __rp_0_3,
+        __rp_0_4,
+        __rp_0_5,
+        __rp_0_7,
+        __rp_0_8,
+        __rp_0_9,
         idle_ms_187,
         effective_cpu_active_ms(idle_ms_187, cpu_active_ms_188),
         at_277,
@@ -1185,10 +1112,55 @@ export function step_bounds(b_83: BoundsState, limits_84: BoundLimits, ev_85: Bo
     case 'EvCpuActive': {
       const at_318: number = ev_85.at;
       const testing_319: boolean = ev_85.testing;
-      return step_cpu_active(b_83, idle_ms_187, at_318, testing_319);
+      const __rp_1_0: OptNat = b_83.idle;
+      const __rp_1_1: OptNat = b_83.cpu_active_ceiling;
+      const __rp_1_2: OptNat = b_83.cpu_active_remaining;
+      const __rp_1_3: boolean = b_83.cpu_extended;
+      const __rp_1_4: OptNat = b_83.fixture;
+      const __rp_1_5: OptNat = b_83.total;
+      const __rp_1_6: boolean = b_83.queued;
+      const __rp_1_7: OptNat = b_83.holds;
+      const __rp_1_8: OptNat = b_83.idle_remaining;
+      const __rp_1_9: boolean = b_83.admission_waiting;
+      return step_cpu_active_gate(
+        __rp_1_6,
+        __rp_1_9,
+        testing_319,
+        __rp_1_0,
+        idle_ms_187,
+        __rp_1_1,
+        __rp_1_2,
+        __rp_1_3,
+        __rp_1_4,
+        __rp_1_5,
+        __rp_1_7,
+        __rp_1_8,
+        at_318,
+      );
     }
     case 'EvFixtureDone': {
-      return step_fixture_done(b_83);
+      const __rp_2_0: OptNat = b_83.idle;
+      const __rp_2_1: OptNat = b_83.cpu_active_ceiling;
+      const __rp_2_2: OptNat = b_83.cpu_active_remaining;
+      const __rp_2_3: boolean = b_83.cpu_extended;
+      const __rp_2_5: OptNat = b_83.total;
+      const __rp_2_6: boolean = b_83.queued;
+      const __rp_2_7: OptNat = b_83.holds;
+      const __rp_2_8: OptNat = b_83.idle_remaining;
+      const __rp_2_9: boolean = b_83.admission_waiting;
+      return {
+        $: 'BoundsState',
+        idle: __rp_2_0,
+        cpu_active_ceiling: __rp_2_1,
+        cpu_active_remaining: __rp_2_2,
+        cpu_extended: __rp_2_3,
+        fixture: { $: 'OptNone' },
+        total: __rp_2_5,
+        queued: __rp_2_6,
+        holds: __rp_2_7,
+        idle_remaining: __rp_2_8,
+        admission_waiting: __rp_2_9,
+      };
     }
   }
 }

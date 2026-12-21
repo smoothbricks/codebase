@@ -154,12 +154,23 @@ export function observe(g_89: List<Tgt>): List<Tgt> {
       case "Con": {
         const head_149 = g_89.head;
         const tail_150 = g_89.tail;
-        const __node: { $: "Con"; head: Tgt; tail: List<Tgt> } = { $: "Con", head: observe_t(infer_t(head_149)), tail: NIL };
-        if (__trmc_last !== null) { __trmc_last.tail = __node; } else { __trmc_head = __node; }
-        __trmc_last = __node;
-        const __t0: List<Tgt> = tail_150;
-        g_89 = __t0;
-        continue tail;
+        switch (head_149.$) {
+          case "Tgt": {
+            const __rp_0_0 = head_149.id;
+            const __rp_0_1 = head_149.lang;
+            const __rp_0_2 = head_149.out;
+            const __rp_0_3 = head_149.srcs;
+            const __rp_0_4 = head_149.runs;
+            const __rp_0_5 = head_149.reads;
+            const __rp_0_6 = head_149.deps;
+            const __node: { $: "Con"; head: Tgt; tail: List<Tgt> } = { $: "Con", head: observe_t({ $: "Tgt", id: __rp_0_0, lang: __rp_0_1, out: __rp_0_2, srcs: __rp_0_3, runs: __rp_0_4, reads: __rp_0_5, deps: list_append(__rp_0_5, __rp_0_6), sels: infer_sels(__rp_0_5) } as const), tail: NIL };
+            if (__trmc_last !== null) { __trmc_last.tail = __node; } else { __trmc_head = __node; }
+            __trmc_last = __node;
+            const __t0: List<Tgt> = tail_150;
+            g_89 = __t0;
+            continue tail;
+          }
+        }
       }
     }
   }
@@ -901,17 +912,25 @@ export function b_viol_p(g_405: List<Tgt>, t_406: Tgt, dt_407: List<number>, ps_
       case "Con": {
         const head_568 = ps_408.head;
         const tail_569 = ps_408.tail;
-        if (b_ok(g_405, t_406, dt_407, head_568)) {
-          const __t3: List<number> = tail_569;
-          ps_408 = __t3;
-          continue tail;
-        } else {
-          const __node: { $: "Con"; head: Viol; tail: List<Viol> } = { $: "Con", head: { $: "Viol", t: id_of(t_406), p: head_568 } as const, tail: NIL };
-          if (__trmc_last !== null) { __trmc_last.tail = __node; } else { __trmc_head = __node; }
-          __trmc_last = __node;
-          const __t3: List<number> = tail_569;
-          ps_408 = __t3;
-          continue tail;
+        switch (t_406.$) {
+          case "Tgt": {
+            const __rp_0_0 = t_406.id;
+            const __rp_0_5 = t_406.reads;
+            const __rp_0_6 = t_406.deps;
+            const __rp_0_7 = t_406.sels;
+            if (implies(and(mem(head_568, __rp_0_5), has_out(out_of(head_568, g_405))), in_key(g_405, __rp_0_6, dt_407, __rp_0_7, head_568))) {
+              const __t3: List<number> = tail_569;
+              ps_408 = __t3;
+              continue tail;
+            } else {
+              const __node: { $: "Con"; head: Viol; tail: List<Viol> } = { $: "Con", head: { $: "Viol", t: __rp_0_0, p: head_568 } as const, tail: NIL };
+              if (__trmc_last !== null) { __trmc_last.tail = __node; } else { __trmc_head = __node; }
+              __trmc_last = __node;
+              const __t3: List<number> = tail_569;
+              ps_408 = __t3;
+              continue tail;
+            }
+          }
         }
       }
     }
@@ -940,10 +959,15 @@ export function b_viol_t(g_279: List<Tgt>, ts_280: List<Tgt>, ps_281: List<numbe
       case "Con": {
         const head_395 = ts_280.head;
         const tail_396 = ts_280.tail;
-        for (let __c: List<Viol> = b_viol_p(g_279, head_395, reach_t(g_279, deps_t(head_395)), ps_281); __c.$ === "Con"; __c = __c.tail) { const __node: { $: "Con"; head: Viol; tail: List<Viol> } = { $: "Con", head: __c.head, tail: NIL }; if (__trmc_last !== null) { __trmc_last.tail = __node; } else { __trmc_head = __node; } __trmc_last = __node; }
-        const __t1: List<Tgt> = tail_396;
-        ts_280 = __t1;
-        continue tail;
+        switch (head_395.$) {
+          case "Tgt": {
+            const __rp_0_6 = head_395.deps;
+            for (let __c: List<Viol> = b_viol_p(g_279, head_395, reach_t(g_279, __rp_0_6), ps_281); __c.$ === "Con"; __c = __c.tail) { const __node: { $: "Con"; head: Viol; tail: List<Viol> } = { $: "Con", head: __c.head, tail: NIL }; if (__trmc_last !== null) { __trmc_last.tail = __node; } else { __trmc_head = __node; } __trmc_last = __node; }
+            const __t1: List<Tgt> = tail_396;
+            ts_280 = __t1;
+            continue tail;
+          }
+        }
       }
     }
   }
@@ -977,17 +1001,25 @@ export function u_viol_p(g_424: List<Tgt>, t_425: Tgt, dt_426: List<number>, ps_
       case "Con": {
         const head_592 = ps_427.head;
         const tail_593 = ps_427.tail;
-        if (u_ok(g_424, t_425, dt_426, head_592)) {
-          const __t3: List<number> = tail_593;
-          ps_427 = __t3;
-          continue tail;
-        } else {
-          const __node: { $: "Con"; head: Viol; tail: List<Viol> } = { $: "Con", head: { $: "Viol", t: id_of(t_425), p: head_592 } as const, tail: NIL };
-          if (__trmc_last !== null) { __trmc_last.tail = __node; } else { __trmc_head = __node; }
-          __trmc_last = __node;
-          const __t3: List<number> = tail_593;
-          ps_427 = __t3;
-          continue tail;
+        switch (t_425.$) {
+          case "Tgt": {
+            const __rp_0_0 = t_425.id;
+            const __rp_0_5 = t_425.reads;
+            const __rp_0_6 = t_425.deps;
+            const __rp_0_7 = t_425.sels;
+            if (implies(in_key(g_424, __rp_0_6, dt_426, __rp_0_7, head_592), mem(head_592, __rp_0_5))) {
+              const __t3: List<number> = tail_593;
+              ps_427 = __t3;
+              continue tail;
+            } else {
+              const __node: { $: "Con"; head: Viol; tail: List<Viol> } = { $: "Con", head: { $: "Viol", t: __rp_0_0, p: head_592 } as const, tail: NIL };
+              if (__trmc_last !== null) { __trmc_last.tail = __node; } else { __trmc_head = __node; }
+              __trmc_last = __node;
+              const __t3: List<number> = tail_593;
+              ps_427 = __t3;
+              continue tail;
+            }
+          }
         }
       }
     }
@@ -1007,10 +1039,15 @@ export function u_viol_t(g_286: List<Tgt>, ts_287: List<Tgt>, ps_288: List<numbe
       case "Con": {
         const head_416 = ts_287.head;
         const tail_417 = ts_287.tail;
-        for (let __c: List<Viol> = u_viol_p(g_286, head_416, reach_t(g_286, deps_t(head_416)), ps_288); __c.$ === "Con"; __c = __c.tail) { const __node: { $: "Con"; head: Viol; tail: List<Viol> } = { $: "Con", head: __c.head, tail: NIL }; if (__trmc_last !== null) { __trmc_last.tail = __node; } else { __trmc_head = __node; } __trmc_last = __node; }
-        const __t1: List<Tgt> = tail_417;
-        ts_287 = __t1;
-        continue tail;
+        switch (head_416.$) {
+          case "Tgt": {
+            const __rp_0_6 = head_416.deps;
+            for (let __c: List<Viol> = u_viol_p(g_286, head_416, reach_t(g_286, __rp_0_6), ps_288); __c.$ === "Con"; __c = __c.tail) { const __node: { $: "Con"; head: Viol; tail: List<Viol> } = { $: "Con", head: __c.head, tail: NIL }; if (__trmc_last !== null) { __trmc_last.tail = __node; } else { __trmc_head = __node; } __trmc_last = __node; }
+            const __t1: List<Tgt> = tail_417;
+            ts_287 = __t1;
+            continue tail;
+          }
+        }
       }
     }
   }
@@ -1108,17 +1145,26 @@ export function a_viol_p(g_442: List<Tgt>, t_443: Tgt, dt_444: List<number>, ps_
       case "Con": {
         const head_615 = ps_445.head;
         const tail_616 = ps_445.tail;
-        if (a_ok(g_442, t_443, dt_444, head_615)) {
-          const __t3: List<number> = tail_616;
-          ps_445 = __t3;
-          continue tail;
-        } else {
-          const __node: { $: "Con"; head: Viol; tail: List<Viol> } = { $: "Con", head: { $: "Viol", t: id_of(t_443), p: head_615 } as const, tail: NIL };
-          if (__trmc_last !== null) { __trmc_last.tail = __node; } else { __trmc_head = __node; }
-          __trmc_last = __node;
-          const __t3: List<number> = tail_616;
-          ps_445 = __t3;
-          continue tail;
+        switch (t_443.$) {
+          case "Tgt": {
+            const __rp_0_0 = t_443.id;
+            const __rp_0_1 = t_443.lang;
+            const __rp_0_5 = t_443.reads;
+            const __rp_0_6 = t_443.deps;
+            const __rp_0_7 = t_443.sels;
+            if (implies(and(is_rust(__rp_0_1), and(is_ts(lang_of(head_615, g_442)), in_key(g_442, __rp_0_6, dt_444, __rp_0_7, head_615))), mem(head_615, __rp_0_5))) {
+              const __t3: List<number> = tail_616;
+              ps_445 = __t3;
+              continue tail;
+            } else {
+              const __node: { $: "Con"; head: Viol; tail: List<Viol> } = { $: "Con", head: { $: "Viol", t: __rp_0_0, p: head_615 } as const, tail: NIL };
+              if (__trmc_last !== null) { __trmc_last.tail = __node; } else { __trmc_head = __node; }
+              __trmc_last = __node;
+              const __t3: List<number> = tail_616;
+              ps_445 = __t3;
+              continue tail;
+            }
+          }
         }
       }
     }
@@ -1138,10 +1184,15 @@ export function a_viol_t(g_293: List<Tgt>, ts_294: List<Tgt>, ps_295: List<numbe
       case "Con": {
         const head_434 = ts_294.head;
         const tail_435 = ts_294.tail;
-        for (let __c: List<Viol> = a_viol_p(g_293, head_434, reach_t(g_293, deps_t(head_434)), ps_295); __c.$ === "Con"; __c = __c.tail) { const __node: { $: "Con"; head: Viol; tail: List<Viol> } = { $: "Con", head: __c.head, tail: NIL }; if (__trmc_last !== null) { __trmc_last.tail = __node; } else { __trmc_head = __node; } __trmc_last = __node; }
-        const __t1: List<Tgt> = tail_435;
-        ts_294 = __t1;
-        continue tail;
+        switch (head_434.$) {
+          case "Tgt": {
+            const __rp_0_6 = head_434.deps;
+            for (let __c: List<Viol> = a_viol_p(g_293, head_434, reach_t(g_293, __rp_0_6), ps_295); __c.$ === "Con"; __c = __c.tail) { const __node: { $: "Con"; head: Viol; tail: List<Viol> } = { $: "Con", head: __c.head, tail: NIL }; if (__trmc_last !== null) { __trmc_last.tail = __node; } else { __trmc_head = __node; } __trmc_last = __node; }
+            const __t1: List<Tgt> = tail_435;
+            ts_294 = __t1;
+            continue tail;
+          }
+        }
       }
     }
   }
@@ -1164,27 +1215,53 @@ export function infer(g_4: List<Tgt>): List<Tgt> {
       case "Con": {
         const head_297 = g_4.head;
         const tail_298 = g_4.tail;
-        const __node: { $: "Con"; head: Tgt; tail: List<Tgt> } = { $: "Con", head: infer_t(head_297), tail: NIL };
-        if (__trmc_last !== null) { __trmc_last.tail = __node; } else { __trmc_head = __node; }
-        __trmc_last = __node;
-        const __t0: List<Tgt> = tail_298;
-        g_4 = __t0;
-        continue tail;
+        switch (head_297.$) {
+          case "Tgt": {
+            const __rp_0_0 = head_297.id;
+            const __rp_0_1 = head_297.lang;
+            const __rp_0_2 = head_297.out;
+            const __rp_0_3 = head_297.srcs;
+            const __rp_0_4 = head_297.runs;
+            const __rp_0_5 = head_297.reads;
+            const __rp_0_6 = head_297.deps;
+            const __node: { $: "Con"; head: Tgt; tail: List<Tgt> } = { $: "Con", head: { $: "Tgt", id: __rp_0_0, lang: __rp_0_1, out: __rp_0_2, srcs: __rp_0_3, runs: __rp_0_4, reads: __rp_0_5, deps: list_append(__rp_0_5, __rp_0_6), sels: infer_sels(__rp_0_5) } as const, tail: NIL };
+            if (__trmc_last !== null) { __trmc_last.tail = __node; } else { __trmc_head = __node; }
+            __trmc_last = __node;
+            const __t0: List<Tgt> = tail_298;
+            g_4 = __t0;
+            continue tail;
+          }
+        }
       }
     }
   }
 }
 
 export function b_viol_of(g_928: List<Tgt>, t_929: Tgt): List<Viol> {
-  return b_viol_p(g_928, t_929, reach_t(g_928, deps_t(t_929)), ids(g_928));
+  switch (t_929.$) {
+    case "Tgt": {
+      const __rp_0_6 = t_929.deps;
+      return b_viol_p(g_928, t_929, reach_t(g_928, __rp_0_6), ids(g_928));
+    }
+  }
 }
 
 export function u_viol_of(g_938: List<Tgt>, t_939: Tgt): List<Viol> {
-  return u_viol_p(g_938, t_939, reach_t(g_938, deps_t(t_939)), ids(g_938));
+  switch (t_939.$) {
+    case "Tgt": {
+      const __rp_0_6 = t_939.deps;
+      return u_viol_p(g_938, t_939, reach_t(g_938, __rp_0_6), ids(g_938));
+    }
+  }
 }
 
 export function a_viol_of(g_948: List<Tgt>, t_949: Tgt): List<Viol> {
-  return a_viol_p(g_948, t_949, reach_t(g_948, deps_t(t_949)), ids(g_948));
+  switch (t_949.$) {
+    case "Tgt": {
+      const __rp_0_6 = t_949.deps;
+      return a_viol_p(g_948, t_949, reach_t(g_948, __rp_0_6), ids(g_948));
+    }
+  }
 }
 
 export function law_rust_key_has_no_ts_output(g_0: List<Tgt>): [boolean, string] {

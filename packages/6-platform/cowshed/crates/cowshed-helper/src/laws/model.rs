@@ -427,7 +427,7 @@ pub fn args(v_91: Verb) -> Rc<List<Rc<List<u64>>>> {
             let d_148: Rc<List<u64>> = f0__;
             return Rc::new(List::Con(
                 d_148.clone(),
-                Rc::new(List::Con(d_148.clone(), Rc::new(List::Nil))),
+                Rc::new(List::Con(d_148, Rc::new(List::Nil))),
             ));
         }
         Verb::VPromote(f0__) => {
@@ -456,34 +456,34 @@ pub fn build_tail(xs_162: Rc<List<u64>>) -> bool {
         }
         List::Con(h__, t__) => {
             let head_173: u64 = *h__;
-            let tail_174: Rc<List<u64>> = t__.clone();
-            match &*tail_174 {
+            let tail_174: &Rc<List<u64>> = t__;
+            match tail_174.as_ref() {
                 List::Nil => {
                     return false;
                 }
                 List::Con(_h__, t__) => {
-                    let tail_176: Rc<List<u64>> = t__.clone();
-                    match &*tail_176 {
+                    let tail_176: &Rc<List<u64>> = t__;
+                    match tail_176.as_ref() {
                         List::Nil => {
                             return false;
                         }
                         List::Con(_h__, t__) => {
-                            let tail_178: Rc<List<u64>> = t__.clone();
-                            match &*tail_178 {
+                            let tail_178: &Rc<List<u64>> = t__;
+                            match tail_178.as_ref() {
                                 List::Nil => {
                                     return false;
                                 }
                                 List::Con(h__, t__) => {
                                     let head_179: u64 = *h__;
-                                    let tail_180: Rc<List<u64>> = t__.clone();
-                                    match &*tail_180 {
+                                    let tail_180: &Rc<List<u64>> = t__;
+                                    match tail_180.as_ref() {
                                         List::Nil => {
                                             return false;
                                         }
                                         List::Con(h__, t__) => {
                                             let head_181: u64 = *h__;
-                                            let tail_182: Rc<List<u64>> = t__.clone();
-                                            match &*tail_182 {
+                                            let tail_182: &Rc<List<u64>> = t__;
+                                            match tail_182.as_ref() {
                                                 List::Nil => {
                                                     return and(
                                                         (head_173 == 1u64),
@@ -581,13 +581,34 @@ pub fn shape(root_94: Rc<List<u64>>, v_95: Verb) -> bool {
 }
 
 pub fn plan(root_12: R, v_13: Verb) -> Plan {
-    if and(
-        all_below(root_names(root_12.clone()), args(v_13.clone())),
-        shape(root_names(root_12.clone()), v_13.clone()),
-    ) {
-        return Plan::Runs(args(v_13));
-    } else {
-        return Plan::Refused;
+    match root_12 {
+        R::R(f0__, f1__) => {
+            let __rp_0_0: u64 = f0__;
+            let __rp_0_1: Rc<List<u64>> = f1__;
+            if and(
+                all_below(
+                    Rc::new(List::Con(
+                        __rp_0_0,
+                        list_append(
+                            &__rp_0_1.clone(),
+                            Rc::new(List::Con(0u64, Rc::new(List::Nil))),
+                        ),
+                    )),
+                    args(v_13.clone()),
+                ),
+                shape(
+                    Rc::new(List::Con(
+                        __rp_0_0,
+                        list_append(&__rp_0_1, Rc::new(List::Con(0u64, Rc::new(List::Nil)))),
+                    )),
+                    v_13.clone(),
+                ),
+            ) {
+                return Plan::Runs(args(v_13));
+            } else {
+                return Plan::Refused;
+            }
+        }
     }
 }
 
