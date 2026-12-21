@@ -2,6 +2,7 @@
   "version": 1,
   "files": {
     "src/artifact-inference.test.ts": 100,
+    "src/auxiliary-tsconfig-stsc-inference.test.ts": 50,
     "src/bin/smoo-nx-bound-failures.test.ts": 878,
     "src/bin/smoo-nx-suite-minimum.test.ts": 1627,
     "src/bounded-test-policy.test.ts": 5338,

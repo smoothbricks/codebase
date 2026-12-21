@@ -16,7 +16,7 @@ import {
   packageNxProjectName,
   type ResolvedProjectTargets,
 } from './package-target-policy.js';
-import { NO_SERIAL_HEAVY_TARGET_CHAIN, validateSerialHeavyTargetChain } from './serial-heavy-chain-policy.js';
+import { validateSerialHeavyTargetChain } from './serial-heavy-chain-policy.js';
 
 describe('package target policy', () => {
   it('reads the object form of workspaces, catalogs beside it, as it reads the array', async () => {

@@ -1400,6 +1400,18 @@ function createNodesHandler(hostPlatform: NapiPlatform | null): CreateNodesHandl
       }
     }
     const devenvScriptc = detectDevenvScriptcContext(context.workspaceRoot, rootProjectName);
+    const indexedAuxiliaryTsconfigs = new Map<string, string[]>();
+    for (const relPath of await globIndexedFiles(context.workspaceRoot, ['**/tsconfig.*.json'])) {
+      const dir = dirname(relPath);
+      const list = indexedAuxiliaryTsconfigs.get(dir);
+      const slash = relPath.lastIndexOf('/');
+      const name = slash === -1 ? relPath : relPath.slice(slash + 1);
+      if (list === undefined) {
+        indexedAuxiliaryTsconfigs.set(dir, [name]);
+      } else {
+        list.push(name);
+      }
+    }
 
     await Promise.all(
       projectConfigurationFiles.map(async (packageJsonPath) => {
@@ -1430,6 +1442,7 @@ function createNodesHandler(hostPlatform: NapiPlatform | null): CreateNodesHandl
               nativeTestExpectations,
               workspacePlatforms,
               devenvScriptc,
+              indexedAuxiliaryTsconfigs,
             ),
           ]);
         } catch (error) {
@@ -2019,6 +2032,7 @@ async function createProjectTargets(
   nativeTestExpectations: Map<string, InferredNativeTestExpectation>,
   workspacePlatforms: readonly string[] = [],
   devenvScriptc: DevenvScriptcContext | null = null,
+  indexedAuxiliaryTsconfigs: ReadonlyMap<string, readonly string[]> | null = null,
 ) {
   const projectRoot = dirname(packageJsonPath);
   const absoluteProjectRoot = join(workspaceRoot, projectRoot);
@@ -2310,6 +2324,7 @@ async function createProjectTargets(
     fs,
     projectRoot,
     libTsconfigFile === null ? [] : [libTsconfigFile],
+    indexedAuxiliaryTsconfigs === null ? undefined : (indexedAuxiliaryTsconfigs.get(projectRoot) ?? []),
   );
   if (auxiliaryTsconfigs.length > 0) {
     const claimedOutputPaths: string[] = [];

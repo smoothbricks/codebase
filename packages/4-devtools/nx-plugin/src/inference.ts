@@ -721,12 +721,17 @@ export function discoverAuxiliaryTsconfigsFromFs(
   fs: WorkspaceFs,
   projectRoot: string,
   excludeFiles: readonly string[] = [],
+  knownFiles?: readonly string[],
 ): AuxiliaryTsconfigSpec[] {
   let entries: readonly { readonly name: string; readonly isFile: boolean }[];
-  try {
-    entries = fs.readdir(projectRoot);
-  } catch {
-    return [];
+  if (knownFiles !== undefined) {
+    entries = knownFiles.map((name) => ({ name, isFile: true }));
+  } else {
+    try {
+      entries = fs.readdir(projectRoot);
+    } catch {
+      return [];
+    }
   }
   const excluded = new Set(excludeFiles);
   const specs: AuxiliaryTsconfigSpec[] = [];
