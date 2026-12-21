@@ -52,7 +52,7 @@ use macos as platform;
 /// How long a started supervisor may take to open its project, mount its workspace and answer.
 const START_BOUND: Duration = Duration::from_secs(180);
 /// How often a starting supervisor is asked whether it serves yet.
-const START_POLL: Duration = Duration::from_millis(50);
+const START_POLL: Duration = Duration::from_millis(5);
 /// Names the descriptor on which a supervisor the manager started says why it exits before it
 /// serves ([`StartReport`]). A supervisor started by hand has none.
 pub const START_REPORT_FD_ENV: &str = "COWSHED_SUPERVISOR_REPORT_FD";
@@ -199,6 +199,28 @@ impl StartReport {
         })))
     }
 
+    /// Install this process's inherited report pipe so the runtime can close it the moment the
+    /// supervisor socket is bound and serving, waking the manager without waiting for a poll tick.
+    pub fn install(self) {
+        if let Ok(mut slot) = installed_start_report().lock() {
+            *slot = Some(self);
+        }
+    }
+
+    /// Take the installed report pipe so a startup failure can write its error to the manager.
+    pub fn take_installed() -> Option<Self> {
+        installed_start_report()
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.take())
+    }
+
+    /// Close the installed report pipe without writing an error, signalling EOF to the manager
+    /// immediately once the supervisor is listening on its socket.
+    pub fn signal_ready() {
+        let _ = Self::take_installed();
+    }
+
     /// Tell the manager why this supervisor ends before serving. A manager that stopped reading
     /// (the supervisor served, or the daemon restarted) answers `BrokenPipe`.
     pub fn send(self, error: &CowshedError) -> io::Result<()> {
@@ -210,10 +232,18 @@ impl StartReport {
     }
 }
 
+fn installed_start_report() -> &'static std::sync::Mutex<Option<StartReport>> {
+    static REPORT: std::sync::OnceLock<std::sync::Mutex<Option<StartReport>>> =
+        std::sync::OnceLock::new();
+    REPORT.get_or_init(|| std::sync::Mutex::new(None))
+}
+
 /// Why the supervisor that wrote `report` ended before serving, read to its end; `None` when it
 /// said nothing this build can decode.
-async fn read_start_report(report: io::PipeReader) -> Option<CowshedError> {
-    let receiver = tokio::net::unix::pipe::Receiver::from_owned_fd(OwnedFd::from(report)).ok()?;
+async fn read_start_report_receiver(
+    receiver: Option<tokio::net::unix::pipe::Receiver>,
+) -> Option<CowshedError> {
+    let receiver = receiver?;
     let mut bytes = Vec::new();
     tokio::time::timeout(
         START_REPORT_BOUND,
@@ -223,6 +253,12 @@ async fn read_start_report(report: io::PipeReader) -> Option<CowshedError> {
     .ok()?
     .ok()?;
     serde_json::from_slice(&bytes).ok()
+}
+
+#[cfg(test)]
+async fn read_start_report(report: io::PipeReader) -> Option<CowshedError> {
+    let receiver = tokio::net::unix::pipe::Receiver::from_owned_fd(OwnedFd::from(report)).ok();
+    read_start_report_receiver(receiver).await
 }
 
 /// One call to the manager. Every call names the caller's build first, and the manager refuses
@@ -575,12 +611,14 @@ impl SupervisorManager {
         .map_err(|error| CowshedError::internal(format!("supervisor spawn task failed: {error}")))?
         .map_err(cannot_start)?;
         let mut child = spawned.adopt();
+        let report_rx = tokio::net::unix::pipe::Receiver::from_owned_fd(OwnedFd::from(report)).ok();
+        let mut report_signalled = report_rx.is_none();
         let deadline = tokio::time::Instant::now() + START_BOUND;
         loop {
             if let Some(status) = child.try_wait().map_err(|error| {
                 CowshedError::internal(format!("cannot wait for a supervisor: {error}"))
             })? {
-                return Err(match read_start_report(report).await {
+                return Err(match read_start_report_receiver(report_rx).await {
                     // The supervisor's own error keeps its code: a caller that asked for this
                     // workspace fails exactly as the supervisor did.
                     Some(reason) => CowshedError::new(
@@ -641,7 +679,19 @@ impl SupervisorManager {
                     ),
                 ));
             }
-            tokio::time::sleep(START_POLL).await;
+            if !report_signalled && let Some(rx) = report_rx.as_ref() {
+                tokio::select! {
+                    biased;
+                    ready = rx.readable() => {
+                        if ready.is_ok() {
+                            report_signalled = true;
+                        }
+                    }
+                    () = tokio::time::sleep(START_POLL) => {}
+                }
+            } else {
+                tokio::time::sleep(START_POLL).await;
+            }
         }
     }
 }

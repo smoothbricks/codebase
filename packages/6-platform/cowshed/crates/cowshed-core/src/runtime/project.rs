@@ -11604,6 +11604,7 @@ self.finish_retire_intent(&workspace).await?;
             ));
         }
         self.supervisors.remove(&name);
+        super::supervisor_manager::StartReport::signal_ready();
         let mut idle_since: Option<tokio::time::Instant> = None;
         let mut ticks = tokio::time::interval(std::time::Duration::from_secs(60));
         let ended = loop {

@@ -3544,33 +3544,47 @@ impl GitRepository {
     /// tips and leaves out the workspace's own branch, and HEAD names that branch once switched.
     async fn track_carried_main_branches(&self, name: &str, remote: &str) -> Result<()> {
         let (_, own_ref) = workspace_branch(name);
-        let tracking = format!("+refs/heads/*:refs/remotes/{remote}/*");
-        let own = format!("^{own_ref}");
-        let output = self
-            .run([
-                "-c",
-                "maintenance.auto=false",
-                "fetch",
-                "--quiet",
-                "--no-tags",
-                "--no-write-fetch-head",
-                ".",
-                tracking.as_str(),
-                own.as_str(),
-            ])
-            .await?;
-        ensure_git_success("record main's branches as the main remote's", output)?;
         // The full ref, not `--short`: once `<remote>/HEAD` exists, git shortens `refs/heads/main`
         // to `heads/main`, which names no tracking ref.
-        let head = self.run(["symbolic-ref", "--quiet", "HEAD"]).await?;
+        let (heads, head) = tokio::try_join!(
+            self.ref_tips(&["refs/heads"]),
+            self.run(["symbolic-ref", "--quiet", "HEAD"]),
+        )?;
+        let mut updates = Vec::new();
+        for (ref_name, tip) in &heads {
+            if ref_name.as_slice() == own_ref.as_bytes() {
+                continue;
+            }
+            let Some(branch) = ref_name.strip_prefix(b"refs/heads/") else {
+                continue;
+            };
+            updates.extend_from_slice(b"update refs/remotes/");
+            updates.extend_from_slice(remote.as_bytes());
+            updates.push(b'/');
+            updates.extend_from_slice(branch);
+            updates.push(0);
+            updates.extend_from_slice(tip.as_slice());
+            updates.push(0);
+            updates.push(0);
+        }
+        if !updates.is_empty() {
+            let output = self
+                .run_input(["update-ref", "--stdin", "-z"], updates)
+                .await?;
+            ensure_git_success("record main's branches as the main remote's", output)?;
+        }
         let head = match head.status.code() {
             Some(0) => parse_one_string(&head.stdout, "main's checked-out branch")?,
             Some(1) => return Ok(()),
             _ => return Err(git_internal("read main's checked-out branch", &head)),
         };
         match head.strip_prefix("refs/heads/") {
-            Some(branch) if head != own_ref => {
-                let output = self.run(["remote", "set-head", remote, branch]).await?;
+            Some(branch) if head != own_ref && heads.contains_key(head.as_bytes()) => {
+                let symref = format!("refs/remotes/{remote}/HEAD");
+                let target = format!("refs/remotes/{remote}/{branch}");
+                let output = self
+                    .run(["symbolic-ref", symref.as_str(), target.as_str()])
+                    .await?;
                 ensure_git_success(
                     "name main's checked-out branch as the main remote's HEAD",
                     output,

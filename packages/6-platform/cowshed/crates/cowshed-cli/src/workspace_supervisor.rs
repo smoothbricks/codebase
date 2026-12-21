@@ -24,20 +24,22 @@ pub const VERB: &str = "__workspace-supervisor";
 pub async fn run(arguments: &[OsString]) -> i32 {
     // This thread runs the whole runtime: a log write the container stalls must not stall it.
     crate::gateway_service::detach_stderr("workspace supervisor");
-    let report = StartReport::inherited();
+    StartReport::inherited().install();
     match serve(arguments).await {
         Ok(()) => 0,
         Err(error) => {
             cowshed_os::eprintln!("cowshed: {}", error.message);
             cowshed_os::eprintln!("hint: {}", error.hint);
-            match report.send(&error) {
-                // Nobody reads a report once the supervisor has served: the log has it.
-                Err(sent) if sent.kind() != std::io::ErrorKind::BrokenPipe => {
-                    cowshed_os::eprintln!(
-                        "cowshed: could not report this to the cowshed daemon: {sent}"
-                    );
+            if let Some(report) = StartReport::take_installed() {
+                match report.send(&error) {
+                    // Nobody reads a report once the supervisor has served: the log has it.
+                    Err(sent) if sent.kind() != std::io::ErrorKind::BrokenPipe => {
+                        cowshed_os::eprintln!(
+                            "cowshed: could not report this to the cowshed daemon: {sent}"
+                        );
+                    }
+                    _ => {}
                 }
-                _ => {}
             }
             i32::from(error.code.exit_code())
         }
