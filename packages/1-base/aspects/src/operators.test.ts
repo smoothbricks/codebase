@@ -317,3 +317,94 @@ test('isStride bitflag coloring, inferStride, and Boustrophedon O(1) Stride LPT 
   expect(strideLptMinimumThreads(1, 2, 1_000_000, 18, 1_999_990)).toBe(6);
   expect(strideLptFewestThreadsWithin(1, 2, 1_000_000, 20, 100_000_000_000)).toBe(10);
 });
+
+import { strideBitSummary, strideIntersection, stridePopcountTotal, strideRank, strideSeek } from './operators.js';
+
+test('strideBitSummary, stridePopcountTotal, strideRank, strideSeek, and strideIntersection match element-wise reference differentially and collapse N=1,000,000,000 in O(1)', () => {
+  const pop32 = (v0: number): number => {
+    let x = v0 >>> 0;
+    x = (x - ((x >>> 1) & 0x5555_5555)) >>> 0;
+    x = ((x & 0x3333_3333) + ((x >>> 2) & 0x3333_3333)) >>> 0;
+    return Math.imul(((x + (x >>> 4)) & 0x0f0f_0f0f) >>> 0, 0x0101_0101) >>> 24;
+  };
+
+  for (const start of [-11, 0, 1, 7, 255, 65535]) {
+    for (const step of [0, 1, 2, 3, 12, 257]) {
+      for (const count of [0, 1, 2, 15, 64, 97]) {
+        const arr = Object.freeze(Array.from({ length: count }, (_, i) => start + i * step));
+        isStride(arr, start, step);
+        let refOr = 0;
+        let refAnd = count === 0 ? 0 : -1;
+        let refPop = 0;
+        for (let i = 0; i < count; i++) {
+          const v = (arr[i] ?? 0) | 0;
+          refOr |= v;
+          refAnd &= v;
+          refPop += pop32(v);
+        }
+        const refVary = (refOr ^ refAnd) | 0;
+        const refConst = (refAnd & ~refVary) | 0;
+        const expected = { orAll: refOr, andAll: refAnd, varyMask: refVary, constVal: refConst };
+        expect(strideBitSummary(start, step, count)).toEqual(expected);
+        expect(computeBitSummary(arr)).toEqual(expected);
+        expect(stridePopcountTotal(start, step, count)).toBe(refPop);
+
+        for (const probe of [start - 5, start, start + 0.5, start + step, start + count * step + 1]) {
+          let refRank = 0;
+          let refSeek: number | null = null;
+          for (let i = 0; i < count; i++) {
+            const v = arr[i] ?? 0;
+            if (v < probe) refRank++;
+            else if (refSeek === null) refSeek = v;
+          }
+          expect(strideRank(start, step, count, probe)).toBe(refRank);
+          expect(strideSeek(start, step, count, probe)).toBe(refSeek);
+        }
+      }
+    }
+  }
+
+  // CRT strideIntersection differential check across coprime, non-coprime, constant, and disjoint progressions
+  for (const s1 of [0, 1, 4, 11]) {
+    for (const d1 of [0, 1, 3, 6, 10]) {
+      for (const n1 of [0, 1, 6, 18]) {
+        const setA = new Set<number>();
+        for (let i = 0; i < n1; i++) setA.add(s1 + i * d1);
+        for (const s2 of [0, 2, 5, 13]) {
+          for (const d2 of [0, 1, 4, 6, 9]) {
+            for (const n2 of [0, 1, 5, 17]) {
+              const want: number[] = [];
+              const seen = new Set<number>();
+              for (let j = 0; j < n2; j++) {
+                const v = s2 + j * d2;
+                if (setA.has(v) && !seen.has(v)) {
+                  seen.add(v);
+                  want.push(v);
+                }
+              }
+              want.sort((a, b) => a - b);
+              const inter = strideIntersection({ start: s1, step: d1, count: n1 }, { start: s2, step: d2, count: n2 });
+              const got = Array.from({ length: inter.count }, (_, k) => inter.start + k * inter.step);
+              expect(got).toEqual(want);
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // N = 2^30 = 1,073,741,824 progression [0, 1, ..., 2^30 - 1]: exact total popcount = 30 * 2^29 = 16,106,127,360
+  const n1G = 1_073_741_824;
+  expect(stridePopcountTotal(0, 1, n1G)).toBe(30 * 536_870_912);
+  expect(strideBitSummary(0, 1, n1G)).toEqual({
+    orAll: 0x3fff_ffff,
+    andAll: 0,
+    varyMask: 0x3fff_ffff,
+    constVal: 0,
+  });
+  expect(strideRank(10, 4, 1_000_000_000, 4_000_001)).toBe(999_998);
+  expect(strideSeek(10, 4, 1_000_000_000, 4_000_001)).toBe(4_000_002);
+  expect(
+    strideIntersection({ start: 2, step: 6, count: 1_000_000_000 }, { start: 5, step: 9, count: 1_000_000_000 }),
+  ).toEqual({ start: 14, step: 18, count: 333_333_333 });
+});

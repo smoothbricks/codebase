@@ -160,23 +160,60 @@ export function getValidityBitKernel(bitmap: Uint8Array, row: Int32): CheckFree<
 }
 
 /**
- * Count null (0) bits across `[0 .. rowCount)` in an Arrow validity bitmap.
+ * Branchless 32-bit SWAR population count for packed validity words.
+ *
+ * @checkfree
+ */
+function popcount32Swar(w: Int32): CheckFree<NoThrow<Steady<Int32>>> {
+  let x: Int32 = (w - ((w >>> 1) & 0x5555_5555)) | 0;
+  x = ((x & 0x3333_3333) + ((x >>> 2) & 0x3333_3333)) | 0;
+  return (Math.imul((x + (x >>> 4)) & 0x0f0f_0f0f, 0x0101_0101) >>> 24) | 0;
+}
+
+/**
+ * Count null (0) bits across `[0 .. rowCount)` in an Arrow validity bitmap
+ * via branchless 32-bit SWAR word population count + masked tail word.
  *
  * @checkfree
  */
 export function countNullsKernel(bitmap: Uint8Array, rowCount: Int32): CheckFree<NoThrow<Steady<Int32>>> {
   const n: Int32 = rowCount | 0;
-  let nulls: Int32 = 0;
-  for (let i: Int32 = 0; i < n; i = (i + 1) | 0) {
-    if ((((bitmap[i >>> 3] | 0) >>> (i & 7)) & 1) === 0) {
-      nulls = (nulls + 1) | 0;
-    }
+  if (n <= 0) {
+    return 0;
   }
-  return nulls;
+  const fullBytes: Int32 = n >>> 3;
+  const wordLimit: Int32 = fullBytes & ~3;
+  let ones: Int32 = 0;
+  let b: Int32 = 0;
+  for (; b < wordLimit; b = (b + 4) | 0) {
+    const w: Int32 =
+      bitmap[b] |
+      0 |
+      ((bitmap[(b + 1) | 0] | 0) << 8) |
+      ((bitmap[(b + 2) | 0] | 0) << 16) |
+      ((bitmap[(b + 3) | 0] | 0) << 24);
+    ones = (ones + popcount32Swar(w)) | 0;
+  }
+  let tailWord: Int32 = 0;
+  let shift: Int32 = 0;
+  for (; b < fullBytes; b = (b + 1) | 0) {
+    tailWord = tailWord | (((bitmap[b] | 0) & 0xff) << shift);
+    shift = (shift + 8) | 0;
+  }
+  const remBits: Int32 = n & 7;
+  if (remBits !== 0) {
+    const mask: Int32 = ((1 << remBits) - 1) | 0;
+    tailWord = tailWord | (((bitmap[fullBytes] | 0) & mask) << shift);
+  }
+  if (tailWord !== 0) {
+    ones = (ones + popcount32Swar(tailWord)) | 0;
+  }
+  return (n - ones) | 0;
 }
 
 /**
- * Copy `[startRow .. startRow + count)` bits from `src` into `dst[0 .. count)`.
+ * Copy `[startRow .. startRow + count)` bits from `src` into `dst[0 .. count)`
+ * a byte at a time (branchless byte shift + SWAR null count, zero bit-by-bit loops).
  *
  * @checkfree
  */
@@ -188,21 +225,36 @@ export function sliceValidityBitmapKernel(
 ): CheckFree<NoThrow<Steady<Int32>>> {
   const s: Int32 = startRow | 0;
   const n: Int32 = count | 0;
-  const dstBytes: Int32 = bitmapByteLenKernel(n);
-  for (let b: Int32 = 0; b < dstBytes; b = (b + 1) | 0) {
-    dst[b] = 0;
+  if (n <= 0) {
+    return 0;
   }
-  let nulls: Int32 = 0;
-  for (let i: Int32 = 0; i < n; i = (i + 1) | 0) {
-    const srcRow: Int32 = (s + i) | 0;
-    const bit: Int32 = ((src[srcRow >>> 3] | 0) >>> (srcRow & 7)) & 1;
-    if (bit !== 0) {
-      dst[i >>> 3] = (dst[i >>> 3] | 0 | (1 << (i & 7))) & 0xff;
-    } else {
-      nulls = (nulls + 1) | 0;
+  const fullBytes: Int32 = n >>> 3;
+  const remBits: Int32 = n & 7;
+  const srcByteBase: Int32 = s >>> 3;
+  const bitShift: Int32 = s & 7;
+  if (bitShift === 0) {
+    for (let b: Int32 = 0; b < fullBytes; b = (b + 1) | 0) {
+      dst[b] = (src[(srcByteBase + b) | 0] | 0) & 0xff;
+    }
+    if (remBits !== 0) {
+      dst[fullBytes] = (src[(srcByteBase + fullBytes) | 0] | 0) & (((1 << remBits) - 1) | 0);
+    }
+  } else {
+    const invShift: Int32 = (8 - bitShift) | 0;
+    for (let b: Int32 = 0; b < fullBytes; b = (b + 1) | 0) {
+      const sb: Int32 = (srcByteBase + b) | 0;
+      dst[b] = (((src[sb] | 0) >>> bitShift) | ((src[(sb + 1) | 0] | 0) << invShift)) & 0xff;
+    }
+    if (remBits !== 0) {
+      const sbTail: Int32 = (srcByteBase + fullBytes) | 0;
+      const rawTail: Int32 =
+        ((bitShift + remBits) | 0) <= 8
+          ? (src[sbTail] | 0) >>> bitShift
+          : ((src[sbTail] | 0) >>> bitShift) | ((src[(sbTail + 1) | 0] | 0) << invShift);
+      dst[fullBytes] = rawTail & (((1 << remBits) - 1) | 0);
     }
   }
-  return nulls;
+  return countNullsKernel(dst, n);
 }
 
 // ── Entry Type Classifiers ───────────────────────────────────────────────────

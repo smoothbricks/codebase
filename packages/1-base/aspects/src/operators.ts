@@ -339,25 +339,174 @@ export function isConstantRun<T extends readonly number[]>(
   return true;
 }
 
+const FROZEN_BIT_SUMMARIES = new WeakMap<readonly number[], BitSummaryQuotient>();
+const EMPTY_BIT_SUMMARY: BitSummaryQuotient = { orAll: 0, andAll: 0, varyMask: 0, constVal: 0 };
+
+function floorSumF64(n0: number, m0: number, a0: number, b0: number): number {
+  let n = n0;
+  let m = m0;
+  let a = a0;
+  let b = b0;
+  let ans = 0;
+  for (;;) {
+    if (a >= m) {
+      const q = Math.floor(a / m);
+      const tri = (n & 1) === 0 ? (n / 2) * (n - 1) : n * ((n - 1) / 2);
+      ans += tri * q;
+      a %= m;
+    }
+    if (b >= m) {
+      ans += n * Math.floor(b / m);
+      b %= m;
+    }
+    const yMax = a * n + b;
+    if (yMax < m) return ans;
+    n = Math.floor(yMax / m);
+    b = yMax % m;
+    const tmp = m;
+    m = a;
+    a = tmp;
+  }
+}
+
+function floorSumBig(n0: bigint, m0: bigint, a0: bigint, b0: bigint): bigint {
+  let n = n0;
+  let m = m0;
+  let a = a0;
+  let b = b0;
+  let ans = 0n;
+  for (;;) {
+    if (a >= m) {
+      ans += ((n * (n - 1n)) >> 1n) * (a / m);
+      a %= m;
+    }
+    if (b >= m) {
+      ans += n * (b / m);
+      b %= m;
+    }
+    const yMax = a * n + b;
+    if (yMax < m) return ans;
+    n = yMax / m;
+    b = yMax % m;
+    const tmp = m;
+    m = a;
+    a = tmp;
+  }
+}
+
+function popcountU32Raw(x0: number): number {
+  let x = x0 >>> 0;
+  x = (x - ((x >>> 1) & 0x5555_5555)) >>> 0;
+  x = ((x & 0x3333_3333) + ((x >>> 2) & 0x3333_3333)) >>> 0;
+  return Math.imul(((x + (x >>> 4)) & 0x0f0f_0f0f) >>> 0, 0x0101_0101) >>> 24;
+}
+
+function strideBitStatsRaw(
+  start: number,
+  step: number,
+  count: number,
+): { readonly summary: BitSummaryQuotient; readonly popTotal: number } {
+  if (count <= 0) {
+    return { summary: EMPTY_BIT_SUMMARY, popTotal: 0 };
+  }
+  if (count === 1 || step === 0) {
+    const v = start | 0;
+    return {
+      summary: { orAll: v, andAll: v, varyMask: 0, constVal: v },
+      popTotal: count * popcountU32Raw(v),
+    };
+  }
+  let orAll = 0;
+  let andAll = 0;
+  let popTotal = 0;
+  if (count <= 2_097_151) {
+    // Unboxed f64 Euclidean lattice floor-sum for bits 0..30 (m = 2^(k+1) <= 2^31, a*n+b < 2^52)
+    for (let k = 0; k <= 30; k++) {
+      const h = 2 ** k;
+      const m = h * 2;
+      const ak = ((step % m) + m) % m;
+      const bk = ((start % m) + m) % m;
+      const ck = floorSumF64(count, h, ak, bk) - 2 * floorSumF64(count, m, ak, bk);
+      const bit = 1 << k;
+      if (ck > 0) orAll |= bit;
+      if (ck === count) andAll |= bit;
+      popTotal += ck;
+    }
+    const nBig = BigInt(count);
+    const h31 = 1n << 31n;
+    const m31 = 1n << 32n;
+    const a31 = ((BigInt(step) % m31) + m31) % m31;
+    const b31 = ((BigInt(start) % m31) + m31) % m31;
+    const c31 = Number(floorSumBig(nBig, h31, a31, b31) - 2n * floorSumBig(nBig, m31, a31, b31));
+    if (c31 > 0) orAll |= 1 << 31;
+    if (c31 === count) andAll |= 1 << 31;
+    popTotal += c31;
+  } else {
+    const nBig = BigInt(count);
+    const sBig = BigInt(start);
+    const dBig = BigInt(step);
+    let popBig = 0n;
+    for (let k = 0; k < 32; k++) {
+      const h = 1n << BigInt(k);
+      const m = h << 1n;
+      const ak = ((dBig % m) + m) % m;
+      const bk = ((sBig % m) + m) % m;
+      const ck = floorSumBig(nBig, h, ak, bk) - 2n * floorSumBig(nBig, m, ak, bk);
+      const bit = 1 << k;
+      if (ck > 0n) orAll |= bit;
+      if (ck === nBig) andAll |= bit;
+      popBig += ck;
+    }
+    popTotal = Number(popBig);
+  }
+  orAll |= 0;
+  andAll |= 0;
+  const varyMask = (orAll ^ andAll) | 0;
+  const constVal = (andAll & ~varyMask) | 0;
+  return { summary: { orAll, andAll, varyMask, constVal }, popTotal };
+}
+
 /**
- * Single-pass coarsest-homomorphism `(orAll, andAll)` fold over 32-bit integers.
+ * Coarsest-homomorphism `(orAll, andAll)` fold over 32-bit integers, with O(1) WeakMap
+ * memoization on frozen arrays, O(1) collapse on `ConstantRun`, and O(log^2 2^32)
+ * Euclidean lattice floor-sum collapse on `Stride` arrays (`n >= 64`).
  * For empty inputs, returns `{ orAll: 0, andAll: 0, varyMask: 0, constVal: 0 }`.
  */
 export function computeBitSummary(xs: readonly number[]): BitSummaryQuotient {
   const n = xs.length;
-  if (n === 0) {
-    return { orAll: 0, andAll: 0, varyMask: 0, constVal: 0 };
+  if (n === 0) return EMPTY_BIT_SUMMARY;
+  const cached = FROZEN_BIT_SUMMARIES.get(xs);
+  if (cached !== undefined) return cached;
+  const mask = getAspectMask(xs);
+  let res: BitSummaryQuotient | null = null;
+  if ((mask & ASPECT_CONSTANT_RUN) !== 0) {
+    const v = (xs[0] ?? 0) | 0;
+    res = { orAll: v, andAll: v, varyMask: 0, constVal: v };
+  } else if ((mask & ASPECT_STRIDE) !== 0 && n >= 64) {
+    const x0 = xs[0];
+    const x1 = xs[1];
+    const s0 = (x0 ?? 0) + 0;
+    const s1 = (x1 ?? 0) + 0;
+    if (x0 !== undefined && x1 !== undefined && Number.isSafeInteger(x0) && Number.isSafeInteger(x1)) {
+      res = strideBitStatsRaw(s0, s1 - s0, n).summary;
+    }
   }
-  let orAll = 0;
-  let andAll = -1;
-  for (let i = 0; i < n; i++) {
-    const v = (xs[i] ?? 0) | 0;
-    orAll |= v;
-    andAll &= v;
+  if (res === null) {
+    let orAll = 0;
+    let andAll = -1;
+    for (let i = 0; i < n; i++) {
+      const v = (xs[i] ?? 0) | 0;
+      orAll |= v;
+      andAll &= v;
+    }
+    const varyMask = (orAll ^ andAll) | 0;
+    const constVal = (andAll & ~varyMask) | 0;
+    res = { orAll, andAll, varyMask, constVal };
   }
-  const varyMask = (orAll ^ andAll) | 0;
-  const constVal = (andAll & ~varyMask) | 0;
-  return { orAll, andAll, varyMask, constVal };
+  if (Object.isFrozen(xs)) {
+    FROZEN_BIT_SUMMARIES.set(xs, res);
+  }
+  return res;
 }
 
 /**
@@ -764,4 +913,189 @@ export function strideLptFewestThreadsWithin(
     }
   }
   return lo;
+}
+
+/**
+ * Closed-form O(log^2 2^32) coarsest-homomorphism `BitSummaryQuotient` over an arithmetic
+ * progression `start + i * step` (`0 <= i < count`) of arbitrary length without materializing elements.
+ */
+export function strideBitSummary(start: number, step: number, count: number): BitSummaryQuotient {
+  const s0 = start + 0;
+  const d0 = step + 0;
+  const n0 = count + 0;
+  if (!Number.isSafeInteger(start) || !Number.isSafeInteger(step) || !Number.isSafeInteger(count) || count < 0) {
+    throw new RangeError('strideBitSummary requires safe integers start, step, and non-negative safe integer count');
+  }
+  return strideBitStatsRaw(s0, d0, n0).summary;
+}
+
+/**
+ * Closed-form O(log^2 2^32) total 32-bit population count `sum_{i=0}^{count-1} popcount((start + i * step) >>> 0)`
+ * via Euclidean lattice floor-sums across all 32 bit planes.
+ */
+export function stridePopcountTotal(start: number, step: number, count: number): number {
+  const s0 = start + 0;
+  const d0 = step + 0;
+  const n0 = count + 0;
+  if (!Number.isSafeInteger(start) || !Number.isSafeInteger(step) || !Number.isSafeInteger(count) || count < 0) {
+    throw new RangeError('stridePopcountTotal requires safe integers start, step, and non-negative safe integer count');
+  }
+  const tot = strideBitStatsRaw(s0, d0, n0).popTotal;
+  if (!Number.isSafeInteger(tot)) {
+    throw new RangeError('stridePopcountTotal exceeds Number.MAX_SAFE_INTEGER');
+  }
+  return tot;
+}
+
+function strideRankRaw(start: number, step: number, count: number, target: number): number {
+  if (count === 0 || target <= start) return 0;
+  if (step === 0) return count;
+  const hi = start + (count - 1) * step;
+  if (!Number.isSafeInteger(hi)) {
+    throw new RangeError('strideRank progression exceeds Number.MAX_SAFE_INTEGER');
+  }
+  if (target > hi) return count;
+  const ceilTarget = Math.ceil(target);
+  if (ceilTarget <= start) return 0;
+  if (ceilTarget > hi) return count;
+  return Math.floor((ceilTarget - start - 1) / step) + 1;
+}
+
+/**
+ * Closed-form O(1) order-statistic rank over `Stride(start, step)` (`step >= 0`):
+ * returns the exact number of elements in `0..count-1` strictly below `target`.
+ */
+export function strideRank(start: number, step: number, count: number, target: number): number {
+  const s0 = start + 0;
+  const d0 = step + 0;
+  const n0 = count + 0;
+  const t0 = target + 0;
+  if (
+    !Number.isSafeInteger(start) ||
+    !Number.isSafeInteger(step) ||
+    step < 0 ||
+    !Number.isSafeInteger(count) ||
+    count < 0 ||
+    Number.isNaN(target)
+  ) {
+    throw new RangeError('strideRank requires safe integers start, non-negative step and count, and non-NaN target');
+  }
+  return strideRankRaw(s0, d0, n0, t0);
+}
+
+/**
+ * Closed-form O(1) lower-bound seek over `Stride(start, step)` (`step >= 0`):
+ * returns the least progression member `>= target`, or `null` when every member is `< target`.
+ */
+export function strideSeek(start: number, step: number, count: number, target: number): number | null {
+  const s0 = start + 0;
+  const d0 = step + 0;
+  const n0 = count + 0;
+  const t0 = target + 0;
+  if (
+    !Number.isSafeInteger(start) ||
+    !Number.isSafeInteger(step) ||
+    step < 0 ||
+    !Number.isSafeInteger(count) ||
+    count < 0 ||
+    Number.isNaN(target)
+  ) {
+    throw new RangeError('strideSeek requires safe integers start, non-negative step and count, and non-NaN target');
+  }
+  const r = strideRankRaw(s0, d0, n0, t0);
+  return r < n0 ? s0 + r * d0 : null;
+}
+
+function extGcdBig(a0: bigint, b0: bigint): readonly [bigint, bigint, bigint] {
+  let oldR = a0;
+  let r = b0;
+  let oldS = 1n;
+  let s = 0n;
+  let oldT = 0n;
+  let t = 1n;
+  while (r !== 0n) {
+    const q = oldR / r;
+    const nextR = oldR - q * r;
+    oldR = r;
+    r = nextR;
+    const nextS = oldS - q * s;
+    oldS = s;
+    s = nextS;
+    const nextT = oldT - q * t;
+    oldT = t;
+    t = nextT;
+  }
+  return [oldR, oldS, oldT];
+}
+
+export interface BoundedStrideRange {
+  readonly start: number;
+  readonly step: number;
+  readonly count: number;
+}
+
+const EMPTY_STRIDE_ENVELOPE: BoundedStrideRange = { start: 0, step: 0, count: 0 };
+
+/**
+ * Closed-form O(log(min(a.step, b.step))) Extended-Euclidean CRT set intersection of two
+ * `BoundedStrideRange` progressions (`step >= 0, count >= 0`), returning a canonical deduplicated
+ * `BoundedStrideRange` without scanning either progression.
+ */
+export function strideIntersection(a: BoundedStrideRange, b: BoundedStrideRange): BoundedStrideRange {
+  const aStart = a.start + 0;
+  const aStep = a.step + 0;
+  const aCount = a.count + 0;
+  const bStart = b.start + 0;
+  const bStep = b.step + 0;
+  const bCount = b.count + 0;
+  if (
+    !Number.isSafeInteger(a.start) ||
+    !Number.isSafeInteger(a.step) ||
+    a.step < 0 ||
+    !Number.isSafeInteger(a.count) ||
+    a.count < 0 ||
+    !Number.isSafeInteger(b.start) ||
+    !Number.isSafeInteger(b.step) ||
+    b.step < 0 ||
+    !Number.isSafeInteger(b.count) ||
+    b.count < 0
+  ) {
+    throw new RangeError('strideIntersection requires safe-integer StrideEnvelopes with step >= 0 and count >= 0');
+  }
+  if (aCount === 0 || bCount === 0) return EMPTY_STRIDE_ENVELOPE;
+  if (aStep === 0) {
+    return strideIndexOf(bStart, bStep, bCount, aStart) >= 0
+      ? { start: aStart, step: 0, count: 1 }
+      : EMPTY_STRIDE_ENVELOPE;
+  }
+  if (bStep === 0) {
+    return strideIndexOf(aStart, aStep, aCount, bStart) >= 0
+      ? { start: bStart, step: 0, count: 1 }
+      : EMPTY_STRIDE_ENVELOPE;
+  }
+  const a0 = BigInt(aStart);
+  const da = BigInt(aStep);
+  const na = BigInt(aCount);
+  const b0 = BigInt(bStart);
+  const db = BigInt(bStep);
+  const nb = BigInt(bCount);
+  const aMax = a0 + (na - 1n) * da;
+  const bMax = b0 + (nb - 1n) * db;
+  const lo = a0 >= b0 ? a0 : b0;
+  const hi = aMax <= bMax ? aMax : bMax;
+  if (lo > hi) return EMPTY_STRIDE_ENVELOPE;
+  const [g, u] = extGcdBig(da, db);
+  const diff = b0 - a0;
+  if (diff % g !== 0n) return EMPTY_STRIDE_ENVELOPE;
+  const mb = db / g;
+  const lcm = da * mb;
+  const i0 = ((((diff / g) * u) % mb) + mb) % mb;
+  const base = a0 + i0 * da;
+  const first = base < lo ? base + ((lo - base + lcm - 1n) / lcm) * lcm : base;
+  if (first > hi) return EMPTY_STRIDE_ENVELOPE;
+  const cnt = (hi - first) / lcm + 1n;
+  if (cnt === 1n) {
+    return { start: Number(first), step: 0, count: 1 };
+  }
+  return { start: Number(first), step: Number(lcm), count: Number(cnt) };
 }
