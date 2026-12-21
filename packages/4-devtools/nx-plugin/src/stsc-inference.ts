@@ -44,7 +44,7 @@ export type StscMetadataInput = StscMetadataConfig | Readonly<Record<string, Sts
 
 export interface StscLeafInferenceFacts {
   readonly projectRoot: string;
-  readonly stscMetadata: StscMetadataInput;
+  readonly stscMetadata: StscMetadataConfig;
   readonly defaultStscBin?: string;
   readonly declaredTargetNames?: ReadonlySet<string>;
 }
@@ -114,42 +114,18 @@ function leafArtifactRoles(kind: StscLeafKind): readonly TargetArtifactRole[] | 
   }
 }
 
-function hasNestedTargetsConfig(metadata: StscMetadataInput): {
-  readonly bin?: string;
-  readonly map: Readonly<Record<string, StscLeafTargetSpec>>;
-} {
-  const maybeTargets = metadata.targets;
-  if (maybeTargets !== undefined && !('kind' in maybeTargets)) {
-    const rawBin = typeof metadata.bin === 'string' ? metadata.bin.trim() : '';
-    return {
-      ...(rawBin.length > 0 ? { bin: rawBin } : {}),
-      map: maybeTargets,
-    };
-  }
-  if ('targets' in metadata && metadata.targets !== undefined && !('kind' in metadata.targets)) {
-    return { map: metadata.targets };
-  }
-  // Flat map of targetName -> StscLeafTargetSpec
-  const map: Record<string, StscLeafTargetSpec> = {};
-  for (const [key, value] of Object.entries(metadata)) {
-    if (value !== undefined && typeof value !== 'string' && 'kind' in value && typeof value.kind === 'string') {
-      map[key] = value;
-    }
-  }
-  return { map };
-}
-
 /**
  * Infer convention-based single-command `stsc` leaf targets from `nx.metadata.stsc`.
  */
 export function inferStscLeafTargets(facts: StscLeafInferenceFacts): Record<string, InferredTargetConfig> {
-  const resolved = hasNestedTargetsConfig(facts.stscMetadata);
-  const defaultBin = resolved.bin ?? facts.defaultStscBin ?? 'stsc';
+  const rawBin = typeof facts.stscMetadata.bin === 'string' ? facts.stscMetadata.bin.trim() : '';
+  const defaultBin = rawBin.length > 0 ? rawBin : (facts.defaultStscBin ?? 'stsc');
+  const targetMap = facts.stscMetadata.targets;
   const targets: Record<string, InferredTargetConfig> = {};
 
-  for (const targetName of Object.keys(resolved.map).sort()) {
+  for (const targetName of Object.keys(targetMap).sort()) {
     if (facts.declaredTargetNames?.has(targetName)) continue;
-    const spec = resolved.map[targetName];
+    const spec = targetMap[targetName];
     if (spec === undefined) continue;
 
     const kind = parseLeafKind(spec.kind);

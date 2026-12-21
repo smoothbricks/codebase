@@ -132,7 +132,8 @@ import {
   resolveHostPlatform,
   sameHostPlatform,
   scriptcTargetName,
-  type StscMetadataInput,
+  type StscLeafTargetSpec,
+  type StscMetadataConfig,
   typecheckCommand,
   typedConfigDirectories,
   validateInferredNativeTestOverride,
@@ -364,7 +365,8 @@ const isRawInputsHolder = typia.createIs<RawInputsHolder>();
 const isRawTargetOptionsField = typia.createIs<RawTargetOptionsField>();
 const isRawTargetConfigurationsField = typia.createIs<RawTargetConfigurationsField>();
 const isRawOptionCommandHolder = typia.createIs<RawOptionCommandHolder>();
-const isStscMetadataInput = typia.createIs<StscMetadataInput>();
+const isStscMetadataConfig = typia.createIs<StscMetadataConfig>();
+const isStscLeafTargetMap = typia.createIs<Readonly<Record<string, StscLeafTargetSpec>>>();
 const isRawOptionCommandsHolder = typia.createIs<RawOptionCommandsHolder>();
 const isRawOptionArgsHolder = typia.createIs<RawOptionArgsHolder>();
 const isRawOptionCwdHolder = typia.createIs<RawOptionCwdHolder>();
@@ -2392,13 +2394,21 @@ async function createProjectTargets(
     });
     Object.assign(targets, auxiliaryTargets);
   }
-  if (isRecord(packageJson.nx?.metadata) && isStscMetadataInput(packageJson.nx.metadata.stsc)) {
-    const stscTargets = inferStscLeafTargets({
-      projectRoot,
-      stscMetadata: packageJson.nx.metadata.stsc,
-      declaredTargetNames: new Set([...Object.keys(declaredTargets), ...Object.keys(targets)]),
-    });
-    Object.assign(targets, stscTargets);
+  if (isRecord(packageJson.nx?.metadata)) {
+    const rawStsc = packageJson.nx.metadata.stsc;
+    const normalizedStsc: StscMetadataConfig | null = isStscMetadataConfig(rawStsc)
+      ? rawStsc
+      : isStscLeafTargetMap(rawStsc)
+        ? { targets: rawStsc }
+        : null;
+    if (normalizedStsc !== null) {
+      const stscTargets = inferStscLeafTargets({
+        projectRoot,
+        stscMetadata: normalizedStsc,
+        declaredTargetNames: new Set([...Object.keys(declaredTargets), ...Object.keys(targets)]),
+      });
+      Object.assign(targets, stscTargets);
+    }
   }
   if (projectRoot === '.' && devenvScriptc !== null) {
     Object.assign(targets, devenvScriptcRuntimeTargets(devenvScriptc, pluginInstalledIn(workspaceRoot)));

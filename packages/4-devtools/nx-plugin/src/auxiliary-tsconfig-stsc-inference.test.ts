@@ -251,7 +251,9 @@ describe('convention-based stsc leaf target inference', () => {
       inferStscLeafTargets({
         projectRoot: 'packages/kernel',
         stscMetadata: {
-          bad: { kind: 'obj', entry: '../escape.ts', out: 'dist/a.o' },
+          targets: {
+            bad: { kind: 'obj', entry: '../escape.ts', out: 'dist/a.o' },
+          },
         },
       }),
     ).toThrow(/must stay inside the project/);
