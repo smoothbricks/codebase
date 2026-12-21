@@ -398,7 +398,7 @@ pub fn publish_missing(
         if has_claim_30 {
             return PublishPlan::RefuseClaimMismatch;
         } else {
-            return publish_missing_build(missing_build_28.clone());
+            return publish_missing_build(missing_build_28);
         }
     }
 }
@@ -484,11 +484,7 @@ pub fn retained_build_publication_plan(
             );
         }
         MainKind::MissingMain => {
-            return publish_missing(
-                missing_build_19.clone(),
-                has_recorded_build_20,
-                has_claim_21,
-            );
+            return publish_missing(missing_build_19, has_recorded_build_20, has_claim_21);
         }
     }
 }

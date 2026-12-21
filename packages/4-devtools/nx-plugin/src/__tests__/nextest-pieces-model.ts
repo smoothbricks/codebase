@@ -51,9 +51,7 @@ export function exc_timed_rest(n_62: number, excl_ser_63: boolean): List<Piece> 
       if (__trmc_last !== null) { __trmc_last.tail = __node; } else { __trmc_head = __node; }
       __trmc_last = __node;
       const __t0: number = pred_83;
-      const __t1: boolean = excl_ser_63;
       n_62 = __t0;
-      excl_ser_63 = __t1;
       continue tail;
     }
   }
@@ -73,13 +71,7 @@ export function ord_shards(n_56: number, excl_exc_57: boolean, excl_named_58: bo
       if (__trmc_last !== null) { __trmc_last.tail = __node; } else { __trmc_head = __node; }
       __trmc_last = __node;
       const __t0: number = pred_89;
-      const __t1: boolean = excl_exc_57;
-      const __t2: boolean = excl_named_58;
-      const __t3: boolean = excl_ser_59;
       n_56 = __t0;
-      excl_exc_57 = __t1;
-      excl_named_58 = __t2;
-      excl_ser_59 = __t3;
       continue tail;
     }
   }
@@ -220,13 +212,18 @@ export function count_selected(pieces_12: List<Piece>, t_13: Test): number {
       case "Con": {
         const head_98 = pieces_12.head;
         const tail_99 = pieces_12.tail;
-        const __t0: List<Piece> = tail_99;
-        const __t1: Test = t_13;
-        const __t2: number = nat_add(__acc__, (selects(head_98, t_13) ? 1 : 0));
-        pieces_12 = __t0;
-        t_13 = __t1;
-        __acc__ = __t2;
-        continue tail;
+        const __mc_0 = selects(head_98, t_13);
+        if (__mc_0) {
+          const __t0: List<Piece> = tail_99;
+          const __t2: number = nat_add(__acc__, 1);
+          pieces_12 = __t0;
+          __acc__ = __t2;
+          continue tail;
+        } else {
+          const __t0: List<Piece> = tail_99;
+          pieces_12 = __t0;
+          continue tail;
+        }
       }
     }
   }
@@ -255,9 +252,7 @@ export function exc_hash_shards(n_300: number, excl_ser_301: boolean): List<Piec
       if (__trmc_last !== null) { __trmc_last.tail = __node; } else { __trmc_head = __node; }
       __trmc_last = __node;
       const __t0: number = pred_319;
-      const __t1: boolean = excl_ser_301;
       n_300 = __t0;
-      excl_ser_301 = __t1;
       continue tail;
     }
   }

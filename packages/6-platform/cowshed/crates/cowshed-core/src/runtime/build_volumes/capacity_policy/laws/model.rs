@@ -117,7 +117,7 @@ pub fn adopted_capacity_of(landing_25: u64, plan_26: CapacityPlan) -> u64 {
             return landing_25;
         }
         CapacityPlan::GrowToTarget(f0__) => {
-            let target_32: u64 = f0__.clone();
+            let target_32: u64 = *f0__;
             return target_32;
         }
     }

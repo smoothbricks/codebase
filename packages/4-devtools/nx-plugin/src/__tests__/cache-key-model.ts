@@ -262,9 +262,7 @@ export function mem(x_668: number, xs_669: List<number>): boolean {
         if (__mc_0) {
           return true;
         } else {
-          const __t0: number = x_668;
           const __t1: List<number> = tail_893;
-          x_668 = __t0;
           xs_669 = __t1;
           continue tail;
         }
@@ -375,9 +373,7 @@ export function out_of(id_684: number, g_685: List<Tgt>): Out {
             if (__mc_0) {
               return out_873;
             } else {
-              const __t0: number = id_684;
               const __t1: List<Tgt> = tail_862;
-              id_684 = __t0;
               g_685 = __t1;
               continue tail;
             }
@@ -416,16 +412,8 @@ export function in_key(g_346: List<Tgt>, d_347: List<number>, dt_348: List<numbe
         if (__mc_0) {
           return true;
         } else {
-          const __t0: List<Tgt> = g_346;
-          const __t1: List<number> = d_347;
-          const __t2: List<number> = dt_348;
           const __t3: List<Sel> = tail_503;
-          const __t4: number = p_350;
-          g_346 = __t0;
-          d_347 = __t1;
-          dt_348 = __t2;
           sels_349 = __t3;
-          p_350 = __t4;
           continue tail;
         }
       }
@@ -451,27 +439,11 @@ export function out_items(g_211: List<Tgt>, d_212: List<number>, dt_213: List<nu
           const __node: { $: "Con"; head: Item; tail: List<Item> } = { $: "Con", head: { $: "IOut", p: head_333 } as const, tail: NIL };
           if (__trmc_last !== null) { __trmc_last.tail = __node; } else { __trmc_head = __node; }
           __trmc_last = __node;
-          const __t0: List<Tgt> = g_211;
-          const __t1: List<number> = d_212;
-          const __t2: List<number> = dt_213;
-          const __t3: List<Sel> = sels_214;
           const __t4: List<number> = tail_334;
-          g_211 = __t0;
-          d_212 = __t1;
-          dt_213 = __t2;
-          sels_214 = __t3;
           ps_215 = __t4;
           continue tail;
         } else {
-          const __t0: List<Tgt> = g_211;
-          const __t1: List<number> = d_212;
-          const __t2: List<number> = dt_213;
-          const __t3: List<Sel> = sels_214;
           const __t4: List<number> = tail_334;
-          g_211 = __t0;
-          d_212 = __t1;
-          dt_213 = __t2;
-          sels_214 = __t3;
           ps_215 = __t4;
           continue tail;
         }
@@ -532,9 +504,7 @@ export function deps_of(id_704: number, g_705: List<Tgt>): List<number> {
             if (__mc_0) {
               return deps_849;
             } else {
-              const __t0: number = id_704;
               const __t1: List<Tgt> = tail_834;
-              id_704 = __t0;
               g_705 = __t1;
               continue tail;
             }
@@ -559,9 +529,7 @@ export function step(g_531: List<Tgt>, ids_532: List<number>): List<number> {
         const head_698 = ids_532.head;
         const tail_699 = ids_532.tail;
         for (let __c: List<number> = deps_of(head_698, g_531); __c.$ === "Con"; __c = __c.tail) { const __node: { $: "Con"; head: number; tail: List<number> } = { $: "Con", head: __c.head, tail: NIL }; if (__trmc_last !== null) { __trmc_last.tail = __node; } else { __trmc_head = __node; } __trmc_last = __node; }
-        const __t0: List<Tgt> = g_531;
         const __t1: List<number> = tail_699;
-        g_531 = __t0;
         ids_532 = __t1;
         continue tail;
       }
@@ -576,10 +544,8 @@ export function reach_n(fuel_359: number, g_360: List<Tgt>, ids_361: List<number
     } else {
       const pred_521 = fuel_359 - 1;
       const __t0: number = pred_521;
-      const __t1: List<Tgt> = g_360;
       const __t2: List<number> = union(step(g_360, ids_361), ids_361);
       fuel_359 = __t0;
-      g_360 = __t1;
       ids_361 = __t2;
       continue tail;
     }
@@ -817,9 +783,7 @@ export function look(i_250: Item, e_251: List<Row>): number {
             if (__mc_0) {
               return h_382;
             } else {
-              const __t0: Item = i_250;
               const __t1: List<Row> = tail_378;
-              i_250 = __t0;
               e_251 = __t1;
               continue tail;
             }
@@ -843,11 +807,7 @@ export function differs_b(e1_36: List<Row>, e2_37: List<Row>, xs_38: List<Item>)
         if (__mc_0) {
           return true;
         } else {
-          const __t0: List<Row> = e1_36;
-          const __t1: List<Row> = e2_37;
           const __t2: List<Item> = tail_239;
-          e1_36 = __t0;
-          e2_37 = __t1;
           xs_38 = __t2;
           continue tail;
         }
@@ -872,9 +832,7 @@ export function key(e_25: List<Row>, xs_26: List<Item>): List<number> {
         const __node: { $: "Con"; head: number; tail: List<number> } = { $: "Con", head: look(head_257, e_25), tail: NIL };
         if (__trmc_last !== null) { __trmc_last.tail = __node; } else { __trmc_head = __node; }
         __trmc_last = __node;
-        const __t0: List<Row> = e_25;
         const __t1: List<Item> = tail_258;
-        e_25 = __t0;
         xs_26 = __t1;
         continue tail;
       }
@@ -893,11 +851,7 @@ export function agree_b(e1_20: List<Row>, e2_21: List<Row>, xs_22: List<Item>): 
         const tail_264 = xs_22.tail;
         const __mc_0 = (look(head_263, e1_20) === look(head_263, e2_21));
         if (__mc_0) {
-          const __t0: List<Row> = e1_20;
-          const __t1: List<Row> = e2_21;
           const __t2: List<Item> = tail_264;
-          e1_20 = __t0;
-          e2_21 = __t1;
           xs_22 = __t2;
           continue tail;
         } else {
@@ -959,26 +913,14 @@ export function b_viol_p(g_405: List<Tgt>, t_406: Tgt, dt_407: List<number>, ps_
         const tail_569 = ps_408.tail;
         const __mc_0 = b_ok(g_405, t_406, dt_407, head_568);
         if (__mc_0) {
-          const __t0: List<Tgt> = g_405;
-          const __t1: Tgt = t_406;
-          const __t2: List<number> = dt_407;
           const __t3: List<number> = tail_569;
-          g_405 = __t0;
-          t_406 = __t1;
-          dt_407 = __t2;
           ps_408 = __t3;
           continue tail;
         } else {
           const __node: { $: "Con"; head: Viol; tail: List<Viol> } = { $: "Con", head: { $: "Viol", t: id_of(t_406), p: head_568 } as const, tail: NIL };
           if (__trmc_last !== null) { __trmc_last.tail = __node; } else { __trmc_head = __node; }
           __trmc_last = __node;
-          const __t0: List<Tgt> = g_405;
-          const __t1: Tgt = t_406;
-          const __t2: List<number> = dt_407;
           const __t3: List<number> = tail_569;
-          g_405 = __t0;
-          t_406 = __t1;
-          dt_407 = __t2;
           ps_408 = __t3;
           continue tail;
         }
@@ -1010,12 +952,8 @@ export function b_viol_t(g_279: List<Tgt>, ts_280: List<Tgt>, ps_281: List<numbe
         const head_395 = ts_280.head;
         const tail_396 = ts_280.tail;
         for (let __c: List<Viol> = b_viol_p(g_279, head_395, reach_t(g_279, deps_t(head_395)), ps_281); __c.$ === "Con"; __c = __c.tail) { const __node: { $: "Con"; head: Viol; tail: List<Viol> } = { $: "Con", head: __c.head, tail: NIL }; if (__trmc_last !== null) { __trmc_last.tail = __node; } else { __trmc_head = __node; } __trmc_last = __node; }
-        const __t0: List<Tgt> = g_279;
         const __t1: List<Tgt> = tail_396;
-        const __t2: List<number> = ps_281;
-        g_279 = __t0;
         ts_280 = __t1;
-        ps_281 = __t2;
         continue tail;
       }
     }
@@ -1052,26 +990,14 @@ export function u_viol_p(g_424: List<Tgt>, t_425: Tgt, dt_426: List<number>, ps_
         const tail_593 = ps_427.tail;
         const __mc_0 = u_ok(g_424, t_425, dt_426, head_592);
         if (__mc_0) {
-          const __t0: List<Tgt> = g_424;
-          const __t1: Tgt = t_425;
-          const __t2: List<number> = dt_426;
           const __t3: List<number> = tail_593;
-          g_424 = __t0;
-          t_425 = __t1;
-          dt_426 = __t2;
           ps_427 = __t3;
           continue tail;
         } else {
           const __node: { $: "Con"; head: Viol; tail: List<Viol> } = { $: "Con", head: { $: "Viol", t: id_of(t_425), p: head_592 } as const, tail: NIL };
           if (__trmc_last !== null) { __trmc_last.tail = __node; } else { __trmc_head = __node; }
           __trmc_last = __node;
-          const __t0: List<Tgt> = g_424;
-          const __t1: Tgt = t_425;
-          const __t2: List<number> = dt_426;
           const __t3: List<number> = tail_593;
-          g_424 = __t0;
-          t_425 = __t1;
-          dt_426 = __t2;
           ps_427 = __t3;
           continue tail;
         }
@@ -1094,12 +1020,8 @@ export function u_viol_t(g_286: List<Tgt>, ts_287: List<Tgt>, ps_288: List<numbe
         const head_416 = ts_287.head;
         const tail_417 = ts_287.tail;
         for (let __c: List<Viol> = u_viol_p(g_286, head_416, reach_t(g_286, deps_t(head_416)), ps_288); __c.$ === "Con"; __c = __c.tail) { const __node: { $: "Con"; head: Viol; tail: List<Viol> } = { $: "Con", head: __c.head, tail: NIL }; if (__trmc_last !== null) { __trmc_last.tail = __node; } else { __trmc_head = __node; } __trmc_last = __node; }
-        const __t0: List<Tgt> = g_286;
         const __t1: List<Tgt> = tail_417;
-        const __t2: List<number> = ps_288;
-        g_286 = __t0;
         ts_287 = __t1;
-        ps_288 = __t2;
         continue tail;
       }
     }
@@ -1163,9 +1085,7 @@ export function lang_of(id_812: number, g_813: List<Tgt>): Lang {
             if (__mc_0) {
               return lang_911;
             } else {
-              const __t0: number = id_812;
               const __t1: List<Tgt> = tail_901;
-              id_812 = __t0;
               g_813 = __t1;
               continue tail;
             }
@@ -1203,26 +1123,14 @@ export function a_viol_p(g_442: List<Tgt>, t_443: Tgt, dt_444: List<number>, ps_
         const tail_616 = ps_445.tail;
         const __mc_0 = a_ok(g_442, t_443, dt_444, head_615);
         if (__mc_0) {
-          const __t0: List<Tgt> = g_442;
-          const __t1: Tgt = t_443;
-          const __t2: List<number> = dt_444;
           const __t3: List<number> = tail_616;
-          g_442 = __t0;
-          t_443 = __t1;
-          dt_444 = __t2;
           ps_445 = __t3;
           continue tail;
         } else {
           const __node: { $: "Con"; head: Viol; tail: List<Viol> } = { $: "Con", head: { $: "Viol", t: id_of(t_443), p: head_615 } as const, tail: NIL };
           if (__trmc_last !== null) { __trmc_last.tail = __node; } else { __trmc_head = __node; }
           __trmc_last = __node;
-          const __t0: List<Tgt> = g_442;
-          const __t1: Tgt = t_443;
-          const __t2: List<number> = dt_444;
           const __t3: List<number> = tail_616;
-          g_442 = __t0;
-          t_443 = __t1;
-          dt_444 = __t2;
           ps_445 = __t3;
           continue tail;
         }
@@ -1245,12 +1153,8 @@ export function a_viol_t(g_293: List<Tgt>, ts_294: List<Tgt>, ps_295: List<numbe
         const head_434 = ts_294.head;
         const tail_435 = ts_294.tail;
         for (let __c: List<Viol> = a_viol_p(g_293, head_434, reach_t(g_293, deps_t(head_434)), ps_295); __c.$ === "Con"; __c = __c.tail) { const __node: { $: "Con"; head: Viol; tail: List<Viol> } = { $: "Con", head: __c.head, tail: NIL }; if (__trmc_last !== null) { __trmc_last.tail = __node; } else { __trmc_head = __node; } __trmc_last = __node; }
-        const __t0: List<Tgt> = g_293;
         const __t1: List<Tgt> = tail_435;
-        const __t2: List<number> = ps_295;
-        g_293 = __t0;
         ts_294 = __t1;
-        ps_295 = __t2;
         continue tail;
       }
     }

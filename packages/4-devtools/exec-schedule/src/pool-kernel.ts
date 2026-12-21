@@ -83,6 +83,9 @@ function nat_add(a: number, b: number): number {
   if (!(s < 281474976710656)) throw new Error('Nat past 2^48');
   return s;
 }
+function nat_double(a: number): number {
+  return nat_add(a, a);
+}
 function nat_mul(a: number, b: number): number {
   const p = a * b;
   if (!(p < 281474976710656)) throw new Error('Nat past 2^48');
@@ -236,9 +239,7 @@ function insert_asc(x_1588: number, xs_1589: List<number>): List<number> {
             __trmc_head = __node;
           }
           __trmc_last = __node;
-          const __t0: number = x_1588;
           const __t1: List<number> = tail_1996;
-          x_1588 = __t0;
           xs_1589 = __t1;
           continue tail;
         }
@@ -343,11 +344,9 @@ function keeps_finishing_desc_go(
           const __t0: List<number> = tail_1976;
           const __t1: boolean = (hi_1618 > head_1975 ? hi_1618 - head_1975 : 0) <= idle_ms_1619;
           const __t2: number = head_1975;
-          const __t3: number = idle_ms_1619;
           rest_1616 = __t0;
           ok_1617 = __t1;
           hi_1618 = __t2;
-          idle_ms_1619 = __t3;
           continue tail;
         } else {
           return false;
@@ -402,9 +401,7 @@ function insert_desc(x_1631: number, xs_1632: List<number>): List<number> {
             __trmc_head = __node;
           }
           __trmc_last = __node;
-          const __t0: number = x_1631;
           const __t1: List<number> = tail_1982;
-          x_1631 = __t0;
           xs_1632 = __t1;
           continue tail;
         }
@@ -472,13 +469,9 @@ function find_liveness_go(
           lpt_ends_desc(walls_desc_774, replicate_zero(__v0 > 1 ? __v0 : 1), NIL),
           idle_ms_775,
         );
-        const __t2: List<number> = walls_desc_774;
-        const __t3: number = idle_ms_775;
         const __t4: number = nat_add(cur_776, 1);
         remaining_772 = __t0;
         done_773 = __t1;
-        walls_desc_774 = __t2;
-        idle_ms_775 = __t3;
         cur_776 = __t4;
         continue tail;
       }
@@ -556,23 +549,11 @@ function find_within_go(
         const __t0: number = pred_1244;
         const __t1: boolean = false;
         const __t2: boolean = false;
-        const __t3: List<number> = walls_desc_754;
-        const __t4: number = target_ms_755;
-        const __t5: number = cur_756;
         const __t6: number = lpt_makespan(walls_desc_754, cur_756);
-        const __t7: number = best_t_758;
-        const __t8: number = best_w_759;
-        const __t9: boolean = has_best_760;
         steps_751 = __t0;
         phase_752 = __t1;
         hit_753 = __t2;
-        walls_desc_754 = __t3;
-        target_ms_755 = __t4;
-        cur_756 = __t5;
         wall_757 = __t6;
-        best_t_758 = __t7;
-        best_w_759 = __t8;
-        has_best_760 = __t9;
         continue tail;
       } else {
         if (hit_753) {
@@ -583,20 +564,14 @@ function find_within_go(
           const __t0: number = pred_1244;
           const __t1: boolean = wall_757 > target_ms_755;
           const __t2: boolean = wall_757 <= target_ms_755;
-          const __t3: List<number> = walls_desc_754;
-          const __t4: number = target_ms_755;
           const __t5: number = wall_757 <= target_ms_755 ? cur_756 : nat_add(cur_756, 1);
-          const __t6: number = wall_757;
           const __t7: number = find_within_next_t(c1__, cur_756, best_t_758);
           const __t8: number = find_within_next_w(c1__, wall_757, best_w_759);
           const __t9: boolean = true;
           steps_751 = __t0;
           phase_752 = __t1;
           hit_753 = __t2;
-          walls_desc_754 = __t3;
-          target_ms_755 = __t4;
           cur_756 = __t5;
-          wall_757 = __t6;
           best_t_758 = __t7;
           best_w_759 = __t8;
           has_best_760 = __t9;
@@ -618,7 +593,7 @@ export function fewest_threads_within(walls_desc_683: List<number>, want_684: nu
       const __v0: number = want_684 > 1 ? want_684 : 1;
       const __v1: number = nat_list_len({ $: 'Con', head: head_739, tail: tail_740 });
       return find_within_go(
-        nat_add(nat_mul(__v0 < __v1 ? __v0 : __v1, 2), 1),
+        nat_add(nat_double(__v0 < __v1 ? __v0 : __v1), 1),
         true,
         false,
         { $: 'Con', head: head_739, tail: tail_740 },
@@ -787,10 +762,8 @@ function place_lend(queue_842: List<Ask>, new_left_843: number): number {
           return __acc__;
         } else {
           const __t0: List<Ask> = tail_1308;
-          const __t1: number = new_left_843;
           const __t2: number = nat_add(__acc__, 1);
           queue_842 = __t0;
-          new_left_843 = __t1;
           __acc__ = __t2;
           continue tail;
         }
@@ -861,8 +834,8 @@ function stage_after(
   cap_kib_885: number,
   held_kib_886: number,
 ): StageResult {
-  let __trmc_head: List<StageGrant> = NIL;
-  let __trmc_last: { $: 'Con'; head: StageGrant; tail: List<StageGrant> } | null = null;
+  let __trmc_head_0: List<StageGrant> = NIL;
+  let __trmc_last_0: { $: 'Con'; head: StageGrant; tail: List<StageGrant> } | null = null;
   tail: for (;;) {
     switch (rest_881.$) {
       case 'Nil': {
@@ -876,11 +849,11 @@ function stage_after(
               free_slots: free_slots_883,
               held_kib: held_kib_886,
             };
-            if (__trmc_last !== null) {
-              __trmc_last.tail = __res.grants;
+            if (__trmc_last_0 !== null) {
+              __trmc_last_0.tail = __res.grants;
               return {
                 $: 'StageResult',
-                grants: __trmc_head,
+                grants: __trmc_head_0,
                 waiting: __res.waiting,
                 free_slots: __res.free_slots,
                 held_kib: __res.held_kib,
@@ -904,11 +877,11 @@ function stage_after(
               free_slots: free_slots_883 > slots_1394 ? free_slots_883 - slots_1394 : 0,
               held_kib: nat_add(held_kib_886, mem_kib_1395),
             };
-            if (__trmc_last !== null) {
-              __trmc_last.tail = __res.grants;
+            if (__trmc_last_0 !== null) {
+              __trmc_last_0.tail = __res.grants;
               return {
                 $: 'StageResult',
-                grants: __trmc_head,
+                grants: __trmc_head_0,
                 waiting: __res.waiting,
                 free_slots: __res.free_slots,
                 held_kib: __res.held_kib,
@@ -931,11 +904,11 @@ function stage_after(
               free_slots: free_slots_883,
               held_kib: held_kib_886,
             };
-            if (__trmc_last !== null) {
-              __trmc_last.tail = __res.grants;
+            if (__trmc_last_0 !== null) {
+              __trmc_last_0.tail = __res.grants;
               return {
                 $: 'StageResult',
-                grants: __trmc_head,
+                grants: __trmc_head_0,
                 waiting: __res.waiting,
                 free_slots: __res.free_slots,
                 held_kib: __res.held_kib,
@@ -948,17 +921,17 @@ function stage_after(
             const id_1416: number = grant_1412.id;
             const slots_1417: number = grant_1412.slots;
             const mem_kib_1418: number = grant_1412.mem_kib;
-            const __node: { $: 'Con'; head: StageGrant; tail: List<StageGrant> } = {
+            const __node_0: { $: 'Con'; head: StageGrant; tail: List<StageGrant> } = {
               $: 'Con',
               head: { $: 'StageGrant', id: id_1416, slots: slots_1417, mem_kib: mem_kib_1418 },
               tail: NIL,
             };
-            if (__trmc_last !== null) {
-              __trmc_last.tail = __node;
+            if (__trmc_last_0 !== null) {
+              __trmc_last_0.tail = __node_0;
             } else {
-              __trmc_head = __node;
+              __trmc_head_0 = __node_0;
             }
-            __trmc_last = __node;
+            __trmc_last_0 = __node_0;
             const __t0: List<StageAsk> = tail_1404;
             const __t1: StageStep = stage_step(
               head_1403,
@@ -968,14 +941,10 @@ function stage_after(
               nat_add(held_kib_886, mem_kib_1418),
             );
             const __t2: number = free_slots_883 > slots_1417 ? free_slots_883 - slots_1417 : 0;
-            const __t3: boolean = has_mem_884;
-            const __t4: number = cap_kib_885;
             const __t5: number = nat_add(held_kib_886, mem_kib_1418);
             rest_881 = __t0;
             st_882 = __t1;
             free_slots_883 = __t2;
-            has_mem_884 = __t3;
-            cap_kib_885 = __t4;
             held_kib_886 = __t5;
             continue tail;
           }
@@ -1023,8 +992,8 @@ export function release_holder(
   held_kib_510: number,
   hs_511: List<Holder>,
 ): ReleaseResult {
-  let __trmc_head: List<Holder> = NIL;
-  let __trmc_last: { $: 'Con'; head: Holder; tail: List<Holder> } | null = null;
+  let __trmc_head_3: List<Holder> = NIL;
+  let __trmc_last_3: { $: 'Con'; head: Holder; tail: List<Holder> } | null = null;
   tail: for (;;) {
     switch (hs_511.$) {
       case 'Nil': {
@@ -1035,14 +1004,14 @@ export function release_holder(
           held_kib: held_kib_510,
           holders: NIL,
         };
-        if (__trmc_last !== null) {
-          __trmc_last.tail = __res.holders;
+        if (__trmc_last_3 !== null) {
+          __trmc_last_3.tail = __res.holders;
           return {
             $: 'ReleaseResult',
             released: __res.released,
             free: __res.free,
             held_kib: __res.held_kib,
-            holders: __trmc_head,
+            holders: __trmc_head_3,
           };
         }
         return __res;
@@ -1063,36 +1032,30 @@ export function release_holder(
             held_kib: held_kib_510 > charge_kib_960 ? held_kib_510 - charge_kib_960 : 0,
             holders: tail_953,
           };
-          if (__trmc_last !== null) {
-            __trmc_last.tail = __res.holders;
+          if (__trmc_last_3 !== null) {
+            __trmc_last_3.tail = __res.holders;
             return {
               $: 'ReleaseResult',
               released: __res.released,
               free: __res.free,
               held_kib: __res.held_kib,
-              holders: __trmc_head,
+              holders: __trmc_head_3,
             };
           }
           return __res;
         } else {
-          const __node: { $: 'Con'; head: Holder; tail: List<Holder> } = {
+          const __node_3: { $: 'Con'; head: Holder; tail: List<Holder> } = {
             $: 'Con',
             head: { $: 'Holder', id: id_958, tokens: tokens_959, charge_kib: charge_kib_960, exclusive: exclusive_961 },
             tail: NIL,
           };
-          if (__trmc_last !== null) {
-            __trmc_last.tail = __node;
+          if (__trmc_last_3 !== null) {
+            __trmc_last_3.tail = __node_3;
           } else {
-            __trmc_head = __node;
+            __trmc_head_3 = __node_3;
           }
-          __trmc_last = __node;
-          const __t0: number = id_508;
-          const __t1: number = free_509;
-          const __t2: number = held_kib_510;
+          __trmc_last_3 = __node_3;
           const __t3: List<Holder> = tail_953;
-          id_508 = __t0;
-          free_509 = __t1;
-          held_kib_510 = __t2;
           hs_511 = __t3;
           continue tail;
         }
@@ -1114,9 +1077,7 @@ function nat_in(x_1470: number, xs_1471: List<number>): boolean {
         if (__mc_0) {
           return true;
         } else {
-          const __t0: number = x_1470;
           const __t1: List<number> = tail_1692;
-          x_1470 = __t0;
           xs_1471 = __t1;
           continue tail;
         }
@@ -1137,9 +1098,7 @@ function locks_disjoint(a_238: List<number>, b_239: List<number>): boolean {
         const __mc_0: boolean = !nat_in(head_1463, b_239);
         if (__mc_0) {
           const __t0: List<number> = tail_1464;
-          const __t1: List<number> = b_239;
           a_238 = __t0;
-          b_239 = __t1;
           continue tail;
         } else {
           return false;
@@ -1680,8 +1639,8 @@ function admit_after(
   allow_backfill_1532: boolean,
   wait_acc_1533: WaitReason,
 ): AdmitResult {
-  let __trmc_head: List<Grant> = NIL;
-  let __trmc_last: { $: 'Con'; head: Grant; tail: List<Grant> } | null = null;
+  let __trmc_head_0: List<Grant> = NIL;
+  let __trmc_last_0: { $: 'Con'; head: Grant; tail: List<Grant> } | null = null;
   tail: for (;;) {
     switch (rest_1523.$) {
       case 'Nil': {
@@ -1696,11 +1655,11 @@ function admit_after(
               free: free_1525,
               held_kib: held_kib_1528,
             };
-            if (__trmc_last !== null) {
-              __trmc_last.tail = __res.grants;
+            if (__trmc_last_0 !== null) {
+              __trmc_last_0.tail = __res.grants;
               return {
                 $: 'AdmitResult',
-                grants: __trmc_head,
+                grants: __trmc_head_0,
                 waiting: __res.waiting,
                 needs_cpu: __res.needs_cpu,
                 free: __res.free,
@@ -1719,11 +1678,11 @@ function admit_after(
               free: free_1525,
               held_kib: held_kib_1528,
             };
-            if (__trmc_last !== null) {
-              __trmc_last.tail = __res.grants;
+            if (__trmc_last_0 !== null) {
+              __trmc_last_0.tail = __res.grants;
               return {
                 $: 'AdmitResult',
-                grants: __trmc_head,
+                grants: __trmc_head_0,
                 waiting: __res.waiting,
                 needs_cpu: __res.needs_cpu,
                 free: __res.free,
@@ -1758,11 +1717,11 @@ function admit_after(
               free: free_1525 > tokens_1762 ? free_1525 - tokens_1762 : 0,
               held_kib: nat_add(held_kib_1528, charge_kib_1763),
             };
-            if (__trmc_last !== null) {
-              __trmc_last.tail = __res.grants;
+            if (__trmc_last_0 !== null) {
+              __trmc_last_0.tail = __res.grants;
               return {
                 $: 'AdmitResult',
-                grants: __trmc_head,
+                grants: __trmc_head_0,
                 waiting: __res.waiting,
                 needs_cpu: __res.needs_cpu,
                 free: __res.free,
@@ -1789,11 +1748,11 @@ function admit_after(
                   free: free_1525,
                   held_kib: held_kib_1528,
                 };
-                if (__trmc_last !== null) {
-                  __trmc_last.tail = __res.grants;
+                if (__trmc_last_0 !== null) {
+                  __trmc_last_0.tail = __res.grants;
                   return {
                     $: 'AdmitResult',
-                    grants: __trmc_head,
+                    grants: __trmc_head_0,
                     waiting: __res.waiting,
                     needs_cpu: __res.needs_cpu,
                     free: __res.free,
@@ -1811,11 +1770,11 @@ function admit_after(
                   free: free_1525,
                   held_kib: held_kib_1528,
                 };
-                if (__trmc_last !== null) {
-                  __trmc_last.tail = __res.grants;
+                if (__trmc_last_0 !== null) {
+                  __trmc_last_0.tail = __res.grants;
                   return {
                     $: 'AdmitResult',
-                    grants: __trmc_head,
+                    grants: __trmc_head_0,
                     waiting: __res.waiting,
                     needs_cpu: __res.needs_cpu,
                     free: __res.free,
@@ -1837,23 +1796,11 @@ function admit_after(
                     active_locks_1530,
                     false,
                   );
-                  const __t2: number = free_1525;
-                  const __t3: boolean = has_mem_1526;
-                  const __t4: number = cap_kib_1527;
-                  const __t5: number = held_kib_1528;
-                  const __t6: number = holders_1529;
-                  const __t7: List<number> = active_locks_1530;
                   const __t8: boolean = false;
                   const __t9: boolean = true;
                   const __t10: WaitReason = first_wait(wait_acc_1533, { $: 'WaitMemory' });
                   rest_1523 = __t0;
                   st_1524 = __t1;
-                  free_1525 = __t2;
-                  has_mem_1526 = __t3;
-                  cap_kib_1527 = __t4;
-                  held_kib_1528 = __t5;
-                  holders_1529 = __t6;
-                  active_locks_1530 = __t7;
                   lendable_1531 = __t8;
                   allow_backfill_1532 = __t9;
                   wait_acc_1533 = __t10;
@@ -1867,11 +1814,11 @@ function admit_after(
                     free: free_1525,
                     held_kib: held_kib_1528,
                   };
-                  if (__trmc_last !== null) {
-                    __trmc_last.tail = __res.grants;
+                  if (__trmc_last_0 !== null) {
+                    __trmc_last_0.tail = __res.grants;
                     return {
                       $: 'AdmitResult',
-                      grants: __trmc_head,
+                      grants: __trmc_head_0,
                       waiting: __res.waiting,
                       needs_cpu: __res.needs_cpu,
                       free: __res.free,
@@ -1890,11 +1837,11 @@ function admit_after(
                   free: free_1525,
                   held_kib: held_kib_1528,
                 };
-                if (__trmc_last !== null) {
-                  __trmc_last.tail = __res.grants;
+                if (__trmc_last_0 !== null) {
+                  __trmc_last_0.tail = __res.grants;
                   return {
                     $: 'AdmitResult',
-                    grants: __trmc_head,
+                    grants: __trmc_head_0,
                     waiting: __res.waiting,
                     needs_cpu: __res.needs_cpu,
                     free: __res.free,
@@ -1912,11 +1859,11 @@ function admit_after(
                   free: free_1525,
                   held_kib: held_kib_1528,
                 };
-                if (__trmc_last !== null) {
-                  __trmc_last.tail = __res.grants;
+                if (__trmc_last_0 !== null) {
+                  __trmc_last_0.tail = __res.grants;
                   return {
                     $: 'AdmitResult',
-                    grants: __trmc_head,
+                    grants: __trmc_head_0,
                     waiting: __res.waiting,
                     needs_cpu: __res.needs_cpu,
                     free: __res.free,
@@ -1934,11 +1881,11 @@ function admit_after(
                   free: free_1525,
                   held_kib: held_kib_1528,
                 };
-                if (__trmc_last !== null) {
-                  __trmc_last.tail = __res.grants;
+                if (__trmc_last_0 !== null) {
+                  __trmc_last_0.tail = __res.grants;
                   return {
                     $: 'AdmitResult',
-                    grants: __trmc_head,
+                    grants: __trmc_head_0,
                     waiting: __res.waiting,
                     needs_cpu: __res.needs_cpu,
                     free: __res.free,
@@ -1964,25 +1911,11 @@ function admit_after(
               active_locks_1530,
               c0__,
             );
-            const __t2: number = free_1525;
-            const __t3: boolean = has_mem_1526;
-            const __t4: number = cap_kib_1527;
-            const __t5: number = held_kib_1528;
-            const __t6: number = holders_1529;
-            const __t7: List<number> = active_locks_1530;
             const __t8: boolean = c0__;
-            const __t9: boolean = allow_backfill_1532;
             const __t10: WaitReason = first_wait(wait_acc_1533, reason_1780);
             rest_1523 = __t0;
             st_1524 = __t1;
-            free_1525 = __t2;
-            has_mem_1526 = __t3;
-            cap_kib_1527 = __t4;
-            held_kib_1528 = __t5;
-            holders_1529 = __t6;
-            active_locks_1530 = __t7;
             lendable_1531 = __t8;
-            allow_backfill_1532 = __t9;
             wait_acc_1533 = __t10;
             continue tail;
           }
@@ -2015,11 +1948,11 @@ function admit_after(
                 free: free_1525 > tokens_1884 ? free_1525 - tokens_1884 : 0,
                 held_kib: nat_add(held_kib_1528, charge_kib_1885),
               };
-              if (__trmc_last !== null) {
-                __trmc_last.tail = __res.grants;
+              if (__trmc_last_0 !== null) {
+                __trmc_last_0.tail = __res.grants;
                 return {
                   $: 'AdmitResult',
-                  grants: __trmc_head,
+                  grants: __trmc_head_0,
                   waiting: __res.waiting,
                   needs_cpu: __res.needs_cpu,
                   free: __res.free,
@@ -2029,7 +1962,7 @@ function admit_after(
               return __res;
             } else {
               const c1__: List<number> = locks_union(locks_1887, active_locks_1530);
-              const __node: { $: 'Con'; head: Grant; tail: List<Grant> } = {
+              const __node_0: { $: 'Con'; head: Grant; tail: List<Grant> } = {
                 $: 'Con',
                 head: {
                   $: 'Grant',
@@ -2041,12 +1974,12 @@ function admit_after(
                 },
                 tail: NIL,
               };
-              if (__trmc_last !== null) {
-                __trmc_last.tail = __node;
+              if (__trmc_last_0 !== null) {
+                __trmc_last_0.tail = __node_0;
               } else {
-                __trmc_head = __node;
+                __trmc_head_0 = __node_0;
               }
-              __trmc_last = __node;
+              __trmc_last_0 = __node_0;
               const __t0: List<Ask> = tail_1777;
               const __t1: Step = admit_step(
                 head_1776,
@@ -2059,25 +1992,15 @@ function admit_after(
                 lendable_1531,
               );
               const __t2: number = free_1525 > tokens_1884 ? free_1525 - tokens_1884 : 0;
-              const __t3: boolean = has_mem_1526;
-              const __t4: number = cap_kib_1527;
               const __t5: number = nat_add(held_kib_1528, charge_kib_1885);
               const __t6: number = nat_add(holders_1529, 1);
               const __t7: List<number> = c1__;
-              const __t8: boolean = lendable_1531;
-              const __t9: boolean = allow_backfill_1532;
-              const __t10: WaitReason = wait_acc_1533;
               rest_1523 = __t0;
               st_1524 = __t1;
               free_1525 = __t2;
-              has_mem_1526 = __t3;
-              cap_kib_1527 = __t4;
               held_kib_1528 = __t5;
               holders_1529 = __t6;
               active_locks_1530 = __t7;
-              lendable_1531 = __t8;
-              allow_backfill_1532 = __t9;
-              wait_acc_1533 = __t10;
               continue tail;
             }
           }

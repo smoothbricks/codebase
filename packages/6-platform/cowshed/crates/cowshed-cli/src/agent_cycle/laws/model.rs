@@ -192,16 +192,16 @@ pub fn show_ListRQ(x: &Rc<List<RQ>>) -> String {
 
 pub fn blockers_if(n_45: u64, f_46: bool, rest_47: Rc<List<u64>>) -> Rc<List<u64>> {
     if f_46 {
-        return rest_47.clone();
+        return rest_47;
     } else {
-        return Rc::new(List::Con(n_45, rest_47.clone()));
+        return Rc::new(List::Con(n_45, rest_47));
     }
 }
 
-pub fn blockers_q(mut ts_33: Rc<List<RT>>, mut rest_34: Rc<List<u64>>) -> Rc<List<u64>> {
+pub fn blockers_q(mut ts_33: Rc<List<RT>>, rest_34: Rc<List<u64>>) -> Rc<List<u64>> {
     let mut __trmc_acc: Vec<u64> = Vec::new();
     loop {
-        match &*ts_33.clone() {
+        match &*ts_33 {
             List::Nil => {
                 let mut __res: Rc<List<u64>> = rest_34.clone();
                 while let Some(__h) = __trmc_acc.pop() {
@@ -212,22 +212,18 @@ pub fn blockers_q(mut ts_33: Rc<List<RT>>, mut rest_34: Rc<List<u64>>) -> Rc<Lis
             List::Con(h__, t__) => {
                 let head_36: RT = h__.clone();
                 let tail_37: Rc<List<RT>> = t__.clone();
-                match &head_36.clone() {
+                match &head_36 {
                     RT::RT(f0__, f1__) => {
-                        let num_40: u64 = f0__.clone();
-                        let fenced_41: bool = f1__.clone();
+                        let num_40: u64 = *f0__;
+                        let fenced_41: bool = *f1__;
                         if fenced_41 {
-                            let __t0 = tail_37.clone();
-                            let __t1 = rest_34.clone();
+                            let __t0 = tail_37;
                             ts_33 = __t0;
-                            rest_34 = __t1;
                             continue;
                         } else {
                             __trmc_acc.push(num_40);
-                            let __t0 = tail_37.clone();
-                            let __t1 = rest_34.clone();
+                            let __t0 = tail_37;
                             ts_33 = __t0;
-                            rest_34 = __t1;
                             continue;
                         }
                     }
@@ -240,7 +236,7 @@ pub fn blockers_q(mut ts_33: Rc<List<RT>>, mut rest_34: Rc<List<u64>>) -> Rc<Lis
 pub fn blockers(mut qs_5: Rc<List<RQ>>) -> Rc<List<u64>> {
     let mut __trmc_acc: Vec<u64> = Vec::new();
     loop {
-        match &*qs_5.clone() {
+        match &*qs_5 {
             List::Nil => {
                 let mut __res: Rc<List<u64>> = Rc::new(List::Nil);
                 while let Some(__h) = __trmc_acc.pop() {
@@ -251,18 +247,18 @@ pub fn blockers(mut qs_5: Rc<List<RQ>>) -> Rc<List<u64>> {
             List::Con(h__, t__) => {
                 let head_25: RQ = h__.clone();
                 let tail_26: Rc<List<RQ>> = t__.clone();
-                match &head_25.clone() {
+                match &head_25 {
                     RQ::RQ(_f0__, f1__) => {
                         let tickets_30: Rc<List<RT>> = f1__.clone();
                         {
-                            let mut __c = blockers_q(tickets_30.clone(), Rc::new(List::Nil));
+                            let mut __c = blockers_q(tickets_30, Rc::new(List::Nil));
                             while let List::Con(__h, __t) = &*__c {
                                 __trmc_acc.push(__h.clone());
                                 let __n = __t.clone();
                                 __c = __n;
                             }
                         }
-                        let __t0 = tail_26.clone();
+                        let __t0 = tail_26;
                         qs_5 = __t0;
                         continue;
                     }
@@ -329,11 +325,11 @@ pub fn is_nil(xs_64: Rc<List<u64>>) -> bool {
 }
 
 pub fn refuses(qs_58: Rc<List<RQ>>) -> bool {
-    return not(is_nil(blockers(qs_58.clone())));
+    return not(is_nil(blockers(qs_58)));
 }
 
 pub fn read_fences(qs_50: Rc<List<RQ>>) -> bool {
-    return fenced_now(read_of(refuses(qs_50.clone())), true);
+    return fenced_now(read_of(refuses(qs_50)), true);
 }
 
 pub fn law_a_held_turn_refuses(

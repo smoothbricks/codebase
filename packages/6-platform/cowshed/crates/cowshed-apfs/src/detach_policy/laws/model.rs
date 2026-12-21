@@ -176,7 +176,7 @@ pub fn decide_dissent_normal(intent_75: Intent, expired_76: bool) -> DissentActi
 pub fn decide_dissent_mode(intent_70: Intent, mode_71: Mode, expired_72: bool) -> DissentAction {
     match &mode_71 {
         Mode::Normal => {
-            return decide_dissent_normal(intent_70.clone(), expired_72);
+            return decide_dissent_normal(intent_70, expired_72);
         }
         Mode::ForceAfterGrace => {
             return DissentAction::ReturnError;
@@ -191,7 +191,7 @@ pub fn decide_dissent(
     expired_29: bool,
 ) -> DissentAction {
     if dissented_28 {
-        return decide_dissent_mode(intent_26.clone(), mode_27.clone(), expired_29);
+        return decide_dissent_mode(intent_26, mode_27, expired_29);
     } else {
         return DissentAction::ReturnError;
     }
