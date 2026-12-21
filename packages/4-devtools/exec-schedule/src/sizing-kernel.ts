@@ -132,71 +132,6 @@ function opt_add(o_743: OptNat, at_744: number): OptNat {
   }
 }
 
-function armed_bounds(
-  idle_ms_754: OptNat,
-  max_cpu_755: OptNat,
-  fixture_ms_756: OptNat,
-  total_ms_757: OptNat,
-  at_758: number,
-  wall_at_759: number,
-  testing_760: boolean,
-  fixture_761: boolean,
-): BoundsState {
-  return {
-    $: 'BoundsState',
-    idle: opt_if(testing_760, opt_add(idle_ms_754, at_758), { $: 'OptNone' }),
-    cpu_active_ceiling: opt_if(testing_760, opt_add(max_cpu_755, at_758), { $: 'OptNone' }),
-    cpu_active_remaining: max_cpu_755,
-    cpu_extended: false,
-    fixture: opt_if(fixture_761, opt_add(fixture_ms_756, wall_at_759), { $: 'OptNone' }),
-    total: opt_add(total_ms_757, wall_at_759),
-    queued: false,
-    holds: { $: 'OptNone' },
-    idle_remaining: idle_ms_754,
-    admission_waiting: false,
-  };
-}
-
-function step_spawn(
-  idle_ms_213: OptNat,
-  max_cpu_214: OptNat,
-  fixture_ms_215: OptNat,
-  total_ms_216: OptNat,
-  at_217: number,
-  wall_at_218: number,
-  testing_219: boolean,
-  fixture_220: boolean,
-  queued_221: boolean,
-  fixture_first_222: boolean,
-): BoundsState {
-  if (queued_221) {
-    return {
-      $: 'BoundsState',
-      idle: { $: 'OptNone' },
-      cpu_active_ceiling: { $: 'OptNone' },
-      cpu_active_remaining: max_cpu_214,
-      cpu_extended: false,
-      fixture: opt_if(fixture_first_222, opt_add(fixture_ms_215, wall_at_218), { $: 'OptNone' }),
-      total: { $: 'OptNone' },
-      queued: true,
-      holds: { $: 'OptSome', v: 0 },
-      idle_remaining: idle_ms_213,
-      admission_waiting: false,
-    };
-  } else {
-    return armed_bounds(
-      idle_ms_213,
-      max_cpu_214,
-      fixture_ms_215,
-      total_ms_216,
-      at_217,
-      wall_at_218,
-      testing_219,
-      fixture_220,
-    );
-  }
-}
-
 function opt_or(o_54: OptNat, fallback_55: number): number {
   switch (o_54.$) {
     case 'OptNone': {
@@ -222,176 +157,6 @@ export function effective_cpu_active_ms(idle_ms_58: OptNat, cpu_active_ms_59: Op
   }
 }
 
-function step_granted_queued(
-  idle_ms_965: OptNat,
-  max_cpu_966: OptNat,
-  fixture_ms_967: OptNat,
-  total_ms_968: OptNat,
-  at_969: number,
-  wall_at_970: number,
-  testing_971: boolean,
-  fixture_972: boolean,
-  aw_973: boolean,
-): BoundsState {
-  const c0__: boolean = !aw_973;
-  const c1__: boolean = c0__ && testing_971;
-  return {
-    $: 'BoundsState',
-    idle: opt_if(c1__, opt_add(idle_ms_965, at_969), { $: 'OptNone' }),
-    cpu_active_ceiling: opt_if(c1__, opt_add(max_cpu_966, at_969), { $: 'OptNone' }),
-    cpu_active_remaining: max_cpu_966,
-    cpu_extended: false,
-    fixture: opt_if(fixture_972, opt_add(fixture_ms_967, wall_at_970), { $: 'OptNone' }),
-    total: opt_add(total_ms_968, wall_at_970),
-    queued: false,
-    holds: { $: 'OptSome', v: 1 },
-    idle_remaining: idle_ms_965,
-    admission_waiting: aw_973,
-  };
-}
-
-function step_granted_active(
-  idle_986: OptNat,
-  cac_987: OptNat,
-  car_988: OptNat,
-  ce_989: boolean,
-  fix_990: OptNat,
-  tot_991: OptNat,
-  h_992: number,
-  ir_993: OptNat,
-  aw_994: boolean,
-  at_995: number,
-  testing_996: boolean,
-  resume_997: boolean,
-): BoundsState {
-  return {
-    $: 'BoundsState',
-    idle: opt_if(resume_997, opt_add(ir_993, at_995), idle_986),
-    cpu_active_ceiling: opt_if(resume_997, opt_add(car_988, at_995), cac_987),
-    cpu_active_remaining: car_988,
-    cpu_extended: ce_989,
-    fixture: fix_990,
-    total: tot_991,
-    queued: false,
-    holds: { $: 'OptSome', v: nat_add(h_992, 1) },
-    idle_remaining: ir_993,
-    admission_waiting: aw_994,
-  };
-}
-
-function step_granted_hold(
-  q_707: boolean,
-  idle_708: OptNat,
-  cac_709: OptNat,
-  car_710: OptNat,
-  ce_711: boolean,
-  fix_712: OptNat,
-  tot_713: OptNat,
-  h_714: number,
-  ir_715: OptNat,
-  aw_716: boolean,
-  idle_ms_717: OptNat,
-  max_cpu_718: OptNat,
-  fixture_ms_719: OptNat,
-  total_ms_720: OptNat,
-  at_721: number,
-  wall_at_722: number,
-  testing_723: boolean,
-  fixture_724: boolean,
-): BoundsState {
-  if (q_707) {
-    return step_granted_queued(
-      idle_ms_717,
-      max_cpu_718,
-      fixture_ms_719,
-      total_ms_720,
-      at_721,
-      wall_at_722,
-      testing_723,
-      fixture_724,
-      aw_716,
-    );
-  } else {
-    return step_granted_active(
-      idle_708,
-      cac_709,
-      car_710,
-      ce_711,
-      fix_712,
-      tot_713,
-      h_714,
-      ir_715,
-      aw_716,
-      at_721,
-      testing_723,
-      h_714 === 0 && !aw_716 && testing_723,
-    );
-  }
-}
-
-function step_granted(
-  b_242: BoundsState,
-  idle_ms_243: OptNat,
-  max_cpu_244: OptNat,
-  fixture_ms_245: OptNat,
-  total_ms_246: OptNat,
-  at_247: number,
-  wall_at_248: number,
-  testing_249: boolean,
-  fixture_250: boolean,
-): BoundsState {
-  const idle_667: OptNat = b_242.idle;
-  const cpu_active_ceiling_668: OptNat = b_242.cpu_active_ceiling;
-  const cpu_active_remaining_669: OptNat = b_242.cpu_active_remaining;
-  const cpu_extended_670: boolean = b_242.cpu_extended;
-  const fixture_671: OptNat = b_242.fixture;
-  const total_672: OptNat = b_242.total;
-  const queued_673: boolean = b_242.queued;
-  const holds_674: OptNat = b_242.holds;
-  const idle_remaining_675: OptNat = b_242.idle_remaining;
-  const admission_waiting_676: boolean = b_242.admission_waiting;
-  switch (holds_674.$) {
-    case 'OptNone': {
-      return {
-        $: 'BoundsState',
-        idle: idle_667,
-        cpu_active_ceiling: cpu_active_ceiling_668,
-        cpu_active_remaining: cpu_active_remaining_669,
-        cpu_extended: cpu_extended_670,
-        fixture: fixture_671,
-        total: total_672,
-        queued: queued_673,
-        holds: { $: 'OptNone' },
-        idle_remaining: idle_remaining_675,
-        admission_waiting: admission_waiting_676,
-      };
-    }
-    case 'OptSome': {
-      const v_688: number = holds_674.v;
-      return step_granted_hold(
-        queued_673,
-        idle_667,
-        cpu_active_ceiling_668,
-        cpu_active_remaining_669,
-        cpu_extended_670,
-        fixture_671,
-        total_672,
-        v_688,
-        idle_remaining_675,
-        admission_waiting_676,
-        idle_ms_243,
-        max_cpu_244,
-        fixture_ms_245,
-        total_ms_246,
-        at_247,
-        wall_at_248,
-        testing_249,
-        fixture_250,
-      );
-    }
-  }
-}
-
 function opt_sub_or(o_638: OptNat, at_639: number, fallback_640: OptNat): OptNat {
   switch (o_638.$) {
     case 'OptNone': {
@@ -400,85 +165,6 @@ function opt_sub_or(o_638: OptNat, at_639: number, fallback_640: OptNat): OptNat
     case 'OptSome': {
       const v_1144: number = o_638.v;
       return { $: 'OptSome', v: v_1144 > at_639 ? v_1144 - at_639 : 0 };
-    }
-  }
-}
-
-function step_released(b_257: BoundsState, at_258: number): BoundsState {
-  const idle_591: OptNat = b_257.idle;
-  const cpu_active_ceiling_592: OptNat = b_257.cpu_active_ceiling;
-  const cpu_active_remaining_593: OptNat = b_257.cpu_active_remaining;
-  const cpu_extended_594: boolean = b_257.cpu_extended;
-  const fixture_595: OptNat = b_257.fixture;
-  const total_596: OptNat = b_257.total;
-  const queued_597: boolean = b_257.queued;
-  const holds_598: OptNat = b_257.holds;
-  const idle_remaining_599: OptNat = b_257.idle_remaining;
-  const admission_waiting_600: boolean = b_257.admission_waiting;
-  switch (holds_598.$) {
-    case 'OptNone': {
-      return {
-        $: 'BoundsState',
-        idle: idle_591,
-        cpu_active_ceiling: cpu_active_ceiling_592,
-        cpu_active_remaining: cpu_active_remaining_593,
-        cpu_extended: cpu_extended_594,
-        fixture: fixture_595,
-        total: total_596,
-        queued: queued_597,
-        holds: { $: 'OptNone' },
-        idle_remaining: idle_remaining_599,
-        admission_waiting: admission_waiting_600,
-      };
-    }
-    case 'OptSome': {
-      const v_612: number = holds_598.v;
-      if (v_612 === 0) {
-        return {
-          $: 'BoundsState',
-          idle: idle_591,
-          cpu_active_ceiling: cpu_active_ceiling_592,
-          cpu_active_remaining: cpu_active_remaining_593,
-          cpu_extended: cpu_extended_594,
-          fixture: fixture_595,
-          total: total_596,
-          queued: queued_597,
-          holds: { $: 'OptSome', v: 0 },
-          idle_remaining: idle_remaining_599,
-          admission_waiting: admission_waiting_600,
-        };
-      } else {
-        const pred_624: number = v_612 - 1;
-        if (pred_624 === 0) {
-          return {
-            $: 'BoundsState',
-            idle: { $: 'OptNone' },
-            cpu_active_ceiling: { $: 'OptNone' },
-            cpu_active_remaining: opt_sub_or(cpu_active_ceiling_592, at_258, cpu_active_remaining_593),
-            cpu_extended: cpu_extended_594,
-            fixture: fixture_595,
-            total: total_596,
-            queued: queued_597,
-            holds: { $: 'OptSome', v: 0 },
-            idle_remaining: opt_sub_or(idle_591, at_258, idle_remaining_599),
-            admission_waiting: admission_waiting_600,
-          };
-        } else {
-          return {
-            $: 'BoundsState',
-            idle: idle_591,
-            cpu_active_ceiling: cpu_active_ceiling_592,
-            cpu_active_remaining: cpu_active_remaining_593,
-            cpu_extended: cpu_extended_594,
-            fixture: fixture_595,
-            total: total_596,
-            queued: queued_597,
-            holds: { $: 'OptSome', v: pred_624 },
-            idle_remaining: idle_remaining_599,
-            admission_waiting: admission_waiting_600,
-          };
-        }
-      }
     }
   }
 }
@@ -495,420 +181,122 @@ function opt_is_zero(o_941: OptNat): boolean {
   }
 }
 
-function step_admission_queue(
-  b_269: BoundsState,
-  at_270: number,
-  waiting_271: boolean,
-  testing_272: boolean,
+function step_prog_or_rep(
+  b_288: BoundsState,
+  idle_ms_289: OptNat,
+  max_cpu_290: OptNat,
+  at_291: number,
+  testing_292: boolean,
+  moved_293: boolean,
+  restart_294: boolean,
 ): BoundsState {
-  const idle_515: OptNat = b_269.idle;
-  const cpu_active_ceiling_516: OptNat = b_269.cpu_active_ceiling;
-  const cpu_active_remaining_517: OptNat = b_269.cpu_active_remaining;
-  const cpu_extended_518: boolean = b_269.cpu_extended;
-  const fixture_519: OptNat = b_269.fixture;
-  const total_520: OptNat = b_269.total;
-  const queued_521: boolean = b_269.queued;
-  const holds_522: OptNat = b_269.holds;
-  const idle_remaining_523: OptNat = b_269.idle_remaining;
-  const admission_waiting_524: boolean = b_269.admission_waiting;
-  if (admission_waiting_524) {
-    if (waiting_271) {
+  const idle_463: OptNat = b_288.idle;
+  const cpu_active_ceiling_464: OptNat = b_288.cpu_active_ceiling;
+  const cpu_active_remaining_465: OptNat = b_288.cpu_active_remaining;
+  const cpu_extended_466: boolean = b_288.cpu_extended;
+  const fixture_467: OptNat = b_288.fixture;
+  const total_468: OptNat = b_288.total;
+  const queued_469: boolean = b_288.queued;
+  const holds_470: OptNat = b_288.holds;
+  const idle_remaining_471: OptNat = b_288.idle_remaining;
+  const admission_waiting_472: boolean = b_288.admission_waiting;
+  if (queued_469) {
+    if (moved_293) {
       return {
         $: 'BoundsState',
-        idle: idle_515,
-        cpu_active_ceiling: cpu_active_ceiling_516,
-        cpu_active_remaining: cpu_active_remaining_517,
-        cpu_extended: cpu_extended_518,
-        fixture: fixture_519,
-        total: total_520,
-        queued: queued_521,
-        holds: holds_522,
-        idle_remaining: idle_remaining_523,
-        admission_waiting: true,
-      };
-    } else {
-      const c0__: boolean = !queued_521;
-      const c1__: boolean = opt_is_zero(holds_522);
-      const c2__: boolean = !c1__;
-      const c3__: boolean = c2__ && testing_272;
-      const c4__: boolean = c0__ && c3__;
-      return {
-        $: 'BoundsState',
-        idle: opt_if(c4__, opt_add(idle_remaining_523, at_270), { $: 'OptNone' }),
-        cpu_active_ceiling: opt_if(c4__, opt_add(cpu_active_remaining_517, at_270), { $: 'OptNone' }),
-        cpu_active_remaining: cpu_active_remaining_517,
-        cpu_extended: cpu_extended_518,
-        fixture: fixture_519,
-        total: total_520,
-        queued: queued_521,
-        holds: holds_522,
-        idle_remaining: idle_remaining_523,
-        admission_waiting: false,
-      };
-    }
-  } else {
-    if (waiting_271) {
-      return {
-        $: 'BoundsState',
-        idle: { $: 'OptNone' },
-        cpu_active_ceiling: { $: 'OptNone' },
-        cpu_active_remaining: opt_sub_or(cpu_active_ceiling_516, at_270, cpu_active_remaining_517),
-        cpu_extended: cpu_extended_518,
-        fixture: fixture_519,
-        total: total_520,
-        queued: queued_521,
-        holds: holds_522,
-        idle_remaining: opt_sub_or(idle_515, at_270, idle_remaining_523),
-        admission_waiting: true,
-      };
-    } else {
-      return {
-        $: 'BoundsState',
-        idle: idle_515,
-        cpu_active_ceiling: cpu_active_ceiling_516,
-        cpu_active_remaining: cpu_active_remaining_517,
-        cpu_extended: cpu_extended_518,
-        fixture: fixture_519,
-        total: total_520,
-        queued: queued_521,
-        holds: holds_522,
-        idle_remaining: idle_remaining_523,
-        admission_waiting: false,
-      };
-    }
-  }
-}
-
-function step_prog_restart(
-  restart_890: boolean,
-  idle_ms_891: OptNat,
-  idle_892: OptNat,
-  cac_893: OptNat,
-  car_894: OptNat,
-  ce_895: boolean,
-  fix_896: OptNat,
-  tot_897: OptNat,
-  holds_898: OptNat,
-  ir_899: OptNat,
-  aw_900: boolean,
-  max_cpu_901: OptNat,
-  at_902: number,
-): BoundsState {
-  if (restart_890) {
-    switch (idle_ms_891.$) {
-      case 'OptNone': {
-        return {
-          $: 'BoundsState',
-          idle: idle_892,
-          cpu_active_ceiling: cac_893,
-          cpu_active_remaining: car_894,
-          cpu_extended: ce_895,
-          fixture: fix_896,
-          total: tot_897,
-          queued: false,
-          holds: holds_898,
-          idle_remaining: ir_899,
-          admission_waiting: aw_900,
-        };
-      }
-      case 'OptSome': {
-        const v_1116: number = idle_ms_891.v;
-        const c0__: boolean = opt_is_zero(holds_898);
-        const c1__: boolean = c0__ || aw_900;
-        return {
-          $: 'BoundsState',
-          idle: opt_if(c1__, { $: 'OptNone' }, { $: 'OptSome', v: nat_add(at_902, v_1116) }),
-          cpu_active_ceiling: opt_if(c1__, { $: 'OptNone' }, opt_add(max_cpu_901, at_902)),
-          cpu_active_remaining: max_cpu_901,
-          cpu_extended: false,
-          fixture: fix_896,
-          total: tot_897,
-          queued: false,
-          holds: holds_898,
-          idle_remaining: idle_ms_891,
-          admission_waiting: aw_900,
-        };
-      }
-    }
-  } else {
-    return {
-      $: 'BoundsState',
-      idle: idle_892,
-      cpu_active_ceiling: cac_893,
-      cpu_active_remaining: car_894,
-      cpu_extended: ce_895,
-      fixture: fix_896,
-      total: tot_897,
-      queued: false,
-      holds: holds_898,
-      idle_remaining: ir_899,
-      admission_waiting: aw_900,
-    };
-  }
-}
-
-function step_prog_q(
-  q_489: boolean,
-  idle_490: OptNat,
-  cac_491: OptNat,
-  car_492: OptNat,
-  ce_493: boolean,
-  fix_494: OptNat,
-  tot_495: OptNat,
-  holds_496: OptNat,
-  ir_497: OptNat,
-  aw_498: boolean,
-  idle_ms_499: OptNat,
-  max_cpu_500: OptNat,
-  at_501: number,
-  testing_502: boolean,
-  moved_503: boolean,
-  restart_504: boolean,
-): BoundsState {
-  if (q_489) {
-    if (moved_503) {
-      return {
-        $: 'BoundsState',
-        idle: idle_490,
-        cpu_active_ceiling: cac_491,
-        cpu_active_remaining: max_cpu_500,
+        idle: idle_463,
+        cpu_active_ceiling: cpu_active_ceiling_464,
+        cpu_active_remaining: max_cpu_290,
         cpu_extended: false,
-        fixture: fix_494,
-        total: tot_495,
+        fixture: fixture_467,
+        total: total_468,
         queued: true,
-        holds: holds_496,
-        idle_remaining: idle_ms_499,
-        admission_waiting: aw_498,
+        holds: holds_470,
+        idle_remaining: idle_ms_289,
+        admission_waiting: admission_waiting_472,
       };
     } else {
       return {
         $: 'BoundsState',
-        idle: idle_490,
-        cpu_active_ceiling: cac_491,
-        cpu_active_remaining: car_492,
-        cpu_extended: ce_493,
-        fixture: fix_494,
-        total: tot_495,
+        idle: idle_463,
+        cpu_active_ceiling: cpu_active_ceiling_464,
+        cpu_active_remaining: cpu_active_remaining_465,
+        cpu_extended: cpu_extended_466,
+        fixture: fixture_467,
+        total: total_468,
         queued: true,
-        holds: holds_496,
-        idle_remaining: ir_497,
-        admission_waiting: aw_498,
+        holds: holds_470,
+        idle_remaining: idle_remaining_471,
+        admission_waiting: admission_waiting_472,
       };
     }
   } else {
-    if (testing_502) {
-      return step_prog_restart(
-        restart_504,
-        idle_ms_499,
-        idle_490,
-        cac_491,
-        car_492,
-        ce_493,
-        fix_494,
-        tot_495,
-        holds_496,
-        ir_497,
-        aw_498,
-        max_cpu_500,
-        at_501,
-      );
+    if (testing_292) {
+      if (restart_294) {
+        switch (idle_ms_289.$) {
+          case 'OptNone': {
+            return {
+              $: 'BoundsState',
+              idle: idle_463,
+              cpu_active_ceiling: cpu_active_ceiling_464,
+              cpu_active_remaining: cpu_active_remaining_465,
+              cpu_extended: cpu_extended_466,
+              fixture: fixture_467,
+              total: total_468,
+              queued: false,
+              holds: holds_470,
+              idle_remaining: idle_remaining_471,
+              admission_waiting: admission_waiting_472,
+            };
+          }
+          case 'OptSome': {
+            const v_1116_m0_m0: number = idle_ms_289.v;
+            const c0__: boolean = opt_is_zero(holds_470);
+            const c1__: boolean = c0__ || admission_waiting_472;
+            return {
+              $: 'BoundsState',
+              idle: opt_if(c1__, { $: 'OptNone' }, { $: 'OptSome', v: nat_add(at_291, v_1116_m0_m0) }),
+              cpu_active_ceiling: opt_if(c1__, { $: 'OptNone' }, opt_add(max_cpu_290, at_291)),
+              cpu_active_remaining: max_cpu_290,
+              cpu_extended: false,
+              fixture: fixture_467,
+              total: total_468,
+              queued: false,
+              holds: holds_470,
+              idle_remaining: idle_ms_289,
+              admission_waiting: admission_waiting_472,
+            };
+          }
+        }
+      } else {
+        return {
+          $: 'BoundsState',
+          idle: idle_463,
+          cpu_active_ceiling: cpu_active_ceiling_464,
+          cpu_active_remaining: cpu_active_remaining_465,
+          cpu_extended: cpu_extended_466,
+          fixture: fixture_467,
+          total: total_468,
+          queued: false,
+          holds: holds_470,
+          idle_remaining: idle_remaining_471,
+          admission_waiting: admission_waiting_472,
+        };
+      }
     } else {
       return {
         $: 'BoundsState',
         idle: { $: 'OptNone' },
         cpu_active_ceiling: { $: 'OptNone' },
-        cpu_active_remaining: max_cpu_500,
+        cpu_active_remaining: max_cpu_290,
         cpu_extended: false,
-        fixture: fix_494,
-        total: tot_495,
+        fixture: fixture_467,
+        total: total_468,
         queued: false,
-        holds: holds_496,
-        idle_remaining: idle_ms_499,
-        admission_waiting: aw_498,
+        holds: holds_470,
+        idle_remaining: idle_ms_289,
+        admission_waiting: admission_waiting_472,
       };
-    }
-  }
-}
-
-function step_cpu_active_ext_go(
-  no_gain_1252: boolean,
-  cur_idle_1253: number,
-  cac_1254: OptNat,
-  car_1255: OptNat,
-  ce_1256: boolean,
-  fix_1257: OptNat,
-  tot_1258: OptNat,
-  holds_1259: OptNat,
-  ir_1260: OptNat,
-  at_1261: number,
-  extended_1262: number,
-): BoundsState {
-  if (no_gain_1252) {
-    return {
-      $: 'BoundsState',
-      idle: { $: 'OptSome', v: cur_idle_1253 },
-      cpu_active_ceiling: cac_1254,
-      cpu_active_remaining: car_1255,
-      cpu_extended: ce_1256,
-      fixture: fix_1257,
-      total: tot_1258,
-      queued: false,
-      holds: holds_1259,
-      idle_remaining: ir_1260,
-      admission_waiting: false,
-    };
-  } else {
-    return {
-      $: 'BoundsState',
-      idle: { $: 'OptSome', v: extended_1262 },
-      cpu_active_ceiling: cac_1254,
-      cpu_active_remaining: car_1255,
-      cpu_extended: true,
-      fixture: fix_1257,
-      total: tot_1258,
-      queued: false,
-      holds: holds_1259,
-      idle_remaining: { $: 'OptSome', v: extended_1262 > at_1261 ? extended_1262 - at_1261 : 0 },
-      admission_waiting: false,
-    };
-  }
-}
-
-function step_cpu_active_ext(
-  cur_idle_1222: number,
-  cac_1223: OptNat,
-  car_1224: OptNat,
-  ce_1225: boolean,
-  fix_1226: OptNat,
-  tot_1227: OptNat,
-  holds_1228: OptNat,
-  ir_1229: OptNat,
-  at_1230: number,
-  extended_1231: number,
-): BoundsState {
-  return step_cpu_active_ext_go(
-    extended_1231 <= cur_idle_1222,
-    cur_idle_1222,
-    cac_1223,
-    car_1224,
-    ce_1225,
-    fix_1226,
-    tot_1227,
-    holds_1228,
-    ir_1229,
-    at_1230,
-    extended_1231,
-  );
-}
-
-function step_cpu_active_if(
-  cur_idle_1062: number,
-  cac_1063: OptNat,
-  car_1064: OptNat,
-  ce_1065: boolean,
-  fix_1066: OptNat,
-  tot_1067: OptNat,
-  holds_1068: OptNat,
-  ir_1069: OptNat,
-  im_1070: number,
-  at_1071: number,
-  blocked_1072: boolean,
-): BoundsState {
-  if (blocked_1072) {
-    return {
-      $: 'BoundsState',
-      idle: { $: 'OptSome', v: cur_idle_1062 },
-      cpu_active_ceiling: cac_1063,
-      cpu_active_remaining: car_1064,
-      cpu_extended: ce_1065,
-      fixture: fix_1066,
-      total: tot_1067,
-      queued: false,
-      holds: holds_1068,
-      idle_remaining: ir_1069,
-      admission_waiting: false,
-    };
-  } else {
-    const __v0: number = nat_add(at_1071, im_1070);
-    const __v1: number = opt_or(cac_1063, nat_add(at_1071, im_1070));
-    return step_cpu_active_ext(
-      cur_idle_1062,
-      cac_1063,
-      car_1064,
-      ce_1065,
-      fix_1066,
-      tot_1067,
-      holds_1068,
-      ir_1069,
-      at_1071,
-      __v0 < __v1 ? __v0 : __v1,
-    );
-  }
-}
-
-function step_cpu_active_opt(
-  idle_807: OptNat,
-  idle_ms_808: OptNat,
-  cac_809: OptNat,
-  car_810: OptNat,
-  ce_811: boolean,
-  fix_812: OptNat,
-  tot_813: OptNat,
-  holds_814: OptNat,
-  ir_815: OptNat,
-  at_816: number,
-): BoundsState {
-  switch (idle_807.$) {
-    case 'OptNone': {
-      return {
-        $: 'BoundsState',
-        idle: { $: 'OptNone' },
-        cpu_active_ceiling: cac_809,
-        cpu_active_remaining: car_810,
-        cpu_extended: ce_811,
-        fixture: fix_812,
-        total: tot_813,
-        queued: false,
-        holds: holds_814,
-        idle_remaining: ir_815,
-        admission_waiting: false,
-      };
-    }
-    case 'OptSome': {
-      const v_1048: number = idle_807.v;
-      switch (idle_ms_808.$) {
-        case 'OptNone': {
-          return {
-            $: 'BoundsState',
-            idle: idle_807,
-            cpu_active_ceiling: cac_809,
-            cpu_active_remaining: car_810,
-            cpu_extended: ce_811,
-            fixture: fix_812,
-            total: tot_813,
-            queued: false,
-            holds: holds_814,
-            idle_remaining: ir_815,
-            admission_waiting: false,
-          };
-        }
-        case 'OptSome': {
-          const v_1050: number = idle_ms_808.v;
-          return step_cpu_active_if(
-            v_1048,
-            cac_809,
-            car_810,
-            ce_811,
-            fix_812,
-            tot_813,
-            holds_814,
-            ir_815,
-            v_1050,
-            at_816,
-            opt_is_zero(holds_814),
-          );
-        }
-      }
     }
   }
 }
@@ -959,18 +347,94 @@ function step_cpu_active_gate(
       };
     } else {
       if (testing_442) {
-        return step_cpu_active_opt(
-          idle_443,
-          idle_ms_444,
-          cac_445,
-          car_446,
-          ce_447,
-          fix_448,
-          tot_449,
-          holds_450,
-          ir_451,
-          at_452,
-        );
+        switch (idle_443.$) {
+          case 'OptNone': {
+            return {
+              $: 'BoundsState',
+              idle: { $: 'OptNone' },
+              cpu_active_ceiling: cac_445,
+              cpu_active_remaining: car_446,
+              cpu_extended: ce_447,
+              fixture: fix_448,
+              total: tot_449,
+              queued: false,
+              holds: holds_450,
+              idle_remaining: ir_451,
+              admission_waiting: false,
+            };
+          }
+          case 'OptSome': {
+            const v_1048_m0: number = idle_443.v;
+            switch (idle_ms_444.$) {
+              case 'OptNone': {
+                return {
+                  $: 'BoundsState',
+                  idle: idle_443,
+                  cpu_active_ceiling: cac_445,
+                  cpu_active_remaining: car_446,
+                  cpu_extended: ce_447,
+                  fixture: fix_448,
+                  total: tot_449,
+                  queued: false,
+                  holds: holds_450,
+                  idle_remaining: ir_451,
+                  admission_waiting: false,
+                };
+              }
+              case 'OptSome': {
+                const v_1050_m1: number = idle_ms_444.v;
+                if (opt_is_zero(holds_450)) {
+                  return {
+                    $: 'BoundsState',
+                    idle: idle_443,
+                    cpu_active_ceiling: cac_445,
+                    cpu_active_remaining: car_446,
+                    cpu_extended: ce_447,
+                    fixture: fix_448,
+                    total: tot_449,
+                    queued: false,
+                    holds: holds_450,
+                    idle_remaining: ir_451,
+                    admission_waiting: false,
+                  };
+                } else {
+                  const __v0: number = nat_add(at_452, v_1050_m1);
+                  const __v1: number = opt_or(cac_445, nat_add(at_452, v_1050_m1));
+                  const __it_0_m1_m3: number = __v0 < __v1 ? __v0 : __v1;
+                  if (__it_0_m1_m3 <= v_1048_m0) {
+                    return {
+                      $: 'BoundsState',
+                      idle: idle_443,
+                      cpu_active_ceiling: cac_445,
+                      cpu_active_remaining: car_446,
+                      cpu_extended: ce_447,
+                      fixture: fix_448,
+                      total: tot_449,
+                      queued: false,
+                      holds: holds_450,
+                      idle_remaining: ir_451,
+                      admission_waiting: false,
+                    };
+                  } else {
+                    return {
+                      $: 'BoundsState',
+                      idle: { $: 'OptSome', v: __it_0_m1_m3 },
+                      cpu_active_ceiling: cac_445,
+                      cpu_active_remaining: car_446,
+                      cpu_extended: true,
+                      fixture: fix_448,
+                      total: tot_449,
+                      queued: false,
+                      holds: holds_450,
+                      idle_remaining: { $: 'OptSome', v: __it_0_m1_m3 > at_452 ? __it_0_m1_m3 - at_452 : 0 },
+                      admission_waiting: false,
+                    };
+                  }
+                }
+              }
+            }
+          }
+        }
       } else {
         return {
           $: 'BoundsState',
@@ -1003,72 +467,277 @@ export function step_bounds(b_83: BoundsState, limits_84: BoundLimits, ev_85: Bo
       const fixture_200: boolean = ev_85.fixture;
       const queued_201: boolean = ev_85.queued;
       const fixture_first_202: boolean = ev_85.fixture_first;
-      return step_spawn(
-        idle_ms_187,
-        effective_cpu_active_ms(idle_ms_187, cpu_active_ms_188),
-        fixture_ms_189,
-        total_ms_190,
-        at_197,
-        wall_at_198,
-        testing_199,
-        fixture_200,
-        queued_201,
-        fixture_first_202,
-      );
+      const __it_0: OptNat = effective_cpu_active_ms(idle_ms_187, cpu_active_ms_188);
+      if (queued_201) {
+        return {
+          $: 'BoundsState',
+          idle: { $: 'OptNone' },
+          cpu_active_ceiling: { $: 'OptNone' },
+          cpu_active_remaining: __it_0,
+          cpu_extended: false,
+          fixture: opt_if(fixture_first_202, opt_add(fixture_ms_189, wall_at_198), { $: 'OptNone' }),
+          total: { $: 'OptNone' },
+          queued: true,
+          holds: { $: 'OptSome', v: 0 },
+          idle_remaining: idle_ms_187,
+          admission_waiting: false,
+        };
+      } else {
+        return {
+          $: 'BoundsState',
+          idle: opt_if(testing_199, opt_add(idle_ms_187, at_197), { $: 'OptNone' }),
+          cpu_active_ceiling: opt_if(testing_199, opt_add(__it_0, at_197), { $: 'OptNone' }),
+          cpu_active_remaining: __it_0,
+          cpu_extended: false,
+          fixture: opt_if(fixture_200, opt_add(fixture_ms_189, wall_at_198), { $: 'OptNone' }),
+          total: opt_add(total_ms_190, wall_at_198),
+          queued: false,
+          holds: { $: 'OptNone' },
+          idle_remaining: idle_ms_187,
+          admission_waiting: false,
+        };
+      }
     }
     case 'EvGranted': {
       const at_229: number = ev_85.at;
       const wall_at_230: number = ev_85.wall_at;
       const testing_231: boolean = ev_85.testing;
       const fixture_232: boolean = ev_85.fixture;
-      return step_granted(
-        b_83,
-        idle_ms_187,
-        effective_cpu_active_ms(idle_ms_187, cpu_active_ms_188),
-        fixture_ms_189,
-        total_ms_190,
-        at_229,
-        wall_at_230,
-        testing_231,
-        fixture_232,
-      );
+      const __it_1: OptNat = effective_cpu_active_ms(idle_ms_187, cpu_active_ms_188);
+      const idle_667_m2: OptNat = b_83.idle;
+      const cpu_active_ceiling_668_m3: OptNat = b_83.cpu_active_ceiling;
+      const cpu_active_remaining_669_m4: OptNat = b_83.cpu_active_remaining;
+      const cpu_extended_670_m5: boolean = b_83.cpu_extended;
+      const fixture_671_m6: OptNat = b_83.fixture;
+      const total_672_m7: OptNat = b_83.total;
+      const queued_673_m8: boolean = b_83.queued;
+      const holds_674_m9: OptNat = b_83.holds;
+      const idle_remaining_675_m10: OptNat = b_83.idle_remaining;
+      const admission_waiting_676_m11: boolean = b_83.admission_waiting;
+      switch (holds_674_m9.$) {
+        case 'OptNone': {
+          return {
+            $: 'BoundsState',
+            idle: idle_667_m2,
+            cpu_active_ceiling: cpu_active_ceiling_668_m3,
+            cpu_active_remaining: cpu_active_remaining_669_m4,
+            cpu_extended: cpu_extended_670_m5,
+            fixture: fixture_671_m6,
+            total: total_672_m7,
+            queued: queued_673_m8,
+            holds: { $: 'OptNone' },
+            idle_remaining: idle_remaining_675_m10,
+            admission_waiting: admission_waiting_676_m11,
+          };
+        }
+        case 'OptSome': {
+          const v_688_m12: number = holds_674_m9.v;
+          if (queued_673_m8) {
+            const c0__: boolean = !admission_waiting_676_m11;
+            const c1__: boolean = c0__ && testing_231;
+            return {
+              $: 'BoundsState',
+              idle: opt_if(c1__, opt_add(idle_ms_187, at_229), { $: 'OptNone' }),
+              cpu_active_ceiling: opt_if(c1__, opt_add(__it_1, at_229), { $: 'OptNone' }),
+              cpu_active_remaining: __it_1,
+              cpu_extended: false,
+              fixture: opt_if(fixture_232, opt_add(fixture_ms_189, wall_at_230), { $: 'OptNone' }),
+              total: opt_add(total_ms_190, wall_at_230),
+              queued: false,
+              holds: { $: 'OptSome', v: 1 },
+              idle_remaining: idle_ms_187,
+              admission_waiting: admission_waiting_676_m11,
+            };
+          } else {
+            const __it_0_m0_m13: boolean = v_688_m12 === 0 && !admission_waiting_676_m11 && testing_231;
+            return {
+              $: 'BoundsState',
+              idle: opt_if(__it_0_m0_m13, opt_add(idle_remaining_675_m10, at_229), idle_667_m2),
+              cpu_active_ceiling: opt_if(
+                __it_0_m0_m13,
+                opt_add(cpu_active_remaining_669_m4, at_229),
+                cpu_active_ceiling_668_m3,
+              ),
+              cpu_active_remaining: cpu_active_remaining_669_m4,
+              cpu_extended: cpu_extended_670_m5,
+              fixture: fixture_671_m6,
+              total: total_672_m7,
+              queued: false,
+              holds: { $: 'OptSome', v: nat_add(v_688_m12, 1) },
+              idle_remaining: idle_remaining_675_m10,
+              admission_waiting: admission_waiting_676_m11,
+            };
+          }
+        }
+      }
     }
     case 'EvReleased': {
       const at_254: number = ev_85.at;
-      return step_released(b_83, at_254);
+      const idle_591_m14: OptNat = b_83.idle;
+      const cpu_active_ceiling_592_m15: OptNat = b_83.cpu_active_ceiling;
+      const cpu_active_remaining_593_m16: OptNat = b_83.cpu_active_remaining;
+      const cpu_extended_594_m17: boolean = b_83.cpu_extended;
+      const fixture_595_m18: OptNat = b_83.fixture;
+      const total_596_m19: OptNat = b_83.total;
+      const queued_597_m20: boolean = b_83.queued;
+      const holds_598_m21: OptNat = b_83.holds;
+      const idle_remaining_599_m22: OptNat = b_83.idle_remaining;
+      const admission_waiting_600_m23: boolean = b_83.admission_waiting;
+      switch (holds_598_m21.$) {
+        case 'OptNone': {
+          return {
+            $: 'BoundsState',
+            idle: idle_591_m14,
+            cpu_active_ceiling: cpu_active_ceiling_592_m15,
+            cpu_active_remaining: cpu_active_remaining_593_m16,
+            cpu_extended: cpu_extended_594_m17,
+            fixture: fixture_595_m18,
+            total: total_596_m19,
+            queued: queued_597_m20,
+            holds: { $: 'OptNone' },
+            idle_remaining: idle_remaining_599_m22,
+            admission_waiting: admission_waiting_600_m23,
+          };
+        }
+        case 'OptSome': {
+          const v_612_m24: number = holds_598_m21.v;
+          if (v_612_m24 === 0) {
+            return {
+              $: 'BoundsState',
+              idle: idle_591_m14,
+              cpu_active_ceiling: cpu_active_ceiling_592_m15,
+              cpu_active_remaining: cpu_active_remaining_593_m16,
+              cpu_extended: cpu_extended_594_m17,
+              fixture: fixture_595_m18,
+              total: total_596_m19,
+              queued: queued_597_m20,
+              holds: { $: 'OptSome', v: 0 },
+              idle_remaining: idle_remaining_599_m22,
+              admission_waiting: admission_waiting_600_m23,
+            };
+          } else {
+            const pred_624_m25: number = v_612_m24 - 1;
+            if (pred_624_m25 === 0) {
+              return {
+                $: 'BoundsState',
+                idle: { $: 'OptNone' },
+                cpu_active_ceiling: { $: 'OptNone' },
+                cpu_active_remaining: opt_sub_or(cpu_active_ceiling_592_m15, at_254, cpu_active_remaining_593_m16),
+                cpu_extended: cpu_extended_594_m17,
+                fixture: fixture_595_m18,
+                total: total_596_m19,
+                queued: queued_597_m20,
+                holds: { $: 'OptSome', v: 0 },
+                idle_remaining: opt_sub_or(idle_591_m14, at_254, idle_remaining_599_m22),
+                admission_waiting: admission_waiting_600_m23,
+              };
+            } else {
+              return {
+                $: 'BoundsState',
+                idle: idle_591_m14,
+                cpu_active_ceiling: cpu_active_ceiling_592_m15,
+                cpu_active_remaining: cpu_active_remaining_593_m16,
+                cpu_extended: cpu_extended_594_m17,
+                fixture: fixture_595_m18,
+                total: total_596_m19,
+                queued: queued_597_m20,
+                holds: { $: 'OptSome', v: pred_624_m25 },
+                idle_remaining: idle_remaining_599_m22,
+                admission_waiting: admission_waiting_600_m23,
+              };
+            }
+          }
+        }
+      }
     }
     case 'EvAdmissionQueue': {
       const at_262: number = ev_85.at;
       const waiting_263: boolean = ev_85.waiting;
       const testing_264: boolean = ev_85.testing;
-      return step_admission_queue(b_83, at_262, waiting_263, testing_264);
+      const idle_515_m27: OptNat = b_83.idle;
+      const cpu_active_ceiling_516_m28: OptNat = b_83.cpu_active_ceiling;
+      const cpu_active_remaining_517_m29: OptNat = b_83.cpu_active_remaining;
+      const cpu_extended_518_m30: boolean = b_83.cpu_extended;
+      const fixture_519_m31: OptNat = b_83.fixture;
+      const total_520_m32: OptNat = b_83.total;
+      const queued_521_m33: boolean = b_83.queued;
+      const holds_522_m34: OptNat = b_83.holds;
+      const idle_remaining_523_m35: OptNat = b_83.idle_remaining;
+      const admission_waiting_524_m36: boolean = b_83.admission_waiting;
+      if (admission_waiting_524_m36) {
+        if (waiting_263) {
+          return {
+            $: 'BoundsState',
+            idle: idle_515_m27,
+            cpu_active_ceiling: cpu_active_ceiling_516_m28,
+            cpu_active_remaining: cpu_active_remaining_517_m29,
+            cpu_extended: cpu_extended_518_m30,
+            fixture: fixture_519_m31,
+            total: total_520_m32,
+            queued: queued_521_m33,
+            holds: holds_522_m34,
+            idle_remaining: idle_remaining_523_m35,
+            admission_waiting: true,
+          };
+        } else {
+          const c2__: boolean = !queued_521_m33;
+          const c3__: boolean = opt_is_zero(holds_522_m34);
+          const c4__: boolean = !c3__;
+          const c5__: boolean = c4__ && testing_264;
+          const c6__: boolean = c2__ && c5__;
+          return {
+            $: 'BoundsState',
+            idle: opt_if(c6__, opt_add(idle_remaining_523_m35, at_262), { $: 'OptNone' }),
+            cpu_active_ceiling: opt_if(c6__, opt_add(cpu_active_remaining_517_m29, at_262), { $: 'OptNone' }),
+            cpu_active_remaining: cpu_active_remaining_517_m29,
+            cpu_extended: cpu_extended_518_m30,
+            fixture: fixture_519_m31,
+            total: total_520_m32,
+            queued: queued_521_m33,
+            holds: holds_522_m34,
+            idle_remaining: idle_remaining_523_m35,
+            admission_waiting: false,
+          };
+        }
+      } else {
+        if (waiting_263) {
+          return {
+            $: 'BoundsState',
+            idle: { $: 'OptNone' },
+            cpu_active_ceiling: { $: 'OptNone' },
+            cpu_active_remaining: opt_sub_or(cpu_active_ceiling_516_m28, at_262, cpu_active_remaining_517_m29),
+            cpu_extended: cpu_extended_518_m30,
+            fixture: fixture_519_m31,
+            total: total_520_m32,
+            queued: queued_521_m33,
+            holds: holds_522_m34,
+            idle_remaining: opt_sub_or(idle_515_m27, at_262, idle_remaining_523_m35),
+            admission_waiting: true,
+          };
+        } else {
+          return {
+            $: 'BoundsState',
+            idle: idle_515_m27,
+            cpu_active_ceiling: cpu_active_ceiling_516_m28,
+            cpu_active_remaining: cpu_active_remaining_517_m29,
+            cpu_extended: cpu_extended_518_m30,
+            fixture: fixture_519_m31,
+            total: total_520_m32,
+            queued: queued_521_m33,
+            holds: holds_522_m34,
+            idle_remaining: idle_remaining_523_m35,
+            admission_waiting: false,
+          };
+        }
+      }
     }
     case 'EvProgress': {
       const at_277: number = ev_85.at;
       const testing_278: boolean = ev_85.testing;
       const was_testing_279: boolean = ev_85.was_testing;
       const finished_280: boolean = ev_85.finished;
-      const __rp_0_0: OptNat = b_83.idle;
-      const __rp_0_1: OptNat = b_83.cpu_active_ceiling;
-      const __rp_0_2: OptNat = b_83.cpu_active_remaining;
-      const __rp_0_3: boolean = b_83.cpu_extended;
-      const __rp_0_4: OptNat = b_83.fixture;
-      const __rp_0_5: OptNat = b_83.total;
-      const __rp_0_6: boolean = b_83.queued;
-      const __rp_0_7: OptNat = b_83.holds;
-      const __rp_0_8: OptNat = b_83.idle_remaining;
-      const __rp_0_9: boolean = b_83.admission_waiting;
-      return step_prog_q(
-        __rp_0_6,
-        __rp_0_0,
-        __rp_0_1,
-        __rp_0_2,
-        __rp_0_3,
-        __rp_0_4,
-        __rp_0_5,
-        __rp_0_7,
-        __rp_0_8,
-        __rp_0_9,
+      return step_prog_or_rep(
+        b_83,
         idle_ms_187,
         effective_cpu_active_ms(idle_ms_187, cpu_active_ms_188),
         at_277,
@@ -1080,86 +749,136 @@ export function step_bounds(b_83: BoundsState, limits_84: BoundLimits, ev_85: Bo
     case 'EvReported': {
       const at_305: number = ev_85.at;
       const testing_306: boolean = ev_85.testing;
-      const idle_463_m0: OptNat = b_83.idle;
-      const cpu_active_ceiling_464_m1: OptNat = b_83.cpu_active_ceiling;
-      const cpu_active_remaining_465_m2: OptNat = b_83.cpu_active_remaining;
-      const cpu_extended_466_m3: boolean = b_83.cpu_extended;
-      const fixture_467_m4: OptNat = b_83.fixture;
-      const total_468_m5: OptNat = b_83.total;
-      const queued_469_m6: boolean = b_83.queued;
-      const holds_470_m7: OptNat = b_83.holds;
-      const idle_remaining_471_m8: OptNat = b_83.idle_remaining;
-      const admission_waiting_472_m9: boolean = b_83.admission_waiting;
-      return step_prog_q(
-        queued_469_m6,
-        idle_463_m0,
-        cpu_active_ceiling_464_m1,
-        cpu_active_remaining_465_m2,
-        cpu_extended_466_m3,
-        fixture_467_m4,
-        total_468_m5,
-        holds_470_m7,
-        idle_remaining_471_m8,
-        admission_waiting_472_m9,
-        idle_ms_187,
-        effective_cpu_active_ms(idle_ms_187, cpu_active_ms_188),
-        at_305,
-        testing_306,
-        true,
-        true,
-      );
+      const __it_37: OptNat = effective_cpu_active_ms(idle_ms_187, cpu_active_ms_188);
+      const idle_463_m38: OptNat = b_83.idle;
+      const cpu_active_ceiling_464_m39: OptNat = b_83.cpu_active_ceiling;
+      const cpu_active_remaining_465_m40: OptNat = b_83.cpu_active_remaining;
+      const cpu_extended_466_m41: boolean = b_83.cpu_extended;
+      const fixture_467_m42: OptNat = b_83.fixture;
+      const total_468_m43: OptNat = b_83.total;
+      const queued_469_m44: boolean = b_83.queued;
+      const holds_470_m45: OptNat = b_83.holds;
+      const idle_remaining_471_m46: OptNat = b_83.idle_remaining;
+      const admission_waiting_472_m47: boolean = b_83.admission_waiting;
+      if (queued_469_m44) {
+        return {
+          $: 'BoundsState',
+          idle: idle_463_m38,
+          cpu_active_ceiling: cpu_active_ceiling_464_m39,
+          cpu_active_remaining: __it_37,
+          cpu_extended: false,
+          fixture: fixture_467_m42,
+          total: total_468_m43,
+          queued: true,
+          holds: holds_470_m45,
+          idle_remaining: idle_ms_187,
+          admission_waiting: admission_waiting_472_m47,
+        };
+      } else {
+        if (testing_306) {
+          switch (idle_ms_187.$) {
+            case 'OptNone': {
+              return {
+                $: 'BoundsState',
+                idle: idle_463_m38,
+                cpu_active_ceiling: cpu_active_ceiling_464_m39,
+                cpu_active_remaining: cpu_active_remaining_465_m40,
+                cpu_extended: cpu_extended_466_m41,
+                fixture: fixture_467_m42,
+                total: total_468_m43,
+                queued: false,
+                holds: holds_470_m45,
+                idle_remaining: idle_remaining_471_m46,
+                admission_waiting: admission_waiting_472_m47,
+              };
+            }
+            case 'OptSome': {
+              const v_1116_m0_m0_m50_m0: number = idle_ms_187.v;
+              const c7__: boolean = opt_is_zero(holds_470_m45);
+              const c8__: boolean = c7__ || admission_waiting_472_m47;
+              return {
+                $: 'BoundsState',
+                idle: opt_if(c8__, { $: 'OptNone' }, { $: 'OptSome', v: nat_add(at_305, v_1116_m0_m0_m50_m0) }),
+                cpu_active_ceiling: opt_if(c8__, { $: 'OptNone' }, opt_add(__it_37, at_305)),
+                cpu_active_remaining: __it_37,
+                cpu_extended: false,
+                fixture: fixture_467_m42,
+                total: total_468_m43,
+                queued: false,
+                holds: holds_470_m45,
+                idle_remaining: idle_ms_187,
+                admission_waiting: admission_waiting_472_m47,
+              };
+            }
+          }
+        } else {
+          return {
+            $: 'BoundsState',
+            idle: { $: 'OptNone' },
+            cpu_active_ceiling: { $: 'OptNone' },
+            cpu_active_remaining: __it_37,
+            cpu_extended: false,
+            fixture: fixture_467_m42,
+            total: total_468_m43,
+            queued: false,
+            holds: holds_470_m45,
+            idle_remaining: idle_ms_187,
+            admission_waiting: admission_waiting_472_m47,
+          };
+        }
+      }
     }
     case 'EvCpuActive': {
       const at_318: number = ev_85.at;
       const testing_319: boolean = ev_85.testing;
-      const __rp_1_0: OptNat = b_83.idle;
-      const __rp_1_1: OptNat = b_83.cpu_active_ceiling;
-      const __rp_1_2: OptNat = b_83.cpu_active_remaining;
-      const __rp_1_3: boolean = b_83.cpu_extended;
-      const __rp_1_4: OptNat = b_83.fixture;
-      const __rp_1_5: OptNat = b_83.total;
-      const __rp_1_6: boolean = b_83.queued;
-      const __rp_1_7: OptNat = b_83.holds;
-      const __rp_1_8: OptNat = b_83.idle_remaining;
-      const __rp_1_9: boolean = b_83.admission_waiting;
+      const idle_417_m51: OptNat = b_83.idle;
+      const cpu_active_ceiling_418_m52: OptNat = b_83.cpu_active_ceiling;
+      const cpu_active_remaining_419_m53: OptNat = b_83.cpu_active_remaining;
+      const cpu_extended_420_m54: boolean = b_83.cpu_extended;
+      const fixture_421_m55: OptNat = b_83.fixture;
+      const total_422_m56: OptNat = b_83.total;
+      const queued_423_m57: boolean = b_83.queued;
+      const holds_424_m58: OptNat = b_83.holds;
+      const idle_remaining_425_m59: OptNat = b_83.idle_remaining;
+      const admission_waiting_426_m60: boolean = b_83.admission_waiting;
       return step_cpu_active_gate(
-        __rp_1_6,
-        __rp_1_9,
+        queued_423_m57,
+        admission_waiting_426_m60,
         testing_319,
-        __rp_1_0,
+        idle_417_m51,
         idle_ms_187,
-        __rp_1_1,
-        __rp_1_2,
-        __rp_1_3,
-        __rp_1_4,
-        __rp_1_5,
-        __rp_1_7,
-        __rp_1_8,
+        cpu_active_ceiling_418_m52,
+        cpu_active_remaining_419_m53,
+        cpu_extended_420_m54,
+        fixture_421_m55,
+        total_422_m56,
+        holds_424_m58,
+        idle_remaining_425_m59,
         at_318,
       );
     }
     case 'EvFixtureDone': {
-      const __rp_2_0: OptNat = b_83.idle;
-      const __rp_2_1: OptNat = b_83.cpu_active_ceiling;
-      const __rp_2_2: OptNat = b_83.cpu_active_remaining;
-      const __rp_2_3: boolean = b_83.cpu_extended;
-      const __rp_2_5: OptNat = b_83.total;
-      const __rp_2_6: boolean = b_83.queued;
-      const __rp_2_7: OptNat = b_83.holds;
-      const __rp_2_8: OptNat = b_83.idle_remaining;
-      const __rp_2_9: boolean = b_83.admission_waiting;
+      const idle_387_m61: OptNat = b_83.idle;
+      const cpu_active_ceiling_388_m62: OptNat = b_83.cpu_active_ceiling;
+      const cpu_active_remaining_389_m63: OptNat = b_83.cpu_active_remaining;
+      const cpu_extended_390_m64: boolean = b_83.cpu_extended;
+      const total_392_m66: OptNat = b_83.total;
+      const queued_393_m67: boolean = b_83.queued;
+      const holds_394_m68: OptNat = b_83.holds;
+      const idle_remaining_395_m69: OptNat = b_83.idle_remaining;
+      const admission_waiting_396_m70: boolean = b_83.admission_waiting;
       return {
         $: 'BoundsState',
-        idle: __rp_2_0,
-        cpu_active_ceiling: __rp_2_1,
-        cpu_active_remaining: __rp_2_2,
-        cpu_extended: __rp_2_3,
+        idle: idle_387_m61,
+        cpu_active_ceiling: cpu_active_ceiling_388_m62,
+        cpu_active_remaining: cpu_active_remaining_389_m63,
+        cpu_extended: cpu_extended_390_m64,
         fixture: { $: 'OptNone' },
-        total: __rp_2_5,
-        queued: __rp_2_6,
-        holds: __rp_2_7,
-        idle_remaining: __rp_2_8,
-        admission_waiting: __rp_2_9,
+        total: total_392_m66,
+        queued: queued_393_m67,
+        holds: holds_394_m68,
+        idle_remaining: idle_remaining_395_m69,
+        admission_waiting: admission_waiting_396_m70,
       };
     }
   }
@@ -1189,56 +908,45 @@ export function admission_wait_ms(wait_73: AdmWait, at_74: number): number {
   }
 }
 
-function step_adm_snap(waiting_784: boolean, since_785: OptNat, at_786: number, ms_787: number): AdmWait {
-  if (waiting_784) {
-    switch (since_785.$) {
-      case 'OptNone': {
-        return { $: 'AdmObserving', since: { $: 'OptSome', v: at_786 }, waited_ms: ms_787 };
-      }
-      case 'OptSome': {
-        return { $: 'AdmObserving', since: since_785, waited_ms: ms_787 };
-      }
-    }
-  } else {
-    switch (since_785.$) {
-      case 'OptNone': {
-        return { $: 'AdmObserving', since: { $: 'OptNone' }, waited_ms: ms_787 };
-      }
-      case 'OptSome': {
-        const v_1044: number = since_785.v;
-        return {
-          $: 'AdmObserving',
-          since: { $: 'OptNone' },
-          waited_ms: nat_add(ms_787, at_786 > v_1044 ? at_786 - v_1044 : 0),
-        };
-      }
-    }
-  }
-}
-
-function step_adm_observing(since_348: OptNat, ms_349: number, ev_350: AdmEvent): AdmWait {
-  switch (ev_350.$) {
-    case 'AdmSnap': {
-      const at_778: number = ev_350.at;
-      const waiting_779: boolean = ev_350.waiting;
-      return step_adm_snap(waiting_779, since_348, at_778, ms_349);
-    }
-    case 'AdmStop': {
-      const at_770: number = ev_350.at;
-      return {
-        $: 'AdmStopped',
-        waited_ms: admission_wait_ms({ $: 'AdmObserving', since: since_348, waited_ms: ms_349 }, at_770),
-      };
-    }
-  }
-}
-
 export function step_admission_wait(wait_65: AdmWait, ev_66: AdmEvent): AdmWait {
   switch (wait_65.$) {
     case 'AdmObserving': {
       const since_343: OptNat = wait_65.since;
       const waited_ms_344: number = wait_65.waited_ms;
-      return step_adm_observing(since_343, waited_ms_344, ev_66);
+      switch (ev_66.$) {
+        case 'AdmSnap': {
+          const at_778_m1: number = ev_66.at;
+          const waiting_779_m2: boolean = ev_66.waiting;
+          if (waiting_779_m2) {
+            switch (since_343.$) {
+              case 'OptNone': {
+                return { $: 'AdmObserving', since: { $: 'OptSome', v: at_778_m1 }, waited_ms: waited_ms_344 };
+              }
+              case 'OptSome': {
+                return wait_65;
+              }
+            }
+          } else {
+            switch (since_343.$) {
+              case 'OptNone': {
+                return { $: 'AdmObserving', since: { $: 'OptNone' }, waited_ms: waited_ms_344 };
+              }
+              case 'OptSome': {
+                const v_1044_m1_m4: number = since_343.v;
+                return {
+                  $: 'AdmObserving',
+                  since: { $: 'OptNone' },
+                  waited_ms: nat_add(waited_ms_344, at_778_m1 > v_1044_m1_m4 ? at_778_m1 - v_1044_m1_m4 : 0),
+                };
+              }
+            }
+          }
+        }
+        case 'AdmStop': {
+          const at_770_m0: number = ev_66.at;
+          return { $: 'AdmStopped', waited_ms: admission_wait_ms(wait_65, at_770_m0) };
+        }
+      }
     }
     case 'AdmStopped': {
       return wait_65;

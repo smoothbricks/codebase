@@ -343,17 +343,43 @@ export function has_out(o_733: Out): boolean {
 export function matches(gl_679: Glob, p_680: number, o_681: Out): boolean {
   switch (gl_679.$) {
     case "GNode": {
-      return is_node(o_681);
+      switch (o_681.$) {
+        case "ONone": {
+          return false;
+        }
+        case "ONode": {
+          return true;
+        }
+        case "OJs": {
+          return false;
+        }
+        case "OData": {
+          return false;
+        }
+      }
     }
     case "GJs": {
-      return is_js(o_681);
+      switch (o_681.$) {
+        case "ONone": {
+          return false;
+        }
+        case "ONode": {
+          return false;
+        }
+        case "OJs": {
+          return true;
+        }
+        case "OData": {
+          return false;
+        }
+      }
     }
     case "GAll": {
-      return has_out(o_681);
+      return ((o_681).$ !== "ONone");
     }
     case "GOf": {
       const p_827 = gl_679.p;
-      return and((p_680 === p_827), has_out(o_681));
+      return ((p_680 === p_827) && ((o_681).$ !== "ONone"));
     }
   }
 }
@@ -399,7 +425,48 @@ export function sel_hit(g_511: List<Tgt>, d_512: List<number>, dt_513: List<numb
       const glob_662 = s_514.glob;
       const tr_663 = s_514.tr;
       if (mem(p_515, reach_pick(d_512, dt_513, tr_663))) {
-        return matches(glob_662, p_515, out_of(p_515, g_511));
+        const __it_0 = out_of(p_515, g_511);
+        switch (glob_662.$) {
+          case "GNode": {
+            switch (__it_0.$) {
+              case "ONone": {
+                return false;
+              }
+              case "ONode": {
+                return true;
+              }
+              case "OJs": {
+                return false;
+              }
+              case "OData": {
+                return false;
+              }
+            }
+          }
+          case "GJs": {
+            switch (__it_0.$) {
+              case "ONone": {
+                return false;
+              }
+              case "ONode": {
+                return false;
+              }
+              case "OJs": {
+                return true;
+              }
+              case "OData": {
+                return false;
+              }
+            }
+          }
+          case "GAll": {
+            return ((__it_0).$ !== "ONone");
+          }
+          case "GOf": {
+            const p_827_m1 = glob_662.p;
+            return ((p_515 === p_827_m1) && ((__it_0).$ !== "ONone"));
+          }
+        }
       } else {
         return false;
       }
@@ -727,7 +794,47 @@ export function item_eq(a_391: Item, b_392: Item): boolean {
       switch (b_392.$) {
         case "ISrc": {
           const lang_539 = b_392.lang;
-          return lang_eq(lang_537, lang_539);
+          switch (lang_537.$) {
+            case "Rust": {
+              switch (lang_539.$) {
+                case "Rust": {
+                  return true;
+                }
+                case "Ts": {
+                  return false;
+                }
+                case "Other": {
+                  return false;
+                }
+              }
+            }
+            case "Ts": {
+              switch (lang_539.$) {
+                case "Rust": {
+                  return false;
+                }
+                case "Ts": {
+                  return true;
+                }
+                case "Other": {
+                  return false;
+                }
+              }
+            }
+            case "Other": {
+              switch (lang_539.$) {
+                case "Rust": {
+                  return false;
+                }
+                case "Ts": {
+                  return false;
+                }
+                case "Other": {
+                  return true;
+                }
+              }
+            }
+          }
         }
         case "IRun": {
           return false;
@@ -876,7 +983,7 @@ export function viol_if(ok_574: boolean, t_575: number, p_576: number, rest_577:
 }
 
 export function implies(a_726: boolean, b_727: boolean): boolean {
-  return or(not(a_726), b_727);
+  return ((!a_726) || b_727);
 }
 
 export function b_ok(g_582: List<Tgt>, t_583: Tgt, dt_584: List<number>, p_585: number): boolean {
@@ -885,7 +992,7 @@ export function b_ok(g_582: List<Tgt>, t_583: Tgt, dt_584: List<number>, p_585: 
       const reads_721 = t_583.reads;
       const deps_722 = t_583.deps;
       const sels_723 = t_583.sels;
-      return implies(and(mem(p_585, reads_721), has_out(out_of(p_585, g_582))), in_key(g_582, deps_722, dt_584, sels_723, p_585));
+      return implies((mem(p_585, reads_721) && ((out_of(p_585, g_582)).$ !== "ONone")), in_key(g_582, deps_722, dt_584, sels_723, p_585));
     }
   }
 }
@@ -918,7 +1025,7 @@ export function b_viol_p(g_405: List<Tgt>, t_406: Tgt, dt_407: List<number>, ps_
             const __rp_0_5 = t_406.reads;
             const __rp_0_6 = t_406.deps;
             const __rp_0_7 = t_406.sels;
-            if (implies(and(mem(head_568, __rp_0_5), has_out(out_of(head_568, g_405))), in_key(g_405, __rp_0_6, dt_407, __rp_0_7, head_568))) {
+            if (implies((mem(head_568, __rp_0_5) && ((out_of(head_568, g_405)).$ !== "ONone")), in_key(g_405, __rp_0_6, dt_407, __rp_0_7, head_568))) {
               const __t3: List<number> = tail_569;
               ps_408 = __t3;
               continue tail;
@@ -1127,7 +1234,7 @@ export function a_ok(g_625: List<Tgt>, t_626: Tgt, dt_627: List<number>, p_628: 
       const reads_797 = t_626.reads;
       const deps_798 = t_626.deps;
       const sels_799 = t_626.sels;
-      return implies(and(is_rust(lang_793), and(is_ts(lang_of(p_628, g_625)), in_key(g_625, deps_798, dt_627, sels_799, p_628))), mem(p_628, reads_797));
+      return implies((((lang_793).$ === "Rust") && (((lang_of(p_628, g_625)).$ === "Ts") && in_key(g_625, deps_798, dt_627, sels_799, p_628))), mem(p_628, reads_797));
     }
   }
 }
@@ -1152,7 +1259,7 @@ export function a_viol_p(g_442: List<Tgt>, t_443: Tgt, dt_444: List<number>, ps_
             const __rp_0_5 = t_443.reads;
             const __rp_0_6 = t_443.deps;
             const __rp_0_7 = t_443.sels;
-            if (implies(and(is_rust(__rp_0_1), and(is_ts(lang_of(head_615, g_442)), in_key(g_442, __rp_0_6, dt_444, __rp_0_7, head_615))), mem(head_615, __rp_0_5))) {
+            if (implies((((__rp_0_1).$ === "Rust") && (((lang_of(head_615, g_442)).$ === "Ts") && in_key(g_442, __rp_0_6, dt_444, __rp_0_7, head_615))), mem(head_615, __rp_0_5))) {
               const __t3: List<number> = tail_616;
               ps_445 = __t3;
               continue tail;

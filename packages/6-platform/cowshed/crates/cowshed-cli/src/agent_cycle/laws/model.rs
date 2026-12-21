@@ -324,11 +324,15 @@ pub fn is_nil(xs_64: Rc<List<u64>>) -> bool {
 }
 
 pub fn refuses(qs_58: Rc<List<RQ>>) -> bool {
-    return not(is_nil(blockers(qs_58)));
+    return (!is_nil(blockers(qs_58)));
 }
 
 pub fn read_fences(qs_50: Rc<List<RQ>>) -> bool {
-    let __ms_0: IR = read_of(refuses(qs_50));
+    let __ms_0: IR = (if refuses(qs_50) {
+        IR::IRRefused
+    } else {
+        IR::IRClear
+    });
     match __ms_0 {
         IR::IRUnbuilt(_f0__) => {
             return false;

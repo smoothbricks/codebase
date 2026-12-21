@@ -313,7 +313,11 @@ pub fn root_sel(f_28: Found) -> Sel {
         }
         Found::Named(f0__) => {
             let d_48: Rc<List<u64>> = f0__;
-            return ok_sel(root_ok(d_48.clone()), d_48);
+            if root_ok(d_48.clone()) {
+                return Sel::Datasets(d_48);
+            } else {
+                return Sel::Images;
+            }
         }
     }
 }
@@ -367,7 +371,7 @@ pub fn main_tail(xs_64: Rc<List<u64>>) -> bool {
                                     let tail_98: &Rc<List<u64>> = t__;
                                     match tail_98.as_ref() {
                                         List::Nil => {
-                                            return and((head_91 == 1u64), (head_97 == 2u64));
+                                            return ((head_91 == 1u64) && (head_97 == 2u64));
                                         }
                                         List::Con(_h__, _t__) => {
                                             return false;
@@ -456,21 +460,21 @@ pub fn one(rs_46: Rc<List<R>>) -> Sel {
             return Sel::NoRoot;
         }
         List::Con(h__, t__) => {
-            let head_125: R = h__.clone();
-            let tail_126: Rc<List<R>> = t__.clone();
-            match &*tail_126 {
+            let head_125: &R = h__;
+            let tail_126: &Rc<List<R>> = t__;
+            match tail_126.as_ref() {
                 List::Nil => match head_125 {
                     R::R(f0__, f1__) => {
-                        let __rp_0_0: u64 = f0__;
-                        let __rp_0_1: Rc<List<u64>> = f1__;
+                        let __rp_0_0: u64 = *f0__;
+                        let __rp_0_1: &Rc<List<u64>> = f1__;
                         return Sel::Datasets(Rc::new(List::Con(
                             __rp_0_0,
-                            list_append(&__rp_0_1, Rc::new(List::Con(0u64, Rc::new(List::Nil)))),
+                            list_append(__rp_0_1, Rc::new(List::Con(0u64, Rc::new(List::Nil)))),
                         )));
                     }
                 },
                 List::Con(_h__, _t__) => {
-                    return Sel::Several(Rc::new(List::Con(head_125, tail_126)));
+                    return Sel::Several(rs_46);
                 }
             }
         }
@@ -483,21 +487,21 @@ pub fn held(rs_32: Rc<List<R>>) -> Sel {
             return Sel::Images;
         }
         List::Con(h__, t__) => {
-            let head_43: R = h__.clone();
-            let tail_44: Rc<List<R>> = t__.clone();
-            match &*tail_44 {
+            let head_43: &R = h__;
+            let tail_44: &Rc<List<R>> = t__;
+            match tail_44.as_ref() {
                 List::Nil => match head_43 {
                     R::R(f0__, f1__) => {
-                        let __rp_0_0: u64 = f0__;
-                        let __rp_0_1: Rc<List<u64>> = f1__;
+                        let __rp_0_0: u64 = *f0__;
+                        let __rp_0_1: &Rc<List<u64>> = f1__;
                         return Sel::Datasets(Rc::new(List::Con(
                             __rp_0_0,
-                            list_append(&__rp_0_1, Rc::new(List::Con(0u64, Rc::new(List::Nil)))),
+                            list_append(__rp_0_1, Rc::new(List::Con(0u64, Rc::new(List::Nil)))),
                         )));
                     }
                 },
                 List::Con(_h__, _t__) => {
-                    return Sel::Several(Rc::new(List::Con(head_43, tail_44)));
+                    return Sel::Several(rs_32);
                 }
             }
         }
@@ -542,17 +546,17 @@ pub fn eq_names(mut xs_119: Rc<List<u64>>, mut ys_120: Rc<List<u64>>) -> bool {
             },
             List::Con(h__, t__) => {
                 let head_143: u64 = *h__;
-                let tail_144: Rc<List<u64>> = t__.clone();
+                let tail_144: &Rc<List<u64>> = t__;
                 match &*ys_120 {
                     List::Nil => {
                         return false;
                     }
                     List::Con(h__, t__) => {
                         let head_145: u64 = *h__;
-                        let tail_146: Rc<List<u64>> = t__.clone();
+                        let tail_146: &Rc<List<u64>> = t__;
                         if (head_143 == head_145) {
-                            let __t0 = tail_144;
-                            let __t1 = tail_146;
+                            let __t0 = tail_144.clone();
+                            let __t1 = tail_146.clone();
                             xs_119 = __t0;
                             ys_120 = __t1;
                             continue;
@@ -574,34 +578,34 @@ pub fn member(r_75: R, mut rs_76: Rc<List<R>>) -> bool {
             }
             List::Con(h__, t__) => {
                 let head_111: &R = h__;
-                let tail_112: Rc<List<R>> = t__.clone();
+                let tail_112: &Rc<List<R>> = t__;
                 match &r_75 {
                     R::R(f0__, f1__) => {
                         let __rp_1_0: u64 = *f0__;
-                        let __rp_1_1: Rc<List<u64>> = f1__.clone();
+                        let __rp_1_1: &Rc<List<u64>> = f1__;
                         match head_111 {
                             R::R(f0__, f1__) => {
                                 let __rp_0_0: u64 = *f0__;
-                                let __rp_0_1: Rc<List<u64>> = f1__.clone();
+                                let __rp_0_1: &Rc<List<u64>> = f1__;
                                 if eq_names(
                                     Rc::new(List::Con(
                                         __rp_1_0,
                                         list_append(
-                                            &__rp_1_1,
+                                            __rp_1_1,
                                             Rc::new(List::Con(0u64, Rc::new(List::Nil))),
                                         ),
                                     )),
                                     Rc::new(List::Con(
                                         __rp_0_0,
                                         list_append(
-                                            &__rp_0_1,
+                                            __rp_0_1,
                                             Rc::new(List::Con(0u64, Rc::new(List::Nil))),
                                         ),
                                     )),
                                 ) {
                                     return true;
                                 } else {
-                                    let __t1 = tail_112;
+                                    let __t1 = tail_112.clone();
                                     rs_76 = __t1;
                                     continue;
                                 }
@@ -616,19 +620,101 @@ pub fn member(r_75: R, mut rs_76: Rc<List<R>>) -> bool {
 
 pub fn declared_or_one(d_41: Named, rs_42: Rc<List<R>>) -> Sel {
     match d_41 {
-        Named::Unnamed => {
-            return one(rs_42);
-        }
+        Named::Unnamed => match &*rs_42 {
+            List::Nil => {
+                return Sel::NoRoot;
+            }
+            List::Con(h__, t__) => {
+                let head_125_m0: &R = h__;
+                let tail_126_m1: &Rc<List<R>> = t__;
+                match tail_126_m1.as_ref() {
+                    List::Nil => match head_125_m0 {
+                        R::R(f0__, f1__) => {
+                            let __rp_0_0: u64 = *f0__;
+                            let __rp_0_1: &Rc<List<u64>> = f1__;
+                            return Sel::Datasets(Rc::new(List::Con(
+                                __rp_0_0,
+                                list_append(__rp_0_1, Rc::new(List::Con(0u64, Rc::new(List::Nil)))),
+                            )));
+                        }
+                    },
+                    List::Con(_h__, _t__) => {
+                        return Sel::Several(rs_42);
+                    }
+                }
+            }
+        },
         Named::Name(f0__) => {
             let root_68: R = f0__;
-            return served_if(member(root_68.clone(), rs_42), root_68);
+            if member(root_68.clone(), rs_42) {
+                match root_68 {
+                    R::R(f0__, f1__) => {
+                        let __rp_1_0: u64 = f0__;
+                        let __rp_1_1: Rc<List<u64>> = f1__;
+                        return Sel::Datasets(Rc::new(List::Con(
+                            __rp_1_0,
+                            list_append(&__rp_1_1, Rc::new(List::Con(0u64, Rc::new(List::Nil)))),
+                        )));
+                    }
+                }
+            } else {
+                return Sel::Unserving(root_68);
+            }
         }
     }
 }
 
 pub fn asked(a_36: bool, d_37: Named, rs_38: Rc<List<R>>) -> Sel {
     if a_36 {
-        return declared_or_one(d_37, rs_38);
+        match d_37 {
+            Named::Unnamed => match &*rs_38 {
+                List::Nil => {
+                    return Sel::NoRoot;
+                }
+                List::Con(h__, t__) => {
+                    let head_125_m0_m0: &R = h__;
+                    let tail_126_m1_m1: &Rc<List<R>> = t__;
+                    match tail_126_m1_m1.as_ref() {
+                        List::Nil => match head_125_m0_m0 {
+                            R::R(f0__, f1__) => {
+                                let __rp_0_0: u64 = *f0__;
+                                let __rp_0_1: &Rc<List<u64>> = f1__;
+                                return Sel::Datasets(Rc::new(List::Con(
+                                    __rp_0_0,
+                                    list_append(
+                                        __rp_0_1,
+                                        Rc::new(List::Con(0u64, Rc::new(List::Nil))),
+                                    ),
+                                )));
+                            }
+                        },
+                        List::Con(_h__, _t__) => {
+                            return Sel::Several(rs_38);
+                        }
+                    }
+                }
+            },
+            Named::Name(f0__) => {
+                let root_68_m4: R = f0__;
+                if member(root_68_m4.clone(), rs_38) {
+                    match root_68_m4 {
+                        R::R(f0__, f1__) => {
+                            let __rp_1_0: u64 = f0__;
+                            let __rp_1_1: Rc<List<u64>> = f1__;
+                            return Sel::Datasets(Rc::new(List::Con(
+                                __rp_1_0,
+                                list_append(
+                                    &__rp_1_1,
+                                    Rc::new(List::Con(0u64, Rc::new(List::Nil))),
+                                ),
+                            )));
+                        }
+                    }
+                } else {
+                    return Sel::Unserving(root_68_m4);
+                }
+            }
+        }
     } else {
         return Sel::Images;
     }
@@ -647,13 +733,99 @@ pub fn select(
         }
         Main::MPlace(f0__) => {
             let d_26: Rc<List<u64>> = f0__;
-            return root_sel(root_of(d_26));
+            let __ms_0: Found = root_of(d_26);
+            match __ms_0 {
+                Found::Nothing => {
+                    return Sel::Images;
+                }
+                Found::Named(f0__) => {
+                    let d_48_m1: Rc<List<u64>> = f0__;
+                    if root_ok(d_48_m1.clone()) {
+                        return Sel::Datasets(d_48_m1);
+                    } else {
+                        return Sel::Images;
+                    }
+                }
+            }
         }
-        Main::MHome => {
-            return held(holding_24);
-        }
+        Main::MHome => match &*holding_24 {
+            List::Nil => {
+                return Sel::Images;
+            }
+            List::Con(h__, t__) => {
+                let head_43_m3: &R = h__;
+                let tail_44_m4: &Rc<List<R>> = t__;
+                match tail_44_m4.as_ref() {
+                    List::Nil => match head_43_m3 {
+                        R::R(f0__, f1__) => {
+                            let __rp_0_0: u64 = *f0__;
+                            let __rp_0_1: &Rc<List<u64>> = f1__;
+                            return Sel::Datasets(Rc::new(List::Con(
+                                __rp_0_0,
+                                list_append(__rp_0_1, Rc::new(List::Con(0u64, Rc::new(List::Nil)))),
+                            )));
+                        }
+                    },
+                    List::Con(_h__, _t__) => {
+                        return Sel::Several(holding_24);
+                    }
+                }
+            }
+        },
         Main::MAbsent => {
-            return asked(a_21, d_22, serving_23);
+            if a_21 {
+                match d_22 {
+                    Named::Unnamed => match &*serving_23 {
+                        List::Nil => {
+                            return Sel::NoRoot;
+                        }
+                        List::Con(h__, t__) => {
+                            let head_125_m0_m0_m7: &R = h__;
+                            let tail_126_m1_m1_m8: &Rc<List<R>> = t__;
+                            match tail_126_m1_m1_m8.as_ref() {
+                                List::Nil => match head_125_m0_m0_m7 {
+                                    R::R(f0__, f1__) => {
+                                        let __rp_1_0: u64 = *f0__;
+                                        let __rp_1_1: &Rc<List<u64>> = f1__;
+                                        return Sel::Datasets(Rc::new(List::Con(
+                                            __rp_1_0,
+                                            list_append(
+                                                __rp_1_1,
+                                                Rc::new(List::Con(0u64, Rc::new(List::Nil))),
+                                            ),
+                                        )));
+                                    }
+                                },
+                                List::Con(_h__, _t__) => {
+                                    return Sel::Several(serving_23);
+                                }
+                            }
+                        }
+                    },
+                    Named::Name(f0__) => {
+                        let root_68_m4_m11: R = f0__;
+                        if member(root_68_m4_m11.clone(), serving_23) {
+                            match root_68_m4_m11 {
+                                R::R(f0__, f1__) => {
+                                    let __rp_2_0: u64 = f0__;
+                                    let __rp_2_1: Rc<List<u64>> = f1__;
+                                    return Sel::Datasets(Rc::new(List::Con(
+                                        __rp_2_0,
+                                        list_append(
+                                            &__rp_2_1,
+                                            Rc::new(List::Con(0u64, Rc::new(List::Nil))),
+                                        ),
+                                    )));
+                                }
+                            }
+                        } else {
+                            return Sel::Unserving(root_68_m4_m11);
+                        }
+                    }
+                }
+            } else {
+                return Sel::Images;
+            }
         }
     }
 }
@@ -716,16 +888,17 @@ pub fn law_a_file_main_check(
     serving_3: Rc<List<R>>,
     holding_4: Rc<List<R>>,
 ) -> (bool, String) {
-    let a = and(
-        is_file(m_0.clone()),
-        not(is_images(select(
-            m_0.clone(),
-            a_1,
-            d_2.clone(),
-            serving_3.clone(),
-            holding_4.clone(),
-        ))),
-    );
+    let a = (matches!(&m_0, Main::MFile)
+        && (!matches!(
+            &(select(
+                m_0.clone(),
+                a_1,
+                d_2.clone(),
+                serving_3.clone(),
+                holding_4.clone()
+            )),
+            Sel::Images
+        )));
     let b = false;
     let sa = show_Bool(&a);
     (sa == show_Bool(&b), sa)

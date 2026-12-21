@@ -400,7 +400,17 @@ pub fn publish_missing(
         if has_claim_30 {
             return PublishPlan::RefuseClaimMismatch;
         } else {
-            return publish_missing_build(missing_build_28);
+            match missing_build_28 {
+                MissingBuildKind::MissingNone => {
+                    return PublishPlan::NothingToPublish;
+                }
+                MissingBuildKind::MissingEmpty => {
+                    return PublishPlan::PublishMissingEmpty;
+                }
+                MissingBuildKind::MissingKept => {
+                    return PublishPlan::SeedMissingKept;
+                }
+            }
         }
     }
 }
@@ -425,7 +435,11 @@ pub fn publish_retained_with_build(
     retained_present_51: bool,
     replacement_published_52: bool,
 ) -> PublishPlan {
-    return publish_retained_with_build_if(or(retained_present_51, replacement_published_52));
+    if (retained_present_51 || replacement_published_52) {
+        return PublishPlan::PublishReplacement;
+    } else {
+        return PublishPlan::DiscardAndPublishEmpty;
+    }
 }
 
 pub fn publish_retained_claim(
@@ -434,7 +448,11 @@ pub fn publish_retained_claim(
     replacement_published_46: bool,
 ) -> PublishPlan {
     if claim_matches_44 {
-        return publish_retained_with_build(retained_present_45, replacement_published_46);
+        if (retained_present_45 || replacement_published_46) {
+            return PublishPlan::PublishReplacement;
+        } else {
+            return PublishPlan::DiscardAndPublishEmpty;
+        }
     } else {
         return PublishPlan::RefuseClaimMismatch;
     }
@@ -449,11 +467,15 @@ pub fn publish_retained(
 ) -> PublishPlan {
     if has_recorded_build_36 {
         if has_claim_37 {
-            return publish_retained_claim(
-                claim_matches_38,
-                retained_present_39,
-                replacement_published_40,
-            );
+            if claim_matches_38 {
+                if (retained_present_39 || replacement_published_40) {
+                    return PublishPlan::PublishReplacement;
+                } else {
+                    return PublishPlan::DiscardAndPublishEmpty;
+                }
+            } else {
+                return PublishPlan::RefuseClaimMismatch;
+            }
         } else {
             return PublishPlan::RefuseClaimMismatch;
         }
@@ -477,16 +499,48 @@ pub fn retained_build_publication_plan(
 ) -> PublishPlan {
     match main_18 {
         MainKind::RetainedMain => {
-            return publish_retained(
-                has_recorded_build_20,
-                has_claim_21,
-                claim_matches_22,
-                retained_present_23,
-                replacement_published_24,
-            );
+            if has_recorded_build_20 {
+                if has_claim_21 {
+                    if claim_matches_22 {
+                        if (retained_present_23 || replacement_published_24) {
+                            return PublishPlan::PublishReplacement;
+                        } else {
+                            return PublishPlan::DiscardAndPublishEmpty;
+                        }
+                    } else {
+                        return PublishPlan::RefuseClaimMismatch;
+                    }
+                } else {
+                    return PublishPlan::RefuseClaimMismatch;
+                }
+            } else {
+                if has_claim_21 {
+                    return PublishPlan::RefuseClaimMismatch;
+                } else {
+                    return PublishPlan::NothingToPublish;
+                }
+            }
         }
         MainKind::MissingMain => {
-            return publish_missing(missing_build_19, has_recorded_build_20, has_claim_21);
+            if has_recorded_build_20 {
+                return PublishPlan::RefuseClaimMismatch;
+            } else {
+                if has_claim_21 {
+                    return PublishPlan::RefuseClaimMismatch;
+                } else {
+                    match missing_build_19 {
+                        MissingBuildKind::MissingNone => {
+                            return PublishPlan::NothingToPublish;
+                        }
+                        MissingBuildKind::MissingEmpty => {
+                            return PublishPlan::PublishMissingEmpty;
+                        }
+                        MissingBuildKind::MissingKept => {
+                            return PublishPlan::SeedMissingKept;
+                        }
+                    }
+                }
+            }
         }
     }
 }
@@ -510,7 +564,15 @@ pub fn missing_main_build_plan(
 ) -> MissingBuildPlan {
     match linked_59 {
         LinkedCount::ZeroLinked => {
-            return missing_build_zero(recorded_build_60, path_lingers_61);
+            if recorded_build_60 {
+                if path_lingers_61 {
+                    return MissingBuildPlan::RefuseConflict;
+                } else {
+                    return MissingBuildPlan::PublishEmpty;
+                }
+            } else {
+                return MissingBuildPlan::NoBuild;
+            }
         }
         LinkedCount::OneLinked => {
             return MissingBuildPlan::KeepSurviving;
@@ -539,10 +601,8 @@ pub fn re_adopt_entry(state_66: IntentState) -> EntryAction {
 }
 
 pub fn law_re_adopt_check(image_exists_0: bool, record_1: RecordState) -> (bool, String) {
-    let a = and(
-        is_foreign_or_unowned(image_exists_0, record_1.clone()),
-        is_create_or_mount(empty_build_slot_plan(image_exists_0, record_1.clone())),
-    );
+    let a = (is_foreign_or_unowned(image_exists_0, record_1.clone())
+        && is_create_or_mount(empty_build_slot_plan(image_exists_0, record_1.clone())));
     let b = false;
     let sa = show_Bool(&a);
     (sa == show_Bool(&b), sa)

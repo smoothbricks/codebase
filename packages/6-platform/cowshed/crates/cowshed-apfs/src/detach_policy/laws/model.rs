@@ -177,9 +177,25 @@ pub fn decide_dissent_normal(intent_75: Intent, expired_76: bool) -> DissentActi
 
 pub fn decide_dissent_mode(intent_70: Intent, mode_71: Mode, expired_72: bool) -> DissentAction {
     match mode_71 {
-        Mode::Normal => {
-            return decide_dissent_normal(intent_70, expired_72);
-        }
+        Mode::Normal => match intent_70 {
+            Intent::WhenIdle => {
+                return DissentAction::ReturnError;
+            }
+            Intent::WithinGrace => {
+                if expired_72 {
+                    return DissentAction::ReturnError;
+                } else {
+                    return DissentAction::SleepAndRetry;
+                }
+            }
+            Intent::Release => {
+                if expired_72 {
+                    return DissentAction::ForceOnce;
+                } else {
+                    return DissentAction::SleepAndRetry;
+                }
+            }
+        },
         Mode::ForceAfterGrace => {
             return DissentAction::ReturnError;
         }
@@ -193,7 +209,30 @@ pub fn decide_dissent(
     expired_29: bool,
 ) -> DissentAction {
     if dissented_28 {
-        return decide_dissent_mode(intent_26, mode_27, expired_29);
+        match mode_27 {
+            Mode::Normal => match intent_26 {
+                Intent::WhenIdle => {
+                    return DissentAction::ReturnError;
+                }
+                Intent::WithinGrace => {
+                    if expired_29 {
+                        return DissentAction::ReturnError;
+                    } else {
+                        return DissentAction::SleepAndRetry;
+                    }
+                }
+                Intent::Release => {
+                    if expired_29 {
+                        return DissentAction::ForceOnce;
+                    } else {
+                        return DissentAction::SleepAndRetry;
+                    }
+                }
+            },
+            Mode::ForceAfterGrace => {
+                return DissentAction::ReturnError;
+            }
+        }
     } else {
         return DissentAction::ReturnError;
     }
@@ -289,33 +328,22 @@ pub fn detach_policy_ok(
     expired_11: bool,
 ) -> bool {
     if eq_bool(
-        forces(decide_dissent(
-            intent_8.clone(),
-            mode_9.clone(),
-            dissented_10,
-            expired_11,
-        )),
-        and(
-            is_release(intent_8.clone()),
-            and(is_normal(mode_9.clone()), and(dissented_10, expired_11)),
-        ),
+        {
+            &(decide_dissent(intent_8.clone(), mode_9.clone(), dissented_10, expired_11))
+                == &DissentAction::ForceOnce
+        },
+        ({ &intent_8 == &Intent::Release }
+            && ({ &mode_9 == &Mode::Normal } && (dissented_10 && expired_11))),
     ) {
-        if or(
-            not(is_when_idle(intent_8.clone())),
-            is_return_error(decide_dissent(
-                intent_8.clone(),
-                mode_9.clone(),
-                dissented_10,
-                expired_11,
-            )),
-        ) {
-            if is_within_grace(intent_8.clone()) {
-                return not(forces(decide_dissent(
-                    intent_8,
-                    mode_9,
-                    dissented_10,
-                    expired_11,
-                )));
+        if ((!{ &intent_8 == &Intent::WhenIdle }) || {
+            &(decide_dissent(intent_8.clone(), mode_9.clone(), dissented_10, expired_11))
+                == &DissentAction::ReturnError
+        }) {
+            if { &intent_8 == &Intent::WithinGrace } {
+                return (!{
+                    &(decide_dissent(intent_8, mode_9, dissented_10, expired_11))
+                        == &DissentAction::ForceOnce
+                });
             } else {
                 return true;
             }

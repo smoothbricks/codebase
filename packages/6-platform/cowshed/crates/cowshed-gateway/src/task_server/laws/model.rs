@@ -440,11 +440,11 @@ pub fn mem(x_85: u64, mut xs_86: Rc<List<u64>>) -> bool {
             }
             List::Con(h__, t__) => {
                 let head_298: u64 = *h__;
-                let tail_299: Rc<List<u64>> = t__.clone();
+                let tail_299: &Rc<List<u64>> = t__;
                 if (x_85 == head_298) {
                     return true;
                 } else {
-                    let __t1 = tail_299;
+                    let __t1 = tail_299.clone();
                     xs_86 = __t1;
                     continue;
                 }
@@ -510,9 +510,9 @@ pub fn drop_id(x_130: u64, mut q_131: Rc<List<U>>) -> Rc<List<U>> {
                 return __res;
             }
             List::Con(h__, t__) => {
-                let head_323: U = h__.clone();
+                let head_323: &U = h__;
                 let tail_324: Rc<List<U>> = t__.clone();
-                match &head_323 {
+                match head_323 {
                     U::U(f0__, _f1__, _f2__, _f3__, _f4__, _f5__, _f6__, _f7__) => {
                         let __rp_0_0: u64 = *f0__;
                         if (x_130 == __rp_0_0) {
@@ -520,7 +520,7 @@ pub fn drop_id(x_130: u64, mut q_131: Rc<List<U>>) -> Rc<List<U>> {
                             q_131 = __t1;
                             continue;
                         } else {
-                            __trmc_acc.push(head_323);
+                            __trmc_acc.push(head_323.clone());
                             let __t1 = tail_324;
                             q_131 = __t1;
                             continue;
@@ -666,10 +666,9 @@ pub fn fits(u_580: U, h_581: Hold) -> bool {
                             let hn_841: Rc<List<u64>> = f0__;
                             let hi_842: Rc<List<u64>> = f1__;
                             let hl_843: Rc<List<u64>> = f2__;
-                            return and(
-                                free1(cn_835, hn_841),
-                                and(free1(im_836, hi_842), free1(ld_837, hl_843)),
-                            );
+                            return ((if cn_835 { is_nil(hn_841) } else { true })
+                                && ((if im_836 { is_nil(hi_842) } else { true })
+                                    && (if ld_837 { is_nil(hl_843) } else { true })));
                         }
                     }
                 }
@@ -685,14 +684,40 @@ pub fn any_fits(mut q_379: Rc<List<U>>, h_380: Hold) -> bool {
                 return false;
             }
             List::Con(h__, t__) => {
-                let head_574: U = h__.clone();
-                let tail_575: Rc<List<U>> = t__.clone();
-                if fits(head_574, h_380.clone()) {
-                    return true;
-                } else {
-                    let __t0 = tail_575;
-                    q_379 = __t0;
-                    continue;
+                let head_574: &U = h__;
+                let tail_575: &Rc<List<U>> = t__;
+                match head_574 {
+                    U::U(_f0__, _f1__, _f2__, _f3__, _f4__, f5__, _f6__, _f7__) => {
+                        let __rp_0_5: &Ls = f5__;
+                        match __rp_0_5 {
+                            Ls::Ls(f0__, f1__, f2__) => {
+                                let cn_835_m0: bool = *f0__;
+                                let im_836_m1: bool = *f1__;
+                                let ld_837_m2: bool = *f2__;
+                                match &h_380 {
+                                    Hold::Hold(f0__, f1__, f2__) => {
+                                        let hn_841_m3: Rc<List<u64>> = f0__.clone();
+                                        let hi_842_m4: Rc<List<u64>> = f1__.clone();
+                                        let hl_843_m5: Rc<List<u64>> = f2__.clone();
+                                        if ((if cn_835_m0 { is_nil(hn_841_m3) } else { true })
+                                            && ((if im_836_m1 { is_nil(hi_842_m4) } else { true })
+                                                && (if ld_837_m2 {
+                                                    is_nil(hl_843_m5)
+                                                } else {
+                                                    true
+                                                })))
+                                        {
+                                            return true;
+                                        } else {
+                                            let __t0 = tail_575.clone();
+                                            q_379 = __t0;
+                                            continue;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -787,18 +812,38 @@ pub fn take(u_426: U, s_427: St) -> St {
             let bound_785: u64 = f4__;
             let next_786: u64 = f5__;
             let last_787: Rc<List<u64>> = f6__;
-            match &u_426 {
-                U::U(f0__, _f1__, _f2__, _f3__, _f4__, _f5__, _f6__, _f7__) => {
-                    let __rp_0_0: u64 = *f0__;
-                    return St::St(
-                        drop_id(__rp_0_0, q_781),
-                        Rc::new(List::Con(__rp_0_0, sel_782)),
-                        grant(u_426, hold_783),
-                        now_784,
-                        bound_785,
-                        next_786,
-                        snoc(last_787, __rp_0_0),
-                    );
+            match u_426 {
+                U::U(f0__, _f1__, _f2__, _f3__, _f4__, f5__, _f6__, _f7__) => {
+                    let __rp_0_0: u64 = f0__;
+                    let __rp_0_5: Ls = f5__;
+                    match __rp_0_5 {
+                        Ls::Ls(f0__, f1__, f2__) => {
+                            let cn_985_m0: bool = f0__;
+                            let im_986_m1: bool = f1__;
+                            let ld_987_m2: bool = f2__;
+                            match hold_783 {
+                                Hold::Hold(f0__, f1__, f2__) => {
+                                    let hn_991_m3: Rc<List<u64>> = f0__;
+                                    let hi_992_m4: Rc<List<u64>> = f1__;
+                                    let hl_993_m5: Rc<List<u64>> = f2__;
+                                    let __sp_6: Hold = Hold::Hold(
+                                        grant1(cn_985_m0, __rp_0_0, hn_991_m3),
+                                        grant1(im_986_m1, __rp_0_0, hi_992_m4),
+                                        grant1(ld_987_m2, __rp_0_0, hl_993_m5),
+                                    );
+                                    return St::St(
+                                        drop_id(__rp_0_0, q_781),
+                                        Rc::new(List::Con(__rp_0_0, sel_782)),
+                                        __sp_6,
+                                        now_784,
+                                        bound_785,
+                                        next_786,
+                                        snoc(last_787, __rp_0_0),
+                                    );
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -915,16 +960,58 @@ pub fn adm_of(u_872: U) -> u64 {
 }
 
 pub fn rank(now_1104: u64, bound_1105: u64, u_1106: U) -> u64 {
-    match &u_1106 {
-        U::U(_f0__, _f1__, _f2__, _f3__, _f4__, _f5__, f6__, _f7__) => {
-            let __rp_0_6: u64 = *f6__;
-            return rank_of(
-                u_aged(now_1104, bound_1105, u_1106.clone()),
-                u_land(u_1106.clone()),
-                u_gate(u_1106),
-                __rp_0_6,
-                now_1104,
-            );
+    match u_1106 {
+        U::U(_f0__, f1__, _f2__, _f3__, _f4__, f5__, f6__, _f7__) => {
+            let __rp_0_1: Cls = f1__;
+            let __rp_0_5: Ls = f5__;
+            let __rp_0_6: u64 = f6__;
+            if (__rp_0_6 <= now_1104) {
+                if (bound_1105 <= nat_sub(now_1104, __rp_0_6)) {
+                    return __rp_0_6;
+                } else {
+                    match __rp_0_5 {
+                        Ls::Ls(_f0__, _f1__, f2__) => {
+                            let ld_902_m8: bool = f2__;
+                            if ld_902_m8 {
+                                return nat_add(1u64, now_1104);
+                            } else {
+                                match __rp_0_1 {
+                                    Cls::CGate => {
+                                        return nat_add(2u64, now_1104);
+                                    }
+                                    Cls::CInter => {
+                                        return nat_add(3u64, now_1104);
+                                    }
+                                    Cls::CBack => {
+                                        return nat_add(3u64, now_1104);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                match __rp_0_5 {
+                    Ls::Ls(_f0__, _f1__, f2__) => {
+                        let ld_902_m14: bool = f2__;
+                        if ld_902_m14 {
+                            return nat_add(1u64, now_1104);
+                        } else {
+                            match __rp_0_1 {
+                                Cls::CGate => {
+                                    return nat_add(2u64, now_1104);
+                                }
+                                Cls::CInter => {
+                                    return nat_add(3u64, now_1104);
+                                }
+                                Cls::CBack => {
+                                    return nat_add(3u64, now_1104);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 }
@@ -1080,41 +1167,199 @@ pub fn fresh_key(a_1154: U, b_1155: U) -> Ord {
 
 pub fn lt_in(aged_1114: bool, land_1115: bool, a_1116: U, b_1117: U) -> bool {
     if aged_1114 {
-        return is_lt(aged_key(a_1116, b_1117));
+        match a_1116 {
+            U::U(_f0__, _f1__, _f2__, _f3__, _f4__, _f5__, f6__, f7__) => {
+                let __rp_0_6: u64 = f6__;
+                let __rp_0_7: u64 = f7__;
+                match b_1117 {
+                    U::U(_f0__, _f1__, _f2__, _f3__, _f4__, _f5__, f6__, f7__) => {
+                        let adm_1291_m6: u64 = f6__;
+                        let entry_1292_m7: u64 = f7__;
+                        let __sp_8: Ord =
+                            then(cmp(__rp_0_6, adm_1291_m6), cmp(__rp_0_7, entry_1292_m7));
+                        return { &__sp_8 == &Ord::KLt };
+                    }
+                }
+            }
+        }
     } else {
         if land_1115 {
-            return is_lt(land_key(a_1116, b_1117));
+            match a_1116 {
+                U::U(_f0__, _f1__, _f2__, _f3__, _f4__, _f5__, _f6__, f7__) => {
+                    let __rp_1_7: u64 = f7__;
+                    match b_1117 {
+                        U::U(_f0__, _f1__, _f2__, _f3__, _f4__, _f5__, _f6__, f7__) => {
+                            let entry_1258_m16: u64 = f7__;
+                            let __sp_17: Ord = cmp(__rp_1_7, entry_1258_m16);
+                            return { &__sp_17 == &Ord::KLt };
+                        }
+                    }
+                }
+            }
         } else {
-            return is_lt(fresh_key(a_1116, b_1117));
+            match a_1116 {
+                U::U(f0__, _f1__, f2__, f3__, f4__, _f5__, _f6__, _f7__) => {
+                    let __rp_2_0: u64 = f0__;
+                    let __rp_2_2: bool = f2__;
+                    let __rp_2_3: u64 = f3__;
+                    let __rp_2_4: Dl = f4__;
+                    match b_1117 {
+                        U::U(f0__, _f1__, f2__, f3__, f4__, _f5__, _f6__, _f7__) => {
+                            let id_1197_m18: u64 = f0__;
+                            let urgent_1199_m20: bool = f2__;
+                            let lev_1200_m21: u64 = f3__;
+                            let dl_1201_m22: Dl = f4__;
+                            let __sp_26: Ord = then(
+                                cmp_urgent(__rp_2_2, urgent_1199_m20),
+                                then(
+                                    cmp(lev_1200_m21, __rp_2_3),
+                                    then(cmp_dl(__rp_2_4, dl_1201_m22), cmp(__rp_2_0, id_1197_m18)),
+                                ),
+                            );
+                            return { &__sp_26 == &Ord::KLt };
+                        }
+                    }
+                }
+            }
         }
     }
 }
 
 pub fn lt(now_1022: u64, bound_1023: u64, a_1024: U, b_1025: U) -> bool {
-    return lt_tt(
-        rank(now_1022, bound_1023, a_1024.clone()),
-        rank(now_1022, bound_1023, b_1025.clone()),
-        lt_in(
-            u_aged(now_1022, bound_1023, a_1024.clone()),
-            u_land(a_1024.clone()),
-            a_1024,
-            b_1025,
-        ),
-    );
+    let __it_0: u64 = rank(now_1022, bound_1023, a_1024.clone());
+    let __it_1: u64 = rank(now_1022, bound_1023, b_1025.clone());
+    if (__it_0 == __it_1) {
+        match a_1024 {
+            U::U(f0__, _f1__, f2__, f3__, f4__, f5__, f6__, f7__) => {
+                let __rp_0_0: u64 = f0__;
+                let __rp_0_2: bool = f2__;
+                let __rp_0_3: u64 = f3__;
+                let __rp_0_4: Dl = f4__;
+                let __rp_0_5: Ls = f5__;
+                let __rp_0_6: u64 = f6__;
+                let __rp_0_7: u64 = f7__;
+                if (__rp_0_6 <= now_1022) {
+                    if (bound_1023 <= nat_sub(now_1022, __rp_0_6)) {
+                        match b_1025 {
+                            U::U(_f0__, _f1__, _f2__, _f3__, _f4__, _f5__, f6__, f7__) => {
+                                let adm_1291_m10: u64 = f6__;
+                                let entry_1292_m11: u64 = f7__;
+                                let __sp_12: Ord = then(
+                                    cmp(__rp_0_6, adm_1291_m10),
+                                    cmp(__rp_0_7, entry_1292_m11),
+                                );
+                                return { &__sp_12 == &Ord::KLt };
+                            }
+                        }
+                    } else {
+                        match __rp_0_5 {
+                            Ls::Ls(_f0__, _f1__, f2__) => {
+                                let ld_902_m15: bool = f2__;
+                                if ld_902_m15 {
+                                    match b_1025 {
+                                        U::U(
+                                            _f0__,
+                                            _f1__,
+                                            _f2__,
+                                            _f3__,
+                                            _f4__,
+                                            _f5__,
+                                            _f6__,
+                                            f7__,
+                                        ) => {
+                                            let entry_1258_m24: u64 = f7__;
+                                            let __sp_25: Ord = cmp(__rp_0_7, entry_1258_m24);
+                                            return { &__sp_25 == &Ord::KLt };
+                                        }
+                                    }
+                                } else {
+                                    match b_1025 {
+                                        U::U(
+                                            f0__,
+                                            _f1__,
+                                            f2__,
+                                            f3__,
+                                            f4__,
+                                            _f5__,
+                                            _f6__,
+                                            _f7__,
+                                        ) => {
+                                            let id_1197_m26: u64 = f0__;
+                                            let urgent_1199_m28: bool = f2__;
+                                            let lev_1200_m29: u64 = f3__;
+                                            let dl_1201_m30: Dl = f4__;
+                                            let __sp_34: Ord = then(
+                                                cmp_urgent(__rp_0_2, urgent_1199_m28),
+                                                then(
+                                                    cmp(lev_1200_m29, __rp_0_3),
+                                                    then(
+                                                        cmp_dl(__rp_0_4, dl_1201_m30),
+                                                        cmp(__rp_0_0, id_1197_m26),
+                                                    ),
+                                                ),
+                                            );
+                                            return { &__sp_34 == &Ord::KLt };
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    match __rp_0_5 {
+                        Ls::Ls(_f0__, _f1__, f2__) => {
+                            let ld_902_m37: bool = f2__;
+                            if ld_902_m37 {
+                                match b_1025 {
+                                    U::U(_f0__, _f1__, _f2__, _f3__, _f4__, _f5__, _f6__, f7__) => {
+                                        let entry_1258_m46: u64 = f7__;
+                                        let __sp_47: Ord = cmp(__rp_0_7, entry_1258_m46);
+                                        return { &__sp_47 == &Ord::KLt };
+                                    }
+                                }
+                            } else {
+                                match b_1025 {
+                                    U::U(f0__, _f1__, f2__, f3__, f4__, _f5__, _f6__, _f7__) => {
+                                        let id_1197_m48: u64 = f0__;
+                                        let urgent_1199_m50: bool = f2__;
+                                        let lev_1200_m51: u64 = f3__;
+                                        let dl_1201_m52: Dl = f4__;
+                                        let __sp_56: Ord = then(
+                                            cmp_urgent(__rp_0_2, urgent_1199_m50),
+                                            then(
+                                                cmp(lev_1200_m51, __rp_0_3),
+                                                then(
+                                                    cmp_dl(__rp_0_4, dl_1201_m52),
+                                                    cmp(__rp_0_0, id_1197_m48),
+                                                ),
+                                            ),
+                                        );
+                                        return { &__sp_56 == &Ord::KLt };
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        return (__it_0 < __it_1);
+    }
 }
 
 pub fn pick_y(now_812: u64, bound_813: u64, x_814: U, r_815: Pick) -> Pick {
-    match r_815 {
+    match &r_815 {
         Pick::PNone => {
             return Pick::PSome(x_814);
         }
         Pick::PSome(f0__) => {
-            let u_1011: U = f0__;
-            return pick_lt(
-                x_814.clone(),
-                u_1011.clone(),
-                lt(now_812, bound_813, x_814, u_1011),
-            );
+            let u_1011: U = f0__.clone();
+            if lt(now_812, bound_813, x_814.clone(), u_1011) {
+                return Pick::PSome(x_814);
+            } else {
+                return r_815;
+            }
         }
     }
 }
@@ -1139,17 +1384,43 @@ pub fn pick(mut q_183: Rc<List<U>>, h_184: Hold, now_185: u64, bound_186: u64) -
                 return __res;
             }
             List::Con(h__, t__) => {
-                let head_584: U = h__.clone();
+                let head_584: &U = h__;
                 let tail_585: Rc<List<U>> = t__.clone();
-                if fits(head_584.clone(), h_184.clone()) {
-                    __rf_acc.push((now_185, bound_186, head_584));
-                    let __t0 = tail_585;
-                    q_183 = __t0;
-                    continue;
-                } else {
-                    let __t0 = tail_585;
-                    q_183 = __t0;
-                    continue;
+                match head_584 {
+                    U::U(_f0__, _f1__, _f2__, _f3__, _f4__, f5__, _f6__, _f7__) => {
+                        let __rp_0_5: &Ls = f5__;
+                        match __rp_0_5 {
+                            Ls::Ls(f0__, f1__, f2__) => {
+                                let cn_835_m0: bool = *f0__;
+                                let im_836_m1: bool = *f1__;
+                                let ld_837_m2: bool = *f2__;
+                                match &h_184 {
+                                    Hold::Hold(f0__, f1__, f2__) => {
+                                        let hn_841_m3: Rc<List<u64>> = f0__.clone();
+                                        let hi_842_m4: Rc<List<u64>> = f1__.clone();
+                                        let hl_843_m5: Rc<List<u64>> = f2__.clone();
+                                        if ((if cn_835_m0 { is_nil(hn_841_m3) } else { true })
+                                            && ((if im_836_m1 { is_nil(hi_842_m4) } else { true })
+                                                && (if ld_837_m2 {
+                                                    is_nil(hl_843_m5)
+                                                } else {
+                                                    true
+                                                })))
+                                        {
+                                            __rf_acc.push((now_185, bound_186, head_584.clone()));
+                                            let __t0 = tail_585;
+                                            q_183 = __t0;
+                                            continue;
+                                        } else {
+                                            let __t0 = tail_585;
+                                            q_183 = __t0;
+                                            continue;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -1189,28 +1460,51 @@ pub fn select(mut fuel_356: u64, mut s_357: St, mut p_358: Pick) -> St {
                             let __rp_1_4: u64 = f4__;
                             let __rp_1_5: u64 = f5__;
                             let __rp_1_6: Rc<List<u64>> = f6__;
-                            let c0__: St = St::St(
-                                drop_id(id_of(u_529.clone()), __rp_1_0),
-                                Rc::new(List::Con(id_of(u_529.clone()), __rp_1_1)),
-                                grant(u_529.clone(), __rp_1_2),
-                                __rp_1_3,
-                                __rp_1_4,
-                                __rp_1_5,
-                                snoc(__rp_1_6, id_of(u_529)),
-                            );
-                            match &c0__ {
-                                St::St(f0__, _f1__, f2__, f3__, f4__, _f5__, _f6__) => {
-                                    let __rp_0_0: Rc<List<U>> = f0__.clone();
-                                    let __rp_0_2: Hold = f2__.clone();
-                                    let __rp_0_3: u64 = *f3__;
-                                    let __rp_0_4: u64 = *f4__;
-                                    let __t0 = pred_527;
-                                    let __t1 = c0__;
-                                    let __t2 = pick(__rp_0_0, __rp_0_2, __rp_0_3, __rp_0_4);
-                                    fuel_356 = __t0;
-                                    s_357 = __t1;
-                                    p_358 = __t2;
-                                    continue;
+                            match u_529 {
+                                U::U(f0__, _f1__, _f2__, _f3__, _f4__, f5__, _f6__, _f7__) => {
+                                    let __rp_0_0: u64 = f0__;
+                                    let __rp_0_5: Ls = f5__;
+                                    let __ca_0: Rc<List<U>> = drop_id(__rp_0_0, __rp_1_0);
+                                    let __ca_1: Rc<List<u64>> =
+                                        Rc::new(List::Con(__rp_0_0, __rp_1_1));
+                                    match __rp_0_5 {
+                                        Ls::Ls(f0__, f1__, f2__) => {
+                                            let cn_985_m0: bool = f0__;
+                                            let im_986_m1: bool = f1__;
+                                            let ld_987_m2: bool = f2__;
+                                            match __rp_1_2 {
+                                                Hold::Hold(f0__, f1__, f2__) => {
+                                                    let hn_991_m3: Rc<List<u64>> = f0__;
+                                                    let hi_992_m4: Rc<List<u64>> = f1__;
+                                                    let hl_993_m5: Rc<List<u64>> = f2__;
+                                                    let __ca_2: Hold = Hold::Hold(
+                                                        grant1(cn_985_m0, __rp_0_0, hn_991_m3),
+                                                        grant1(im_986_m1, __rp_0_0, hi_992_m4),
+                                                        grant1(ld_987_m2, __rp_0_0, hl_993_m5),
+                                                    );
+                                                    let __ca_3: Rc<List<u64>> =
+                                                        snoc(__rp_1_6, __rp_0_0);
+                                                    let c0__: St = St::St(
+                                                        __ca_0.clone(),
+                                                        __ca_1,
+                                                        __ca_2.clone(),
+                                                        __rp_1_3,
+                                                        __rp_1_4,
+                                                        __rp_1_5,
+                                                        __ca_3,
+                                                    );
+                                                    let __t0 = pred_527;
+                                                    let __t1 = c0__;
+                                                    let __t2 =
+                                                        pick(__ca_0, __ca_2, __rp_1_3, __rp_1_4);
+                                                    fuel_356 = __t0;
+                                                    s_357 = __t1;
+                                                    p_358 = __t2;
+                                                    continue;
+                                                }
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -1303,7 +1597,7 @@ pub fn grants_b(s_41: St) -> bool {
             let __rp_0_0: Rc<List<U>> = f0__.clone();
             let __rp_0_2: Hold = f2__.clone();
             if any_fits(__rp_0_0, __rp_0_2) {
-                return not(is_nil(granted(pass(s_41))));
+                return (!is_nil(granted(pass(s_41))));
             } else {
                 return true;
             }
@@ -1329,23 +1623,20 @@ pub fn older_fit(
             }
             List::Con(h__, t__) => {
                 let head_856: U = h__.clone();
-                let tail_857: Rc<List<U>> = t__.clone();
+                let tail_857: &Rc<List<U>> = t__;
                 match &head_856 {
                     U::U(_f0__, _f1__, _f2__, _f3__, _f4__, _f5__, f6__, _f7__) => {
                         let __rp_1_6: u64 = *f6__;
                         match &c_631 {
                             U::U(_f0__, _f1__, _f2__, _f3__, _f4__, _f5__, f6__, _f7__) => {
                                 let __rp_0_6: u64 = *f6__;
-                                if and(
-                                    and(
-                                        u_aged(now_633, bound_634, head_856.clone()),
-                                        (__rp_1_6 < __rp_0_6),
-                                    ),
-                                    fits(head_856, h_632.clone()),
-                                ) {
+                                if ((u_aged(now_633, bound_634, head_856.clone())
+                                    && (__rp_1_6 < __rp_0_6))
+                                    && fits(head_856, h_632.clone()))
+                                {
                                     return true;
                                 } else {
-                                    let __t0 = tail_857;
+                                    let __t0 = tail_857.clone();
                                     q_630 = __t0;
                                     continue;
                                 }
@@ -1363,10 +1654,7 @@ pub fn nothing() -> Hold {
 }
 
 pub fn lb_step(q_390: Rc<List<U>>, c_391: U, now_392: u64, bound_393: u64) -> bool {
-    return not(and(
-        u_land(c_391.clone()),
-        older_fit(q_390, c_391, nothing(), now_392, bound_393),
-    ));
+    return (!(u_land(c_391.clone()) && older_fit(q_390, c_391, nothing(), now_392, bound_393)));
 }
 
 pub fn lb_ord(
@@ -1428,7 +1716,7 @@ pub fn lands_behind_b(s_34: St) -> bool {
 }
 
 pub fn af_f(ag_465: bool, fr_466: bool) -> bool {
-    return or(ag_465, not(fr_466));
+    return (ag_465 || (!fr_466));
 }
 
 pub fn in_sel_b(k_1080: Sel, ag_1081: bool, ld_1082: bool, gt_1083: bool) -> bool {
@@ -1437,18 +1725,28 @@ pub fn in_sel_b(k_1080: Sel, ag_1081: bool, ld_1082: bool, gt_1083: bool) -> boo
             return ag_1081;
         }
         Sel::SFreshGate => {
-            return and(not(ag_1081), gt_1083);
+            return ((!ag_1081) && gt_1083);
         }
     }
 }
 
 pub fn in_sel(k_916: Sel, now_917: u64, bound_918: u64, u_919: U) -> bool {
-    return in_sel_b(
-        k_916,
-        u_aged(now_917, bound_918, u_919.clone()),
-        u_land(u_919.clone()),
-        u_gate(u_919),
-    );
+    match &u_919 {
+        U::U(_f0__, _f1__, _f2__, _f3__, _f4__, f5__, _f6__, _f7__) => {
+            let __rp_0_5: &Ls = f5__;
+            match __rp_0_5 {
+                Ls::Ls(_f0__, _f1__, f2__) => {
+                    let ld_902_m3: bool = *f2__;
+                    return in_sel_b(
+                        k_916,
+                        u_aged(now_917, bound_918, u_919.clone()),
+                        ld_902_m3,
+                        u_gate(u_919),
+                    );
+                }
+            }
+        }
+    }
 }
 
 pub fn free_in(
@@ -1465,14 +1763,13 @@ pub fn free_in(
             }
             List::Con(h__, t__) => {
                 let head_906: U = h__.clone();
-                let tail_907: Rc<List<U>> = t__.clone();
-                if and(
-                    in_sel(k_460.clone(), now_458, bound_459, head_906.clone()),
-                    fits(head_906, h_457.clone()),
-                ) {
+                let tail_907: &Rc<List<U>> = t__;
+                if (in_sel(k_460.clone(), now_458, bound_459, head_906.clone())
+                    && fits(head_906, h_457.clone()))
+                {
                     return true;
                 } else {
-                    let __t0 = tail_907;
+                    let __t0 = tail_907.clone();
                     q_456 = __t0;
                     continue;
                 }
@@ -1527,28 +1824,52 @@ pub fn sf_sel(mut fuel_190: u64, mut s_191: St, mut p_192: Pick) -> bool {
                                     Sel::SAged,
                                 ),
                             ) {
-                                let c0__: St = St::St(
-                                    drop_id(id_of(u_414.clone()), __rp_1_0),
-                                    Rc::new(List::Con(id_of(u_414.clone()), __rp_1_1)),
-                                    grant(u_414.clone(), __rp_1_2),
-                                    __rp_1_3,
-                                    __rp_1_4,
-                                    __rp_1_5,
-                                    snoc(__rp_1_6, id_of(u_414)),
-                                );
-                                match &c0__ {
-                                    St::St(f0__, _f1__, f2__, f3__, f4__, _f5__, _f6__) => {
-                                        let __rp_0_0: Rc<List<U>> = f0__.clone();
-                                        let __rp_0_2: Hold = f2__.clone();
-                                        let __rp_0_3: u64 = *f3__;
-                                        let __rp_0_4: u64 = *f4__;
-                                        let __t0 = pred_412;
-                                        let __t1 = c0__;
-                                        let __t2 = pick(__rp_0_0, __rp_0_2, __rp_0_3, __rp_0_4);
-                                        fuel_190 = __t0;
-                                        s_191 = __t1;
-                                        p_192 = __t2;
-                                        continue;
+                                match u_414 {
+                                    U::U(f0__, _f1__, _f2__, _f3__, _f4__, f5__, _f6__, _f7__) => {
+                                        let __rp_0_0: u64 = f0__;
+                                        let __rp_0_5: Ls = f5__;
+                                        let __ca_9: Rc<List<U>> = drop_id(__rp_0_0, __rp_1_0);
+                                        let __ca_10: Rc<List<u64>> =
+                                            Rc::new(List::Con(__rp_0_0, __rp_1_1));
+                                        match __rp_0_5 {
+                                            Ls::Ls(f0__, f1__, f2__) => {
+                                                let cn_985_m0: bool = f0__;
+                                                let im_986_m1: bool = f1__;
+                                                let ld_987_m2: bool = f2__;
+                                                match __rp_1_2 {
+                                                    Hold::Hold(f0__, f1__, f2__) => {
+                                                        let hn_991_m3: Rc<List<u64>> = f0__;
+                                                        let hi_992_m4: Rc<List<u64>> = f1__;
+                                                        let hl_993_m5: Rc<List<u64>> = f2__;
+                                                        let __ca_11: Hold = Hold::Hold(
+                                                            grant1(cn_985_m0, __rp_0_0, hn_991_m3),
+                                                            grant1(im_986_m1, __rp_0_0, hi_992_m4),
+                                                            grant1(ld_987_m2, __rp_0_0, hl_993_m5),
+                                                        );
+                                                        let __ca_12: Rc<List<u64>> =
+                                                            snoc(__rp_1_6, __rp_0_0);
+                                                        let c0___m1: St = St::St(
+                                                            __ca_9.clone(),
+                                                            __ca_10,
+                                                            __ca_11.clone(),
+                                                            __rp_1_3,
+                                                            __rp_1_4,
+                                                            __rp_1_5,
+                                                            __ca_12,
+                                                        );
+                                                        let __t0 = pred_412;
+                                                        let __t1 = c0___m1;
+                                                        let __t2 = pick(
+                                                            __ca_9, __ca_11, __rp_1_3, __rp_1_4,
+                                                        );
+                                                        fuel_190 = __t0;
+                                                        s_191 = __t1;
+                                                        p_192 = __t2;
+                                                        continue;
+                                                    }
+                                                }
+                                            }
+                                        }
                                     }
                                 }
                             } else {
@@ -1579,7 +1900,7 @@ pub fn no_starve_b(s_27: St) -> bool {
 }
 
 pub fn gf_f(ag_437: bool, ld_438: bool, gt_439: bool, fr_440: bool) -> bool {
-    return or(or(ag_437, ld_438), or(gt_439, not(fr_440)));
+    return ((ag_437 || ld_438) || (gt_439 || (!fr_440)));
 }
 
 pub fn gf_p(p_216: Pick, q_217: Rc<List<U>>, h_218: Hold, now_219: u64, bound_220: u64) -> bool {
@@ -1589,12 +1910,9 @@ pub fn gf_p(p_216: Pick, q_217: Rc<List<U>>, h_218: Hold, now_219: u64, bound_22
         }
         Pick::PSome(f0__) => {
             let u_432: U = f0__;
-            return gf_f(
-                u_aged(now_219, bound_220, u_432.clone()),
-                u_land(u_432.clone()),
-                u_gate(u_432),
-                free_in(q_217, h_218, now_219, bound_220, Sel::SFreshGate),
-            );
+            return ((u_aged(now_219, bound_220, u_432.clone()) || u_land(u_432.clone()))
+                || (u_gate(u_432)
+                    || (!free_in(q_217, h_218, now_219, bound_220, Sel::SFreshGate))));
         }
     }
 }
@@ -1606,13 +1924,19 @@ pub fn gate_first_b(s_20: St) -> bool {
             let hold_206: Hold = f2__;
             let now_207: u64 = f3__;
             let bound_208: u64 = f4__;
-            return gf_p(
-                pick(q_204.clone(), hold_206.clone(), now_207, bound_208),
-                q_204,
-                hold_206,
-                now_207,
-                bound_208,
-            );
+            let __ms_0: Pick = pick(q_204.clone(), hold_206.clone(), now_207, bound_208);
+            match __ms_0 {
+                Pick::PNone => {
+                    return true;
+                }
+                Pick::PSome(f0__) => {
+                    let u_432_m1: U = f0__;
+                    return ((u_aged(now_207, bound_208, u_432_m1.clone())
+                        || u_land(u_432_m1.clone()))
+                        || (u_gate(u_432_m1)
+                            || (!free_in(q_204, hold_206, now_207, bound_208, Sel::SFreshGate))));
+                }
+            }
         }
     }
 }
@@ -1639,13 +1963,19 @@ pub fn aged_first_b(s_13: St) -> bool {
             let hold_234: Hold = f2__;
             let now_235: u64 = f3__;
             let bound_236: u64 = f4__;
-            return af_p(
-                pick(q_232.clone(), hold_234.clone(), now_235, bound_236),
-                q_232,
-                hold_234,
-                now_235,
-                bound_236,
-            );
+            let __ms_0: Pick = pick(q_232.clone(), hold_234.clone(), now_235, bound_236);
+            match __ms_0 {
+                Pick::PNone => {
+                    return true;
+                }
+                Pick::PSome(f0__) => {
+                    let u_462_m1: U = f0__;
+                    return af_f(
+                        u_aged(now_235, bound_236, u_462_m1),
+                        free_in(q_232, hold_234, now_235, bound_236, Sel::SAged),
+                    );
+                }
+            }
         }
     }
 }
@@ -1671,7 +2001,7 @@ pub fn holds_ok_b(s_3: St) -> bool {
                     let hn_270: Rc<List<u64>> = f0__;
                     let hi_271: Rc<List<u64>> = f1__;
                     let hl_272: Rc<List<u64>> = f2__;
-                    return and(short_b(hn_270), and(short_b(hi_271), short_b(hl_272)));
+                    return (short_b(hn_270) && (short_b(hi_271) && short_b(hl_272)));
                 }
             }
         }
@@ -1752,14 +2082,14 @@ pub fn has_id(x_747: u64, mut q_748: Rc<List<U>>) -> bool {
             }
             List::Con(h__, t__) => {
                 let head_953: &U = h__;
-                let tail_954: Rc<List<U>> = t__.clone();
+                let tail_954: &Rc<List<U>> = t__;
                 match head_953 {
                     U::U(f0__, _f1__, _f2__, _f3__, _f4__, _f5__, _f6__, _f7__) => {
                         let __rp_0_0: u64 = *f0__;
                         if (x_747 == __rp_0_0) {
                             return true;
                         } else {
-                            let __t1 = tail_954;
+                            let __t1 = tail_954.clone();
                             q_748 = __t1;
                             continue;
                         }
@@ -1787,21 +2117,32 @@ pub fn admit(
             let now_713: u64 = f3__;
             let bound_714: u64 = f4__;
             let next_715: u64 = f5__;
-            return admit_if(
-                id_497,
-                cls_498,
-                urg_499,
-                lev_500,
-                dl_501,
-                ls_502,
-                q_710.clone(),
-                sel_711.clone(),
-                hold_712,
-                now_713,
-                bound_714,
-                next_715,
-                or(has_id(id_497, q_710), mem(id_497, sel_711)),
-            );
+            if (has_id(id_497, q_710.clone()) || mem(id_497, sel_711.clone())) {
+                return St::St(
+                    q_710,
+                    sel_711,
+                    hold_712,
+                    now_713,
+                    bound_714,
+                    next_715,
+                    Rc::new(List::Nil),
+                );
+            } else {
+                return St::St(
+                    snocu(
+                        q_710,
+                        U::U(
+                            id_497, cls_498, urg_499, lev_500, dl_501, ls_502, now_713, next_715,
+                        ),
+                    ),
+                    sel_711,
+                    hold_712,
+                    now_713,
+                    bound_714,
+                    nat_add(next_715, 1u64),
+                    Rc::new(List::Nil),
+                );
+            }
         }
     }
 }
@@ -1839,27 +2180,45 @@ pub fn step(o_289: Op, s_290: St) -> St {
             let ls_489: Ls = f5__;
             match s_290 {
                 St::St(f0__, f1__, f2__, f3__, f4__, f5__, _f6__) => {
-                    let __rp_0_0: Rc<List<U>> = f0__;
-                    let __rp_0_1: Rc<List<u64>> = f1__;
-                    let __rp_0_2: Hold = f2__;
-                    let __rp_0_3: u64 = f3__;
-                    let __rp_0_4: u64 = f4__;
-                    let __rp_0_5: u64 = f5__;
-                    return admit_if(
-                        id_484,
-                        cls_485,
-                        urgent_486,
-                        lev_487,
-                        dl_488,
-                        ls_489,
-                        __rp_0_0.clone(),
-                        __rp_0_1.clone(),
-                        __rp_0_2,
-                        __rp_0_3,
-                        __rp_0_4,
-                        __rp_0_5,
-                        or(has_id(id_484, __rp_0_0), mem(id_484, __rp_0_1)),
-                    );
+                    let q_710_m0: Rc<List<U>> = f0__;
+                    let sel_711_m1: Rc<List<u64>> = f1__;
+                    let hold_712_m2: Hold = f2__;
+                    let now_713_m3: u64 = f3__;
+                    let bound_714_m4: u64 = f4__;
+                    let next_715_m5: u64 = f5__;
+                    if (has_id(id_484, q_710_m0.clone()) || mem(id_484, sel_711_m1.clone())) {
+                        return St::St(
+                            q_710_m0,
+                            sel_711_m1,
+                            hold_712_m2,
+                            now_713_m3,
+                            bound_714_m4,
+                            next_715_m5,
+                            Rc::new(List::Nil),
+                        );
+                    } else {
+                        return St::St(
+                            snocu(
+                                q_710_m0,
+                                U::U(
+                                    id_484,
+                                    cls_485,
+                                    urgent_486,
+                                    lev_487,
+                                    dl_488,
+                                    ls_489,
+                                    now_713_m3,
+                                    next_715_m5,
+                                ),
+                            ),
+                            sel_711_m1,
+                            hold_712_m2,
+                            now_713_m3,
+                            bound_714_m4,
+                            nat_add(next_715_m5, 1u64),
+                            Rc::new(List::Nil),
+                        );
+                    }
                 }
             }
         }
@@ -1867,46 +2226,77 @@ pub fn step(o_289: Op, s_290: St) -> St {
             let by_505: u64 = f0__;
             match s_290 {
                 St::St(f0__, f1__, f2__, f3__, f4__, f5__, _f6__) => {
-                    let __rp_1_0: Rc<List<U>> = f0__;
-                    let __rp_1_1: Rc<List<u64>> = f1__;
-                    let __rp_1_2: Hold = f2__;
-                    let __rp_1_3: u64 = f3__;
-                    let __rp_1_4: u64 = f4__;
-                    let __rp_1_5: u64 = f5__;
+                    let q_689_m8: Rc<List<U>> = f0__;
+                    let sel_690_m9: Rc<List<u64>> = f1__;
+                    let hold_691_m10: Hold = f2__;
+                    let now_692_m11: u64 = f3__;
+                    let bound_693_m12: u64 = f4__;
+                    let next_694_m13: u64 = f5__;
                     return St::St(
-                        __rp_1_0,
-                        __rp_1_1,
-                        __rp_1_2,
-                        nat_add(__rp_1_3, by_505),
-                        __rp_1_4,
-                        __rp_1_5,
+                        q_689_m8,
+                        sel_690_m9,
+                        hold_691_m10,
+                        nat_add(now_692_m11, by_505),
+                        bound_693_m12,
+                        next_694_m13,
                         Rc::new(List::Nil),
                     );
                 }
             }
         }
-        Op::OSelect => {
-            return pass(s_290);
-        }
+        Op::OSelect => match s_290 {
+            St::St(f0__, f1__, f2__, f3__, f4__, f5__, _f6__) => {
+                let __rp_0_0: Rc<List<U>> = f0__;
+                let __rp_0_1: Rc<List<u64>> = f1__;
+                let __rp_0_2: Hold = f2__;
+                let __rp_0_3: u64 = f3__;
+                let __rp_0_4: u64 = f4__;
+                let __rp_0_5: u64 = f5__;
+                return select(
+                    len(__rp_0_0.clone()),
+                    St::St(
+                        __rp_0_0.clone(),
+                        __rp_0_1,
+                        __rp_0_2.clone(),
+                        __rp_0_3,
+                        __rp_0_4,
+                        __rp_0_5,
+                        Rc::new(List::Nil),
+                    ),
+                    pick(__rp_0_0, __rp_0_2, __rp_0_3, __rp_0_4),
+                );
+            }
+        },
         Op::ODone(f0__) => {
             let id_512: u64 = f0__;
             match s_290 {
                 St::St(f0__, f1__, f2__, f3__, f4__, f5__, _f6__) => {
-                    let __rp_2_0: Rc<List<U>> = f0__;
-                    let __rp_2_1: Rc<List<u64>> = f1__;
-                    let __rp_2_2: Hold = f2__;
-                    let __rp_2_3: u64 = f3__;
-                    let __rp_2_4: u64 = f4__;
-                    let __rp_2_5: u64 = f5__;
-                    return St::St(
-                        drop_id(id_512, __rp_2_0),
-                        remove(id_512, __rp_2_1),
-                        release(id_512, __rp_2_2),
-                        __rp_2_3,
-                        __rp_2_4,
-                        __rp_2_5,
-                        Rc::new(List::Nil),
-                    );
+                    let q_114_m15: Rc<List<U>> = f0__;
+                    let sel_115_m16: Rc<List<u64>> = f1__;
+                    let hold_116_m17: Hold = f2__;
+                    let now_117_m18: u64 = f3__;
+                    let bound_118_m19: u64 = f4__;
+                    let next_119_m20: u64 = f5__;
+                    match hold_116_m17 {
+                        Hold::Hold(f0__, f1__, f2__) => {
+                            let __rp_0_0: Rc<List<u64>> = f0__;
+                            let __rp_0_1: Rc<List<u64>> = f1__;
+                            let __rp_0_2: Rc<List<u64>> = f2__;
+                            return St::St(
+                                drop_id(id_512, q_114_m15),
+                                remove(id_512, sel_115_m16),
+                                Hold::Hold(
+                                    remove(id_512, __rp_0_0),
+                                    remove(id_512, __rp_0_1),
+                                    remove(id_512, __rp_0_2),
+                                ),
+                                now_117_m18,
+                                bound_118_m19,
+                                next_119_m20,
+                                Rc::new(List::Nil),
+                            );
+                        }
+                    }
                 }
             }
         }

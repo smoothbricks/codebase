@@ -359,12 +359,12 @@ pub fn chain_b(mut q_13: Rc<List<E>>, mut lo_14: u64, top_15: u64) -> bool {
             }
             List::Con(h__, t__) => {
                 let head_27: &E = h__;
-                let tail_28: Rc<List<E>> = t__.clone();
+                let tail_28: &Rc<List<E>> = t__;
                 match head_27 {
                     E::E(f0__, _f1__, _f2__, _f3__, _f4__, _f5__, _f6__) => {
                         let __rp_0_0: u64 = *f0__;
                         if (nat_add(lo_14, 1u64) <= __rp_0_0) {
-                            let __t0 = tail_28;
+                            let __t0 = tail_28.clone();
                             let __t1 = __rp_0_0;
                             q_13 = __t0;
                             lo_14 = __t1;
@@ -421,7 +421,7 @@ pub fn idle_b(e_105: E) -> bool {
         E::E(_f0__, _f1__, _f2__, f3__, f4__, _f5__, _f6__) => {
             let bound_370: Rc<List<u64>> = f3__;
             let held_371: bool = f4__;
-            return and(not(held_371), is_nil(bound_370));
+            return ((!held_371) && is_nil(bound_370));
         }
     }
 }
@@ -434,13 +434,13 @@ pub fn waiters_b(mut q_58: Rc<List<E>>) -> bool {
             }
             List::Con(h__, t__) => {
                 let head_100: &E = h__;
-                let tail_101: Rc<List<E>> = t__.clone();
+                let tail_101: &Rc<List<E>> = t__;
                 match head_100 {
                     E::E(_f0__, _f1__, _f2__, f3__, f4__, _f5__, _f6__) => {
                         let __rp_0_3: Rc<List<u64>> = f3__.clone();
                         let __rp_0_4: bool = *f4__;
-                        if and(not(__rp_0_4), is_nil(__rp_0_3)) {
-                            let __t0 = tail_101;
+                        if ((!__rp_0_4) && is_nil(__rp_0_3)) {
+                            let __t0 = tail_101.clone();
                             q_58 = __t0;
                             continue;
                         } else {
@@ -460,12 +460,12 @@ pub fn turn_ok_b(q_2: Rc<List<E>>) -> bool {
         }
         List::Con(h__, t__) => {
             let head_51: &E = h__;
-            let tail_52: Rc<List<E>> = t__.clone();
+            let tail_52: &Rc<List<E>> = t__;
             match head_51 {
                 E::E(_f0__, _f1__, _f2__, _f3__, f4__, _f5__, _f6__) => {
                     let __rp_0_4: bool = *f4__;
                     if __rp_0_4 {
-                        return waiters_b(tail_52);
+                        return waiters_b(tail_52.clone());
                     } else {
                         return false;
                     }
@@ -627,12 +627,12 @@ pub fn has_unbounded(mut q_912: Rc<List<E>>) -> bool {
             }
             List::Con(h__, t__) => {
                 let head_989: &E = h__;
-                let tail_990: Rc<List<E>> = t__.clone();
+                let tail_990: &Rc<List<E>> = t__;
                 match head_989 {
                     E::E(_f0__, _f1__, _f2__, _f3__, _f4__, f5__, _f6__) => {
                         let __rp_0_5: bool = *f5__;
                         if __rp_0_5 {
-                            let __t0 = tail_990;
+                            let __t0 = tail_990.clone();
                             q_912 = __t0;
                             continue;
                         } else {
@@ -673,16 +673,29 @@ pub fn ask_w(
             p_596,
         );
     } else {
-        let pred_889: u64 = w_595 - 1;
         if d_598 {
-            return ask_wb(
-                q_593.clone(),
-                c_594,
-                pred_889,
-                p_596,
-                x_597,
-                has_unbounded(q_593),
-            );
+            if has_unbounded(q_593.clone()) {
+                return St::St(
+                    tell(snoc(
+                        q_593,
+                        E::E(
+                            nat_add(c_594, 1u64),
+                            x_597,
+                            true,
+                            Rc::new(List::Nil),
+                            false,
+                            true,
+                            false,
+                        ),
+                    )),
+                    nat_add(c_594, 1u64),
+                    0u64,
+                    w_595,
+                    p_596,
+                );
+            } else {
+                return St::St(q_593, c_594, 0u64, w_595, push_p(p_596, P::P(x_597, true)));
+            }
         } else {
             return St::St(q_593, c_594, 0u64, w_595, push_p(p_596, P::P(x_597, false)));
         }
@@ -699,7 +712,53 @@ pub fn ask(
     d_501: bool,
 ) -> St {
     if f_497 == 0 {
-        return ask_w(q_495, c_496, w_498, p_499, x_500, d_501);
+        if w_498 == 0 {
+            return St::St(
+                tell(snoc(
+                    q_495,
+                    E::E(
+                        nat_add(c_496, 1u64),
+                        x_500,
+                        true,
+                        Rc::new(List::Nil),
+                        false,
+                        d_501,
+                        false,
+                    ),
+                )),
+                nat_add(c_496, 1u64),
+                0u64,
+                0u64,
+                p_499,
+            );
+        } else {
+            if d_501 {
+                if has_unbounded(q_495.clone()) {
+                    return St::St(
+                        tell(snoc(
+                            q_495,
+                            E::E(
+                                nat_add(c_496, 1u64),
+                                x_500,
+                                true,
+                                Rc::new(List::Nil),
+                                false,
+                                true,
+                                false,
+                            ),
+                        )),
+                        nat_add(c_496, 1u64),
+                        0u64,
+                        w_498,
+                        p_499,
+                    );
+                } else {
+                    return St::St(q_495, c_496, 0u64, w_498, push_p(p_499, P::P(x_500, true)));
+                }
+            } else {
+                return St::St(q_495, c_496, 0u64, w_498, push_p(p_499, P::P(x_500, false)));
+            }
+        }
     } else {
         return St::St(
             q_495,
@@ -741,7 +800,63 @@ pub fn ask_in(
             p_147,
         );
     } else {
-        return ask(q_143, c_144, f_145, w_146, p_147, x_148, d_149);
+        if f_145 == 0 {
+            if w_146 == 0 {
+                return St::St(
+                    tell(snoc(
+                        q_143,
+                        E::E(
+                            nat_add(c_144, 1u64),
+                            x_148,
+                            true,
+                            Rc::new(List::Nil),
+                            false,
+                            d_149,
+                            false,
+                        ),
+                    )),
+                    nat_add(c_144, 1u64),
+                    0u64,
+                    0u64,
+                    p_147,
+                );
+            } else {
+                if d_149 {
+                    if has_unbounded(q_143.clone()) {
+                        return St::St(
+                            tell(snoc(
+                                q_143,
+                                E::E(
+                                    nat_add(c_144, 1u64),
+                                    x_148,
+                                    true,
+                                    Rc::new(List::Nil),
+                                    false,
+                                    true,
+                                    false,
+                                ),
+                            )),
+                            nat_add(c_144, 1u64),
+                            0u64,
+                            w_146,
+                            p_147,
+                        );
+                    } else {
+                        return St::St(q_143, c_144, 0u64, w_146, push_p(p_147, P::P(x_148, true)));
+                    }
+                } else {
+                    return St::St(q_143, c_144, 0u64, w_146, push_p(p_147, P::P(x_148, false)));
+                }
+            }
+        } else {
+            return St::St(
+                q_143,
+                c_144,
+                f_145,
+                w_146,
+                push_p(p_147, P::P(x_148, d_149)),
+            );
+        }
     }
 }
 
@@ -757,11 +872,11 @@ pub fn mem(x_656: u64, mut xs_657: Rc<List<u64>>) -> bool {
             }
             List::Con(h__, t__) => {
                 let head_922: u64 = *h__;
-                let tail_923: Rc<List<u64>> = t__.clone();
+                let tail_923: &Rc<List<u64>> = t__;
                 if (x_656 == head_922) {
                     return true;
                 } else {
-                    let __t1 = tail_923;
+                    let __t1 = tail_923.clone();
                     xs_657 = __t1;
                     continue;
                 }
@@ -780,7 +895,7 @@ pub fn asking(a_915: bool, h_916: bool) -> bool {
 
 pub fn mine_if(a_661: bool, h_662: bool, s_663: bool) -> bool {
     if s_663 {
-        return asking(a_661, h_662);
+        return (h_662 && a_661);
     } else {
         return false;
     }
@@ -797,10 +912,7 @@ pub fn within(x_510: u64, e_511: E) -> bool {
             if fenced_651 {
                 return false;
             } else {
-                return or(
-                    mem(x_510, bound_648),
-                    mine_if(asker_647, held_649, (x_510 == pid_646)),
-                );
+                return (mem(x_510, bound_648) || ((x_510 == pid_646) && (held_649 && asker_647)));
             }
         }
     }
@@ -814,11 +926,11 @@ pub fn inside(x_153: u64, mut q_154: Rc<List<E>>) -> bool {
             }
             List::Con(h__, t__) => {
                 let head_502: E = h__.clone();
-                let tail_503: Rc<List<E>> = t__.clone();
+                let tail_503: &Rc<List<E>> = t__;
                 if within(x_153, head_502) {
                     return true;
                 } else {
-                    let __t1 = tail_503;
+                    let __t1 = tail_503.clone();
                     q_154 = __t1;
                     continue;
                 }
@@ -859,7 +971,11 @@ pub fn add_if(x_960: u64, xs_961: Rc<List<u64>>, b_962: bool) -> Rc<List<u64>> {
 }
 
 pub fn add(x_764: u64, xs_765: Rc<List<u64>>) -> Rc<List<u64>> {
-    return add_if(x_764, xs_765.clone(), mem(x_764, xs_765));
+    if mem(x_764, xs_765.clone()) {
+        return xs_765;
+    } else {
+        return push(xs_765, x_764);
+    }
 }
 
 pub fn remove_if(h_950: u64, r_951: Rc<List<u64>>, b_952: bool) -> Rc<List<u64>> {
@@ -1118,7 +1234,7 @@ pub fn find(n_184: u64, mut q_185: Rc<List<E>>) -> Bound {
             }
             List::Con(h__, t__) => {
                 let head_458: &E = h__;
-                let tail_459: Rc<List<E>> = t__.clone();
+                let tail_459: &Rc<List<E>> = t__;
                 match head_458 {
                     E::E(f0__, _f1__, _f2__, _f3__, f4__, _f5__, f6__) => {
                         let __rp_0_0: u64 = *f0__;
@@ -1127,7 +1243,7 @@ pub fn find(n_184: u64, mut q_185: Rc<List<E>>) -> Bound {
                         if (n_184 == __rp_0_0) {
                             return find_held(__rp_0_4, __rp_0_6);
                         } else {
-                            let __t1 = tail_459;
+                            let __t1 = tail_459.clone();
                             q_185 = __t1;
                             continue;
                         }
@@ -1179,9 +1295,9 @@ pub fn all_fenced(mut q_393: Rc<List<E>>) -> bool {
             }
             List::Con(h__, t__) => {
                 let head_554: E = h__.clone();
-                let tail_555: Rc<List<E>> = t__.clone();
+                let tail_555: &Rc<List<E>> = t__;
                 if ticket_fenced(head_554) {
-                    let __t0 = tail_555;
+                    let __t0 = tail_555.clone();
                     q_393 = __t0;
                     continue;
                 } else {
@@ -1193,7 +1309,11 @@ pub fn all_fenced(mut q_393: Rc<List<E>>) -> bool {
 }
 
 pub fn wake(q_205: Rc<List<E>>, c_206: u64, f_207: u64, w_208: u64, p_209: Rc<List<P>>) -> St {
-    return wake_if(q_205.clone(), c_206, f_207, w_208, p_209, all_fenced(q_205));
+    if all_fenced(q_205.clone()) {
+        return St::St(q_205, c_206, nat_add(w_208, f_207), 0u64, p_209);
+    } else {
+        return St::St(q_205, c_206, f_207, w_208, p_209);
+    }
 }
 
 pub fn drop_if(e_734: E, t_735: Rc<List<E>>, b_736: bool) -> Rc<List<E>> {
@@ -1364,7 +1484,11 @@ pub fn lift_w(q_398: Rc<List<E>>, c_399: u64, w_400: u64, p_401: Rc<List<P>>) ->
 
 pub fn lift(q_277: Rc<List<E>>, c_278: u64, f_279: u64, w_280: u64, p_281: Rc<List<P>>) -> St {
     if f_279 == 0 {
-        return lift_w(q_277, c_278, w_280, p_281);
+        if w_280 == 0 {
+            return admit(p_281, unfence_all(q_277), c_278);
+        } else {
+            return St::St(q_277, c_278, 0u64, w_280, p_281);
+        }
     } else {
         return St::St(q_277, c_278, f_279, w_280, p_281);
     }
@@ -1390,7 +1514,11 @@ pub fn wait_if(
 }
 
 pub fn wait(q_299: Rc<List<E>>, c_300: u64, f_301: u64, w_302: u64, p_303: Rc<List<P>>) -> St {
-    return wait_if(q_299.clone(), c_300, f_301, w_302, p_303, all_fenced(q_299));
+    if all_fenced(q_299.clone()) {
+        return St::St(q_299, c_300, nat_add(f_301, 1u64), w_302, p_303);
+    } else {
+        return St::St(q_299, c_300, f_301, nat_add(w_302, 1u64), p_303);
+    }
 }
 
 pub fn step(o_75: Op, s_76: St) -> St {
@@ -1405,16 +1533,96 @@ pub fn step(o_75: Op, s_76: St) -> St {
                     let fences_132: u64 = f2__;
                     let waiting_133: u64 = f3__;
                     let parked_134: Rc<List<P>> = f4__;
-                    return ask_in(
-                        q_130.clone(),
-                        numbered_131,
-                        fences_132,
-                        waiting_133,
-                        parked_134,
-                        pid_123,
-                        bounded_124,
-                        inside(pid_123, q_130),
-                    );
+                    if inside(pid_123, q_130.clone()) {
+                        return St::St(
+                            tell(snoc(
+                                q_130,
+                                E::E(
+                                    nat_add(numbered_131, 1u64),
+                                    pid_123,
+                                    true,
+                                    Rc::new(List::Nil),
+                                    false,
+                                    bounded_124,
+                                    false,
+                                ),
+                            )),
+                            nat_add(numbered_131, 1u64),
+                            fences_132,
+                            waiting_133,
+                            parked_134,
+                        );
+                    } else {
+                        if fences_132 == 0 {
+                            if waiting_133 == 0 {
+                                return St::St(
+                                    tell(snoc(
+                                        q_130,
+                                        E::E(
+                                            nat_add(numbered_131, 1u64),
+                                            pid_123,
+                                            true,
+                                            Rc::new(List::Nil),
+                                            false,
+                                            bounded_124,
+                                            false,
+                                        ),
+                                    )),
+                                    nat_add(numbered_131, 1u64),
+                                    0u64,
+                                    0u64,
+                                    parked_134,
+                                );
+                            } else {
+                                if bounded_124 {
+                                    if has_unbounded(q_130.clone()) {
+                                        return St::St(
+                                            tell(snoc(
+                                                q_130,
+                                                E::E(
+                                                    nat_add(numbered_131, 1u64),
+                                                    pid_123,
+                                                    true,
+                                                    Rc::new(List::Nil),
+                                                    false,
+                                                    true,
+                                                    false,
+                                                ),
+                                            )),
+                                            nat_add(numbered_131, 1u64),
+                                            0u64,
+                                            waiting_133,
+                                            parked_134,
+                                        );
+                                    } else {
+                                        return St::St(
+                                            q_130,
+                                            numbered_131,
+                                            0u64,
+                                            waiting_133,
+                                            push_p(parked_134, P::P(pid_123, true)),
+                                        );
+                                    }
+                                } else {
+                                    return St::St(
+                                        q_130,
+                                        numbered_131,
+                                        0u64,
+                                        waiting_133,
+                                        push_p(parked_134, P::P(pid_123, false)),
+                                    );
+                                }
+                            }
+                        } else {
+                            return St::St(
+                                q_130,
+                                numbered_131,
+                                fences_132,
+                                waiting_133,
+                                push_p(parked_134, P::P(pid_123, bounded_124)),
+                            );
+                        }
+                    }
                 }
             }
         }
@@ -1516,7 +1724,23 @@ pub fn step(o_75: Op, s_76: St) -> St {
                 let fences_291: u64 = f2__;
                 let waiting_292: u64 = f3__;
                 let parked_293: Rc<List<P>> = f4__;
-                return wait(q_289, numbered_290, fences_291, waiting_292, parked_293);
+                if all_fenced(q_289.clone()) {
+                    return St::St(
+                        q_289,
+                        numbered_290,
+                        nat_add(fences_291, 1u64),
+                        waiting_292,
+                        parked_293,
+                    );
+                } else {
+                    return St::St(
+                        q_289,
+                        numbered_290,
+                        fences_291,
+                        nat_add(waiting_292, 1u64),
+                        parked_293,
+                    );
+                }
             }
         },
         Op::TWaitLeave => match s_76 {

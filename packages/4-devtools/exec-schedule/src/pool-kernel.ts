@@ -111,18 +111,18 @@ export type MemoryModel =
   | { readonly $: 'MemFlat'; readonly kib: number }
   | { readonly $: 'MemProportional'; readonly peak_kib: number; readonly measured: number }
   | { readonly $: 'MemAffine'; readonly base_kib: number; readonly per_job_kib: number };
+export type StageAsk = {
+  readonly $: 'StageAsk';
+  readonly id: number;
+  readonly slots: number;
+  readonly mem_kib: number;
+};
 export type StageStep =
   { readonly $: 'StageStop'; readonly reason: StageWait } | { readonly $: 'StageTake'; readonly grant: StageGrant };
 export type StageWait =
   { readonly $: 'StageWaitNone' } | { readonly $: 'StageWaitSlots' } | { readonly $: 'StageWaitMemory' };
 export type StageGrant = {
   readonly $: 'StageGrant';
-  readonly id: number;
-  readonly slots: number;
-  readonly mem_kib: number;
-};
-export type StageAsk = {
-  readonly $: 'StageAsk';
   readonly id: number;
   readonly slots: number;
   readonly mem_kib: number;
@@ -493,7 +493,23 @@ export function suite_minimum(walls_desc_674: List<number>, want_675: number, id
 
 function opt_liveness(has_idle_1226: boolean, ws_1227: List<number>, cap_1228: number, idle_ms_1229: number): number {
   if (has_idle_1226) {
-    return suite_minimum(ws_1227, cap_1228, idle_ms_1229);
+    switch (ws_1227.$) {
+      case 'Nil': {
+        return 1;
+      }
+      case 'Con': {
+        const __v0: number = cap_1228 > 1 ? cap_1228 : 1;
+        const __v1: number = nat_list_len(ws_1227);
+        const __v2: number = __v0 < __v1 ? __v0 : __v1;
+        return find_liveness_go(
+          __v2 > 0 ? __v2 - 1 : 0,
+          keeps_finishing_desc(lpt_ends_desc(ws_1227, replicate_zero(1), NIL), idle_ms_1229),
+          ws_1227,
+          idle_ms_1229,
+          1,
+        );
+      }
+    }
   } else {
     return 1;
   }
@@ -595,7 +611,28 @@ export function fewest_threads_within(walls_desc_683: List<number>, want_684: nu
 
 function opt_floor(has_aging_1237: boolean, ws_1238: List<number>, cap_1239: number, aging_ms_1240: number): number {
   if (has_aging_1237) {
-    return fewest_threads_within(ws_1238, cap_1239, nat_add(suite_wall(ws_1238, cap_1239), aging_ms_1240));
+    switch (ws_1238.$) {
+      case 'Nil': {
+        return 1;
+      }
+      case 'Con': {
+        const c0__: number = nat_list_len(ws_1238);
+        const __v0: number = cap_1239 > 1 ? cap_1239 : 1;
+        const __v1: number = cap_1239 > 1 ? cap_1239 : 1;
+        return find_within_go(
+          nat_add(nat_double(__v0 < c0__ ? __v0 : c0__), 1),
+          true,
+          false,
+          ws_1238,
+          nat_add(lpt_makespan(ws_1238, __v1 < c0__ ? __v1 : c0__), aging_ms_1240),
+          1,
+          0,
+          1,
+          0,
+          false,
+        );
+      }
+    }
   } else {
     return 1;
   }
@@ -759,26 +796,6 @@ export function place_index(queue_615: List<Ask>, alone_616: boolean, lend_617: 
   }
 }
 
-function stage_step_mem(
-  id_1666: number,
-  slots_1667: number,
-  mem_kib_1668: number,
-  free_slots_1669: number,
-  has_mem_1670: boolean,
-  mem_blocked_1671: boolean,
-): StageStep {
-  if (mem_blocked_1671) {
-    return { $: 'StageStop', reason: { $: 'StageWaitMemory' } };
-  } else {
-    return slots_1667 > free_slots_1669
-      ? { $: 'StageStop', reason: { $: 'StageWaitSlots' } }
-      : {
-          $: 'StageTake',
-          grant: { $: 'StageGrant', id: id_1666, slots: slots_1667, mem_kib: has_mem_1670 ? mem_kib_1668 : 0 },
-        };
-  }
-}
-
 function stage_step(
   req_892: StageAsk,
   free_slots_893: number,
@@ -789,16 +806,22 @@ function stage_step(
   const id_1657: number = req_892.id;
   const slots_1658: number = req_892.slots;
   const mem_kib_1659: number = req_892.mem_kib;
-  return stage_step_mem(
-    id_1657,
-    slots_1658,
-    mem_kib_1659,
-    free_slots_893,
-    has_mem_894,
+  if (
     has_mem_894 &&
-      nat_add(mem_kib_1659, held_kib_896) > cap_kib_895 &&
-      !(mem_kib_1659 > cap_kib_895 && held_kib_896 === 0),
-  );
+    nat_add(mem_kib_1659, held_kib_896) > cap_kib_895 &&
+    !(mem_kib_1659 > cap_kib_895 && held_kib_896 === 0)
+  ) {
+    return { $: 'StageStop', reason: { $: 'StageWaitMemory' } };
+  } else {
+    if (slots_1658 > free_slots_893) {
+      return { $: 'StageStop', reason: { $: 'StageWaitSlots' } };
+    } else {
+      return {
+        $: 'StageTake',
+        grant: { $: 'StageGrant', id: id_1657, slots: slots_1658, mem_kib: has_mem_894 ? mem_kib_1659 : 0 },
+      };
+    }
+  }
 }
 
 function stage_after(
@@ -915,21 +938,9 @@ export function staging_slots_grant(
     case 'Con': {
       const head_873: StageAsk = queue_595.head;
       const tail_874: List<StageAsk> = queue_595.tail;
-      const __rp_0_0: number = head_873.id;
-      const __rp_0_1: number = head_873.slots;
-      const __rp_0_2: number = head_873.mem_kib;
       return stage_after(
         tail_874,
-        stage_step_mem(
-          __rp_0_0,
-          __rp_0_1,
-          __rp_0_2,
-          free_slots_596,
-          has_mem_597,
-          has_mem_597 &&
-            nat_add(__rp_0_2, held_kib_599) > cap_kib_598 &&
-            !(__rp_0_2 > cap_kib_598 && held_kib_599 === 0),
-        ),
+        stage_step(head_873, free_slots_596, has_mem_597, cap_kib_598, held_kib_599),
         free_slots_596,
         has_mem_597,
         cap_kib_598,
@@ -1030,36 +1041,6 @@ function locks_disjoint(a_238: List<number>, b_239: List<number>): boolean {
   }
 }
 
-function ceil_div(num_2093: number, denom_2094: number): number {
-  if (denom_2094 === 0) {
-    return 0;
-  } else {
-    const pred_2139: number = denom_2094 - 1;
-    return nat_div(nat_add(num_2093, pred_2139), denom_2094);
-  }
-}
-
-function charge_scaled(
-  peak_kib_1971: number,
-  measured_1972: number,
-  tokens_1973: number,
-  within_1974: boolean,
-): number {
-  if (within_1974) {
-    return peak_kib_1971;
-  } else {
-    return ceil_div(nat_mul(tokens_1973, peak_kib_1971), measured_1972);
-  }
-}
-
-function charge_proportional(peak_kib_1569: number, measured_1570: number, tokens_1571: number): number {
-  if (measured_1570 === 0) {
-    return peak_kib_1569;
-  } else {
-    return charge_scaled(peak_kib_1569, measured_1570, tokens_1571, tokens_1571 <= measured_1570);
-  }
-}
-
 function charge_raw(mem_1208: MemoryModel, tokens_1209: number): number {
   switch (mem_1208.$) {
     case 'MemFlat': {
@@ -1069,7 +1050,20 @@ function charge_raw(mem_1208: MemoryModel, tokens_1209: number): number {
     case 'MemProportional': {
       const peak_kib_1564: number = mem_1208.peak_kib;
       const measured_1565: number = mem_1208.measured;
-      return charge_proportional(peak_kib_1564, measured_1565, tokens_1209);
+      if (measured_1565 === 0) {
+        return peak_kib_1564;
+      } else {
+        if (tokens_1209 <= measured_1565) {
+          return peak_kib_1564;
+        } else {
+          if (measured_1565 === 0) {
+            return 0;
+          } else {
+            const pred_2139_m0_m1_m2: number = measured_1565 - 1;
+            return nat_div(nat_add(nat_mul(tokens_1209, peak_kib_1564), pred_2139_m0_m1_m2), measured_1565);
+          }
+        }
+      }
     }
     case 'MemAffine': {
       const base_kib_1574: number = mem_1208.base_kib;
@@ -1101,106 +1095,6 @@ function decide_charge(
   }
 }
 
-function make_take(
-  id_2171: number,
-  mem_2172: MemoryModel,
-  floor_kib_2173: number,
-  locks_2174: List<number>,
-  alone_2175: boolean,
-  has_mem_2176: boolean,
-  oversized_2177: boolean,
-  toks_2178: number,
-): Step {
-  return {
-    $: 'Take',
-    grant: {
-      $: 'Grant',
-      id: id_2171,
-      tokens: toks_2178,
-      charge_kib: decide_charge(mem_2172, floor_kib_2173, toks_2178, has_mem_2176),
-      oversized: oversized_2177,
-      locks: locks_2174,
-    },
-    stop_after: alone_2175 || oversized_2177,
-    stop_reason: alone_2175 ? { $: 'WaitAlone' } : { $: 'WaitMemory' },
-  };
-}
-
-function fit_flat(f_1937: number, most_1938: number, room_kib_1939: number): number {
-  return f_1937 <= room_kib_1939 ? most_1938 : 0;
-}
-
-function fit_prop_pos(p1_2084: number, m1_2085: number, most_2086: number, room_kib_2087: number): number {
-  return nat_add(p1_2084, 1) <= room_kib_2087
-    ? Math.min(most_2086, nat_div(nat_mul(room_kib_2087, nat_add(m1_2085, 1)), nat_add(p1_2084, 1)))
-    : 0;
-}
-
-function fit_prop(p_1948: number, m_1949: number, most_1950: number, room_kib_1951: number): number {
-  if (p_1948 === 0) {
-    return most_1950;
-  } else {
-    const pred_2075: number = p_1948 - 1;
-    if (m_1949 === 0) {
-      return p_1948 <= room_kib_1951 ? most_1950 : 0;
-    } else {
-      const pred_2079: number = m_1949 - 1;
-      return fit_prop_pos(pred_2075, pred_2079, most_1950, room_kib_1951);
-    }
-  }
-}
-
-function fit_affine_room(
-  ok_b_1961: boolean,
-  s_1962: number,
-  b_1963: number,
-  most_1964: number,
-  room_kib_1965: number,
-): number {
-  if (ok_b_1961) {
-    if (s_1962 === 0) {
-      return most_1964;
-    } else {
-      const __v0: number = nat_div(room_kib_1965 > b_1963 ? room_kib_1965 - b_1963 : 0, s_1962);
-      return most_1964 < __v0 ? most_1964 : __v0;
-    }
-  } else {
-    return 0;
-  }
-}
-
-function fit_mem(mem_1557: MemoryModel, most_1558: number, room_kib_1559: number): number {
-  switch (mem_1557.$) {
-    case 'MemFlat': {
-      const kib_1933: number = mem_1557.kib;
-      return fit_flat(kib_1933, most_1558, room_kib_1559);
-    }
-    case 'MemProportional': {
-      const peak_kib_1942: number = mem_1557.peak_kib;
-      const measured_1943: number = mem_1557.measured;
-      return fit_prop(peak_kib_1942, measured_1943, most_1558, room_kib_1559);
-    }
-    case 'MemAffine': {
-      const base_kib_1954: number = mem_1557.base_kib;
-      const per_job_kib_1955: number = mem_1557.per_job_kib;
-      return fit_affine_room(base_kib_1954 <= room_kib_1559, per_job_kib_1955, base_kib_1954, most_1558, room_kib_1559);
-    }
-  }
-}
-
-function fit_after_floor(
-  mem_1199: MemoryModel,
-  most_1200: number,
-  room_kib_1201: number,
-  ok_floor_1202: boolean,
-): number {
-  if (ok_floor_1202) {
-    return fit_mem(mem_1199, most_1200, room_kib_1201);
-  } else {
-    return 0;
-  }
-}
-
 export function tokens_fitting(
   mem_45: MemoryModel,
   floor_kib_46: number,
@@ -1210,7 +1104,48 @@ export function tokens_fitting(
   if (most_47 === 0) {
     return 0;
   } else {
-    return fit_after_floor(mem_45, most_47, room_kib_48, floor_kib_46 <= room_kib_48);
+    if (floor_kib_46 <= room_kib_48) {
+      switch (mem_45.$) {
+        case 'MemFlat': {
+          const kib_1933_m0_m1: number = mem_45.kib;
+          return kib_1933_m0_m1 <= room_kib_48 ? most_47 : 0;
+        }
+        case 'MemProportional': {
+          const peak_kib_1942_m1_m2: number = mem_45.peak_kib;
+          const measured_1943_m2_m3: number = mem_45.measured;
+          if (peak_kib_1942_m1_m2 === 0) {
+            return most_47;
+          } else {
+            if (measured_1943_m2_m3 === 0) {
+              return peak_kib_1942_m1_m2 <= room_kib_48 ? most_47 : 0;
+            } else {
+              return peak_kib_1942_m1_m2 <= room_kib_48
+                ? Math.min(most_47, nat_div(nat_mul(room_kib_48, measured_1943_m2_m3), peak_kib_1942_m1_m2))
+                : 0;
+            }
+          }
+        }
+        case 'MemAffine': {
+          const base_kib_1954_m5_m6: number = mem_45.base_kib;
+          const per_job_kib_1955_m6_m7: number = mem_45.per_job_kib;
+          if (base_kib_1954_m5_m6 <= room_kib_48) {
+            if (per_job_kib_1955_m6_m7 === 0) {
+              return most_47;
+            } else {
+              const __v0: number = nat_div(
+                room_kib_48 > base_kib_1954_m5_m6 ? room_kib_48 - base_kib_1954_m5_m6 : 0,
+                per_job_kib_1955_m6_m7,
+              );
+              return most_47 < __v0 ? most_47 : __v0;
+            }
+          } else {
+            return 0;
+          }
+        }
+      }
+    } else {
+      return 0;
+    }
   }
 }
 
@@ -1233,208 +1168,6 @@ function decide_tokens(
   }
 }
 
-function step_with_cpu(
-  id_2150: number,
-  mem_2151: MemoryModel,
-  floor_kib_2152: number,
-  locks_2153: List<number>,
-  alone_2154: boolean,
-  has_mem_2155: boolean,
-  oversized_2156: boolean,
-  room_kib_2157: number,
-  most_2158: number,
-): Step {
-  if (most_2158 === 0) {
-    return { $: 'Stop', reason: { $: 'WaitCpu' } };
-  } else {
-    return make_take(
-      id_2150,
-      mem_2151,
-      floor_kib_2152,
-      locks_2153,
-      alone_2154,
-      has_mem_2155,
-      oversized_2156,
-      decide_tokens(mem_2151, floor_kib_2152, most_2158, room_kib_2157, has_mem_2155, oversized_2156),
-    );
-  }
-}
-
-function step_with_mem(
-  id_2114: number,
-  want_2115: number,
-  mem_2116: MemoryModel,
-  floor_kib_2117: number,
-  locks_2118: List<number>,
-  alone_2119: boolean,
-  free_2120: number,
-  has_mem_2121: boolean,
-  oversized_2122: boolean,
-  room_kib_2123: number,
-  mem_blocked_2124: boolean,
-): Step {
-  if (mem_blocked_2124) {
-    return { $: 'Stop', reason: { $: 'WaitMemory' } };
-  } else {
-    return step_with_cpu(
-      id_2114,
-      mem_2116,
-      floor_kib_2117,
-      locks_2118,
-      alone_2119,
-      has_mem_2121,
-      oversized_2122,
-      room_kib_2123,
-      want_2115 < free_2120 ? want_2115 : free_2120,
-    );
-  }
-}
-
-function step_check_mem(
-  id_2035: number,
-  want_2036: number,
-  mem_2037: MemoryModel,
-  floor_kib_2038: number,
-  locks_2039: List<number>,
-  alone_2040: boolean,
-  free_2041: number,
-  has_mem_2042: boolean,
-  cap_kib_2043: number,
-  held_kib_2044: number,
-  holders_2045: number,
-  min_kib_2046: number,
-  oversized_2047: boolean,
-  room_kib_2048: number,
-): Step {
-  return step_with_mem(
-    id_2035,
-    want_2036,
-    mem_2037,
-    floor_kib_2038,
-    locks_2039,
-    alone_2040,
-    free_2041,
-    has_mem_2042,
-    oversized_2047,
-    room_kib_2048,
-    has_mem_2042 &&
-      nat_add(min_kib_2046, held_kib_2044) > cap_kib_2043 &&
-      !(oversized_2047 && holders_2045 === 0 && held_kib_2044 === 0),
-  );
-}
-
-function step_with_settle(
-  id_1711: number,
-  want_1712: number,
-  mem_1713: MemoryModel,
-  floor_kib_1714: number,
-  locks_1715: List<number>,
-  alone_1716: boolean,
-  free_1717: number,
-  has_mem_1718: boolean,
-  cap_kib_1719: number,
-  held_kib_1720: number,
-  holders_1721: number,
-  settle_blocked_1722: boolean,
-): Step {
-  if (settle_blocked_1722) {
-    return { $: 'Stop', reason: { $: 'WaitSettle' } };
-  } else {
-    const c0__: number = charge_at(mem_1713, floor_kib_1714, 1);
-    return step_check_mem(
-      id_1711,
-      want_1712,
-      mem_1713,
-      floor_kib_1714,
-      locks_1715,
-      alone_1716,
-      free_1717,
-      has_mem_1718,
-      cap_kib_1719,
-      held_kib_1720,
-      holders_1721,
-      c0__,
-      has_mem_1718 && c0__ > cap_kib_1719,
-      cap_kib_1719 > held_kib_1720 ? cap_kib_1719 - held_kib_1720 : 0,
-    );
-  }
-}
-
-function step_with_lock(
-  id_1489: number,
-  want_1490: number,
-  mem_1491: MemoryModel,
-  floor_kib_1492: number,
-  locks_1493: List<number>,
-  alone_1494: boolean,
-  lend_1495: boolean,
-  free_1496: number,
-  has_mem_1497: boolean,
-  cap_kib_1498: number,
-  held_kib_1499: number,
-  holders_1500: number,
-  lendable_1501: boolean,
-  lock_ok_1502: boolean,
-): Step {
-  if (lock_ok_1502) {
-    return step_with_settle(
-      id_1489,
-      want_1490,
-      mem_1491,
-      floor_kib_1492,
-      locks_1493,
-      alone_1494,
-      free_1496,
-      has_mem_1497,
-      cap_kib_1498,
-      held_kib_1499,
-      holders_1500,
-      lend_1495 && !lendable_1501,
-    );
-  } else {
-    return { $: 'Skip', reason: { $: 'WaitLock' }, is_lend: lend_1495 };
-  }
-}
-
-function step_with_alone(
-  id_1097: number,
-  want_1098: number,
-  mem_1099: MemoryModel,
-  floor_kib_1100: number,
-  locks_1101: List<number>,
-  alone_1102: boolean,
-  lend_1103: boolean,
-  free_1104: number,
-  has_mem_1105: boolean,
-  cap_kib_1106: number,
-  held_kib_1107: number,
-  holders_1108: number,
-  active_locks_1109: List<number>,
-  lendable_1110: boolean,
-  alone_blocked_1111: boolean,
-): Step {
-  if (alone_blocked_1111) {
-    return { $: 'Stop', reason: { $: 'WaitAlone' } };
-  } else {
-    return step_with_lock(
-      id_1097,
-      want_1098,
-      mem_1099,
-      floor_kib_1100,
-      locks_1101,
-      alone_1102,
-      lend_1103,
-      free_1104,
-      has_mem_1105,
-      cap_kib_1106,
-      held_kib_1107,
-      holders_1108,
-      lendable_1110,
-      locks_disjoint(locks_1101, active_locks_1109),
-    );
-  }
-}
-
 function admit_step(
   req_248: Ask,
   free_249: number,
@@ -1452,46 +1185,51 @@ function admit_step(
   const lock_set_1077: List<number> = req_248.lock_set;
   const alone_1078: boolean = req_248.alone;
   const lend_1080: boolean = req_248.lend;
-  return step_with_alone(
-    id_1073,
-    want_1074,
-    memory_1075,
-    floor_kib_1076,
-    lock_set_1077,
-    alone_1078,
-    lend_1080,
-    free_249,
-    has_mem_250,
-    cap_kib_251,
-    held_kib_252,
-    holders_253,
-    active_locks_254,
-    lendable_255,
-    alone_1078 && holders_253 > 0,
-  );
-}
-
-function admit_when_alone(queue_1173: List<Ask>, free_1174: number, held_kib_1175: number): AdmitResult {
-  switch (queue_1173.$) {
-    case 'Nil': {
-      return {
-        $: 'AdmitResult',
-        grants: NIL,
-        waiting: { $: 'WaitNone' },
-        needs_cpu: false,
-        free: free_1174,
-        held_kib: held_kib_1175,
-      };
-    }
-    case 'Con': {
-      return {
-        $: 'AdmitResult',
-        grants: NIL,
-        waiting: { $: 'WaitAlone' },
-        needs_cpu: false,
-        free: free_1174,
-        held_kib: held_kib_1175,
-      };
+  if (alone_1078 && holders_253 > 0) {
+    return { $: 'Stop', reason: { $: 'WaitAlone' } };
+  } else {
+    if (locks_disjoint(lock_set_1077, active_locks_254)) {
+      if (lend_1080 && !lendable_255) {
+        return { $: 'Stop', reason: { $: 'WaitSettle' } };
+      } else {
+        const __it_0_m1_m2_m3: boolean = has_mem_250 && charge_at(memory_1075, floor_kib_1076, 1) > cap_kib_251;
+        if (
+          has_mem_250 &&
+          nat_add(charge_at(memory_1075, floor_kib_1076, 1), held_kib_252) > cap_kib_251 &&
+          !(__it_0_m1_m2_m3 && holders_253 === 0 && held_kib_252 === 0)
+        ) {
+          return { $: 'Stop', reason: { $: 'WaitMemory' } };
+        } else {
+          const __it_0_m1_m2_m3_m4_m5: number = want_1074 < free_249 ? want_1074 : free_249;
+          if (__it_0_m1_m2_m3_m4_m5 === 0) {
+            return { $: 'Stop', reason: { $: 'WaitCpu' } };
+          } else {
+            const __it_0_m2_m3_m4_m5_m6_m7: number = decide_tokens(
+              memory_1075,
+              floor_kib_1076,
+              __it_0_m1_m2_m3_m4_m5,
+              cap_kib_251 > held_kib_252 ? cap_kib_251 - held_kib_252 : 0,
+              has_mem_250,
+              __it_0_m1_m2_m3,
+            );
+            return {
+              $: 'Take',
+              grant: {
+                $: 'Grant',
+                id: id_1073,
+                tokens: __it_0_m2_m3_m4_m5_m6_m7,
+                charge_kib: decide_charge(memory_1075, floor_kib_1076, __it_0_m2_m3_m4_m5_m6_m7, has_mem_250),
+                oversized: __it_0_m1_m2_m3,
+                locks: lock_set_1077,
+              },
+              stop_after: alone_1078 || __it_0_m1_m2_m3,
+              stop_reason: alone_1078 ? { $: 'WaitAlone' } : { $: 'WaitMemory' },
+            };
+          }
+        }
+      }
+    } else {
+      return { $: 'Skip', reason: { $: 'WaitLock' }, is_lend: lend_1080 };
     }
   }
 }
@@ -1515,29 +1253,6 @@ function first_wait(prev_1735: WaitReason, next_1736: WaitReason): WaitReason {
     }
     case 'WaitLock': {
       return { $: 'WaitLock' };
-    }
-  }
-}
-
-function reason_needs_cpu(r_1738: WaitReason): boolean {
-  switch (r_1738.$) {
-    case 'WaitNone': {
-      return false;
-    }
-    case 'WaitCpu': {
-      return true;
-    }
-    case 'WaitMemory': {
-      return false;
-    }
-    case 'WaitAlone': {
-      return false;
-    }
-    case 'WaitSettle': {
-      return false;
-    }
-    case 'WaitLock': {
-      return false;
     }
   }
 }
@@ -1567,7 +1282,7 @@ function admit_after(
               $: 'AdmitResult',
               grants: __trmc_head_0,
               waiting: first_wait(wait_acc_1533, reason_1727),
-              needs_cpu: reason_needs_cpu(reason_1727),
+              needs_cpu: reason_1727.$ === 'WaitCpu',
               free: free_1525,
               held_kib: held_kib_1528,
             };
@@ -1632,22 +1347,9 @@ function admit_after(
               }
               case 'WaitMemory': {
                 if (allow_backfill_1532) {
-                  const __rp_1_0: number = head_1776.id;
-                  const __rp_1_1: number = head_1776.want;
-                  const __rp_1_2: MemoryModel = head_1776.memory;
-                  const __rp_1_3: number = head_1776.floor_kib;
-                  const __rp_1_4: List<number> = head_1776.lock_set;
-                  const __rp_1_5: boolean = head_1776.alone;
-                  const __rp_1_7: boolean = head_1776.lend;
                   const __t0: List<Ask> = tail_1777;
-                  const __t1: Step = step_with_alone(
-                    __rp_1_0,
-                    __rp_1_1,
-                    __rp_1_2,
-                    __rp_1_3,
-                    __rp_1_4,
-                    __rp_1_5,
-                    __rp_1_7,
+                  const __t1: Step = admit_step(
+                    head_1776,
                     free_1525,
                     has_mem_1526,
                     cap_kib_1527,
@@ -1655,7 +1357,6 @@ function admit_after(
                     holders_1529,
                     active_locks_1530,
                     false,
-                    __rp_1_5 && holders_1529 > 0,
                   );
                   const __t8: boolean = false;
                   const __t9: boolean = true;
@@ -1713,22 +1414,9 @@ function admit_after(
             const reason_1780: WaitReason = st_1524.reason;
             const is_lend_1781: boolean = st_1524.is_lend;
             const c0__: boolean = lendable_1531 && is_lend_1781;
-            const __rp_0_0: number = head_1776.id;
-            const __rp_0_1: number = head_1776.want;
-            const __rp_0_2: MemoryModel = head_1776.memory;
-            const __rp_0_3: number = head_1776.floor_kib;
-            const __rp_0_4: List<number> = head_1776.lock_set;
-            const __rp_0_5: boolean = head_1776.alone;
-            const __rp_0_7: boolean = head_1776.lend;
             const __t0: List<Ask> = tail_1777;
-            const __t1: Step = step_with_alone(
-              __rp_0_0,
-              __rp_0_1,
-              __rp_0_2,
-              __rp_0_3,
-              __rp_0_4,
-              __rp_0_5,
-              __rp_0_7,
+            const __t1: Step = admit_step(
+              head_1776,
               free_1525,
               has_mem_1526,
               cap_kib_1527,
@@ -1736,7 +1424,6 @@ function admit_after(
               holders_1529,
               active_locks_1530,
               c0__,
-              __rp_0_5 && holders_1529 > 0,
             );
             const __t8: boolean = c0__;
             const __t10: WaitReason = first_wait(wait_acc_1533, reason_1780);
@@ -1805,71 +1492,6 @@ function admit_after(
   }
 }
 
-function admit_loop(
-  queue_1185: List<Ask>,
-  free_1186: number,
-  has_mem_1187: boolean,
-  cap_kib_1188: number,
-  held_kib_1189: number,
-  holders_1190: number,
-  active_locks_1191: List<number>,
-  lendable_1192: boolean,
-  allow_backfill_1193: boolean,
-): AdmitResult {
-  switch (queue_1185.$) {
-    case 'Nil': {
-      return {
-        $: 'AdmitResult',
-        grants: NIL,
-        waiting: { $: 'WaitNone' },
-        needs_cpu: false,
-        free: free_1186,
-        held_kib: held_kib_1189,
-      };
-    }
-    case 'Con': {
-      const head_1510: Ask = queue_1185.head;
-      const tail_1511: List<Ask> = queue_1185.tail;
-      const __rp_0_0: number = head_1510.id;
-      const __rp_0_1: number = head_1510.want;
-      const __rp_0_2: MemoryModel = head_1510.memory;
-      const __rp_0_3: number = head_1510.floor_kib;
-      const __rp_0_4: List<number> = head_1510.lock_set;
-      const __rp_0_5: boolean = head_1510.alone;
-      const __rp_0_7: boolean = head_1510.lend;
-      return admit_after(
-        tail_1511,
-        step_with_alone(
-          __rp_0_0,
-          __rp_0_1,
-          __rp_0_2,
-          __rp_0_3,
-          __rp_0_4,
-          __rp_0_5,
-          __rp_0_7,
-          free_1186,
-          has_mem_1187,
-          cap_kib_1188,
-          held_kib_1189,
-          holders_1190,
-          active_locks_1191,
-          lendable_1192,
-          __rp_0_5 && holders_1190 > 0,
-        ),
-        free_1186,
-        has_mem_1187,
-        cap_kib_1188,
-        held_kib_1189,
-        holders_1190,
-        active_locks_1191,
-        lendable_1192,
-        allow_backfill_1193,
-        { $: 'WaitNone' },
-      );
-    }
-  }
-}
-
 export function admit_queue(
   queue_106: List<Ask>,
   free_107: number,
@@ -1883,18 +1505,66 @@ export function admit_queue(
   allow_backfill_115: boolean,
 ): AdmitResult {
   if (alone_held_112) {
-    return admit_when_alone(queue_106, free_107, held_kib_110);
+    switch (queue_106.$) {
+      case 'Nil': {
+        return {
+          $: 'AdmitResult',
+          grants: NIL,
+          waiting: { $: 'WaitNone' },
+          needs_cpu: false,
+          free: free_107,
+          held_kib: held_kib_110,
+        };
+      }
+      case 'Con': {
+        return {
+          $: 'AdmitResult',
+          grants: NIL,
+          waiting: { $: 'WaitAlone' },
+          needs_cpu: false,
+          free: free_107,
+          held_kib: held_kib_110,
+        };
+      }
+    }
   } else {
-    return admit_loop(
-      queue_106,
-      free_107,
-      has_mem_108,
-      cap_kib_109,
-      held_kib_110,
-      holders_111,
-      held_locks_113,
-      lendable_114,
-      allow_backfill_115,
-    );
+    switch (queue_106.$) {
+      case 'Nil': {
+        return {
+          $: 'AdmitResult',
+          grants: NIL,
+          waiting: { $: 'WaitNone' },
+          needs_cpu: false,
+          free: free_107,
+          held_kib: held_kib_110,
+        };
+      }
+      case 'Con': {
+        const head_1510_m2: Ask = queue_106.head;
+        const tail_1511_m3: List<Ask> = queue_106.tail;
+        return admit_after(
+          tail_1511_m3,
+          admit_step(
+            head_1510_m2,
+            free_107,
+            has_mem_108,
+            cap_kib_109,
+            held_kib_110,
+            holders_111,
+            held_locks_113,
+            lendable_114,
+          ),
+          free_107,
+          has_mem_108,
+          cap_kib_109,
+          held_kib_110,
+          holders_111,
+          held_locks_113,
+          lendable_114,
+          allow_backfill_115,
+          { $: 'WaitNone' },
+        );
+      }
+    }
   }
 }

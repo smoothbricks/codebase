@@ -72,20 +72,6 @@ export function decide_lock_retirement(
   }
 }
 
-function decision_is_gap(stepDecision_85: ChildExpansionDecision): boolean {
-  switch (stepDecision_85.$) {
-    case 'AdmitChildren': {
-      return false;
-    }
-    case 'DiscardRecycled': {
-      return false;
-    }
-    case 'RecordUnresolvedGap': {
-      return true;
-    }
-  }
-}
-
 export function merge_observation_gap(
   priorGap_22: boolean,
   stepDecision_23: ChildExpansionDecision,
@@ -97,7 +83,17 @@ export function merge_observation_gap(
     if (probeFailed_24) {
       return true;
     } else {
-      return decision_is_gap(stepDecision_23);
+      switch (stepDecision_23.$) {
+        case 'AdmitChildren': {
+          return false;
+        }
+        case 'DiscardRecycled': {
+          return false;
+        }
+        case 'RecordUnresolvedGap': {
+          return true;
+        }
+      }
     }
   }
 }

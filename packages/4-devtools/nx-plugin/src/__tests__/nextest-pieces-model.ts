@@ -98,7 +98,7 @@ export function not(a_286: boolean): boolean {
 }
 
 export function passes_serial(excl_ser_154: boolean, ser_155: boolean): boolean {
-  return or(not(excl_ser_154), not(ser_155));
+  return ((!excl_ser_154) || (!ser_155));
 }
 
 export function and(a_132: boolean, b_133: boolean): boolean {
@@ -121,7 +121,7 @@ export function is_not_named(d_241: Dealt): boolean {
 }
 
 export function ord_class_ok(excl_exc_180: boolean, excl_named_181: boolean, excl_ser_182: boolean, exc_183: boolean, dealt_184: Dealt, ser_185: boolean): boolean {
-  return and(passes_serial(excl_ser_182, ser_185), and(or(not(excl_exc_180), not(exc_183)), or(not(excl_named_181), is_not_named(dealt_184))));
+  return (passes_serial(excl_ser_182, ser_185) && (((!excl_exc_180) || (!exc_183)) && ((!excl_named_181) || ((dealt_184).$ === "NotNamed"))));
 }
 
 export function same(a_188: number, b_189: number): boolean {
@@ -162,7 +162,7 @@ export function selects(p_106: Piece, t_107: Test): boolean {
           const dealt_169 = t_107.dealt;
           const ser_170 = t_107.ser;
           const bucket_171 = t_107.bucket;
-          return and(ord_class_ok(excl_exc_161, excl_named_162, excl_ser_163, exc_168, dealt_169, ser_170), (bucket_171 === idx_160));
+          return (ord_class_ok(excl_exc_161, excl_named_162, excl_ser_163, exc_168, dealt_169, ser_170) && (bucket_171 === idx_160));
         }
       }
     }
@@ -174,7 +174,7 @@ export function selects(p_106: Piece, t_107: Test): boolean {
           const exc_198 = t_107.exc;
           const ser_200 = t_107.ser;
           const bucket_201 = t_107.bucket;
-          return and(and(passes_serial(excl_ser_193, ser_200), exc_198), (bucket_201 === idx_192));
+          return ((passes_serial(excl_ser_193, ser_200) && exc_198) && (bucket_201 === idx_192));
         }
       }
     }
@@ -187,7 +187,7 @@ export function selects(p_106: Piece, t_107: Test): boolean {
           const exc_220 = t_107.exc;
           const dealt_221 = t_107.dealt;
           const ser_222 = t_107.ser;
-          return and(passes_serial(excl_ser_215, ser_222), or(dealt_to(dealt_221, idx_213), and(take_unnamed_exc_214, and(exc_220, is_not_named(dealt_221)))));
+          return (passes_serial(excl_ser_215, ser_222) && (dealt_to(dealt_221, idx_213) || (take_unnamed_exc_214 && (exc_220 && ((dealt_221).$ === "NotNamed")))));
         }
       }
     }
@@ -342,7 +342,7 @@ export function valid_test(t_8: Test, shards_9: number): boolean {
     case "Test": {
       const dealt_127 = t_8.dealt;
       const bucket_129 = t_8.bucket;
-      return and(in_range(bucket_129, shards_9), dealt_in_range(dealt_127, shards_9));
+      return (in_range(bucket_129, shards_9) && dealt_in_range(dealt_127, shards_9));
     }
   }
 }

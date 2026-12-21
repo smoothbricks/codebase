@@ -146,11 +146,24 @@ pub fn lt(a_39: u64, b_40: u64) -> bool {
 }
 
 pub fn adoption_capacity_plan(landing_29: u64, target_30: u64) -> CapacityPlan {
-    return adoption_capacity_plan_if((landing_29 < target_30), target_30);
+    if (landing_29 < target_30) {
+        return CapacityPlan::GrowToTarget(target_30);
+    } else {
+        return CapacityPlan::KeepCurrent;
+    }
 }
 
 pub fn adopted_capacity(landing_12: u64, target_13: u64) -> u64 {
-    return adopted_capacity_of(landing_12, adoption_capacity_plan(landing_12, target_13));
+    let __ms_0: CapacityPlan = adoption_capacity_plan(landing_12, target_13);
+    match __ms_0 {
+        CapacityPlan::KeepCurrent => {
+            return landing_12;
+        }
+        CapacityPlan::GrowToTarget(f0__) => {
+            let target_32_m1: u64 = f0__;
+            return target_32_m1;
+        }
+    }
 }
 
 pub fn resize_plan_if(grow_52: bool, busy_53: bool, requested_54: u64) -> ResizeDecision {
@@ -166,14 +179,20 @@ pub fn resize_plan_if(grow_52: bool, busy_53: bool, requested_54: u64) -> Resize
 }
 
 pub fn resize_plan(current_46: u64, requested_47: u64, busy_48: bool) -> ResizeDecision {
-    return resize_plan_if((current_46 < requested_47), busy_48, requested_47);
+    if (current_46 < requested_47) {
+        if busy_48 {
+            return ResizeDecision::RefuseBusy;
+        } else {
+            return ResizeDecision::ResizeGrow(requested_47);
+        }
+    } else {
+        return ResizeDecision::RefuseNotGrowing;
+    }
 }
 
 pub fn law_capacity_policy_check(landing_0: u64, target_1: u64) -> (bool, String) {
-    let a = and(
-        ge(adopted_capacity(landing_0, target_1), landing_0),
-        ge(adopted_capacity(landing_0, target_1), target_1),
-    );
+    let a = (ge(adopted_capacity(landing_0, target_1), landing_0)
+        && ge(adopted_capacity(landing_0, target_1), target_1));
     let b = true;
     let sa = show_Bool(&a);
     (sa == show_Bool(&b), sa)
