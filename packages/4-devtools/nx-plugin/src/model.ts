@@ -444,6 +444,7 @@ export interface AuxiliaryTsconfigInferenceFacts {
   readonly compileEnvInputs: readonly TaskInputSpec[];
   readonly extraDependsOn?: readonly TaskDependencySpec[];
   readonly declaredTargetNames?: ReadonlySet<string>;
+  readonly claimedOutputPaths?: readonly string[];
 }
 
 export interface InferredTargetMetadata {

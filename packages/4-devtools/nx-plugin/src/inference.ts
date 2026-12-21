@@ -755,6 +755,55 @@ export function discoverAuxiliaryTsconfigsFromFs(
   return specs;
 }
 
+interface NormalizedOutputPrefix {
+  readonly prefix: string;
+}
+
+function parseProjectOutputPrefix(
+  projectRoot: string,
+  rawOutput: string,
+  outputDir?: string,
+): NormalizedOutputPrefix | null {
+  const trimmed = rawOutput.trim();
+  if (trimmed.length === 0 || trimmed.startsWith('!')) return null;
+  let value = trimmed.replaceAll('\\', '/');
+  if (outputDir !== undefined) {
+    const normOutDir = outputDir.trim().replaceAll('\\', '/').replace(/\/$/, '');
+    value = value.replaceAll('{options.outputDir}', normOutDir);
+  }
+  const normalizedRoot = posixNormalize(projectRoot.replaceAll('\\', '/')).replace(/\/$/, '');
+  if (value === '{projectRoot}') return null;
+  if (value.startsWith('{projectRoot}/')) {
+    value = value.slice('{projectRoot}/'.length);
+  } else if (value.startsWith('{workspaceRoot}/')) {
+    value = value.slice('{workspaceRoot}/'.length);
+    if (normalizedRoot !== '.' && normalizedRoot.length > 0) {
+      if (value === normalizedRoot) return null;
+      if (!value.startsWith(`${normalizedRoot}/`)) return null;
+      value = value.slice(normalizedRoot.length + 1);
+    }
+  }
+  const metaIdx = value.search(/[*?[{]/);
+  if (metaIdx !== -1) {
+    value = value.slice(0, metaIdx);
+  }
+  const normalized = posixNormalize(value).replace(/\/$/, '');
+  if (
+    normalized.length === 0 ||
+    normalized === '.' ||
+    normalized === '..' ||
+    normalized.startsWith('../') ||
+    normalized.startsWith('/')
+  ) {
+    return null;
+  }
+  return { prefix: normalized };
+}
+
+function projectOutputPathsOverlap(a: string, b: string): boolean {
+  return a === b || a.startsWith(`${b}/`) || b.startsWith(`${a}/`);
+}
+
 /**
  * Infer cached `tsc-<role>` emit leaf targets for auxiliary `tsconfig.<role>.json` configs so
  * downstream codegen/validator scripts can `dependsOn` the leaf instead of chaining `ttsc && bun`.
@@ -762,10 +811,28 @@ export function discoverAuxiliaryTsconfigsFromFs(
 export function inferAuxiliaryTypescriptTargets(
   facts: AuxiliaryTsconfigInferenceFacts,
 ): Record<string, InferredTargetConfig> {
+  const claimed: string[] = [];
+  for (const raw of facts.claimedOutputPaths ?? []) {
+    const parsed = parseProjectOutputPrefix(facts.projectRoot, raw);
+    if (parsed !== null) claimed.push(parsed.prefix);
+  }
   const targets: Record<string, InferredTargetConfig> = {};
   for (const spec of facts.configs) {
     const targetName = `tsc-${spec.role}`;
     if (facts.declaredTargetNames?.has(targetName)) continue;
+    const specOut = parseProjectOutputPrefix(facts.projectRoot, `{projectRoot}/${spec.outDir}`);
+    if (specOut === null) continue;
+    let overlapsSibling = false;
+    for (const other of facts.configs) {
+      if (other.role === spec.role) continue;
+      const otherOut = parseProjectOutputPrefix(facts.projectRoot, `{projectRoot}/${other.outDir}`);
+      if (otherOut !== null && projectOutputPathsOverlap(specOut.prefix, otherOut.prefix)) {
+        overlapsSibling = true;
+        break;
+      }
+    }
+    if (overlapsSibling) continue;
+    if (claimed.some((existing) => projectOutputPathsOverlap(specOut.prefix, existing))) continue;
     targets[targetName] = {
       executor: TYPESCRIPT_EMIT_EXECUTOR,
       cache: true,

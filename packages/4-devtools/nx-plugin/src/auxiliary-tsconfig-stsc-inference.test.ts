@@ -146,6 +146,29 @@ describe('auxiliary tsconfig.<role>.json inference', () => {
     expect(inferAuxiliaryTsconfigArtifactRoles('wire-corpus-manifest')).toEqual(['ts-types', 'codegen']);
     expect(inferAuxiliaryTsconfigArtifactRoles('tree')).toEqual(['ts-types']);
   });
+
+  it('skips auxiliary tsc-<role> targets when outputs overlap existing or sibling targets', () => {
+    const targets = inferAuxiliaryTypescriptTargets({
+      projectRoot: 'packages/wire',
+      configs: [
+        { role: 'exact', configFile: 'tsconfig.exact.json', outDir: 'out-tsc/exact', artifactRoles: ['ts-types'] },
+        { role: 'child', configFile: 'tsconfig.child.json', outDir: 'dist/sub', artifactRoles: ['ts-types'] },
+        { role: 'parent', configFile: 'tsconfig.parent.json', outDir: 'generated', artifactRoles: ['ts-types'] },
+        { role: 'sib-a', configFile: 'tsconfig.sib-a.json', outDir: 'shared', artifactRoles: ['ts-types'] },
+        { role: 'sib-b', configFile: 'tsconfig.sib-b.json', outDir: 'shared/nested', artifactRoles: ['ts-types'] },
+        { role: 'free', configFile: 'tsconfig.free.json', outDir: 'dist-free', artifactRoles: ['ts-types'] },
+      ],
+      toolchainInputs: [],
+      compileEnvInputs: [],
+      claimedOutputPaths: [
+        '{projectRoot}/out-tsc/exact/',
+        '{projectRoot}/dist/',
+        '{projectRoot}/generated/file.js',
+        '!{projectRoot}/dist-free/**',
+      ],
+    });
+    expect(Object.keys(targets)).toEqual(['tsc-free']);
+  });
 });
 
 describe('convention-based stsc leaf target inference', () => {

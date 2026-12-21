@@ -195,6 +195,7 @@ import {
   type ScriptcNativeFfi,
   scriptcVersionInput,
   shellWord,
+  type TargetOptionsSpec,
   type TaskDependencySpec,
   type TaskInputSpec,
   TIDY_CONFIG_FILES,
@@ -2311,6 +2312,59 @@ async function createProjectTargets(
     libTsconfigFile === null ? [] : [libTsconfigFile],
   );
   if (auxiliaryTsconfigs.length > 0) {
+    const claimedOutputPaths: string[] = [];
+    const appendOutputs = (rawOutputs: readonly string[] | undefined, outputDir?: string): void => {
+      if (rawOutputs === undefined) return;
+      for (const entry of rawOutputs) {
+        claimedOutputPaths.push(
+          outputDir !== undefined
+            ? entry.replaceAll('{options.outputDir}', outputDir.trim().replaceAll('\\', '/').replace(/\/$/, ''))
+            : entry,
+        );
+      }
+    };
+    const appendUnknownOutputs = (rawOutputs: unknown, outputDir?: string): void => {
+      if (!Array.isArray(rawOutputs)) return;
+      for (const entry of rawOutputs) {
+        if (typeof entry !== 'string') continue;
+        claimedOutputPaths.push(
+          outputDir !== undefined
+            ? entry.replaceAll('{options.outputDir}', outputDir.trim().replaceAll('\\', '/').replace(/\/$/, ''))
+            : entry,
+        );
+      }
+    };
+    const optionOutputDir = (
+      options: TargetOptionsSpec | Partial<TargetOptionsSpec> | undefined,
+    ): string | undefined =>
+      options !== undefined && 'outputDir' in options && typeof options.outputDir === 'string'
+        ? options.outputDir
+        : undefined;
+    for (const rawTarget of Object.values(declaredTargets)) {
+      if (!isRecord(rawTarget)) continue;
+      const topOutDir =
+        isRecord(rawTarget.options) && typeof rawTarget.options.outputDir === 'string'
+          ? rawTarget.options.outputDir
+          : undefined;
+      appendUnknownOutputs(rawTarget.outputs, topOutDir);
+      if (isRecord(rawTarget.configurations)) {
+        for (const cfg of Object.values(rawTarget.configurations)) {
+          if (!isRecord(cfg)) continue;
+          const cfgOutDir =
+            isRecord(cfg.options) && typeof cfg.options.outputDir === 'string' ? cfg.options.outputDir : topOutDir;
+          appendUnknownOutputs(cfg.outputs ?? rawTarget.outputs, cfgOutDir);
+        }
+      }
+    }
+    for (const inferred of Object.values(targets)) {
+      const topOutDir = optionOutputDir(inferred.options);
+      appendOutputs(inferred.outputs, topOutDir);
+      if (inferred.configurations !== undefined) {
+        for (const cfg of Object.values(inferred.configurations)) {
+          appendOutputs(inferred.outputs, optionOutputDir(cfg) ?? topOutDir);
+        }
+      }
+    }
     const auxiliaryTargets = inferAuxiliaryTypescriptTargets({
       projectRoot,
       configs: auxiliaryTsconfigs,
@@ -2319,6 +2373,7 @@ async function createProjectTargets(
       compileEnvInputs,
       ...(usesCompilerPlugins ? { extraDependsOn: typecheck.dependsOn } : {}),
       declaredTargetNames: new Set([...Object.keys(declaredTargets), ...Object.keys(targets)]),
+      claimedOutputPaths,
     });
     Object.assign(targets, auxiliaryTargets);
   }
