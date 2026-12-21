@@ -1274,9 +1274,9 @@ export function strideIntersection(a: BoundedStrideRange, b: BoundedStrideRange)
 
 // ── Wave 6: Aspect-Dispatched Reductions, Binary-Search Order-Statistics & Native Float64 Sort ──
 
-const FROZEN_SUM_SUMMARIES = new WeakMap<readonly number[], number>();
-const FROZEN_MIN_SUMMARIES = new WeakMap<readonly number[], number>();
-const FROZEN_MAX_SUMMARIES = new WeakMap<readonly number[], number>();
+const FROZEN_SUM_SUMMARIES = new WeakMap<ArrayLike<number>, number>();
+const FROZEN_MIN_SUMMARIES = new WeakMap<ArrayLike<number>, number>();
+const FROZEN_MAX_SUMMARIES = new WeakMap<ArrayLike<number>, number>();
 const FROZEN_POPCOUNT_SUMMARIES = new WeakMap<readonly number[], number>();
 
 function popcountU32Swar(v0: number): number {
@@ -1293,7 +1293,7 @@ function popcountU32Swar(v0: number): number {
  * - O(1) Gauss arithmetic-progression `strideSum` on `ASPECT_DENSE_INTERVAL` and `ASPECT_STRIDE`
  * - Single-pass linear fallback otherwise.
  */
-export function computeSum<T extends readonly number[]>(xs: T): number {
+export function computeSum<T extends ArrayLike<number>>(xs: T): number {
   const n = xs.length;
   if (n === 0) return 0;
   const cached = FROZEN_SUM_SUMMARIES.get(xs);
@@ -1340,7 +1340,7 @@ export function computeSum<T extends readonly number[]>(xs: T): number {
  * - O(1) endpoint lookup on `ASPECT_CONSTANT_RUN`, `ASPECT_SORTED_ASC`, `ASPECT_SORTED_DESC`, `ASPECT_DENSE_INTERVAL`, and `ASPECT_STRIDE`
  * - Single-pass linear fallback otherwise (propagating `NaN` if encountered).
  */
-export function computeMin<T extends readonly number[]>(xs: T): number | null {
+export function computeMin<T extends ArrayLike<number>>(xs: T): number | null {
   const n = xs.length;
   if (n === 0) return null;
   const cached = FROZEN_MIN_SUMMARIES.get(xs);
@@ -1394,7 +1394,7 @@ export function computeMin<T extends readonly number[]>(xs: T): number | null {
  * - O(1) endpoint lookup on `ASPECT_CONSTANT_RUN`, `ASPECT_SORTED_ASC`, `ASPECT_SORTED_DESC`, `ASPECT_DENSE_INTERVAL`, and `ASPECT_STRIDE`
  * - Single-pass linear fallback otherwise (propagating `NaN` if encountered).
  */
-export function computeMax<T extends readonly number[]>(xs: T): number | null {
+export function computeMax<T extends ArrayLike<number>>(xs: T): number | null {
   const n = xs.length;
   if (n === 0) return null;
   const cached = FROZEN_MAX_SUMMARIES.get(xs);
@@ -1686,7 +1686,10 @@ function sortNumericAscRaw(xs: number[]): { readonly hasNaN: boolean; readonly a
     return { hasNaN: false, allEqual };
   }
   if (!hasNaN && n >= 32) {
-    const f64 = Float64Array.from(xs);
+    const f64 = new Float64Array(n);
+    for (let i = 0; i < n; i++) {
+      f64[i] = xs[i] ?? 0;
+    }
     f64.sort();
     for (let i = 0; i < n; i++) {
       xs[i] = f64[i] ?? 0;
@@ -1734,7 +1737,7 @@ export function freezeSortedNumericAsc(xs: number[]): readonly number[] {
  * - O(1) on `ASPECT_CONSTANT_RUN`, `ASPECT_DENSE_INTERVAL`, `ASPECT_STRIDE`, `ASPECT_SORTED_ASC`, and `ASPECT_SORTED_DESC`
  * - Native C++ `Float64Array.prototype.sort()` copy fallback on unsorted inputs without mutating `xs`.
  */
-export function computeQuantileLinear<T extends readonly number[]>(xs: T, q: number): number | null {
+export function computeQuantileLinear<T extends ArrayLike<number>>(xs: T, q: number): number | null {
   if (!(q >= 0 && q <= 1)) {
     throw new RangeError('computeQuantileLinear requires q in [0, 1]');
   }
@@ -1778,9 +1781,41 @@ export function computeQuantileLinear<T extends readonly number[]>(xs: T, q: num
     const vHi = xs[n - 1 - hi] ?? 0;
     return lo === hi ? vLo : vLo + (vHi - vLo) * frac;
   }
-  const buf = Float64Array.from(xs);
+  const buf = new Float64Array(n);
+  for (let i = 0; i < n; i++) {
+    buf[i] = xs[i] ?? 0;
+  }
   buf.sort();
   const vLo = buf[lo] ?? 0;
   const vHi = buf[hi] ?? 0;
   return lo === hi ? vLo : vLo + (vHi - vLo) * frac;
+}
+
+/**
+ * Copies `xs` into a contiguous unboxed `Float64Array` sorted ascending via native C++ `TypedArray.prototype.sort()`
+ * (skipping sort in O(N) when already non-decreasing), without invoking JS comparator callbacks or `Object.freeze`
+ * property-descriptor walks.
+ *
+ * @establish Sorted(asc,self)
+ */
+export function toSortedFloat64Asc<T extends ArrayLike<number>>(xs: T): WithAspect<Float64Array, SortedAsc>;
+export function toSortedFloat64Asc<T extends ArrayLike<number>>(xs: T): Float64Array {
+  const n = xs.length;
+  const out = new Float64Array(n);
+  if (n === 0) return out;
+  let prev = xs[0] ?? 0;
+  out[0] = prev;
+  let nonDecreasing = !Number.isNaN(prev);
+  for (let i = 1; i < n; i++) {
+    const cur = xs[i] ?? 0;
+    out[i] = cur;
+    if (Number.isNaN(cur) || cur < prev) {
+      nonDecreasing = false;
+    }
+    prev = cur;
+  }
+  if (!nonDecreasing) {
+    out.sort();
+  }
+  return out;
 }

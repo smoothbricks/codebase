@@ -340,6 +340,7 @@ export {
   tagAspectMask,
   type TakeOp,
   type TakeWhileOp,
+  toSortedFloat64Asc,
   uniformLptFewestThreadsWithin,
   uniformLptMakespan,
   uniformLptMinimumThreads,

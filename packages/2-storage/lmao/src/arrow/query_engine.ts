@@ -17,6 +17,7 @@ import {
   encodeHexLower,
   freezeSortedNumericAsc,
   sortNumericAscInPlace,
+  toSortedFloat64Asc,
 } from '@smoothbricks/aspects';
 import {
   type ArrowColumnData,
@@ -822,18 +823,29 @@ export function queryTop(sources: readonly Uint8Array[], n = 30, cpuAttrName = '
 
   const rows: TopSpanRow[] = [];
   for (const [name, g] of groups) {
-    const sortedDurs = freezeSortedNumericAsc(g.durs);
-    const sortedCpus = freezeSortedNumericAsc(g.cpus);
+    const sortedDurs = toSortedFloat64Asc(g.durs);
+    const sortedCpus = toSortedFloat64Asc(g.cpus);
+    const durCount = sortedDurs.length;
+    const cpuCount = sortedCpus.length;
+    const quantilePreSorted = (arr: Float64Array, len: number, q: number): number | null => {
+      if (len === 0) return null;
+      if (len === 1) return arr[0] ?? null;
+      const pos = (len - 1) * q;
+      const lo = Math.floor(pos);
+      const hi = Math.ceil(pos);
+      const vLo = arr[lo] ?? 0;
+      return lo === hi ? vLo : vLo + ((arr[hi] ?? 0) - vLo) * (pos - lo);
+    };
     rows.push({
       name,
       count: g.count,
       totalMs: g.totalMs,
       exclusiveMs: g.exclusiveMs,
-      p50Ms: computeQuantileLinear(sortedDurs, 0.5),
-      p99Ms: computeQuantileLinear(sortedDurs, 0.99),
-      maxMs: computeMax(sortedDurs),
+      p50Ms: quantilePreSorted(sortedDurs, durCount, 0.5),
+      p99Ms: quantilePreSorted(sortedDurs, durCount, 0.99),
+      maxMs: durCount > 0 ? (sortedDurs[durCount - 1] ?? null) : null,
       cpuMs: g.cpuSum,
-      cpuP50Ms: computeQuantileLinear(sortedCpus, 0.5),
+      cpuP50Ms: quantilePreSorted(sortedCpus, cpuCount, 0.5),
       failed: g.failed,
       open: g.open,
     });

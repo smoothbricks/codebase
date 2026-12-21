@@ -92,25 +92,69 @@ export function pathspecFiles(workspaceRoot: string, pathspecs: readonly string[
  */
 export function depInfoFiles(tracked: ReadonlySet<string>, depInfo: string): string[] {
   const byRoot = new Map<string, Set<string>>();
+  const seenRaw = new Set<string>();
+  const isPosixSep = sep === '/';
+  const totalLen = depInfo.length;
+  let lineStart = 0;
+
   // `target: dep dep …` lines; spaces inside paths are escaped as `\ `.
-  for (const line of depInfo.split('\n')) {
-    const colon = line.indexOf(': ');
-    if (colon < 0) continue;
-    for (const raw of line.slice(colon + 2).split(/(?<!\\) /)) {
-      const path = raw.replaceAll('\\ ', ' ').trim();
-      if (path.length === 0) continue;
-      const normalized = normalizePosix(path.split(sep).join('/'));
-      for (let at = normalized.indexOf('/'); at >= 0; at = normalized.indexOf('/', at + 1)) {
-        const file = normalized.slice(at + 1);
-        if (!tracked.has(file)) continue;
-        const root = normalized.slice(0, at);
-        const files = byRoot.get(root) ?? new Set<string>();
-        files.add(file);
-        byRoot.set(root, files);
-        break;
+  while (lineStart < totalLen) {
+    const nl = depInfo.indexOf('\n', lineStart);
+    const lineEnd = nl < 0 ? totalLen : nl;
+    const colon = depInfo.indexOf(': ', lineStart);
+    if (colon >= 0 && colon < lineEnd) {
+      let pos = colon + 2;
+      while (pos < lineEnd) {
+        while (pos < lineEnd) {
+          const ch = depInfo.charCodeAt(pos);
+          if (ch !== 32 && ch !== 9 && ch !== 13) break;
+          pos += 1;
+        }
+        if (pos >= lineEnd) break;
+        const tokStart = pos;
+        let hasBackslash = false;
+        while (pos < lineEnd) {
+          const ch = depInfo.charCodeAt(pos);
+          if (ch === 92) {
+            hasBackslash = true;
+            pos += pos + 1 < lineEnd ? 2 : 1;
+            continue;
+          }
+          if (ch === 32 || ch === 13) break;
+          pos += 1;
+        }
+        const raw = depInfo.slice(tokStart, pos);
+        if (raw.length === 0 || seenRaw.has(raw)) continue;
+        seenRaw.add(raw);
+
+        const unescaped = hasBackslash ? raw.replaceAll('\\ ', ' ').trim() : raw.trim();
+        if (unescaped.length === 0) continue;
+        const slashed = isPosixSep && !hasBackslash ? unescaped : unescaped.split(sep).join('/');
+        const needsNorm =
+          slashed.includes('//') ||
+          slashed.includes('/.') ||
+          slashed.startsWith('./') ||
+          slashed.startsWith('../') ||
+          (slashed.length > 1 && slashed.endsWith('/'));
+        const normalized = needsNorm ? normalizePosix(slashed) : slashed;
+
+        for (let at = normalized.indexOf('/'); at >= 0; at = normalized.indexOf('/', at + 1)) {
+          const file = normalized.slice(at + 1);
+          if (!tracked.has(file)) continue;
+          const rootKey = normalized.slice(0, at);
+          let files = byRoot.get(rootKey);
+          if (files === undefined) {
+            files = new Set<string>();
+            byRoot.set(rootKey, files);
+          }
+          files.add(file);
+          break;
+        }
       }
     }
+    lineStart = lineEnd + 1;
   }
+
   let chosen = new Set<string>();
   for (const files of byRoot.values()) if (files.size > chosen.size) chosen = files;
   return [...chosen].sort();
