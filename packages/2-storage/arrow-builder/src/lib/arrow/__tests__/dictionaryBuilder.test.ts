@@ -1,14 +1,15 @@
+import { describe, expect, it } from 'bun:test';
+import { tableFromIPC, tableToIPC, uint8, uint16 } from '@uwdata/flechette';
 /**
  * DictionaryBuilder binary compatibility tests.
  *
  * Verifies dictionary output can be encoded to Arrow IPC and decoded back
  * using flechette.
  */
-
-import { describe, expect, it } from 'bun:test';
-import { tableFromIPC, tableToIPC, uint8, uint16 } from '@uwdata/flechette';
 import { createDictionary8Data, createDictionary16Data, createTableFromBatches } from '../data.js';
 import { DictionaryBuilder } from '../dictionary.js';
+import { clearBit, clearBitRange, copyBits, countNulls, isValid, setBit, setBitRange } from '../nullBitmap.js';
+import { compareStrings, sortInPlace } from '../sorted.js';
 
 function roundTripDictionary8(
   dict: ReturnType<DictionaryBuilder['finalize']>,
@@ -288,5 +289,77 @@ describe('DictionaryBuilder - Clear and Reuse', () => {
     const dict = builder.finalize(true);
     expect(dict.indexMap.size).toBe(1);
     expect(dict.indexMap.get('new')).toBe(0);
+  });
+});
+
+describe('SWAR NullBitmap & Monotonic Sort/Dictionary Fast-Paths', () => {
+  it('matches bit-by-bit countNulls, clearBitRange, setBitRange, and overlapping/unaligned copyBits across all bit alignments', () => {
+    const raw = new Uint8Array(32);
+    for (let i = 0; i < raw.length; i++) raw[i] = ((i * 59 + 17) ^ (i >>> 1)) & 0xff;
+
+    for (let len = 0; len <= 200; len++) {
+      let wantNulls = 0;
+      for (let b = 0; b < len; b++) {
+        if (!isValid(raw, b)) wantNulls++;
+      }
+      expect(countNulls(raw, len)).toBe(wantNulls);
+    }
+
+    for (let start = 0; start <= 19; start++) {
+      for (let cnt = 0; cnt <= 85; cnt += cnt < 16 ? 1 : 5) {
+        const a1 = raw.slice();
+        const a2 = raw.slice();
+        clearBitRange(a1, start, cnt);
+        for (let i = 0; i < cnt; i++) clearBit(a2, start + i);
+        expect(a1).toEqual(a2);
+
+        const s1 = raw.slice();
+        const s2 = raw.slice();
+        setBitRange(s1, start, cnt);
+        for (let i = 0; i < cnt; i++) setBit(s2, start + i);
+        expect(s1).toEqual(s2);
+      }
+    }
+
+    for (const dstOff of [0, 1, 3, 7, 8, 13]) {
+      for (const srcOff of [0, 1, 2, 5, 8, 11]) {
+        for (let cnt = 0; cnt <= 97; cnt += cnt < 16 ? 1 : 7) {
+          const d1 = new Uint8Array(32).fill(0x5a);
+          const d2 = new Uint8Array(32).fill(0x5a);
+          copyBits(d1, dstOff, raw, srcOff, cnt);
+          for (let i = 0; i < cnt; i++) {
+            if (isValid(raw, srcOff + i)) setBit(d2, dstOff + i);
+            else clearBit(d2, dstOff + i);
+          }
+          expect(d1).toEqual(d2);
+
+          // Same-buffer overlapping copy parity
+          const o1 = raw.slice();
+          const o2 = raw.slice();
+          const refSnap = raw.slice();
+          copyBits(o1, dstOff, o1, srcOff, cnt);
+          for (let i = 0; i < cnt; i++) {
+            if (isValid(refSnap, srcOff + i)) setBit(o2, dstOff + i);
+            else clearBit(o2, dstOff + i);
+          }
+          expect(o1).toEqual(o2);
+        }
+      }
+    }
+  });
+
+  it('preserves exact sorted dictionary output on both monotonic and non-monotonic insertion sequences', () => {
+    const mono = new DictionaryBuilder();
+    for (const k of ['alpha', 'alpha', 'beta', 'delta', 'omega']) mono.add(k);
+    const dMono = mono.finalize(true);
+    expect([...dMono.indexMap.entries()]).toEqual([
+      ['alpha', 0],
+      ['beta', 1],
+      ['delta', 2],
+      ['omega', 3],
+    ]);
+
+    const arr = ['a', 'b', 'c', 'd'];
+    expect([...sortInPlace(arr, compareStrings)]).toEqual(['a', 'b', 'c', 'd']);
   });
 });

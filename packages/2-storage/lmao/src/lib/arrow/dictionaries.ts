@@ -7,7 +7,7 @@ import type { AnySpanBuffer } from '../types.js';
 import { concatenateNullBitmaps } from './utils.js';
 
 /**
- * Dictionary build result with consistent shape for V8 optimization.
+ * Dictionary build result with consistent shape for V8/JSC optimization.
  * Using a class ensures all instances share the same hidden class.
  */
 export class DictionaryBuildResult {
@@ -21,103 +21,205 @@ export class DictionaryBuildResult {
   ) {}
 }
 
+function selectIndexCtor(
+  uniqueCount: number,
+): readonly [Uint8ArrayConstructor | Uint16ArrayConstructor | Uint32ArrayConstructor, IntType] {
+  if (uniqueCount <= 255) return [Uint8Array, uint8()];
+  if (uniqueCount <= 65535) return [Uint16Array, uint16()];
+  return [Uint32Array, uint32()];
+}
+
 /**
- * Build a sorted category dictionary from buffers
+ * Build a sorted category dictionary from buffers using a single first-seen intern pass,
+ * 1-entry MRU register, and pure integer TypedArray permutation remap after sorting.
  */
 export function buildSortedCategoryDictionary(
   buffers: AnySpanBuffer[],
   columnName: string,
   maskTransform?: (value: string) => string,
 ): DictionaryBuildResult {
-  const totalRows = buffers.reduce((sum, buf) => sum + buf._writeIndex, 0);
+  let totalRows = 0;
+  for (let i = 0; i < buffers.length; i++) {
+    totalRows += buffers[i]._writeIndex;
+  }
 
-  // Build mapping from original value to masked value (for dictionary lookup)
-  // and collect unique masked values for the dictionary
-  const uniqueMaskedStrings = new Set<string>();
-  const originalToMasked = new Map<string, string>();
+  const { nullBitmap, nullCount } = concatenateNullBitmaps(buffers, columnName);
+  if (totalRows === 0) {
+    return new DictionaryBuildResult([], new Uint8Array(0), Uint8Array, uint8(), nullBitmap, nullCount);
+  }
 
-  for (const buf of buffers) {
+  const firstSeen: string[] = [];
+  const seenToUnsorted = new Map<string, number>();
+  const unsortedIndices = new Uint32Array(totalRows);
+  let lastRaw: string | undefined;
+  let lastUnsortedIdx = 0;
+  const originalToUnsorted = maskTransform ? new Map<string, number>() : undefined;
+
+  let rowOffset = 0;
+  for (let b = 0; b < buffers.length; b++) {
+    const buf = buffers[b];
     const column = buf.getColumnIfAllocated(columnName);
+    const count = buf._writeIndex;
     if (column && Array.isArray(column)) {
-      for (let i = 0; i < buf._writeIndex; i++) {
+      for (let i = 0; i < count; i++) {
         const value = column[i];
-        if (typeof value === 'string' && !originalToMasked.has(value)) {
-          const maskedValue = maskTransform ? maskTransform(value) : value;
-          originalToMasked.set(value, maskedValue);
-          uniqueMaskedStrings.add(maskedValue);
+        if (typeof value === 'string') {
+          if (value === lastRaw) {
+            unsortedIndices[rowOffset + i] = lastUnsortedIdx;
+            continue;
+          }
+          let unsortedIdx: number | undefined;
+          if (originalToUnsorted !== undefined && maskTransform !== undefined) {
+            unsortedIdx = originalToUnsorted.get(value);
+            if (unsortedIdx === undefined) {
+              const masked = maskTransform(value);
+              unsortedIdx = seenToUnsorted.get(masked);
+              if (unsortedIdx === undefined) {
+                unsortedIdx = firstSeen.length;
+                firstSeen.push(masked);
+                seenToUnsorted.set(masked, unsortedIdx);
+              }
+              originalToUnsorted.set(value, unsortedIdx);
+            }
+          } else {
+            unsortedIdx = seenToUnsorted.get(value);
+            if (unsortedIdx === undefined) {
+              unsortedIdx = firstSeen.length;
+              firstSeen.push(value);
+              seenToUnsorted.set(value, unsortedIdx);
+            }
+          }
+          unsortedIndices[rowOffset + i] = unsortedIdx;
+          lastRaw = value;
+          lastUnsortedIdx = unsortedIdx;
         }
       }
+    }
+    rowOffset += count;
+  }
+
+  const uniqueCount = firstSeen.length;
+  const [indexArrayCtor, arrowIndexType] = selectIndexCtor(uniqueCount);
+
+  if (uniqueCount <= 1) {
+    return new DictionaryBuildResult(
+      firstSeen,
+      new indexArrayCtor(totalRows),
+      indexArrayCtor,
+      arrowIndexType,
+      nullBitmap,
+      nullCount,
+    );
+  }
+
+  let alreadySorted = true;
+  for (let i = 1; i < uniqueCount; i++) {
+    if (firstSeen[i - 1] > firstSeen[i]) {
+      alreadySorted = false;
+      break;
     }
   }
 
-  const dictionary = Array.from(uniqueMaskedStrings).sort();
-  const maskedToIndex = new Map(dictionary.map((s, i) => [s, i]));
-
-  // Determine index type constructors based on dictionary size
-  const uniqueCount = dictionary.length;
-  const indexArrayCtor = uniqueCount <= 255 ? Uint8Array : uniqueCount <= 65535 ? Uint16Array : Uint32Array;
-  const arrowIndexType = uniqueCount <= 255 ? uint8() : uniqueCount <= 65535 ? uint16() : uint32();
-  const indices = new indexArrayCtor(totalRows);
-  const { nullBitmap, nullCount } = concatenateNullBitmaps(buffers, columnName);
-
-  let rowOffset = 0;
-  for (const buf of buffers) {
-    const column = buf.getColumnIfAllocated(columnName);
-    if (column && Array.isArray(column)) {
-      for (let i = 0; i < buf._writeIndex; i++) {
-        const value = column[i];
-        if (typeof value === 'string') {
-          const maskedValue = originalToMasked.get(value) ?? value;
-          indices[rowOffset + i] = maskedToIndex.get(maskedValue) ?? 0;
-        } else {
-          indices[rowOffset + i] = 0;
-        }
-      }
+  if (alreadySorted) {
+    if (indexArrayCtor === Uint32Array) {
+      return new DictionaryBuildResult(
+        firstSeen,
+        unsortedIndices,
+        indexArrayCtor,
+        arrowIndexType,
+        nullBitmap,
+        nullCount,
+      );
     }
-    rowOffset += buf._writeIndex;
+    const narrowed = new indexArrayCtor(totalRows);
+    for (let r = 0; r < totalRows; r++) {
+      narrowed[r] = unsortedIndices[r];
+    }
+    return new DictionaryBuildResult(firstSeen, narrowed, indexArrayCtor, arrowIndexType, nullBitmap, nullCount);
+  }
+
+  const dictionary = firstSeen.slice().sort();
+  const remap = new indexArrayCtor(uniqueCount);
+  for (let sortedIdx = 0; sortedIdx < uniqueCount; sortedIdx++) {
+    const uIdx = seenToUnsorted.get(dictionary[sortedIdx]);
+    if (uIdx !== undefined) {
+      remap[uIdx] = sortedIdx;
+    }
+  }
+
+  const indices = new indexArrayCtor(totalRows);
+  for (let r = 0; r < totalRows; r++) {
+    indices[r] = remap[unsortedIndices[r]];
   }
 
   return new DictionaryBuildResult(dictionary, indices, indexArrayCtor, arrowIndexType, nullBitmap, nullCount);
 }
 
 /**
- * Build a text dictionary from buffers (not sorted, uses frequency-based optimization)
+ * Build a text dictionary from buffers in a single first-seen intern pass (not sorted).
  */
 export function buildTextDictionary(
   buffers: AnySpanBuffer[],
   columnName: string,
   maskTransform?: (value: string) => string,
 ): DictionaryBuildResult | null {
-  const totalRows = buffers.reduce((sum, buf) => sum + buf._writeIndex, 0);
+  let totalRows = 0;
+  for (let i = 0; i < buffers.length; i++) {
+    totalRows += buffers[i]._writeIndex;
+  }
 
-  // Build mapping from original value to masked value and track frequency of masked values
-  const frequencyMap = new Map<string, number>();
-  const originalToMasked = new Map<string, string>();
+  const firstSeen: string[] = [];
+  const seenToIndex = new Map<string, number>();
+  const rawIndices = new Uint32Array(totalRows);
+  let lastRaw: string | undefined;
+  let lastIdx = 0;
+  const originalToIndex = maskTransform ? new Map<string, number>() : undefined;
 
-  for (const buf of buffers) {
+  let rowOffset = 0;
+  for (let b = 0; b < buffers.length; b++) {
+    const buf = buffers[b];
     const column = buf.getColumnIfAllocated(columnName);
+    const count = buf._writeIndex;
     if (column && Array.isArray(column)) {
-      for (let i = 0; i < buf._writeIndex; i++) {
+      for (let i = 0; i < count; i++) {
         const value = column[i];
         if (typeof value === 'string') {
-          let maskedValue: string;
-          if (originalToMasked.has(value)) {
-            const masked = originalToMasked.get(value);
-            if (masked === undefined) {
-              throw new Error(`Masked value not found for: ${value}`);
-            }
-            maskedValue = masked;
-          } else {
-            maskedValue = maskTransform ? maskTransform(value) : value;
-            originalToMasked.set(value, maskedValue);
+          if (value === lastRaw) {
+            rawIndices[rowOffset + i] = lastIdx;
+            continue;
           }
-          frequencyMap.set(maskedValue, (frequencyMap.get(maskedValue) ?? 0) + 1);
+          let idx: number | undefined;
+          if (originalToIndex !== undefined && maskTransform !== undefined) {
+            idx = originalToIndex.get(value);
+            if (idx === undefined) {
+              const masked = maskTransform(value);
+              idx = seenToIndex.get(masked);
+              if (idx === undefined) {
+                idx = firstSeen.length;
+                firstSeen.push(masked);
+                seenToIndex.set(masked, idx);
+              }
+              originalToIndex.set(value, idx);
+            }
+          } else {
+            idx = seenToIndex.get(value);
+            if (idx === undefined) {
+              idx = firstSeen.length;
+              firstSeen.push(value);
+              seenToIndex.set(value, idx);
+            }
+          }
+          rawIndices[rowOffset + i] = idx;
+          lastRaw = value;
+          lastIdx = idx;
         }
       }
     }
+    rowOffset += count;
   }
 
-  if (frequencyMap.size === 0) {
+  const uniqueCount = firstSeen.length;
+  if (uniqueCount === 0) {
     return new DictionaryBuildResult(
       [],
       new Uint32Array(totalRows),
@@ -128,32 +230,28 @@ export function buildTextDictionary(
     );
   }
 
-  const dictionary = Array.from(frequencyMap.keys());
-  const maskedToIndex = new Map(dictionary.map((s, i) => [s, i]));
-
-  // Determine index type constructors based on dictionary size
-  const uniqueCount = dictionary.length;
-  const indexArrayCtor = uniqueCount <= 255 ? Uint8Array : uniqueCount <= 65535 ? Uint16Array : Uint32Array;
-  const arrowIndexType = uniqueCount <= 255 ? uint8() : uniqueCount <= 65535 ? uint16() : uint32();
-  const indices = new indexArrayCtor(totalRows);
+  const [indexArrayCtor, arrowIndexType] = selectIndexCtor(uniqueCount);
   const { nullBitmap, nullCount } = concatenateNullBitmaps(buffers, columnName);
 
-  let rowOffset = 0;
-  for (const buf of buffers) {
-    const column = buf.getColumnIfAllocated(columnName);
-    if (column && Array.isArray(column)) {
-      for (let i = 0; i < buf._writeIndex; i++) {
-        const value = column[i];
-        if (typeof value === 'string') {
-          const maskedValue = originalToMasked.get(value) ?? value;
-          indices[rowOffset + i] = maskedToIndex.get(maskedValue) ?? 0;
-        } else {
-          indices[rowOffset + i] = 0;
-        }
-      }
-    }
-    rowOffset += buf._writeIndex;
+  if (uniqueCount === 1) {
+    return new DictionaryBuildResult(
+      firstSeen,
+      new indexArrayCtor(totalRows),
+      indexArrayCtor,
+      arrowIndexType,
+      nullBitmap,
+      nullCount,
+    );
   }
 
-  return new DictionaryBuildResult(dictionary, indices, indexArrayCtor, arrowIndexType, nullBitmap, nullCount);
+  if (indexArrayCtor === Uint32Array) {
+    return new DictionaryBuildResult(firstSeen, rawIndices, indexArrayCtor, arrowIndexType, nullBitmap, nullCount);
+  }
+
+  const indices = new indexArrayCtor(totalRows);
+  for (let r = 0; r < totalRows; r++) {
+    indices[r] = rawIndices[r];
+  }
+
+  return new DictionaryBuildResult(firstSeen, indices, indexArrayCtor, arrowIndexType, nullBitmap, nullCount);
 }

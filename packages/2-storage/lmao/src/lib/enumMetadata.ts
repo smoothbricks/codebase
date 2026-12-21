@@ -1,5 +1,6 @@
 import type { LogSchema } from './schema/LogSchema.js';
 import { getEnumValues, storageLaneOf } from './schema/typeGuards.js';
+import { type EncodedUtf8Batch, globalUtf8Cache } from './utf8Cache.js';
 
 export type EnumIndexArray = Uint8Array | Uint16Array | Uint32Array;
 export type EnumIndexArrayConstructor = Uint8ArrayConstructor | Uint16ArrayConstructor | Uint32ArrayConstructor;
@@ -8,9 +9,10 @@ export type EnumIndexArrayConstructor = Uint8ArrayConstructor | Uint16ArrayConst
 export interface EnumLookupDescriptor {
   readonly fieldName: string;
   readonly values: readonly string[];
+  readonly utf8: EncodedUtf8Batch;
   readonly indexArrayConstructor: EnumIndexArrayConstructor;
   /** Encode a declared value, preserving strict string matching and index 0 for every invalid value. */
-  readonly encode: (value: unknown) => number;
+  readonly encode: <T>(value: T) => number;
 }
 
 /** Immutable enum metadata shared by every physical plan for one LogSchema. */
@@ -32,8 +34,9 @@ const EMPTY_ENUM_LOOKUP: SchemaEnumLookupDescriptor = Object.freeze({
 const enumLookupBySchema = new WeakMap<LogSchema, SchemaEnumLookupDescriptor>();
 interface EnumLookupCore {
   readonly values: readonly string[];
+  readonly utf8: EncodedUtf8Batch;
   readonly indexArrayConstructor: EnumIndexArrayConstructor;
-  readonly encode: (value: unknown) => number;
+  readonly encode: <T>(value: T) => number;
 }
 
 const enumLookupCoreByFieldSchema = new WeakMap<object, EnumLookupCore>();
@@ -47,7 +50,7 @@ function indexArrayConstructorForCount(count: number): EnumIndexArrayConstructor
   return Uint32Array;
 }
 
-function createEnumEncoder(values: readonly string[]): (value: unknown) => number {
+function createEnumEncoder(values: readonly string[]): <T>(value: T) => number {
   const ordinalByValue = createNullPrototypeRecord<number>();
   for (let index = 0; index < values.length; index++) {
     const value = values[index];
@@ -56,7 +59,7 @@ function createEnumEncoder(values: readonly string[]): (value: unknown) => numbe
     if (!Object.hasOwn(ordinalByValue, value)) ordinalByValue[value] = index;
   }
   const immutableOrdinalByValue = Object.freeze(ordinalByValue);
-  return (value: unknown): number => (typeof value === 'string' ? (immutableOrdinalByValue[value] ?? 0) : 0);
+  return <T>(value: T): number => (typeof value === 'string' ? (immutableOrdinalByValue[value] ?? 0) : 0);
 }
 
 function createEnumLookupDescriptor(
@@ -73,6 +76,7 @@ function createEnumLookupDescriptor(
     const values = Object.freeze(Array.from(sourceValues));
     core = Object.freeze({
       values,
+      utf8: globalUtf8Cache.encodeMany(values),
       indexArrayConstructor: indexArrayConstructorForCount(values.length),
       encode: createEnumEncoder(values),
     });
@@ -82,6 +86,7 @@ function createEnumLookupDescriptor(
   const descriptor = Object.freeze({
     fieldName,
     values: core.values,
+    utf8: core.utf8,
     indexArrayConstructor: core.indexArrayConstructor,
     encode: core.encode,
   });

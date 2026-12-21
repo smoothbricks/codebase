@@ -2,74 +2,12 @@
  * Utility functions for Arrow conversion
  */
 
-import { copyBits } from '@smoothbricks/arrow-builder';
+import { clearBitRange, copyBits } from '@smoothbricks/arrow-builder';
 import { Column } from '@uwdata/flechette';
-import { bitmapByteLenKernel, countNullsKernel, setValidityBitKernel } from '../../arrow/kernels.js';
+import { bitmapByteLenKernel, countNullsKernel } from '../../arrow/kernels.js';
 import type { AnySpanBuffer } from '../types.js';
 
-const UTF8_ENCODER = new TextEncoder();
-
 type ConcatenatedNullBitmaps = { nullBitmap: Uint8Array | undefined; nullCount: number };
-
-/**
- * Encode an array of strings into a single UTF-8 Uint8Array
- */
-export function encodeUtf8Strings(strings: readonly string[]): Uint8Array {
-  const encoded = strings.map((s) => UTF8_ENCODER.encode(s));
-  const totalLength = encoded.reduce((sum, arr) => sum + arr.length, 0);
-  const result = new Uint8Array(totalLength);
-  let offset = 0;
-  for (const arr of encoded) {
-    result.set(arr, offset);
-    offset += arr.length;
-  }
-  return result;
-}
-
-/**
- * Calculate UTF-8 byte offsets for an array of strings
- */
-export function calculateUtf8Offsets(strings: readonly string[]): Int32Array {
-  const offsets = new Int32Array(strings.length + 1);
-  offsets[0] = 0;
-  for (let i = 0; i < strings.length; i++) {
-    const byteLength = UTF8_ENCODER.encode(strings[i]).length;
-    offsets[i + 1] = offsets[i] + byteLength;
-  }
-  return offsets;
-}
-
-/**
- * Concatenate Uint8 arrays without type casting.
- */
-export function concatenateUint8Arrays(arrays: Uint8Array[]): Uint8Array {
-  if (arrays.length === 0) throw new Error('Cannot concatenate empty array list');
-  if (arrays.length === 1) return arrays[0];
-  const totalLength = arrays.reduce((sum, arr) => sum + arr.length, 0);
-  const result = new Uint8Array(totalLength);
-  let offset = 0;
-  for (const arr of arrays) {
-    result.set(arr, offset);
-    offset += arr.length;
-  }
-  return result;
-}
-
-/**
- * Concatenate Float64 arrays without type casting.
- */
-export function concatenateFloat64Arrays(arrays: Float64Array[]): Float64Array {
-  if (arrays.length === 0) throw new Error('Cannot concatenate empty array list');
-  if (arrays.length === 1) return arrays[0];
-  const totalLength = arrays.reduce((sum, arr) => sum + arr.length, 0);
-  const result = new Float64Array(totalLength);
-  let offset = 0;
-  for (const arr of arrays) {
-    result.set(arr, offset);
-    offset += arr.length;
-  }
-  return result;
-}
 
 /**
  * Concatenate the validity of `columnName` across a buffer chain. A buffer with a validity
@@ -80,37 +18,48 @@ export function concatenateFloat64Arrays(arrays: Float64Array[]): Float64Array {
  * column's index 0 would point past its empty dictionary.
  */
 export function concatenateNullBitmaps(buffers: AnySpanBuffer[], columnName: string): ConcatenatedNullBitmaps {
-  const hasAnyNulls = buffers.some(
-    (buf) => buf.getNullsIfAllocated(columnName) !== undefined || buf.getColumnIfAllocated(columnName) === undefined,
-  );
+  let hasAnyNulls = false;
+  let totalRows = 0;
+  for (let i = 0; i < buffers.length; i++) {
+    const buf = buffers[i];
+    totalRows += buf._writeIndex;
+    if (
+      !hasAnyNulls &&
+      (buf.getNullsIfAllocated(columnName) !== undefined || buf.getColumnIfAllocated(columnName) === undefined)
+    ) {
+      hasAnyNulls = true;
+    }
+  }
 
   if (!hasAnyNulls) return { nullBitmap: undefined, nullCount: 0 };
 
-  const totalRows = buffers.reduce((sum, buf) => sum + buf._writeIndex, 0);
   const bitmapBytes = bitmapByteLenKernel(totalRows);
   const nullBitmap = new Uint8Array(bitmapBytes);
-  nullBitmap.fill(0xff); // Default all valid
+  nullBitmap.fill(0xff);
 
   let rowOffset = 0;
   let nullCount = 0;
 
-  for (const buf of buffers) {
+  for (let i = 0; i < buffers.length; i++) {
+    const buf = buffers[i];
     const sourceBitmap = buf.getNullsIfAllocated(columnName);
     const rowCount = buf._writeIndex;
 
     if (sourceBitmap) {
-      copyBits(nullBitmap, rowOffset, sourceBitmap, 0, rowCount);
-      nullCount += countNullsKernel(sourceBitmap, rowCount);
-    } else if (buf.getColumnIfAllocated(columnName) === undefined) {
-      for (let row = rowOffset; row < rowOffset + rowCount; row++) {
-        setValidityBitKernel(nullBitmap, row, 0);
+      const bufNulls = countNullsKernel(sourceBitmap, rowCount);
+      if (bufNulls > 0) {
+        copyBits(nullBitmap, rowOffset, sourceBitmap, 0, rowCount);
+        nullCount += bufNulls;
       }
+    } else if (buf.getColumnIfAllocated(columnName) === undefined) {
+      clearBitRange(nullBitmap, rowOffset, rowCount);
       nullCount += rowCount;
     }
 
     rowOffset += rowCount;
   }
 
+  if (nullCount === 0) return { nullBitmap: undefined, nullCount: 0 };
   return { nullBitmap, nullCount };
 }
 

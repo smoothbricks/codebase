@@ -133,6 +133,8 @@ export class DictionaryBuilder {
   private entries = new Map<string, TrackedEntry>();
   private totalBytes = 0;
   private utf8Encoder: Utf8Encoder;
+  private lastUniqueStr: string | undefined;
+  private isInsertSorted = true;
 
   constructor(utf8Encoder?: Utf8Encoder) {
     this.utf8Encoder = utf8Encoder ?? defaultUtf8Encoder;
@@ -152,6 +154,11 @@ export class DictionaryBuilder {
       }
       return;
     }
+
+    if (this.lastUniqueStr !== undefined && str < this.lastUniqueStr) {
+      this.isInsertSorted = false;
+    }
+    this.lastUniqueStr = str;
 
     // Check interner for pre-encoded UTF-8
     const interned = getInterned(str);
@@ -185,9 +192,9 @@ export class DictionaryBuilder {
   finalize(sorted: boolean): FinalizedDictionary {
     const uniqueCount = this.entries.size;
 
-    // Get strings, optionally sorted
+    // Get strings, skipping O(U log U) sort when insertion order was already monotonic!
     const strings = [...this.entries.keys()];
-    if (sorted) strings.sort();
+    if (sorted && !this.isInsertSorted) strings.sort();
 
     // Determine index type constructors based on dictionary size
     const indexArrayCtor = uniqueCount <= 255 ? Uint8Array : uniqueCount <= 65535 ? Uint16Array : Uint32Array;
@@ -228,6 +235,8 @@ export class DictionaryBuilder {
   clear(): void {
     this.entries.clear();
     this.totalBytes = 0;
+    this.lastUniqueStr = undefined;
+    this.isInsertSorted = true;
   }
 }
 //#endregion smoo/lmao!n/buffer-perf-dictionary

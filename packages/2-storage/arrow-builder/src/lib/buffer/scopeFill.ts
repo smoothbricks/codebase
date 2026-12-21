@@ -6,17 +6,8 @@
  * Arrow conversion.
  */
 
-/**
- * Fill null slots (where nullBitmap bit is 0) with a value.
- * Uses byte-wise null bitmap checks for fast paths - if entire byte is 0x00,
- * use TypedArray.fill() for that 8-element range.
- *
- * @param values - Column values array (TypedArray or string[])
- * @param nullBitmap - Null bitmap (Arrow format: 1 = valid, 0 = null)
- * @param value - Value to fill into null slots
- * @param startIndex - Start index (inclusive)
- * @param endIndex - End index (exclusive)
- */
+import { clearBitRange, setBitRange } from '../arrow/nullBitmap.js';
+
 type NumericFillValues = Float64Array | Uint8Array | Uint16Array | Uint32Array | Int8Array;
 type FillValues = NumericFillValues | string[];
 
@@ -24,62 +15,178 @@ function isStringValues(values: FillValues): values is string[] {
   return Array.isArray(values);
 }
 
-export function fillNullSlots(
+function fillNullSlotsString(
   values: string[],
   nullBitmap: Uint8Array,
   value: string,
   startIndex: number,
   endIndex: number,
-): void;
-export function fillNullSlots(
-  values: NumericFillValues,
-  nullBitmap: Uint8Array,
-  value: number,
-  startIndex: number,
-  endIndex: number,
-): void;
-export function fillNullSlots(
-  values: FillValues,
-  nullBitmap: Uint8Array,
-  value: number | string,
-  startIndex: number,
-  endIndex: number,
 ): void {
-  // Implementation: check byte-wise for fast paths
-  // If byte is 0x00 (all 8 bits null), use fill() for that range
-  // Otherwise check bit-by-bit
+  const startByte = (startIndex + 7) >>> 3;
+  const endByte = endIndex >>> 3;
 
-  for (let i = startIndex; i < endIndex; i++) {
-    const byteIdx = i >>> 3;
-    const bitIdx = i & 7;
-    const isNull = (nullBitmap[byteIdx] & (1 << bitIdx)) === 0;
-    if (isNull) {
-      if (isStringValues(values)) {
-        if (typeof value !== 'string') {
-          throw new TypeError('String columns must be filled with string values');
-        }
+  if (startByte > endByte) {
+    for (let i = startIndex; i < endIndex; i++) {
+      const byteIdx = i >>> 3;
+      const mask = 1 << (i & 7);
+      if (((nullBitmap[byteIdx] ?? 0) & mask) === 0) {
         values[i] = value;
-      } else {
-        if (typeof value !== 'number') {
-          throw new TypeError('Numeric columns must be filled with number values');
-        }
-        values[i] = value;
+        nullBitmap[byteIdx] = (nullBitmap[byteIdx] ?? 0) | mask;
       }
-      nullBitmap[byteIdx] |= 1 << bitIdx; // Mark as valid
+    }
+    return;
+  }
+
+  const headEnd = startByte << 3;
+  for (let i = startIndex; i < headEnd; i++) {
+    const byteIdx = i >>> 3;
+    const mask = 1 << (i & 7);
+    if (((nullBitmap[byteIdx] ?? 0) & mask) === 0) {
+      values[i] = value;
+      nullBitmap[byteIdx] = (nullBitmap[byteIdx] ?? 0) | mask;
+    }
+  }
+
+  let b = startByte;
+  while (b < endByte) {
+    const byte = nullBitmap[b] ?? 0;
+    if (byte === 0xff) {
+      b++;
+      continue;
+    }
+    if (byte === 0x00) {
+      let runEnd = b + 1;
+      while (runEnd < endByte && (nullBitmap[runEnd] ?? 0) === 0x00) runEnd++;
+      const elemEnd = runEnd << 3;
+      for (let i = b << 3; i < elemEnd; i++) values[i] = value;
+      nullBitmap.fill(0xff, b, runEnd);
+      b = runEnd;
+      continue;
+    }
+    let missing = ~byte & 0xff;
+    const base = b << 3;
+    while (missing !== 0) {
+      const bit = 31 - Math.clz32(missing & -missing);
+      values[base + bit] = value;
+      missing &= missing - 1;
+    }
+    nullBitmap[b] = 0xff;
+    b++;
+  }
+
+  for (let i = endByte << 3; i < endIndex; i++) {
+    const byteIdx = i >>> 3;
+    const mask = 1 << (i & 7);
+    if (((nullBitmap[byteIdx] ?? 0) & mask) === 0) {
+      values[i] = value;
+      nullBitmap[byteIdx] = (nullBitmap[byteIdx] ?? 0) | mask;
     }
   }
 }
 
-/**
- * Fill a range with a value and mark all as valid in null bitmap.
- * Used when pre-filling new/overflow buffers with scope values.
- *
- * @param values - Column values array
- * @param nullBitmap - Null bitmap to update
- * @param value - Value to fill
- * @param startIndex - Start index (inclusive)
- * @param endIndex - End index (exclusive)
- */
+function fillNullSlotsNumeric(
+  values: NumericFillValues,
+  nullBitmap: Uint8Array,
+  value: number,
+  startIndex: number,
+  endIndex: number,
+): void {
+  const startByte = (startIndex + 7) >>> 3;
+  const endByte = endIndex >>> 3;
+
+  if (startByte > endByte) {
+    for (let i = startIndex; i < endIndex; i++) {
+      const byteIdx = i >>> 3;
+      const mask = 1 << (i & 7);
+      if (((nullBitmap[byteIdx] ?? 0) & mask) === 0) {
+        values[i] = value;
+        nullBitmap[byteIdx] = (nullBitmap[byteIdx] ?? 0) | mask;
+      }
+    }
+    return;
+  }
+
+  const headEnd = startByte << 3;
+  for (let i = startIndex; i < headEnd; i++) {
+    const byteIdx = i >>> 3;
+    const mask = 1 << (i & 7);
+    if (((nullBitmap[byteIdx] ?? 0) & mask) === 0) {
+      values[i] = value;
+      nullBitmap[byteIdx] = (nullBitmap[byteIdx] ?? 0) | mask;
+    }
+  }
+
+  let b = startByte;
+  while (b < endByte) {
+    const byte = nullBitmap[b] ?? 0;
+    if (byte === 0xff) {
+      b++;
+      continue;
+    }
+    if (byte === 0x00) {
+      let runEnd = b + 1;
+      while (runEnd < endByte && (nullBitmap[runEnd] ?? 0) === 0x00) runEnd++;
+      values.fill(value, b << 3, runEnd << 3);
+      nullBitmap.fill(0xff, b, runEnd);
+      b = runEnd;
+      continue;
+    }
+    let missing = ~byte & 0xff;
+    const base = b << 3;
+    while (missing !== 0) {
+      const bit = 31 - Math.clz32(missing & -missing);
+      values[base + bit] = value;
+      missing &= missing - 1;
+    }
+    nullBitmap[b] = 0xff;
+    b++;
+  }
+
+  for (let i = endByte << 3; i < endIndex; i++) {
+    const byteIdx = i >>> 3;
+    const mask = 1 << (i & 7);
+    if (((nullBitmap[byteIdx] ?? 0) & mask) === 0) {
+      values[i] = value;
+      nullBitmap[byteIdx] = (nullBitmap[byteIdx] ?? 0) | mask;
+    }
+  }
+}
+
+export function fillNullSlots(
+  values: string[],
+  nullBitmap: Uint8Array,
+  value: string,
+  startIndex: number,
+  endIndex: number,
+): void;
+export function fillNullSlots(
+  values: NumericFillValues,
+  nullBitmap: Uint8Array,
+  value: number,
+  startIndex: number,
+  endIndex: number,
+): void;
+export function fillNullSlots(
+  values: FillValues,
+  nullBitmap: Uint8Array,
+  value: number | string,
+  startIndex: number,
+  endIndex: number,
+): void {
+  if (startIndex >= endIndex) return;
+  if (isStringValues(values)) {
+    if (typeof value !== 'string') {
+      throw new TypeError('String columns must be filled with string values');
+    }
+    fillNullSlotsString(values, nullBitmap, value, startIndex, endIndex);
+  } else {
+    if (typeof value !== 'number') {
+      throw new TypeError('Numeric columns must be filled with number values');
+    }
+    fillNullSlotsNumeric(values, nullBitmap, value, startIndex, endIndex);
+  }
+}
+
 export function fillRangeWithValue(
   values: string[],
   nullBitmap: Uint8Array,
@@ -101,8 +208,6 @@ export function fillRangeWithValue(
   startIndex: number,
   endIndex: number,
 ): void {
-  // For TypedArrays: use fill()
-  // For string arrays: loop
   if (isStringValues(values)) {
     if (typeof value !== 'string') {
       throw new TypeError('String columns must be filled with string values');
@@ -114,21 +219,16 @@ export function fillRangeWithValue(
     if (typeof value !== 'number') {
       throw new TypeError('Numeric columns must be filled with number values');
     }
-    values.fill(value, startIndex, endIndex);
+    if (startIndex < endIndex) {
+      values.fill(value, startIndex, endIndex);
+    }
   }
 
-  // Mark range as valid in nullBitmap
-  for (let i = startIndex; i < endIndex; i++) {
-    const byteIdx = i >>> 3;
-    const bitIdx = i & 7;
-    nullBitmap[byteIdx] |= 1 << bitIdx;
+  if (startIndex < endIndex) {
+    setBitRange(nullBitmap, startIndex, endIndex - startIndex);
   }
 }
 
-/**
- * Fill boolean bitmap range with a boolean value.
- * Handles bit-packed boolean storage.
- */
 export function fillBooleanRange(
   boolBitmap: Uint8Array,
   nullBitmap: Uint8Array,
@@ -136,14 +236,12 @@ export function fillBooleanRange(
   startIndex: number,
   endIndex: number,
 ): void {
-  for (let i = startIndex; i < endIndex; i++) {
-    const byteIdx = i >>> 3;
-    const bitIdx = i & 7;
-    if (value) {
-      boolBitmap[byteIdx] |= 1 << bitIdx;
-    } else {
-      boolBitmap[byteIdx] &= ~(1 << bitIdx);
-    }
-    nullBitmap[byteIdx] |= 1 << bitIdx; // Mark as valid
+  const len = endIndex - startIndex;
+  if (len <= 0) return;
+  if (value) {
+    setBitRange(boolBitmap, startIndex, len);
+  } else {
+    clearBitRange(boolBitmap, startIndex, len);
   }
+  setBitRange(nullBitmap, startIndex, len);
 }
