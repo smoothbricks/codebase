@@ -425,10 +425,10 @@ export function sel_hit(g_511: List<Tgt>, d_512: List<number>, dt_513: List<numb
       const glob_662 = s_514.glob;
       const tr_663 = s_514.tr;
       if (mem(p_515, reach_pick(d_512, dt_513, tr_663))) {
-        const __it_0 = out_of(p_515, g_511);
+        const __it_1 = out_of(p_515, g_511);
         switch (glob_662.$) {
           case "GNode": {
-            switch (__it_0.$) {
+            switch (__it_1.$) {
               case "ONone": {
                 return false;
               }
@@ -444,7 +444,7 @@ export function sel_hit(g_511: List<Tgt>, d_512: List<number>, dt_513: List<numb
             }
           }
           case "GJs": {
-            switch (__it_0.$) {
+            switch (__it_1.$) {
               case "ONone": {
                 return false;
               }
@@ -460,11 +460,11 @@ export function sel_hit(g_511: List<Tgt>, d_512: List<number>, dt_513: List<numb
             }
           }
           case "GAll": {
-            return ((__it_0).$ !== "ONone");
+            return ((__it_1).$ !== "ONone");
           }
           case "GOf": {
-            const p_827_m1 = glob_662.p;
-            return ((p_515 === p_827_m1) && ((__it_0).$ !== "ONone"));
+            const p_827_m2 = glob_662.p;
+            return ((p_515 === p_827_m2) && ((__it_1).$ !== "ONone"));
           }
         }
       } else {
@@ -1021,16 +1021,16 @@ export function b_viol_p(g_405: List<Tgt>, t_406: Tgt, dt_407: List<number>, ps_
         const tail_569 = ps_408.tail;
         switch (t_406.$) {
           case "Tgt": {
-            const __rp_0_0 = t_406.id;
-            const __rp_0_5 = t_406.reads;
-            const __rp_0_6 = t_406.deps;
-            const __rp_0_7 = t_406.sels;
-            if (implies((mem(head_568, __rp_0_5) && ((out_of(head_568, g_405)).$ !== "ONone")), in_key(g_405, __rp_0_6, dt_407, __rp_0_7, head_568))) {
+            const __rp_1_0 = t_406.id;
+            const __rp_1_5 = t_406.reads;
+            const __rp_1_6 = t_406.deps;
+            const __rp_1_7 = t_406.sels;
+            if (implies((mem(head_568, __rp_1_5) && ((out_of(head_568, g_405)).$ !== "ONone")), in_key(g_405, __rp_1_6, dt_407, __rp_1_7, head_568))) {
               const __t3: List<number> = tail_569;
               ps_408 = __t3;
               continue tail;
             } else {
-              const __node: { $: "Con"; head: Viol; tail: List<Viol> } = { $: "Con", head: { $: "Viol", t: __rp_0_0, p: head_568 } as const, tail: NIL };
+              const __node: { $: "Con"; head: Viol; tail: List<Viol> } = { $: "Con", head: { $: "Viol", t: __rp_1_0, p: head_568 } as const, tail: NIL };
               if (__trmc_last !== null) { __trmc_last.tail = __node; } else { __trmc_head = __node; }
               __trmc_last = __node;
               const __t3: List<number> = tail_569;
@@ -1110,16 +1110,16 @@ export function u_viol_p(g_424: List<Tgt>, t_425: Tgt, dt_426: List<number>, ps_
         const tail_593 = ps_427.tail;
         switch (t_425.$) {
           case "Tgt": {
-            const __rp_0_0 = t_425.id;
-            const __rp_0_5 = t_425.reads;
-            const __rp_0_6 = t_425.deps;
-            const __rp_0_7 = t_425.sels;
-            if (implies(in_key(g_424, __rp_0_6, dt_426, __rp_0_7, head_592), mem(head_592, __rp_0_5))) {
+            const __rp_1_0 = t_425.id;
+            const __rp_1_5 = t_425.reads;
+            const __rp_1_6 = t_425.deps;
+            const __rp_1_7 = t_425.sels;
+            if (implies(in_key(g_424, __rp_1_6, dt_426, __rp_1_7, head_592), mem(head_592, __rp_1_5))) {
               const __t3: List<number> = tail_593;
               ps_427 = __t3;
               continue tail;
             } else {
-              const __node: { $: "Con"; head: Viol; tail: List<Viol> } = { $: "Con", head: { $: "Viol", t: __rp_0_0, p: head_592 } as const, tail: NIL };
+              const __node: { $: "Con"; head: Viol; tail: List<Viol> } = { $: "Con", head: { $: "Viol", t: __rp_1_0, p: head_592 } as const, tail: NIL };
               if (__trmc_last !== null) { __trmc_last.tail = __node; } else { __trmc_head = __node; }
               __trmc_last = __node;
               const __t3: List<number> = tail_593;
@@ -1254,17 +1254,17 @@ export function a_viol_p(g_442: List<Tgt>, t_443: Tgt, dt_444: List<number>, ps_
         const tail_616 = ps_445.tail;
         switch (t_443.$) {
           case "Tgt": {
-            const __rp_0_0 = t_443.id;
-            const __rp_0_1 = t_443.lang;
-            const __rp_0_5 = t_443.reads;
-            const __rp_0_6 = t_443.deps;
-            const __rp_0_7 = t_443.sels;
-            if (implies((((__rp_0_1).$ === "Rust") && (((lang_of(head_615, g_442)).$ === "Ts") && in_key(g_442, __rp_0_6, dt_444, __rp_0_7, head_615))), mem(head_615, __rp_0_5))) {
+            const __rp_1_0 = t_443.id;
+            const __rp_1_1 = t_443.lang;
+            const __rp_1_5 = t_443.reads;
+            const __rp_1_6 = t_443.deps;
+            const __rp_1_7 = t_443.sels;
+            if (implies((((__rp_1_1).$ === "Rust") && (((lang_of(head_615, g_442)).$ === "Ts") && in_key(g_442, __rp_1_6, dt_444, __rp_1_7, head_615))), mem(head_615, __rp_1_5))) {
               const __t3: List<number> = tail_616;
               ps_445 = __t3;
               continue tail;
             } else {
-              const __node: { $: "Con"; head: Viol; tail: List<Viol> } = { $: "Con", head: { $: "Viol", t: __rp_0_0, p: head_615 } as const, tail: NIL };
+              const __node: { $: "Con"; head: Viol; tail: List<Viol> } = { $: "Con", head: { $: "Viol", t: __rp_1_0, p: head_615 } as const, tail: NIL };
               if (__trmc_last !== null) { __trmc_last.tail = __node; } else { __trmc_head = __node; }
               __trmc_last = __node;
               const __t3: List<number> = tail_616;

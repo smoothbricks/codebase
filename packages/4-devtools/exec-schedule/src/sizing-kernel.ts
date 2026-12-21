@@ -793,12 +793,12 @@ export function step_bounds(b_83: BoundsState, limits_84: BoundLimits, ev_85: Bo
               };
             }
             case 'OptSome': {
-              const v_1116_m0_m0_m50_m0: number = idle_ms_187.v;
+              const v_1116_m0_m0_m50_m71: number = idle_ms_187.v;
               const c7__: boolean = opt_is_zero(holds_470_m45);
               const c8__: boolean = c7__ || admission_waiting_472_m47;
               return {
                 $: 'BoundsState',
-                idle: opt_if(c8__, { $: 'OptNone' }, { $: 'OptSome', v: nat_add(at_305, v_1116_m0_m0_m50_m0) }),
+                idle: opt_if(c8__, { $: 'OptNone' }, { $: 'OptSome', v: nat_add(at_305, v_1116_m0_m0_m50_m71) }),
                 cpu_active_ceiling: opt_if(c8__, { $: 'OptNone' }, opt_add(__it_37, at_305)),
                 cpu_active_remaining: __it_37,
                 cpu_extended: false,

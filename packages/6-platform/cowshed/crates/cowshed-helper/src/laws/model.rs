@@ -582,11 +582,11 @@ pub fn shape(root_94: Rc<List<u64>>, v_95: Verb) -> bool {
 pub fn plan(root_12: R, v_13: Verb) -> Plan {
     match root_12 {
         R::R(f0__, f1__) => {
-            let __rp_0_0: u64 = f0__;
-            let __rp_0_1: Rc<List<u64>> = f1__;
+            let __rp_1_0: u64 = f0__;
+            let __rp_1_1: Rc<List<u64>> = f1__;
             let c0__: Rc<List<u64>> = Rc::new(List::Con(
-                __rp_0_0,
-                list_append(&__rp_0_1, Rc::new(List::Con(0u64, Rc::new(List::Nil)))),
+                __rp_1_0,
+                list_append(&__rp_1_1, Rc::new(List::Con(0u64, Rc::new(List::Nil)))),
             ));
             if (all_below(c0__.clone(), args(v_13.clone())) && shape(c0__, v_13.clone())) {
                 return Plan::Runs(args(v_13));
@@ -599,8 +599,8 @@ pub fn plan(root_12: R, v_13: Verb) -> Plan {
 
 pub fn admits(root_26: R, o_27: Owner, c_28: u64, v_29: Verb) -> bool {
     if names(o_27, c_28) {
-        let __ms_0: Plan = plan(root_26, v_29);
-        match __ms_0 {
+        let __ms_1: Plan = plan(root_26, v_29);
+        match __ms_1 {
             Plan::Refused => {
                 return false;
             }

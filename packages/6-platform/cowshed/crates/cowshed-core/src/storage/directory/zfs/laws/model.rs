@@ -492,11 +492,11 @@ pub fn held(rs_32: Rc<List<R>>) -> Sel {
             match tail_44.as_ref() {
                 List::Nil => match head_43 {
                     R::R(f0__, f1__) => {
-                        let __rp_0_0: u64 = *f0__;
-                        let __rp_0_1: &Rc<List<u64>> = f1__;
+                        let __rp_2_0: u64 = *f0__;
+                        let __rp_2_1: &Rc<List<u64>> = f1__;
                         return Sel::Datasets(Rc::new(List::Con(
-                            __rp_0_0,
-                            list_append(__rp_0_1, Rc::new(List::Con(0u64, Rc::new(List::Nil)))),
+                            __rp_2_0,
+                            list_append(__rp_2_1, Rc::new(List::Con(0u64, Rc::new(List::Nil)))),
                         )));
                     }
                 },
@@ -581,24 +581,24 @@ pub fn member(r_75: R, mut rs_76: Rc<List<R>>) -> bool {
                 let tail_112: &Rc<List<R>> = t__;
                 match &r_75 {
                     R::R(f0__, f1__) => {
-                        let __rp_1_0: u64 = *f0__;
-                        let __rp_1_1: &Rc<List<u64>> = f1__;
+                        let __rp_2_0: u64 = *f0__;
+                        let __rp_2_1: &Rc<List<u64>> = f1__;
                         match head_111 {
                             R::R(f0__, f1__) => {
-                                let __rp_0_0: u64 = *f0__;
-                                let __rp_0_1: &Rc<List<u64>> = f1__;
+                                let __rp_1_0: u64 = *f0__;
+                                let __rp_1_1: &Rc<List<u64>> = f1__;
                                 if eq_names(
                                     Rc::new(List::Con(
-                                        __rp_1_0,
+                                        __rp_2_0,
                                         list_append(
-                                            __rp_1_1,
+                                            __rp_2_1,
                                             Rc::new(List::Con(0u64, Rc::new(List::Nil))),
                                         ),
                                     )),
                                     Rc::new(List::Con(
-                                        __rp_0_0,
+                                        __rp_1_0,
                                         list_append(
-                                            __rp_0_1,
+                                            __rp_1_1,
                                             Rc::new(List::Con(0u64, Rc::new(List::Nil))),
                                         ),
                                     )),
@@ -630,11 +630,11 @@ pub fn declared_or_one(d_41: Named, rs_42: Rc<List<R>>) -> Sel {
                 match tail_126_m1.as_ref() {
                     List::Nil => match head_125_m0 {
                         R::R(f0__, f1__) => {
-                            let __rp_0_0: u64 = *f0__;
-                            let __rp_0_1: &Rc<List<u64>> = f1__;
+                            let __rp_5_0: u64 = *f0__;
+                            let __rp_5_1: &Rc<List<u64>> = f1__;
                             return Sel::Datasets(Rc::new(List::Con(
-                                __rp_0_0,
-                                list_append(__rp_0_1, Rc::new(List::Con(0u64, Rc::new(List::Nil)))),
+                                __rp_5_0,
+                                list_append(__rp_5_1, Rc::new(List::Con(0u64, Rc::new(List::Nil)))),
                             )));
                         }
                     },
@@ -649,11 +649,11 @@ pub fn declared_or_one(d_41: Named, rs_42: Rc<List<R>>) -> Sel {
             if member(root_68.clone(), rs_42) {
                 match root_68 {
                     R::R(f0__, f1__) => {
-                        let __rp_1_0: u64 = f0__;
-                        let __rp_1_1: Rc<List<u64>> = f1__;
+                        let __rp_6_0: u64 = f0__;
+                        let __rp_6_1: Rc<List<u64>> = f1__;
                         return Sel::Datasets(Rc::new(List::Con(
-                            __rp_1_0,
-                            list_append(&__rp_1_1, Rc::new(List::Con(0u64, Rc::new(List::Nil)))),
+                            __rp_6_0,
+                            list_append(&__rp_6_1, Rc::new(List::Con(0u64, Rc::new(List::Nil)))),
                         )));
                     }
                 }
@@ -677,12 +677,12 @@ pub fn asked(a_36: bool, d_37: Named, rs_38: Rc<List<R>>) -> Sel {
                     match tail_126_m1_m1.as_ref() {
                         List::Nil => match head_125_m0_m0 {
                             R::R(f0__, f1__) => {
-                                let __rp_0_0: u64 = *f0__;
-                                let __rp_0_1: &Rc<List<u64>> = f1__;
+                                let __rp_6_0: u64 = *f0__;
+                                let __rp_6_1: &Rc<List<u64>> = f1__;
                                 return Sel::Datasets(Rc::new(List::Con(
-                                    __rp_0_0,
+                                    __rp_6_0,
                                     list_append(
-                                        __rp_0_1,
+                                        __rp_6_1,
                                         Rc::new(List::Con(0u64, Rc::new(List::Nil))),
                                     ),
                                 )));
@@ -699,12 +699,12 @@ pub fn asked(a_36: bool, d_37: Named, rs_38: Rc<List<R>>) -> Sel {
                 if member(root_68_m4.clone(), rs_38) {
                     match root_68_m4 {
                         R::R(f0__, f1__) => {
-                            let __rp_1_0: u64 = f0__;
-                            let __rp_1_1: Rc<List<u64>> = f1__;
+                            let __rp_7_0: u64 = f0__;
+                            let __rp_7_1: Rc<List<u64>> = f1__;
                             return Sel::Datasets(Rc::new(List::Con(
-                                __rp_1_0,
+                                __rp_7_0,
                                 list_append(
-                                    &__rp_1_1,
+                                    &__rp_7_1,
                                     Rc::new(List::Con(0u64, Rc::new(List::Nil))),
                                 ),
                             )));
@@ -758,11 +758,14 @@ pub fn select(
                 match tail_44_m4.as_ref() {
                     List::Nil => match head_43_m3 {
                         R::R(f0__, f1__) => {
-                            let __rp_0_0: u64 = *f0__;
-                            let __rp_0_1: &Rc<List<u64>> = f1__;
+                            let __rp_13_0: u64 = *f0__;
+                            let __rp_13_1: &Rc<List<u64>> = f1__;
                             return Sel::Datasets(Rc::new(List::Con(
-                                __rp_0_0,
-                                list_append(__rp_0_1, Rc::new(List::Con(0u64, Rc::new(List::Nil)))),
+                                __rp_13_0,
+                                list_append(
+                                    __rp_13_1,
+                                    Rc::new(List::Con(0u64, Rc::new(List::Nil))),
+                                ),
                             )));
                         }
                     },
@@ -785,12 +788,12 @@ pub fn select(
                             match tail_126_m1_m1_m8.as_ref() {
                                 List::Nil => match head_125_m0_m0_m7 {
                                     R::R(f0__, f1__) => {
-                                        let __rp_1_0: u64 = *f0__;
-                                        let __rp_1_1: &Rc<List<u64>> = f1__;
+                                        let __rp_14_0: u64 = *f0__;
+                                        let __rp_14_1: &Rc<List<u64>> = f1__;
                                         return Sel::Datasets(Rc::new(List::Con(
-                                            __rp_1_0,
+                                            __rp_14_0,
                                             list_append(
-                                                __rp_1_1,
+                                                __rp_14_1,
                                                 Rc::new(List::Con(0u64, Rc::new(List::Nil))),
                                             ),
                                         )));
@@ -807,12 +810,12 @@ pub fn select(
                         if member(root_68_m4_m11.clone(), serving_23) {
                             match root_68_m4_m11 {
                                 R::R(f0__, f1__) => {
-                                    let __rp_2_0: u64 = f0__;
-                                    let __rp_2_1: Rc<List<u64>> = f1__;
+                                    let __rp_15_0: u64 = f0__;
+                                    let __rp_15_1: Rc<List<u64>> = f1__;
                                     return Sel::Datasets(Rc::new(List::Con(
-                                        __rp_2_0,
+                                        __rp_15_0,
                                         list_append(
-                                            &__rp_2_1,
+                                            &__rp_15_1,
                                             Rc::new(List::Con(0u64, Rc::new(List::Nil))),
                                         ),
                                     )));

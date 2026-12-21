@@ -362,10 +362,10 @@ pub fn chain_b(mut q_13: Rc<List<E>>, mut lo_14: u64, top_15: u64) -> bool {
                 let tail_28: &Rc<List<E>> = t__;
                 match head_27 {
                     E::E(f0__, _f1__, _f2__, _f3__, _f4__, _f5__, _f6__) => {
-                        let __rp_0_0: u64 = *f0__;
-                        if (nat_add(lo_14, 1u64) <= __rp_0_0) {
+                        let __rp_1_0: u64 = *f0__;
+                        if (nat_add(lo_14, 1u64) <= __rp_1_0) {
                             let __t0 = tail_28.clone();
-                            let __t1 = __rp_0_0;
+                            let __t1 = __rp_1_0;
                             q_13 = __t0;
                             lo_14 = __t1;
                             continue;
@@ -437,9 +437,9 @@ pub fn waiters_b(mut q_58: Rc<List<E>>) -> bool {
                 let tail_101: &Rc<List<E>> = t__;
                 match head_100 {
                     E::E(_f0__, _f1__, _f2__, f3__, f4__, _f5__, _f6__) => {
-                        let __rp_0_3: Rc<List<u64>> = f3__.clone();
-                        let __rp_0_4: bool = *f4__;
-                        if ((!__rp_0_4) && is_nil(__rp_0_3)) {
+                        let __rp_1_3: Rc<List<u64>> = f3__.clone();
+                        let __rp_1_4: bool = *f4__;
+                        if ((!__rp_1_4) && is_nil(__rp_1_3)) {
                             let __t0 = tail_101.clone();
                             q_58 = __t0;
                             continue;
@@ -463,8 +463,8 @@ pub fn turn_ok_b(q_2: Rc<List<E>>) -> bool {
             let tail_52: &Rc<List<E>> = t__;
             match head_51 {
                 E::E(_f0__, _f1__, _f2__, _f3__, f4__, _f5__, _f6__) => {
-                    let __rp_0_4: bool = *f4__;
-                    if __rp_0_4 {
+                    let __rp_1_4: bool = *f4__;
+                    if __rp_1_4 {
                         return waiters_b(tail_52.clone());
                     } else {
                         return false;
@@ -630,8 +630,8 @@ pub fn has_unbounded(mut q_912: Rc<List<E>>) -> bool {
                 let tail_990: &Rc<List<E>> = t__;
                 match head_989 {
                     E::E(_f0__, _f1__, _f2__, _f3__, _f4__, f5__, _f6__) => {
-                        let __rp_0_5: bool = *f5__;
-                        if __rp_0_5 {
+                        let __rp_1_5: bool = *f5__;
+                        if __rp_1_5 {
                             let __t0 = tail_990.clone();
                             q_912 = __t0;
                             continue;
@@ -1153,8 +1153,8 @@ pub fn edit(n_217: u64, k_218: Edit, mut q_219: Rc<List<E>>) -> Rc<List<E>> {
                 let tail_434: Rc<List<E>> = t__.clone();
                 match &head_433 {
                     E::E(f0__, _f1__, _f2__, _f3__, _f4__, _f5__, _f6__) => {
-                        let __rp_0_0: u64 = *f0__;
-                        if (n_217 == __rp_0_0) {
+                        let __rp_1_0: u64 = *f0__;
+                        if (n_217 == __rp_1_0) {
                             let mut __res: Rc<List<E>> =
                                 Rc::new(List::Con(apply(k_218, head_433), tail_434));
                             while let Some(__h) = __trmc_acc.pop() {
@@ -1237,11 +1237,11 @@ pub fn find(n_184: u64, mut q_185: Rc<List<E>>) -> Bound {
                 let tail_459: &Rc<List<E>> = t__;
                 match head_458 {
                     E::E(f0__, _f1__, _f2__, _f3__, f4__, _f5__, f6__) => {
-                        let __rp_0_0: u64 = *f0__;
-                        let __rp_0_4: bool = *f4__;
-                        let __rp_0_6: bool = *f6__;
-                        if (n_184 == __rp_0_0) {
-                            return find_held(__rp_0_4, __rp_0_6);
+                        let __rp_1_0: u64 = *f0__;
+                        let __rp_1_4: bool = *f4__;
+                        let __rp_1_6: bool = *f6__;
+                        if (n_184 == __rp_1_0) {
+                            return find_held(__rp_1_4, __rp_1_6);
                         } else {
                             let __t1 = tail_459.clone();
                             q_185 = __t1;
@@ -1362,8 +1362,8 @@ pub fn sweep(n_431: u64, mut q_432: Rc<List<E>>) -> Rc<List<E>> {
                 let tail_562: Rc<List<E>> = t__.clone();
                 match &head_561 {
                     E::E(f0__, _f1__, _f2__, _f3__, _f4__, _f5__, _f6__) => {
-                        let __rp_0_0: u64 = *f0__;
-                        if (n_431 == __rp_0_0) {
+                        let __rp_1_0: u64 = *f0__;
+                        if (n_431 == __rp_1_0) {
                             let mut __res: Rc<List<E>> =
                                 drop_if(head_561.clone(), tail_562, done(head_561));
                             while let Some(__h) = __trmc_acc.pop() {

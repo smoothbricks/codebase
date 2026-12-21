@@ -328,22 +328,18 @@ pub fn detach_policy_ok(
     expired_11: bool,
 ) -> bool {
     if eq_bool(
-        {
-            &(decide_dissent(intent_8.clone(), mode_9.clone(), dissented_10, expired_11))
-                == &DissentAction::ForceOnce
-        },
-        ({ &intent_8 == &Intent::Release }
-            && ({ &mode_9 == &Mode::Normal } && (dissented_10 && expired_11))),
+        (&(decide_dissent(intent_8.clone(), mode_9.clone(), dissented_10, expired_11))
+            == &DissentAction::ForceOnce),
+        ((&intent_8 == &Intent::Release)
+            && ((&mode_9 == &Mode::Normal) && (dissented_10 && expired_11))),
     ) {
-        if ((!{ &intent_8 == &Intent::WhenIdle }) || {
-            &(decide_dissent(intent_8.clone(), mode_9.clone(), dissented_10, expired_11))
-                == &DissentAction::ReturnError
-        }) {
-            if { &intent_8 == &Intent::WithinGrace } {
-                return (!{
-                    &(decide_dissent(intent_8, mode_9, dissented_10, expired_11))
-                        == &DissentAction::ForceOnce
-                });
+        if ((!(&intent_8 == &Intent::WhenIdle))
+            || (&(decide_dissent(intent_8.clone(), mode_9.clone(), dissented_10, expired_11))
+                == &DissentAction::ReturnError))
+        {
+            if (&intent_8 == &Intent::WithinGrace) {
+                return (!(&(decide_dissent(intent_8, mode_9, dissented_10, expired_11))
+                    == &DissentAction::ForceOnce));
             } else {
                 return true;
             }
