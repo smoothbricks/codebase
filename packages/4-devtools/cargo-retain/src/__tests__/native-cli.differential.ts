@@ -10,7 +10,7 @@
 import { describe, it } from 'bun:test';
 import { spawnSync, type SpawnSyncReturns } from 'node:child_process';
 import { existsSync } from 'node:fs';
-import { chmod, cp, mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from 'node:fs/promises';
+import { chmod, cp, lstat, mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { constants } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -270,15 +270,38 @@ describe('the native CLI against the Node CLI on copies of one churned Cargo tar
       });
       await backdate([...new Set(superseded)]);
       // On Linux ZFS, newly copied files report st_blocks=1 until an asynchronous DMU TXG commits;
-      // staging both copies on tmpfs (/tmp) keeps st_blocks deterministic across the Node and native runs.
-      const copyBase =
-        process.platform === 'linux' && existsSync('/tmp') ? await mkdtemp('/tmp/cargo-retain-diff-') : base;
+      // staging copies on tmpfs (/tmp) avoids that, and when /tmp is read-only (inside a sandbox) we
+      // pre-stage all scenario copies on ZFS and wait for a single TXG commit via a probe file.
+      let copyBase = base;
+      if (process.platform === 'linux' && existsSync('/tmp')) {
+        try {
+          copyBase = await mkdtemp('/tmp/cargo-retain-diff-');
+        } catch {
+          copyBase = base;
+        }
+      }
+      const onZfsFallback = process.platform === 'linux' && !copyBase.startsWith('/tmp/');
       const copyOf = async (name: string): Promise<string> => {
         const copy = join(copyBase, name);
         await cp(original, copy, { recursive: true, preserveTimestamps: true, verbatimSymlinks: true });
         return copy;
       };
       try {
+        const staged = new Map<string, { readonly node: string; readonly native: string }>();
+        if (onZfsFallback) {
+          for (const scenario of SCENARIOS) {
+            const node = await copyOf(`${scenario.name}-node`);
+            const native = await copyOf(`${scenario.name}-native`);
+            staged.set(scenario.name, { node, native });
+          }
+          const probe = join(copyBase, '.txg-probe');
+          await writeFile(probe, Buffer.alloc(65536, 0xab));
+          const deadline = Date.now() + 10_000;
+          while (Date.now() < deadline && (await lstat(probe)).blocks <= 1) {
+            await new Promise((r) => setTimeout(r, 100));
+          }
+          await rm(probe, { force: true });
+        }
         for (const scenario of SCENARIOS) {
           const { name } = scenario;
           const run = async (copy: string, command: string): Promise<Run> => {
@@ -299,8 +322,9 @@ describe('the native CLI against the Node CLI on copies of one churned Cargo tar
               await release?.();
             }
           };
-          const node = await copyOf(`${name}-node`);
-          const native = await copyOf(`${name}-native`);
+          const pair = staged.get(name);
+          const node = pair === undefined ? await copyOf(`${name}-node`) : pair.node;
+          const native = pair === undefined ? await copyOf(`${name}-native`) : pair.native;
           for (const copy of [node, native]) await scenario.prepare?.(copy);
           const expected = await run(node, publishedCli);
           const actual = await run(native, NATIVE_CLI);
