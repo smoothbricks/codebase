@@ -96,25 +96,7 @@ function rsIsBorrowedNullaryEqArgs(
 
 function rsCountVarUsesExpr(e: Expr, target: string): number {
   if (e.k === 'var') return e.n === target ? 1 : 0;
-  if (e.k === 'append' && rsIsBorrowedAppendLhs(e)) {
-    return rsCountVarUsesExpr(e.b, target);
-  }
   if (e.k === 'call') {
-    const eqRule = activeRsRules.nullaryEqs.get(e.f);
-    if (eqRule !== undefined && e.args.length === 2) {
-      const lhs = e.args[eqRule.lhsIdx];
-      const rhs = e.args[eqRule.rhsIdx];
-      if (lhs !== undefined && rhs !== undefined) {
-        const b = rsIsBorrowedNullaryEqArgs(e, eqRule);
-        return (
-          (b.borrowLhs ? 0 : rsCountVarUsesExpr(lhs, target)) + (b.borrowRhs ? 0 : rsCountVarUsesExpr(rhs, target))
-        );
-      }
-    }
-    const tpRule = activeRsRules.tagPreds.get(e.f);
-    if (tpRule !== undefined && e.args.length === 1 && e.args[0] !== undefined) {
-      return e.args[0].k === 'var' ? 0 : rsCountVarUsesExpr(e.args[0], target);
-    }
     const exp = expandCondInlineCall(e, activeRsRules.conds);
     if (exp !== null) {
       return (
@@ -126,6 +108,65 @@ function rsCountVarUsesExpr(e: Expr, target: string): number {
   let total = 0;
   for (const ch of children(e)) total += rsCountVarUsesExpr(ch, target);
   return total;
+}
+
+function rsHasBorrowAfterOwnedUse(exprs: readonly Expr[], target: string): boolean {
+  let sawOwned = false;
+  const walk = (e: Expr): boolean => {
+    if (e.k === 'var') {
+      if (e.n === target) sawOwned = true;
+      return false;
+    }
+    if (e.k === 'append' && rsIsBorrowedAppendLhs(e) && e.a.k === 'var') {
+      if (e.a.n === target && sawOwned) return true;
+      return walk(e.b);
+    }
+    if (e.k === 'call') {
+      const eqRule = activeRsRules.nullaryEqs.get(e.f);
+      if (eqRule !== undefined && e.args.length === 2) {
+        const lhs = e.args[eqRule.lhsIdx];
+        const rhs = e.args[eqRule.rhsIdx];
+        if (lhs !== undefined && rhs !== undefined) {
+          const b = rsIsBorrowedNullaryEqArgs(e, eqRule);
+          if (b.borrowLhs) {
+            if (lhs.k === 'var' && lhs.n === target && sawOwned) return true;
+          } else if (walk(lhs)) {
+            return true;
+          }
+          if (b.borrowRhs) {
+            if (rhs.k === 'var' && rhs.n === target && sawOwned) return true;
+          } else if (walk(rhs)) {
+            return true;
+          }
+          return false;
+        }
+      }
+      const tpRule = activeRsRules.tagPreds.get(e.f);
+      if (tpRule !== undefined && e.args.length === 1 && e.args[0] !== undefined) {
+        if (e.args[0].k === 'var') return e.args[0].n === target && sawOwned;
+        return walk(e.args[0]);
+      }
+      const exp = expandCondInlineCall(e, activeRsRules.conds);
+      if (exp !== null) {
+        if (walk(exp.cond)) return true;
+        const baseOwned = sawOwned;
+        if (walk(exp.trueExpr)) return true;
+        const trueOwned = sawOwned;
+        sawOwned = baseOwned;
+        if (walk(exp.falseExpr)) return true;
+        sawOwned = sawOwned || trueOwned;
+        return false;
+      }
+    }
+    for (const ch of children(e)) {
+      if (walk(ch)) return true;
+    }
+    return false;
+  };
+  for (const ex of exprs) {
+    if (walk(ex)) return true;
+  }
+  return false;
 }
 
 function rsCountRawOwnedExpr(e: Expr, target: string): number {
@@ -410,7 +451,7 @@ function rsBuildRemMoves(
     if (c > 0) counts.set(v, c);
   }
   for (const [v, cnt] of counts) {
-    if (cnt < 1 || !scope.ownedVars.has(v) || scope.refVars.has(v)) continue;
+    if (cnt < 1 || !scope.ownedVars.has(v) || scope.refVars.has(v) || rsHasBorrowAfterOwnedUse(exprs, v)) continue;
     if (after === 'exit') {
       rem.set(v, cnt);
       continue;
@@ -536,7 +577,7 @@ function rsExpr(
                 : `&${rhs.n}`
               : `&(${rsExpr(rhs, moveSet, remMoves, scope)})`;
           const op = eqRule.invert ? '!=' : '==';
-          return `{ ${lhsRef} ${op} ${rhsRef} }`;
+          return `(${lhsRef} ${op} ${rhsRef})`;
         }
       }
       const tpRule = activeRsRules.tagPreds.get(e.f);
@@ -550,7 +591,7 @@ function rsExpr(
                 : `&${arg.n}`
               : `&(${rsExpr(arg, moveSet, remMoves, scope)})`;
           const op = tpRule.invert ? '!=' : '==';
-          return `{ ${aRef} ${op} &${tpRule.adtName}::${id(tpRule.targetCtor)} }`;
+          return `(${aRef} ${op} &${tpRule.adtName}::${id(tpRule.targetCtor)})`;
         }
         const isRec = compilerState.recursiveAdts.has(tpRule.adtName);
         const mTarget =

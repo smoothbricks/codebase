@@ -17,6 +17,7 @@ import {
   isExhaustiveNatMatch,
   isTotalPureExpr,
   NAT,
+  nextTempUidForFn,
   type Param,
   type RecordFieldStepOp,
   type Stmt,
@@ -250,7 +251,7 @@ export function inlineLazyBoolMuxCalls(
   recordProjs: ReadonlyMap<string, RecordProjectionInfo>,
   f: Fn,
 ): Fn {
-  const uid = { n: 0 };
+  const uid = { n: nextTempUidForFn(f) };
   const expandStmt = (s: Stmt, depth: number): Stmt => {
     if (depth > 4) return s;
     switch (s.k) {
@@ -722,7 +723,7 @@ export function inlineSingleUseTailHelpers(order: readonly Fn[]): Fn[] {
   const out: Fn[] = [];
 
   for (const origFn of order) {
-    const uid = { n: 0 };
+    const uid = { n: nextTempUidForFn(origFn) };
     let didInline = false;
     const inlineTail = (
       s: Stmt,
@@ -931,7 +932,7 @@ export function hoistSingleCtorRecordMatches(
   origFn: Fn,
   allowSelfCallVars = false,
 ): Fn {
-  const uid = { n: 0 };
+  const uid = { n: nextTempUidForFn(origFn) };
   let didHoist = false;
 
   const collectExprHits = (

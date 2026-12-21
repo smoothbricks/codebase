@@ -24,6 +24,7 @@ import {
   isSelfTailRecursive,
   MAX_SAFE_NAT,
   NAT,
+  nextTempUidForFn,
   type OptionTrmcSpec,
   type RecordFieldStepOp,
   type RecordTrmcAddField,
@@ -505,7 +506,7 @@ function tryPromoteAssociativeMonoidTailRec(fnsMap: ReadonlyMap<string, Fn>, f: 
   const mkOp = (a: Expr, b: Expr): Expr =>
     isNat ? { k: 'natbin', op: spec.op, a, b } : { k: 'u32bin', op: spec.op, a, b };
 
-  const uid = { n: 0 };
+  const uid = { n: nextTempUidForFn(f) };
   let sawStep = false;
   const emitStep = (other: Expr, recArgs: readonly Expr[]): Stmt => {
     sawStep = true;

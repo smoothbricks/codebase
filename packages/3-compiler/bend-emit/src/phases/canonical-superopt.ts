@@ -17,6 +17,7 @@ import {
   MAX_SAFE_NAT,
   NAT,
   natPowerOfTwoLog,
+  nextTempUidForFn,
   powerOfTwoShiftU32,
   type Rel,
   type Stmt,
@@ -1131,7 +1132,7 @@ function spliceBoolStmtIntoBranches(s: Stmt, tBranch: Stmt, fBranch: Stmt, uid: 
 }
 
 export function simplifyCanonicalFn(f: Fn, fns?: ReadonlyMap<string, Fn>): Fn {
-  const uid = { n: 0 };
+  const uid = { n: nextTempUidForFn(f) };
   const specializeExpr = (
     root: Expr,
     known: ReadonlyMap<string, KnownCtorBinding>,

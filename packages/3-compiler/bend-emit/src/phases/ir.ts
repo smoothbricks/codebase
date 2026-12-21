@@ -1003,3 +1003,51 @@ export function stmtStructEq(a: Stmt, b: Stmt): boolean {
       );
   }
 }
+
+const TEMP_PREFIX_UID_RE = /^__(?:rp|sp|ca|bc|it|m[alctfnzsp])_(\d+)(?:_|$)/;
+const TEMP_SUFFIX_UID_RE = /_m(\d+)$/;
+
+export function nextTempUidForFn(f: Fn): number {
+  let max = -1;
+  const checkName = (name: string): void => {
+    const mp = TEMP_PREFIX_UID_RE.exec(name);
+    if (mp?.[1] !== undefined) {
+      const idx = Number.parseInt(mp[1], 10);
+      if (idx > max) max = idx;
+    }
+    const ms = TEMP_SUFFIX_UID_RE.exec(name);
+    if (ms?.[1] !== undefined) {
+      const idx = Number.parseInt(ms[1], 10);
+      if (idx > max) max = idx;
+    }
+  };
+  for (const param of f.params) checkName(param.name);
+  const walkExpr = (e: Expr): void => {
+    if (e.k === 'var') checkName(e.n);
+    for (const c of children(e)) walkExpr(c);
+  };
+  const walkStmt = (st: Stmt): void => {
+    switch (st.k) {
+      case 'unreachable':
+        return;
+      case 'ret':
+        walkExpr(st.e);
+        return;
+      case 'let':
+        checkName(st.n);
+        walkExpr(st.e);
+        walkStmt(st.body);
+        return;
+      case 'match':
+        checkName(st.scrut);
+        for (const a of st.arms) {
+          for (const b of a.binds) checkName(b.n);
+          walkStmt(a.body);
+        }
+        if (st.dflt !== null) walkStmt(st.dflt);
+        return;
+    }
+  };
+  walkStmt(f.body);
+  return max + 1;
+}
