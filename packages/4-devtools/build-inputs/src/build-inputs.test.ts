@@ -354,6 +354,22 @@ describe('cargoBuildInputs', () => {
     });
   });
 
+  it('omits tracked files or Cargo.lock deleted in the working tree without git rm', async () => {
+    await inGitRepository({ ...workspace, 'crates/a/src/stale.rs': 'pub fn stale() {}\n' }, async (root) => {
+      await rm(join(root, 'crates/a/src/stale.rs'));
+      await rm(join(root, 'Cargo.lock'));
+      const depInfo = rustcDepInfo(root, ['crates/a/src/lib.rs', 'crates/a/src/stale.rs']);
+      const record = cargoBuildInputs(root, depInfo, resolve(root));
+      expect(Object.keys(record?.files ?? {})).toEqual([
+        'Cargo.toml',
+        'crates/a/Cargo.toml',
+        'crates/a/src/lib.rs',
+        'crates/b/Cargo.toml',
+      ]);
+      expect(record?.cargoLock).toBeUndefined();
+    });
+  });
+
   it('refuses a resolve that holds none of the crates the dep-info names', async () => {
     await inGitRepository(workspace, (root) => {
       const depInfo = rustcDepInfo(root, ['crates/a/src/lib.rs']);

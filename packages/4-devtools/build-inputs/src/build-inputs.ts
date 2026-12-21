@@ -66,19 +66,126 @@ export interface BuildInputRecord {
  * tracked file deleted in the working tree (no build reads it; `git ls-files --cached` still lists it). The consumer
  * takes the same list the same way.
  */
-export function pathspecFiles(workspaceRoot: string, pathspecs: readonly string[]): string[] {
+function gitLsFilesRawSet(workspaceRoot: string, pathspecs: readonly string[]): Set<string> {
   // eslint-disable-next-line deadline/no-unbounded-wait -- WHY unbounded: a local git file listing whose length is its own read of this repository: it asks no remote, and a held index.lock fails it at once rather than waiting, so only the operator's interrupt ends a hung one
   const run = spawnSync(
     'git',
     ['-C', workspaceRoot, 'ls-files', '-z', '--cached', '--others', '--exclude-standard', '--', ...pathspecs],
-    { encoding: 'utf8' },
+    { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 },
   );
   if (run.error !== undefined || run.status !== 0) {
     throw new Error(`git ls-files ${pathspecs.join(' ')} in ${workspaceRoot}: ${run.error?.message ?? run.stderr}`);
   }
-  return [...new Set(run.stdout.split('\0').filter(Boolean))]
-    .filter((file) => existsSync(join(workspaceRoot, file)))
-    .sort();
+  const out = new Set<string>();
+  const stdout = run.stdout;
+  const len = stdout.length;
+  let start = 0;
+  while (start < len) {
+    const nul = stdout.indexOf('\0', start);
+    const end = nul < 0 ? len : nul;
+    if (end > start) out.add(stdout.slice(start, end));
+    start = end + 1;
+  }
+  return out;
+}
+
+export function pathspecFiles(workspaceRoot: string, pathspecs: readonly string[]): string[] {
+  const raw = gitLsFilesRawSet(workspaceRoot, pathspecs);
+  const existing: string[] = [];
+  for (const file of raw) {
+    if (existsSync(join(workspaceRoot, file))) existing.push(file);
+  }
+  return existing.sort();
+}
+
+function depInfoFilesWithConfirm(
+  trackedCandidates: ReadonlySet<string>,
+  depInfo: string,
+  confirmTracked?: (file: string) => boolean,
+): string[] {
+  if (trackedCandidates.size === 0 || depInfo.length === 0) return [];
+  let colon = depInfo.indexOf(': ', 0);
+  if (colon < 0) return [];
+
+  let trackedBasenames: Set<string> | null = null;
+  const byRoot = new Map<string, Set<string>>();
+  const seenRaw = new Set<string>();
+  const isPosixSep = sep === '/';
+  const totalLen = depInfo.length;
+
+  // Jump directly between `: ` dependency-list headers instead of scanning hundreds of trailing `path:\n` lines.
+  while (colon >= 0) {
+    const nl = depInfo.indexOf('\n', colon + 2);
+    const lineEnd = nl < 0 ? totalLen : nl;
+    let pos = colon + 2;
+    while (pos < lineEnd) {
+      while (pos < lineEnd) {
+        const ch = depInfo.charCodeAt(pos);
+        if (ch !== 32 && ch !== 9 && ch !== 13) break;
+        pos += 1;
+      }
+      if (pos >= lineEnd) break;
+      const tokStart = pos;
+      let hasBackslash = false;
+      while (pos < lineEnd) {
+        const ch = depInfo.charCodeAt(pos);
+        if (ch === 92) {
+          hasBackslash = true;
+          pos += pos + 1 < lineEnd ? 2 : 1;
+          continue;
+        }
+        if (ch === 32 || ch === 13) break;
+        pos += 1;
+      }
+      const raw = depInfo.slice(tokStart, pos);
+      if (raw.length === 0 || seenRaw.has(raw)) continue;
+      seenRaw.add(raw);
+
+      const unescaped = hasBackslash ? raw.replaceAll('\\ ', ' ').trim() : raw.trim();
+      if (unescaped.length === 0) continue;
+      const slashed = isPosixSep && !hasBackslash ? unescaped : unescaped.split(sep).join('/');
+      const needsNorm =
+        slashed.includes('//') ||
+        slashed.includes('/.') ||
+        slashed.startsWith('./') ||
+        slashed.startsWith('../') ||
+        (slashed.length > 1 && slashed.endsWith('/'));
+      const normalized = needsNorm ? normalizePosix(slashed) : slashed;
+
+      if (trackedBasenames === null && seenRaw.size >= 16) {
+        trackedBasenames = new Set<string>();
+        for (const entry of trackedCandidates) {
+          const ls = entry.lastIndexOf('/');
+          trackedBasenames.add(ls >= 0 ? entry.slice(ls + 1) : entry);
+        }
+      }
+      if (trackedBasenames !== null) {
+        const lastSlash = normalized.lastIndexOf('/');
+        const base = lastSlash >= 0 ? normalized.slice(lastSlash + 1) : normalized;
+        if (!trackedBasenames.has(base)) continue;
+      }
+
+      for (let at = normalized.indexOf('/'); at >= 0; at = normalized.indexOf('/', at + 1)) {
+        const file = normalized.slice(at + 1);
+        if (!trackedCandidates.has(file)) continue;
+        if (confirmTracked !== undefined && !confirmTracked(file)) continue;
+        const rootKey = normalized.slice(0, at);
+        let files = byRoot.get(rootKey);
+        if (files === undefined) {
+          files = new Set<string>();
+          byRoot.set(rootKey, files);
+        }
+        files.add(file);
+        break;
+      }
+    }
+    if (lineEnd >= totalLen) break;
+    colon = depInfo.indexOf(': ', lineEnd + 1);
+  }
+
+  let chosen = new Set<string>();
+  for (const files of byRoot.values()) if (files.size > chosen.size) chosen = files;
+  return [...chosen].sort();
 }
 
 /**
@@ -91,73 +198,7 @@ export function pathspecFiles(workspaceRoot: string, pathspecs: readonly string[
  * `Cargo.lock`.
  */
 export function depInfoFiles(tracked: ReadonlySet<string>, depInfo: string): string[] {
-  const byRoot = new Map<string, Set<string>>();
-  const seenRaw = new Set<string>();
-  const isPosixSep = sep === '/';
-  const totalLen = depInfo.length;
-  let lineStart = 0;
-
-  // `target: dep dep …` lines; spaces inside paths are escaped as `\ `.
-  while (lineStart < totalLen) {
-    const nl = depInfo.indexOf('\n', lineStart);
-    const lineEnd = nl < 0 ? totalLen : nl;
-    const colon = depInfo.indexOf(': ', lineStart);
-    if (colon >= 0 && colon < lineEnd) {
-      let pos = colon + 2;
-      while (pos < lineEnd) {
-        while (pos < lineEnd) {
-          const ch = depInfo.charCodeAt(pos);
-          if (ch !== 32 && ch !== 9 && ch !== 13) break;
-          pos += 1;
-        }
-        if (pos >= lineEnd) break;
-        const tokStart = pos;
-        let hasBackslash = false;
-        while (pos < lineEnd) {
-          const ch = depInfo.charCodeAt(pos);
-          if (ch === 92) {
-            hasBackslash = true;
-            pos += pos + 1 < lineEnd ? 2 : 1;
-            continue;
-          }
-          if (ch === 32 || ch === 13) break;
-          pos += 1;
-        }
-        const raw = depInfo.slice(tokStart, pos);
-        if (raw.length === 0 || seenRaw.has(raw)) continue;
-        seenRaw.add(raw);
-
-        const unescaped = hasBackslash ? raw.replaceAll('\\ ', ' ').trim() : raw.trim();
-        if (unescaped.length === 0) continue;
-        const slashed = isPosixSep && !hasBackslash ? unescaped : unescaped.split(sep).join('/');
-        const needsNorm =
-          slashed.includes('//') ||
-          slashed.includes('/.') ||
-          slashed.startsWith('./') ||
-          slashed.startsWith('../') ||
-          (slashed.length > 1 && slashed.endsWith('/'));
-        const normalized = needsNorm ? normalizePosix(slashed) : slashed;
-
-        for (let at = normalized.indexOf('/'); at >= 0; at = normalized.indexOf('/', at + 1)) {
-          const file = normalized.slice(at + 1);
-          if (!tracked.has(file)) continue;
-          const rootKey = normalized.slice(0, at);
-          let files = byRoot.get(rootKey);
-          if (files === undefined) {
-            files = new Set<string>();
-            byRoot.set(rootKey, files);
-          }
-          files.add(file);
-          break;
-        }
-      }
-    }
-    lineStart = lineEnd + 1;
-  }
-
-  let chosen = new Set<string>();
-  for (const files of byRoot.values()) if (files.size > chosen.size) chosen = files;
-  return [...chosen].sort();
+  return depInfoFilesWithConfirm(tracked, depInfo);
 }
 
 /**
@@ -266,14 +307,25 @@ export function cargoBuildInputs(
   cargo: CargoLockResolve,
   producer?: BuildInputProducer,
 ): BuildInputRecord | null {
-  const tracked = new Set(pathspecFiles(workspaceRoot, ['.']));
-  const sources = depInfoFiles(tracked, depInfo);
+  // List workspace paths once without stat'ing the entire monorepo upfront; verify existence lazily only on hits.
+  const rawTracked = gitLsFilesRawSet(workspaceRoot, ['.']);
+  const verifiedExists = new Map<string, boolean>();
+  const hasTracked = (file: string): boolean => {
+    if (!rawTracked.has(file)) return false;
+    const cached = verifiedExists.get(file);
+    if (cached !== undefined) return cached;
+    const ok = existsSync(join(workspaceRoot, file));
+    verifiedExists.set(file, ok);
+    return ok;
+  };
+
+  const sources = depInfoFilesWithConfirm(rawTracked, depInfo, hasTracked);
   if (sources.length === 0) return null;
   const manifests = new Set<string>();
   for (const source of sources) {
     for (let crate = dirnamePosix(source); crate !== '.'; crate = dirnamePosix(crate)) {
       const manifest = joinPosix(crate, 'Cargo.toml');
-      if (tracked.has(manifest)) {
+      if (hasTracked(manifest)) {
         manifests.add(manifest);
         break;
       }
@@ -290,16 +342,20 @@ export function cargoBuildInputs(
     crates.map((pkg) => pkg.id),
   );
   for (const pkg of cargo.local) {
+    if (!closure.has(pkg.id)) continue;
     const manifest = workspacePath(workspaceRoot, pkg.manifest);
-    if (closure.has(pkg.id) && tracked.has(manifest)) manifests.add(manifest);
+    if (hasTracked(manifest)) manifests.add(manifest);
   }
   const workspaceManifest = workspacePath(workspaceRoot, join(cargo.root, 'Cargo.toml'));
-  if (tracked.has(workspaceManifest)) manifests.add(workspaceManifest);
-  return buildInputRecord(
-    workspaceRoot,
-    [...sources, ...manifests],
-    undefined,
-    producer,
-    cargoLockInputs(workspaceRoot, cargo, closure),
-  );
+  if (hasTracked(workspaceManifest)) manifests.add(workspaceManifest);
+
+  const lockFile = workspacePath(workspaceRoot, join(cargo.root, 'Cargo.lock'));
+  const lockInputs =
+    !lockFile.startsWith('../') && lockFile !== '..'
+      ? hasTracked(lockFile)
+        ? { file: lockFile, packages: lockClosure(cargo, closure) }
+        : undefined
+      : cargoLockInputs(workspaceRoot, cargo, closure);
+
+  return buildInputRecord(workspaceRoot, [...sources, ...manifests], undefined, producer, lockInputs);
 }

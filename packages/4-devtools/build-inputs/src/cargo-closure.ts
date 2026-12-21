@@ -212,23 +212,44 @@ export function buildClosure(
  * verifies them against the lockfile.
  */
 export function lockClosure(cargo: CargoLockResolve, closure: CargoClosure): Record<string, string[]> {
+  if (closure.size === 0) return {};
+  const localById = new Map<string, { readonly name: string; readonly version: string }>();
+  for (const pkg of cargo.local) localById.set(pkg.id, pkg);
   const spelled = new Map<string, string>();
-  for (const pkg of cargo.local) spelled.set(pkg.id, `${pkg.name} ${pkg.version}`);
-  for (const [id, pkg] of cargo.pinned) spelled.set(id, `${pkg.name} ${pkg.version} (${pkg.source})`);
   const spell = (id: string): string => {
-    const spelling = spelled.get(id);
-    if (spelling === undefined) throw new Error(`cargo metadata resolved ${id} and reported no package of that id`);
-    return spelling;
+    const hit = spelled.get(id);
+    if (hit !== undefined) return hit;
+    const loc = localById.get(id);
+    if (loc !== undefined) {
+      const s = `${loc.name} ${loc.version}`;
+      spelled.set(id, s);
+      return s;
+    }
+    const pin = cargo.pinned.get(id);
+    if (pin !== undefined) {
+      const s = `${pin.name} ${pin.version} (${pin.source})`;
+      spelled.set(id, s);
+      return s;
+    }
+    throw new Error(`cargo metadata resolved ${id} and reported no package of that id`);
   };
   const rows = new Map<string, Set<string>>();
   for (const [id, built] of closure) {
-    const row = rows.get(spell(id)) ?? new Set<string>();
+    const key = spell(id);
+    let row = rows.get(key);
+    if (row === undefined) {
+      row = new Set<string>();
+      rows.set(key, row);
+    }
     for (const dependency of built) row.add(spell(dependency));
-    rows.set(spell(id), row);
   }
-  return Object.fromEntries(
-    [...rows]
-      .sort(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0))
-      .map(([spelling, dependencies]) => [spelling, [...dependencies].sort()]),
-  );
+  const keys = [...rows.keys()].sort();
+  const out: Record<string, string[]> = {};
+  for (let i = 0; i < keys.length; i += 1) {
+    const k = keys[i];
+    if (k === undefined) continue;
+    const deps = rows.get(k);
+    out[k] = deps !== undefined ? [...deps].sort() : [];
+  }
+  return out;
 }
