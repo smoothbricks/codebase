@@ -3486,54 +3486,64 @@ impl GitRepository {
             self.strip_inherited_worktree_registrations(),
         )
         .await?;
-        timed_async(
+        // Link restoration walks symlinks in the tree and never touches `.git/config` or
+        // `.git/refs`, so it runs concurrently with branch-name validation, remote cleanup, and
+        // tracking-ref setup. Both finish before any branch is checked out below.
+        let links = timed_async(
             "fork",
             "links",
             self.restore_inherited_links_with_cache(source, use_link_cache),
-        )
-        .await?;
+        );
+        let git_prep = async {
+            let retry = format!("remove or rename cowshed/{name}, then retry: cowshed fork {name}");
+            let (branch, branch_ready) = self
+                .workspace_branch_for_initialization(name, "the cloned workspace", retry, resuming)
+                .await?;
 
-        let retry = format!("remove or rename cowshed/{name}, then retry: cowshed fork {name}");
-        let (branch, branch_ready) = self
-            .workspace_branch_for_initialization(name, "the cloned workspace", retry, resuming)
-            .await?;
-
-        // The `.git` directory arrived by CoW carrying every remote its source had, network URLs
-        // included. Every one goes except cowshed's own `main` already naming main's mount: from
-        // a workspace source its tracking refs are main's branches as that source last saw them,
-        // and a replay finds the refs an earlier pass recorded there. configure_main_remote
-        // re-asserts it below.
-        timed_async("fork", "remotes", async {
-            for remote in self.remote_names().await? {
-                if remote == MAIN_REMOTE && self.is_owned_main_remote(main_mount).await? {
-                    continue;
+            // The `.git` directory arrived by CoW carrying every remote its source had, network
+            // URLs included. Every one goes except cowshed's own `main` already naming main's
+            // mount: from a workspace source its tracking refs are main's branches as that source
+            // last saw them, and a replay finds the refs an earlier pass recorded there.
+            let kept_owned_main = timed_async("fork", "remotes", async {
+                let mut kept = false;
+                for remote in self.remote_names().await? {
+                    if remote == MAIN_REMOTE && self.is_owned_main_remote(main_mount).await? {
+                        kept = true;
+                        continue;
+                    }
+                    let output = self.run(["remote", "remove", remote.as_str()]).await?;
+                    ensure_git_success("remove inherited remote", output)?;
                 }
-                let output = self.run(["remote", "remove", remote.as_str()]).await?;
-                ensure_git_success("remove inherited remote", output)?;
-            }
-            Ok::<_, CowshedError>(())
-        })
-        .await?;
-        let main_remote = timed_async(
-            "fork",
-            "main-remote",
-            self.configure_main_remote(main_mount),
-        )
-        .await?;
-        // A clone of main carries main's branches as captured; the prune below removes them, so
-        // they are recorded first as the remote's, where main's branches belong.
-        let carried_heads = if source == main_mount {
-            Some(
-                timed_async(
-                    "fork",
-                    "main-branches",
-                    self.track_carried_main_branches(name, main_remote.remote_name()),
+                Ok::<_, CowshedError>(kept)
+            })
+            .await?;
+            let main_remote = timed_async("fork", "main-remote", async {
+                if kept_owned_main {
+                    self.configure_main_remote(main_mount).await
+                } else {
+                    self.set_owned_remote(MAIN_REMOTE, main_mount).await?;
+                    Ok(MainRemote::Canonical)
+                }
+            })
+            .await?;
+            // A clone of main carries main's branches as captured; the prune below removes them,
+            // so they are recorded first as the remote's, where main's branches belong.
+            let carried_heads = if source == main_mount {
+                Some(
+                    timed_async(
+                        "fork",
+                        "main-branches",
+                        self.track_carried_main_branches(name, main_remote.remote_name()),
+                    )
+                    .await?,
                 )
-                .await?,
-            )
-        } else {
-            None
+            } else {
+                None
+            };
+            Ok::<_, CowshedError>((branch, branch_ready, main_remote, carried_heads))
         };
+        let (_, (branch, branch_ready, main_remote, carried_heads)) =
+            tokio::try_join!(links, git_prep)?;
 
         timed_async("fork", "branch", async {
             if branch_ready {

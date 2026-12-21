@@ -362,11 +362,14 @@ impl Drop for Claim<'_> {
     fn drop(&mut self) {
         let mut pending = self.walk.pending();
         pending.reading -= 1;
-        let wake = !self.children.is_empty() || pending.reading == 0;
+        let pushed = self.children.len();
+        let finished = pending.reading == 0 && pending.directories.is_empty() && pushed == 0;
         pending.directories.append(&mut self.children);
         drop(pending);
-        if wake {
+        if finished || pushed > 1 {
             self.walk.changed.notify_all();
+        } else if pushed == 1 {
+            self.walk.changed.notify_one();
         }
     }
 }
@@ -497,18 +500,27 @@ pub fn restore(tree_root: &Path, source_root: &Path, scope: RestoreScope) -> Res
     Ok(plan)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct SnapshotAnchor {
+    snapshot: String,
+    snapshot_guid: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct CachedLinkPlan {
     version: u32,
     dataset: String,
     source_root: PathBuf,
-    snapshot: String,
-    snapshot_guid: String,
+    /// Surviving snapshot anchors (newest first, capped at `MAX_CACHE_ANCHORS`) that all produced
+    /// this exact plan. Retaining older anchors ensures removing a short-lived shed does not force
+    /// a full tree walk when another surviving snapshot on the dataset still has zero written bytes.
+    anchors: Vec<SnapshotAnchor>,
     symlinks_seen: usize,
     rewrites: Vec<Rewrite>,
 }
 
-const LINK_PLAN_CACHE_VERSION: u32 = 1;
+const LINK_PLAN_CACHE_VERSION: u32 = 2;
+const MAX_CACHE_ANCHORS: usize = 8;
 
 fn zfs_property(target: &str, property: &str) -> Option<String> {
     let mut command = Command::new("zfs");
@@ -660,37 +672,70 @@ pub fn restore_cached(
         && cached.dataset == dataset
         && cached.source_root == source_root
     {
-        let zero_diff = if cached.snapshot == full_origin {
-            origin_guid = zfs_property(&full_origin, "guid");
-            origin_guid.as_deref() == Some(cached.snapshot_guid.as_str())
-        } else if let Some((_, cached_snap)) = cached.snapshot.split_once('@') {
-            if let Some((orig_guid, cached_guid, written)) =
-                zfs_batch_snapshot_check(&full_origin, &cached.snapshot, cached_snap)
-            {
-                origin_guid = Some(orig_guid);
-                cached_guid == cached.snapshot_guid && written == "0"
+        let mut matched_idx: Option<usize> = None;
+        for (idx, anchor) in cached.anchors.iter().enumerate() {
+            let zero_diff = if anchor.snapshot == full_origin {
+                if origin_guid.is_none() {
+                    origin_guid = zfs_property(&full_origin, "guid");
+                }
+                origin_guid.as_deref() == Some(anchor.snapshot_guid.as_str())
+            } else if let Some((_, cached_snap)) = anchor.snapshot.split_once('@') {
+                if let Some((orig_guid, cached_guid, written)) =
+                    zfs_batch_snapshot_check(&full_origin, &anchor.snapshot, cached_snap)
+                {
+                    origin_guid = Some(orig_guid);
+                    if cached_guid == anchor.snapshot_guid && written == "0" {
+                        true
+                    } else {
+                        // A surviving snapshot already diverged; older anchors cannot be closer.
+                        break;
+                    }
+                } else {
+                    // Snapshot was destroyed (e.g. a short-lived shed was removed); try older anchors.
+                    continue;
+                }
             } else {
-                false
+                continue;
+            };
+            if zero_diff {
+                matched_idx = Some(idx);
+                break;
             }
-        } else {
-            false
-        };
-        if zero_diff && verify_cached_rewrites(tree_root, &cached.rewrites) {
+        }
+        if let Some(idx) = matched_idx
+            && verify_cached_rewrites(tree_root, &cached.rewrites)
+        {
             let plan = LinkPlan {
                 rewrites: cached.rewrites,
                 refusals: Vec::new(),
                 symlinks_seen: cached.symlinks_seen,
             };
             apply(tree_root, &plan)?;
-            if cached.snapshot != full_origin
-                && let Some(guid) = origin_guid
-            {
+            let already_front = cached
+                .anchors
+                .first()
+                .is_some_and(|a| a.snapshot == full_origin);
+            if !already_front && let Some(guid) = origin_guid {
+                // Keep surviving anchors from the matched one onward so older long-lived sheds
+                // continue to anchor the cache if this new shed is short-lived.
+                let mut anchors = Vec::with_capacity(MAX_CACHE_ANCHORS);
+                anchors.push(SnapshotAnchor {
+                    snapshot: full_origin,
+                    snapshot_guid: guid,
+                });
+                for anchor in cached.anchors.into_iter().skip(idx) {
+                    if anchors.len() >= MAX_CACHE_ANCHORS {
+                        break;
+                    }
+                    if !anchors.iter().any(|a| a.snapshot == anchor.snapshot) {
+                        anchors.push(anchor);
+                    }
+                }
                 let updated = CachedLinkPlan {
                     version: LINK_PLAN_CACHE_VERSION,
                     dataset,
                     source_root: source_root.to_path_buf(),
-                    snapshot: full_origin,
-                    snapshot_guid: guid,
+                    anchors,
                     symlinks_seen: plan.symlinks_seen,
                     rewrites: plan.rewrites.clone(),
                 };
@@ -708,8 +753,10 @@ pub fn restore_cached(
                 version: LINK_PLAN_CACHE_VERSION,
                 dataset,
                 source_root: source_root.to_path_buf(),
-                snapshot: full_origin,
-                snapshot_guid: guid,
+                anchors: vec![SnapshotAnchor {
+                    snapshot: full_origin,
+                    snapshot_guid: guid,
+                }],
                 symlinks_seen: plan.symlinks_seen,
                 rewrites: plan.rewrites.clone(),
             };
