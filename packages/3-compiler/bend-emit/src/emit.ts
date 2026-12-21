@@ -7791,7 +7791,7 @@ function emitRust(p: Program, module: string | null = null): string {
   o += '#[derive(Clone, PartialEq)]\npub enum List<T> { Nil, Con(T, Rc<List<T>>) }\n\n';
   o += rsNatHelpers(p.natOps);
   o += rsU32Helpers(p.u32Ops);
-  o += `fn ${rtId('list_append')}<T: Clone>(a: &Rc<List<T>>, b: Rc<List<T>>) -> Rc<List<T>> {\n  let mut xs = Vec::new(); let mut c = a.clone();\n  while let List::Con(h, t) = &*c { xs.push(h.clone()); let n = t.clone(); c = n; }\n  let mut r = b; for h in xs.into_iter().rev() { r = Rc::new(List::Con(h, r)); } r\n}\n\n`;
+  o += `fn ${rtId('list_append')}<T: Clone>(a: &Rc<List<T>>, b: Rc<List<T>>) -> Rc<List<T>> {\n  if matches!(&**a, List::Nil) { return b; }\n  let mut xs = Vec::new(); let mut c: &List<T> = &**a;\n  while let List::Con(h, t) = c { xs.push(h.clone()); c = &**t; }\n  let mut r = b; for h in xs.into_iter().rev() { r = Rc::new(List::Con(h, r)); } r\n}\n\n`;
   for (const a of p.adts) {
     const an = tyName(a);
     const rty = rsTy(a);
@@ -7821,7 +7821,7 @@ function emitRust(p: Program, module: string | null = null): string {
   }
   for (const l of p.lists) {
     if (l.k !== 'list') continue;
-    o += `pub fn write_${tyName(l)}(x: &Rc<List<${rsTy(l.el)}>>, out: &mut String) {\n  out.push('['); let mut c = x.clone(); let mut first = true;\n  while let List::Con(h, t) = &*c { if !first { out.push(','); } first = false; write_${tyName(l.el)}(h, out); let n = t.clone(); c = n; }\n  out.push(']');\n}\n`;
+    o += `pub fn write_${tyName(l)}(x: &Rc<List<${rsTy(l.el)}>>, out: &mut String) {\n  out.push('['); let mut c: &List<${rsTy(l.el)}> = &**x; let mut first = true;\n  while let List::Con(h, t) = c { if !first { out.push(','); } first = false; write_${tyName(l.el)}(h, out); c = &**t; }\n  out.push(']');\n}\n`;
     o += `pub fn show_${tyName(l)}(x: &Rc<List<${rsTy(l.el)}>>) -> String { let mut s = String::new(); write_${tyName(l)}(x, &mut s); s }\n`;
   }
   for (const f of p.fns) {

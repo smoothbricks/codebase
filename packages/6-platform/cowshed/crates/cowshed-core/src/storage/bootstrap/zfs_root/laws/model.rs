@@ -28,12 +28,14 @@ fn nat_add(a: u64, b: u64) -> u64 {
     s
 }
 fn list_append<T: Clone>(a: &Rc<List<T>>, b: Rc<List<T>>) -> Rc<List<T>> {
+    if matches!(&**a, List::Nil) {
+        return b;
+    }
     let mut xs = Vec::new();
-    let mut c = a.clone();
-    while let List::Con(h, t) = &*c {
+    let mut c: &List<T> = &**a;
+    while let List::Con(h, t) = c {
         xs.push(h.clone());
-        let n = t.clone();
-        c = n;
+        c = &**t;
     }
     let mut r = b;
     for h in xs.into_iter().rev() {
@@ -284,16 +286,15 @@ pub fn show_Bool(x: &bool) -> String {
 }
 pub fn write_ListNat(x: &Rc<List<u64>>, out: &mut String) {
     out.push('[');
-    let mut c = x.clone();
+    let mut c: &List<u64> = &**x;
     let mut first = true;
-    while let List::Con(h, t) = &*c {
+    while let List::Con(h, t) = c {
         if !first {
             out.push(',');
         }
         first = false;
         write_Nat(h, out);
-        let n = t.clone();
-        c = n;
+        c = &**t;
     }
     out.push(']');
 }
@@ -304,16 +305,15 @@ pub fn show_ListNat(x: &Rc<List<u64>>) -> String {
 }
 pub fn write_ListStep(x: &Rc<List<Step>>, out: &mut String) {
     out.push('[');
-    let mut c = x.clone();
+    let mut c: &List<Step> = &**x;
     let mut first = true;
-    while let List::Con(h, t) = &*c {
+    while let List::Con(h, t) = c {
         if !first {
             out.push(',');
         }
         first = false;
         write_Step(h, out);
-        let n = t.clone();
-        c = n;
+        c = &**t;
     }
     out.push(']');
 }
@@ -324,16 +324,15 @@ pub fn show_ListStep(x: &Rc<List<Step>>) -> String {
 }
 pub fn write_ListEv(x: &Rc<List<Ev>>, out: &mut String) {
     out.push('[');
-    let mut c = x.clone();
+    let mut c: &List<Ev> = &**x;
     let mut first = true;
-    while let List::Con(h, t) = &*c {
+    while let List::Con(h, t) = c {
         if !first {
             out.push(',');
         }
         first = false;
         write_Ev(h, out);
-        let n = t.clone();
-        c = n;
+        c = &**t;
     }
     out.push(']');
 }
@@ -344,16 +343,15 @@ pub fn show_ListEv(x: &Rc<List<Ev>>) -> String {
 }
 pub fn write_ListR(x: &Rc<List<R>>, out: &mut String) {
     out.push('[');
-    let mut c = x.clone();
+    let mut c: &List<R> = &**x;
     let mut first = true;
-    while let List::Con(h, t) = &*c {
+    while let List::Con(h, t) = c {
         if !first {
             out.push(',');
         }
         first = false;
         write_R(h, out);
-        let n = t.clone();
-        c = n;
+        c = &**t;
     }
     out.push(']');
 }
@@ -364,16 +362,15 @@ pub fn show_ListR(x: &Rc<List<R>>) -> String {
 }
 pub fn write_ListListNat(x: &Rc<List<Rc<List<u64>>>>, out: &mut String) {
     out.push('[');
-    let mut c = x.clone();
+    let mut c: &List<Rc<List<u64>>> = &**x;
     let mut first = true;
-    while let List::Con(h, t) = &*c {
+    while let List::Con(h, t) = c {
         if !first {
             out.push(',');
         }
         first = false;
         write_ListNat(h, out);
-        let n = t.clone();
-        c = n;
+        c = &**t;
     }
     out.push(']');
 }

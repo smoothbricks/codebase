@@ -28,12 +28,14 @@ fn nat_add(a: u64, b: u64) -> u64 {
     s
 }
 fn list_append<T: Clone>(a: &Rc<List<T>>, b: Rc<List<T>>) -> Rc<List<T>> {
+    if matches!(&**a, List::Nil) {
+        return b;
+    }
     let mut xs = Vec::new();
-    let mut c = a.clone();
-    while let List::Con(h, t) = &*c {
+    let mut c: &List<T> = &**a;
+    while let List::Con(h, t) = c {
         xs.push(h.clone());
-        let n = t.clone();
-        c = n;
+        c = &**t;
     }
     let mut r = b;
     for h in xs.into_iter().rev() {

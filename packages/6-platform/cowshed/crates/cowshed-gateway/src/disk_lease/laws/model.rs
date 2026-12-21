@@ -34,12 +34,14 @@ fn __bend_nat_min(a: u64, b: u64) -> u64 {
     if a < b { a } else { b }
 }
 fn list_append<T: Clone>(a: &Rc<List<T>>, b: Rc<List<T>>) -> Rc<List<T>> {
+    if matches!(&**a, List::Nil) {
+        return b;
+    }
     let mut xs = Vec::new();
-    let mut c = a.clone();
-    while let List::Con(h, t) = &*c {
+    let mut c: &List<T> = &**a;
+    while let List::Con(h, t) = c {
         xs.push(h.clone());
-        let n = t.clone();
-        c = n;
+        c = &**t;
     }
     let mut r = b;
     for h in xs.into_iter().rev() {
@@ -406,16 +408,15 @@ pub fn show_Bool(x: &bool) -> String {
 }
 pub fn write_ListHd(x: &Rc<List<Hd>>, out: &mut String) {
     out.push('[');
-    let mut c = x.clone();
+    let mut c: &List<Hd> = &**x;
     let mut first = true;
-    while let List::Con(h, t) = &*c {
+    while let List::Con(h, t) = c {
         if !first {
             out.push(',');
         }
         first = false;
         write_Hd(h, out);
-        let n = t.clone();
-        c = n;
+        c = &**t;
     }
     out.push(']');
 }
@@ -426,16 +427,15 @@ pub fn show_ListHd(x: &Rc<List<Hd>>) -> String {
 }
 pub fn write_ListWt(x: &Rc<List<Wt>>, out: &mut String) {
     out.push('[');
-    let mut c = x.clone();
+    let mut c: &List<Wt> = &**x;
     let mut first = true;
-    while let List::Con(h, t) = &*c {
+    while let List::Con(h, t) = c {
         if !first {
             out.push(',');
         }
         first = false;
         write_Wt(h, out);
-        let n = t.clone();
-        c = n;
+        c = &**t;
     }
     out.push(']');
 }
@@ -446,16 +446,15 @@ pub fn show_ListWt(x: &Rc<List<Wt>>) -> String {
 }
 pub fn write_ListFx(x: &Rc<List<Fx>>, out: &mut String) {
     out.push('[');
-    let mut c = x.clone();
+    let mut c: &List<Fx> = &**x;
     let mut first = true;
-    while let List::Con(h, t) = &*c {
+    while let List::Con(h, t) = c {
         if !first {
             out.push(',');
         }
         first = false;
         write_Fx(h, out);
-        let n = t.clone();
-        c = n;
+        c = &**t;
     }
     out.push(']');
 }
@@ -466,16 +465,15 @@ pub fn show_ListFx(x: &Rc<List<Fx>>) -> String {
 }
 pub fn write_ListOp(x: &Rc<List<Op>>, out: &mut String) {
     out.push('[');
-    let mut c = x.clone();
+    let mut c: &List<Op> = &**x;
     let mut first = true;
-    while let List::Con(h, t) = &*c {
+    while let List::Con(h, t) = c {
         if !first {
             out.push(',');
         }
         first = false;
         write_Op(h, out);
-        let n = t.clone();
-        c = n;
+        c = &**t;
     }
     out.push(']');
 }
@@ -486,16 +484,15 @@ pub fn show_ListOp(x: &Rc<List<Op>>) -> String {
 }
 pub fn write_ListNat(x: &Rc<List<u64>>, out: &mut String) {
     out.push('[');
-    let mut c = x.clone();
+    let mut c: &List<u64> = &**x;
     let mut first = true;
-    while let List::Con(h, t) = &*c {
+    while let List::Con(h, t) = c {
         if !first {
             out.push(',');
         }
         first = false;
         write_Nat(h, out);
-        let n = t.clone();
-        c = n;
+        c = &**t;
     }
     out.push(']');
 }
