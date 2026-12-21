@@ -547,25 +547,38 @@ pub fn eid(e_183: E) -> u64 {
     }
 }
 
-pub fn insid(xs_123: Rc<List<E>>, y_124: E) -> Rc<List<E>> {
-    match &*xs_123 {
-        List::Nil => {
-            return Rc::new(List::Con(y_124.clone(), Rc::new(List::Nil)));
-        }
-        List::Con(h__, t__) => {
-            let head_164: E = h__.clone();
-            let tail_165: Rc<List<E>> = t__.clone();
-            let __mc_0: bool = Bool_not((eid(head_164.clone()) <= eid(y_124.clone())));
-            if __mc_0 {
-                return Rc::new(List::Con(
-                    y_124.clone(),
-                    Rc::new(List::Con(head_164.clone(), tail_165.clone())),
-                ));
-            } else {
-                return Rc::new(List::Con(
-                    head_164.clone(),
-                    insid(tail_165.clone(), y_124.clone()),
-                ));
+pub fn insid(mut xs_123: Rc<List<E>>, mut y_124: E) -> Rc<List<E>> {
+    let mut __trmc_acc: Vec<E> = Vec::new();
+    loop {
+        match &*xs_123.clone() {
+            List::Nil => {
+                let mut __res: Rc<List<E>> = Rc::new(List::Con(y_124.clone(), Rc::new(List::Nil)));
+                while let Some(__h) = __trmc_acc.pop() {
+                    __res = Rc::new(List::Con(__h, __res));
+                }
+                return __res;
+            }
+            List::Con(h__, t__) => {
+                let head_164: E = h__.clone();
+                let tail_165: Rc<List<E>> = t__.clone();
+                let __mc_0: bool = Bool_not((eid(head_164.clone()) <= eid(y_124.clone())));
+                if __mc_0 {
+                    let mut __res: Rc<List<E>> = Rc::new(List::Con(
+                        y_124.clone(),
+                        Rc::new(List::Con(head_164.clone(), tail_165.clone())),
+                    ));
+                    while let Some(__h) = __trmc_acc.pop() {
+                        __res = Rc::new(List::Con(__h, __res));
+                    }
+                    return __res;
+                } else {
+                    __trmc_acc.push(head_164.clone());
+                    let __t0 = tail_165.clone();
+                    let __t1 = y_124.clone();
+                    xs_123 = __t0;
+                    y_124 = __t1;
+                    continue;
+                }
             }
         }
     }
@@ -669,18 +682,27 @@ pub fn tick_lane(b_89: u64, l_90: Lane) -> Lane {
     }
 }
 
-pub fn ticks(b_83: u64, ls_84: Rc<List<Lane>>) -> Rc<List<Lane>> {
-    match &*ls_84 {
-        List::Nil => {
-            return Rc::new(List::Nil);
-        }
-        List::Con(h__, t__) => {
-            let head_85: Lane = h__.clone();
-            let tail_86: Rc<List<Lane>> = t__.clone();
-            return Rc::new(List::Con(
-                tick_lane(b_83, head_85.clone()),
-                ticks(b_83, tail_86.clone()),
-            ));
+pub fn ticks(mut b_83: u64, mut ls_84: Rc<List<Lane>>) -> Rc<List<Lane>> {
+    let mut __trmc_acc: Vec<Lane> = Vec::new();
+    loop {
+        match &*ls_84.clone() {
+            List::Nil => {
+                let mut __res: Rc<List<Lane>> = Rc::new(List::Nil);
+                while let Some(__h) = __trmc_acc.pop() {
+                    __res = Rc::new(List::Con(__h, __res));
+                }
+                return __res;
+            }
+            List::Con(h__, t__) => {
+                let head_85: Lane = h__.clone();
+                let tail_86: Rc<List<Lane>> = t__.clone();
+                __trmc_acc.push(tick_lane(b_83, head_85.clone()));
+                let __t0 = b_83;
+                let __t1 = tail_86.clone();
+                b_83 = __t0;
+                ls_84 = __t1;
+                continue;
+            }
         }
     }
 }
@@ -912,31 +934,49 @@ pub fn gact(lo_436: bool, g_437: Rc<List<u64>>, e_438: E, f_439: u64) -> Act {
     }
 }
 
-pub fn gwalk(lo_364: bool, lane_365: Rc<List<E>>, free_366: u64, g_367: Rc<List<u64>>) -> W {
-    match &*lane_365 {
-        List::Nil => {
-            return W::W(free_366, Rc::new(List::Nil));
-        }
-        List::Con(h__, t__) => {
-            let head_453: E = h__.clone();
-            let tail_454: Rc<List<E>> = t__.clone();
-            match &head_453 {
-                E::E(f0__, f1__, f2__, f3__, f4__, f5__, f6__) => {
-                    let id_462: u64 = f0__.clone();
-                    let want_463: u64 = f1__.clone();
-                    let k_464: u64 = f2__.clone();
-                    let pred_465: u64 = f3__.clone();
-                    let age_466: u64 = f4__.clone();
-                    let m_467: u64 = f5__.clone();
-                    let p_468: u64 = f6__.clone();
-                    let c0__: u64 = gneed(
-                        lo_364,
-                        g_367.clone(),
-                        E::E(id_462, want_463, k_464, pred_465, age_466, m_467, p_468),
-                        free_366,
-                    );
-                    return W_cons(
-                        E::E(
+pub fn gwalk(
+    mut lo_364: bool,
+    mut lane_365: Rc<List<E>>,
+    mut free_366: u64,
+    mut g_367: Rc<List<u64>>,
+) -> W {
+    let mut __trmc_acc: Vec<E> = Vec::new();
+    loop {
+        match &*lane_365.clone() {
+            List::Nil => {
+                let __res: W = W::W(free_366, Rc::new(List::Nil));
+                if __trmc_acc.is_empty() {
+                    return __res;
+                }
+                match __res {
+                    W::W(__rf0, __rf1) => {
+                        let mut __list = __rf1;
+                        while let Some(__h) = __trmc_acc.pop() {
+                            __list = Rc::new(List::Con(__h, __list));
+                        }
+                        return W::W(__rf0, __list);
+                    }
+                }
+            }
+            List::Con(h__, t__) => {
+                let head_453: E = h__.clone();
+                let tail_454: Rc<List<E>> = t__.clone();
+                match &head_453.clone() {
+                    E::E(f0__, f1__, f2__, f3__, f4__, f5__, f6__) => {
+                        let id_462: u64 = f0__.clone();
+                        let want_463: u64 = f1__.clone();
+                        let k_464: u64 = f2__.clone();
+                        let pred_465: u64 = f3__.clone();
+                        let age_466: u64 = f4__.clone();
+                        let m_467: u64 = f5__.clone();
+                        let p_468: u64 = f6__.clone();
+                        let c0__: u64 = gneed(
+                            lo_364,
+                            g_367.clone(),
+                            E::E(id_462, want_463, k_464, pred_465, age_466, m_467, p_468),
+                            free_366,
+                        );
+                        __trmc_acc.push(E::E(
                             id_462,
                             want_463,
                             nat_add(k_464, nat_min(c0__, free_366)),
@@ -944,23 +984,26 @@ pub fn gwalk(lo_364: bool, lane_365: Rc<List<E>>, free_366: u64, g_367: Rc<List<
                             age_466,
                             m_467,
                             p_468,
-                        ),
-                        gwalk(
-                            lo_364,
-                            tail_454.clone(),
-                            nat_sub(free_366, c0__),
-                            gnext(
-                                gact(
-                                    lo_364,
-                                    g_367.clone(),
-                                    E::E(id_462, want_463, k_464, pred_465, age_466, m_467, p_468),
-                                    free_366,
-                                ),
-                                p_468,
+                        ));
+                        let __t0 = lo_364;
+                        let __t1 = tail_454.clone();
+                        let __t2 = nat_sub(free_366, c0__);
+                        let __t3 = gnext(
+                            gact(
+                                lo_364,
                                 g_367.clone(),
+                                E::E(id_462, want_463, k_464, pred_465, age_466, m_467, p_468),
+                                free_366,
                             ),
-                        ),
-                    );
+                            p_468,
+                            g_367.clone(),
+                        );
+                        lo_364 = __t0;
+                        lane_365 = __t1;
+                        free_366 = __t2;
+                        g_367 = __t3;
+                        continue;
+                    }
                 }
             }
         }
@@ -977,28 +1020,41 @@ pub fn need(e_564: E) -> u64 {
     }
 }
 
-pub fn walk(lane_351: Rc<List<E>>, free_352: u64) -> W {
-    match &*lane_351 {
-        List::Nil => {
-            return W::W(free_352, Rc::new(List::Nil));
-        }
-        List::Con(h__, t__) => {
-            let head_534: E = h__.clone();
-            let tail_535: Rc<List<E>> = t__.clone();
-            match &head_534 {
-                E::E(f0__, f1__, f2__, f3__, f4__, f5__, f6__) => {
-                    let id_543: u64 = f0__.clone();
-                    let want_544: u64 = f1__.clone();
-                    let k_545: u64 = f2__.clone();
-                    let pred_546: u64 = f3__.clone();
-                    let age_547: u64 = f4__.clone();
-                    let m_548: u64 = f5__.clone();
-                    let p_549: u64 = f6__.clone();
-                    let c0__: u64 = need(E::E(
-                        id_543, want_544, k_545, pred_546, age_547, m_548, p_549,
-                    ));
-                    return W_cons(
-                        E::E(
+pub fn walk(mut lane_351: Rc<List<E>>, mut free_352: u64) -> W {
+    let mut __trmc_acc: Vec<E> = Vec::new();
+    loop {
+        match &*lane_351.clone() {
+            List::Nil => {
+                let __res: W = W::W(free_352, Rc::new(List::Nil));
+                if __trmc_acc.is_empty() {
+                    return __res;
+                }
+                match __res {
+                    W::W(__rf0, __rf1) => {
+                        let mut __list = __rf1;
+                        while let Some(__h) = __trmc_acc.pop() {
+                            __list = Rc::new(List::Con(__h, __list));
+                        }
+                        return W::W(__rf0, __list);
+                    }
+                }
+            }
+            List::Con(h__, t__) => {
+                let head_534: E = h__.clone();
+                let tail_535: Rc<List<E>> = t__.clone();
+                match &head_534.clone() {
+                    E::E(f0__, f1__, f2__, f3__, f4__, f5__, f6__) => {
+                        let id_543: u64 = f0__.clone();
+                        let want_544: u64 = f1__.clone();
+                        let k_545: u64 = f2__.clone();
+                        let pred_546: u64 = f3__.clone();
+                        let age_547: u64 = f4__.clone();
+                        let m_548: u64 = f5__.clone();
+                        let p_549: u64 = f6__.clone();
+                        let c0__: u64 = need(E::E(
+                            id_543, want_544, k_545, pred_546, age_547, m_548, p_549,
+                        ));
+                        __trmc_acc.push(E::E(
                             id_543,
                             want_544,
                             nat_add(k_545, nat_min(c0__, free_352)),
@@ -1006,9 +1062,13 @@ pub fn walk(lane_351: Rc<List<E>>, free_352: u64) -> W {
                             age_547,
                             m_548,
                             p_549,
-                        ),
-                        walk(tail_535.clone(), nat_sub(free_352, c0__)),
-                    );
+                        ));
+                        let __t0 = tail_535.clone();
+                        let __t1 = nat_sub(free_352, c0__);
+                        lane_351 = __t0;
+                        free_352 = __t1;
+                        continue;
+                    }
                 }
             }
         }
@@ -1228,18 +1288,27 @@ pub fn decide(s_207: St) -> St {
     }
 }
 
-pub fn snoc(xs_930: Rc<List<E>>, y_931: E) -> Rc<List<E>> {
-    match &*xs_930 {
-        List::Nil => {
-            return Rc::new(List::Con(y_931.clone(), Rc::new(List::Nil)));
-        }
-        List::Con(h__, t__) => {
-            let head_967: E = h__.clone();
-            let tail_968: Rc<List<E>> = t__.clone();
-            return Rc::new(List::Con(
-                head_967.clone(),
-                snoc(tail_968.clone(), y_931.clone()),
-            ));
+pub fn snoc(mut xs_930: Rc<List<E>>, mut y_931: E) -> Rc<List<E>> {
+    let mut __trmc_acc: Vec<E> = Vec::new();
+    loop {
+        match &*xs_930.clone() {
+            List::Nil => {
+                let mut __res: Rc<List<E>> = Rc::new(List::Con(y_931.clone(), Rc::new(List::Nil)));
+                while let Some(__h) = __trmc_acc.pop() {
+                    __res = Rc::new(List::Con(__h, __res));
+                }
+                return __res;
+            }
+            List::Con(h__, t__) => {
+                let head_967: E = h__.clone();
+                let tail_968: Rc<List<E>> = t__.clone();
+                __trmc_acc.push(head_967.clone());
+                let __t0 = tail_968.clone();
+                let __t1 = y_931.clone();
+                xs_930 = __t0;
+                y_931 = __t1;
+                continue;
+            }
         }
     }
 }
@@ -1270,25 +1339,38 @@ pub fn epred(e_965: E) -> u64 {
     }
 }
 
-pub fn insert(xs_934: Rc<List<E>>, y_935: E) -> Rc<List<E>> {
-    match &*xs_934 {
-        List::Nil => {
-            return Rc::new(List::Con(y_935.clone(), Rc::new(List::Nil)));
-        }
-        List::Con(h__, t__) => {
-            let head_947: E = h__.clone();
-            let tail_948: Rc<List<E>> = t__.clone();
-            let __mc_0: bool = Bool_not((epred(head_947.clone()) <= epred(y_935.clone())));
-            if __mc_0 {
-                return Rc::new(List::Con(
-                    y_935.clone(),
-                    Rc::new(List::Con(head_947.clone(), tail_948.clone())),
-                ));
-            } else {
-                return Rc::new(List::Con(
-                    head_947.clone(),
-                    insert(tail_948.clone(), y_935.clone()),
-                ));
+pub fn insert(mut xs_934: Rc<List<E>>, mut y_935: E) -> Rc<List<E>> {
+    let mut __trmc_acc: Vec<E> = Vec::new();
+    loop {
+        match &*xs_934.clone() {
+            List::Nil => {
+                let mut __res: Rc<List<E>> = Rc::new(List::Con(y_935.clone(), Rc::new(List::Nil)));
+                while let Some(__h) = __trmc_acc.pop() {
+                    __res = Rc::new(List::Con(__h, __res));
+                }
+                return __res;
+            }
+            List::Con(h__, t__) => {
+                let head_947: E = h__.clone();
+                let tail_948: Rc<List<E>> = t__.clone();
+                let __mc_0: bool = Bool_not((epred(head_947.clone()) <= epred(y_935.clone())));
+                if __mc_0 {
+                    let mut __res: Rc<List<E>> = Rc::new(List::Con(
+                        y_935.clone(),
+                        Rc::new(List::Con(head_947.clone(), tail_948.clone())),
+                    ));
+                    while let Some(__h) = __trmc_acc.pop() {
+                        __res = Rc::new(List::Con(__h, __res));
+                    }
+                    return __res;
+                } else {
+                    __trmc_acc.push(head_947.clone());
+                    let __t0 = tail_948.clone();
+                    let __t1 = y_935.clone();
+                    xs_934 = __t0;
+                    y_935 = __t1;
+                    continue;
+                }
             }
         }
     }
@@ -1318,34 +1400,60 @@ pub fn arrive_lane(p_840: Pol, y_841: E, l_842: Lane) -> Lane {
     }
 }
 
-pub fn arrive_at(p_809: Pol, i_810: u64, y_811: E, ls_812: Rc<List<Lane>>) -> Rc<List<Lane>> {
-    if i_810 == 0 {
-        match &*ls_812 {
-            List::Nil => {
-                return Rc::new(List::Nil);
+pub fn arrive_at(
+    mut p_809: Pol,
+    mut i_810: u64,
+    mut y_811: E,
+    mut ls_812: Rc<List<Lane>>,
+) -> Rc<List<Lane>> {
+    let mut __trmc_acc: Vec<Lane> = Vec::new();
+    loop {
+        if i_810 == 0 {
+            match &*ls_812.clone() {
+                List::Nil => {
+                    let mut __res: Rc<List<Lane>> = Rc::new(List::Nil);
+                    while let Some(__h) = __trmc_acc.pop() {
+                        __res = Rc::new(List::Con(__h, __res));
+                    }
+                    return __res;
+                }
+                List::Con(h__, t__) => {
+                    let head_835: Lane = h__.clone();
+                    let tail_836: Rc<List<Lane>> = t__.clone();
+                    let mut __res: Rc<List<Lane>> = Rc::new(List::Con(
+                        arrive_lane(p_809.clone(), y_811.clone(), head_835.clone()),
+                        tail_836.clone(),
+                    ));
+                    while let Some(__h) = __trmc_acc.pop() {
+                        __res = Rc::new(List::Con(__h, __res));
+                    }
+                    return __res;
+                }
             }
-            List::Con(h__, t__) => {
-                let head_835: Lane = h__.clone();
-                let tail_836: Rc<List<Lane>> = t__.clone();
-                return Rc::new(List::Con(
-                    arrive_lane(p_809.clone(), y_811.clone(), head_835.clone()),
-                    tail_836.clone(),
-                ));
-            }
-        }
-    } else {
-        let pred_843: u64 = i_810 - 1;
-        match &*ls_812 {
-            List::Nil => {
-                return Rc::new(List::Nil);
-            }
-            List::Con(h__, t__) => {
-                let head_844: Lane = h__.clone();
-                let tail_845: Rc<List<Lane>> = t__.clone();
-                return Rc::new(List::Con(
-                    head_844.clone(),
-                    arrive_at(p_809.clone(), pred_843, y_811.clone(), tail_845.clone()),
-                ));
+        } else {
+            let pred_843: u64 = i_810 - 1;
+            match &*ls_812.clone() {
+                List::Nil => {
+                    let mut __res: Rc<List<Lane>> = Rc::new(List::Nil);
+                    while let Some(__h) = __trmc_acc.pop() {
+                        __res = Rc::new(List::Con(__h, __res));
+                    }
+                    return __res;
+                }
+                List::Con(h__, t__) => {
+                    let head_844: Lane = h__.clone();
+                    let tail_845: Rc<List<Lane>> = t__.clone();
+                    __trmc_acc.push(head_844.clone());
+                    let __t0 = p_809.clone();
+                    let __t1 = pred_843;
+                    let __t2 = y_811.clone();
+                    let __t3 = tail_845.clone();
+                    p_809 = __t0;
+                    i_810 = __t1;
+                    y_811 = __t2;
+                    ls_812 = __t3;
+                    continue;
+                }
             }
         }
     }
@@ -1388,31 +1496,62 @@ pub fn fin_if(
     }
 }
 
-pub fn fin(lane_861: Rc<List<E>>, x_862: u64) -> W {
-    match &*lane_861 {
-        List::Nil => {
-            return W::W(0u64, Rc::new(List::Nil));
-        }
-        List::Con(h__, t__) => {
-            let head_888: E = h__.clone();
-            let tail_889: Rc<List<E>> = t__.clone();
-            match &head_888 {
-                E::E(f0__, f1__, f2__, f3__, f4__, f5__, f6__) => {
-                    let id_897: u64 = f0__.clone();
-                    let want_898: u64 = f1__.clone();
-                    let k_899: u64 = f2__.clone();
-                    let pred_900: u64 = f3__.clone();
-                    let age_901: u64 = f4__.clone();
-                    let m_902: u64 = f5__.clone();
-                    let p_903: u64 = f6__.clone();
-                    let __mc_0: bool = (x_862 == id_897);
-                    if __mc_0 {
-                        return W::W(k_899, tail_889.clone());
-                    } else {
-                        return W_cons(
-                            E::E(id_897, want_898, k_899, pred_900, age_901, m_902, p_903),
-                            fin(tail_889.clone(), x_862),
-                        );
+pub fn fin(mut lane_861: Rc<List<E>>, mut x_862: u64) -> W {
+    let mut __trmc_acc: Vec<E> = Vec::new();
+    loop {
+        match &*lane_861.clone() {
+            List::Nil => {
+                let __res: W = W::W(0u64, Rc::new(List::Nil));
+                if __trmc_acc.is_empty() {
+                    return __res;
+                }
+                match __res {
+                    W::W(__rf0, __rf1) => {
+                        let mut __list = __rf1;
+                        while let Some(__h) = __trmc_acc.pop() {
+                            __list = Rc::new(List::Con(__h, __list));
+                        }
+                        return W::W(__rf0, __list);
+                    }
+                }
+            }
+            List::Con(h__, t__) => {
+                let head_888: E = h__.clone();
+                let tail_889: Rc<List<E>> = t__.clone();
+                match &head_888.clone() {
+                    E::E(f0__, f1__, f2__, f3__, f4__, f5__, f6__) => {
+                        let id_897: u64 = f0__.clone();
+                        let want_898: u64 = f1__.clone();
+                        let k_899: u64 = f2__.clone();
+                        let pred_900: u64 = f3__.clone();
+                        let age_901: u64 = f4__.clone();
+                        let m_902: u64 = f5__.clone();
+                        let p_903: u64 = f6__.clone();
+                        let __mc_0: bool = (x_862 == id_897);
+                        if __mc_0 {
+                            let __res: W = W::W(k_899, tail_889.clone());
+                            if __trmc_acc.is_empty() {
+                                return __res;
+                            }
+                            match __res {
+                                W::W(__rf0, __rf1) => {
+                                    let mut __list = __rf1;
+                                    while let Some(__h) = __trmc_acc.pop() {
+                                        __list = Rc::new(List::Con(__h, __list));
+                                    }
+                                    return W::W(__rf0, __list);
+                                }
+                            }
+                        } else {
+                            __trmc_acc.push(E::E(
+                                id_897, want_898, k_899, pred_900, age_901, m_902, p_903,
+                            ));
+                            let __t0 = tail_889.clone();
+                            let __t1 = x_862;
+                            lane_861 = __t0;
+                            x_862 = __t1;
+                            continue;
+                        }
                     }
                 }
             }

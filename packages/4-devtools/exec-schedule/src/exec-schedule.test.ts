@@ -1366,3 +1366,117 @@ describe('closed-form ConstantRun O(1) LPT collapse in suite-minimum', () => {
     expect(wholeSuiteMinimum(millionUniform, 64, 180_000, 300_000)).toBe(61);
   });
 });
+
+describe('Wave 3: closed-form Stride O(1) LPT, Float64Array min-heap heterogeneous LPT, and 100k Record-TRMC admission', () => {
+  const toDescKernelList = (xs: readonly number[]): poolKernel.List<number> => {
+    const desc = [...xs].sort((a, b) => b - a);
+    let list: poolKernel.List<number> = poolKernel.NIL;
+    for (let i = desc.length - 1; i >= 0; i -= 1) {
+      const v = desc[i];
+      if (v !== undefined) list = { $: 'Con', head: v, tail: list };
+    }
+    return list;
+  };
+
+  it('matches pool-kernel differentially across ascending and descending Stride progressions and collapses N=1,000,000 in O(1)', () => {
+    for (const start of [0, 1, 5, 17]) {
+      for (const step of [1, 3, 10]) {
+        for (let n = 1; n <= 17; n += 1) {
+          const asc = Object.freeze(Array.from({ length: n }, (_, i) => start + i * step));
+          const desc = Object.freeze(Array.from({ length: n }, (_, i) => start + (n - 1 - i) * step));
+          const kList = toDescKernelList(asc);
+          for (const want of [1, 2, 3, 4, 7, 16]) {
+            expect(suiteWall(asc, want)).toBe(poolKernel.suite_wall(kList, want));
+            expect(suiteWall(desc, want)).toBe(poolKernel.suite_wall(kList, want));
+            const hi = start + (n - 1) * step;
+            for (const idle of [0, step - 1, step, Math.floor(hi / 2), hi - 1, hi]) {
+              if (idle < 0) continue;
+              expect(suiteMinimum(asc, want, idle)).toBe(poolKernel.suite_minimum(kList, want, idle));
+              expect(suiteMinimum(desc, want, idle)).toBe(poolKernel.suite_minimum(kList, want, idle));
+            }
+            for (const target of [0, hi, hi * 2, hi * 4]) {
+              expect(fewestThreadsWithin(asc, want, target)).toBe(
+                poolKernel.fewest_threads_within(kList, want, target),
+              );
+              expect(fewestThreadsWithin(desc, want, target)).toBe(
+                poolKernel.fewest_threads_within(kList, want, target),
+              );
+            }
+            if (want > 1) {
+              expect(wholeSuiteMinimum(asc, want, step + 2, step)).toBe(
+                poolKernel.whole_suite_minimum(kList, want, true, step + 2, true, step),
+              );
+            }
+          }
+        }
+      }
+    }
+
+    // N = 1,000,000 strided durations 10, 12, ..., 2,000,008 (total sum = 1,000,009,000,000 < 2^48)
+    const millionStride = Object.freeze(Array.from({ length: 1_000_000 }, (_, i) => 10 + i * 2));
+    expect(suiteWall(millionStride, 20)).toBe(50_000_450_000);
+    expect(suiteMinimum(millionStride, 64, 1_999_988)).toBe(11);
+    expect(fewestThreadsWithin(millionStride, 64, 50_000_450_000)).toBe(20);
+    expect(wholeSuiteMinimum(millionStride, 64, 1_999_988, 35_000_000_000)).toBe(20);
+  });
+
+  it('matches pool-kernel differentially across heterogeneous non-Stride suites and Graham non-monotone anomaly inputs', () => {
+    // Classic Graham (1969) LPT non-monotone anomaly: makespan(3) = 12 < makespan(4) = 13
+    const graham = [7, 6, 5, 5, 4, 3, 3, 3];
+    const grahamList = toDescKernelList(graham);
+    for (let t = 1; t <= 8; t += 1) {
+      expect(suiteWall(graham, t)).toBe(poolKernel.suite_wall(grahamList, t));
+    }
+    for (let target = 0; target <= 40; target += 1) {
+      expect(fewestThreadsWithin(graham, 4, target)).toBe(poolKernel.fewest_threads_within(grahamList, 4, target));
+    }
+
+    fc.assert(
+      fc.property(
+        fc.array(fc.integer({ min: 0, max: 250 }), { minLength: 0, maxLength: 24 }),
+        fc.integer({ min: 0, max: 16 }),
+        fc.integer({ min: 0, max: 300 }),
+        fc.integer({ min: 0, max: 800 }),
+        (walls, want, idle, target) => {
+          const kList = toDescKernelList(walls);
+          expect(suiteWall(walls, want)).toBe(poolKernel.suite_wall(kList, want));
+          expect(suiteMinimum(walls, want, idle)).toBe(poolKernel.suite_minimum(kList, want, idle));
+          expect(fewestThreadsWithin(walls, want, target)).toBe(poolKernel.fewest_threads_within(kList, want, target));
+          if (walls.length > 0 && want > 1) {
+            expect(wholeSuiteMinimum(walls, want, idle, target)).toBe(
+              poolKernel.whole_suite_minimum(kList, want, true, idle, true, target),
+            );
+          }
+        },
+      ),
+      { seed: 20261221, numRuns: 200 },
+    );
+  });
+
+  it('executes 100,000-entry admit, admitStaging, and releaseHeldGrant queues in O(1) stack via Record-TRMC', () => {
+    const N = 100_000;
+    const stagingAsks = Array.from({ length: N }, (_, i) => ({ slots: 1, memoryKib: i % 2 }));
+    const stagingRes = admitStaging(stagingAsks, N, { capacityKib: N, heldKib: 0 });
+    expect(stagingRes.grants).toHaveLength(N);
+    expect(stagingRes.freeSlots).toBe(0);
+    expect(stagingRes.heldKib).toBe(N / 2);
+    expect(stagingRes.waiting).toBeNull();
+
+    const poolAsks: PoolAsk[] = Array.from({ length: N }, () => ({ want: 1, memory: flatMemory(1024) }));
+    const adm = admit(poolAsks, N, { capacity: N * 1024, held: 0 });
+    expect(adm.grants).toHaveLength(N);
+    expect(adm.waiting).toBeNull();
+
+    const holders = Array.from({ length: N }, (_, i) => ({
+      id: i + 1,
+      tokens: 1,
+      charge: 1024,
+      exclusive: false,
+    }));
+    const rel = releaseHeldGrant(N, 0, N * 1024, holders);
+    expect(rel.released).toBe(true);
+    expect(rel.free).toBe(1);
+    expect(rel.held).toBe((N - 1) * 1024);
+    expect(rel.holders).toHaveLength(N - 1);
+  });
+});

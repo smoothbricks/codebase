@@ -842,22 +842,40 @@ pub fn rest(es_272: Rc<List<Ev>>) -> Rc<List<Ev>> {
 }
 
 pub fn served_steps(
-    rs_209: Rc<List<R>>,
-    es_210: Rc<List<Ev>>,
-    u_211: u64,
-    a_212: bool,
+    mut rs_209: Rc<List<R>>,
+    mut es_210: Rc<List<Ev>>,
+    mut u_211: u64,
+    mut a_212: bool,
 ) -> Rc<List<Step>> {
-    match &*rs_209 {
-        List::Nil => {
-            return Rc::new(List::Nil);
-        }
-        List::Con(h__, t__) => {
-            let head_256: R = h__.clone();
-            let tail_257: Rc<List<R>> = t__.clone();
-            return Rc::new(List::Con(
-                served_step(head_256.clone(), first(es_210.clone()), u_211, a_212),
-                served_steps(tail_257.clone(), rest(es_210.clone()), u_211, a_212),
-            ));
+    let mut __trmc_acc: Vec<Step> = Vec::new();
+    loop {
+        match &*rs_209.clone() {
+            List::Nil => {
+                let mut __res: Rc<List<Step>> = Rc::new(List::Nil);
+                while let Some(__h) = __trmc_acc.pop() {
+                    __res = Rc::new(List::Con(__h, __res));
+                }
+                return __res;
+            }
+            List::Con(h__, t__) => {
+                let head_256: R = h__.clone();
+                let tail_257: Rc<List<R>> = t__.clone();
+                __trmc_acc.push(served_step(
+                    head_256.clone(),
+                    first(es_210.clone()),
+                    u_211,
+                    a_212,
+                ));
+                let __t0 = tail_257.clone();
+                let __t1 = rest(es_210.clone());
+                let __t2 = u_211;
+                let __t3 = a_212;
+                rs_209 = __t0;
+                es_210 = __t1;
+                u_211 = __t2;
+                a_212 = __t3;
+                continue;
+            }
         }
     }
 }
@@ -949,18 +967,25 @@ pub fn root_steps(
     }
 }
 
-pub fn all_names(rs_375: Rc<List<R>>) -> Rc<List<Rc<List<u64>>>> {
-    match &*rs_375 {
-        List::Nil => {
-            return Rc::new(List::Nil);
-        }
-        List::Con(h__, t__) => {
-            let head_379: R = h__.clone();
-            let tail_380: Rc<List<R>> = t__.clone();
-            return Rc::new(List::Con(
-                root_names(head_379.clone()),
-                all_names(tail_380.clone()),
-            ));
+pub fn all_names(mut rs_375: Rc<List<R>>) -> Rc<List<Rc<List<u64>>>> {
+    let mut __trmc_acc: Vec<Rc<List<u64>>> = Vec::new();
+    loop {
+        match &*rs_375.clone() {
+            List::Nil => {
+                let mut __res: Rc<List<Rc<List<u64>>>> = Rc::new(List::Nil);
+                while let Some(__h) = __trmc_acc.pop() {
+                    __res = Rc::new(List::Con(__h, __res));
+                }
+                return __res;
+            }
+            List::Con(h__, t__) => {
+                let head_379: R = h__.clone();
+                let tail_380: Rc<List<R>> = t__.clone();
+                __trmc_acc.push(root_names(head_379.clone()));
+                let __t0 = tail_380.clone();
+                rs_375 = __t0;
+                continue;
+            }
         }
     }
 }

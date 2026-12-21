@@ -198,25 +198,38 @@ pub fn blockers_if(n_45: u64, f_46: bool, rest_47: Rc<List<u64>>) -> Rc<List<u64
     }
 }
 
-pub fn blockers_q(ts_33: Rc<List<RT>>, rest_34: Rc<List<u64>>) -> Rc<List<u64>> {
-    match &*ts_33 {
-        List::Nil => {
-            return rest_34.clone();
-        }
-        List::Con(h__, t__) => {
-            let head_36: RT = h__.clone();
-            let tail_37: Rc<List<RT>> = t__.clone();
-            match &head_36 {
-                RT::RT(f0__, f1__) => {
-                    let num_40: u64 = f0__.clone();
-                    let fenced_41: bool = f1__.clone();
-                    if fenced_41 {
-                        return blockers_q(tail_37.clone(), rest_34.clone());
-                    } else {
-                        return Rc::new(List::Con(
-                            num_40,
-                            blockers_q(tail_37.clone(), rest_34.clone()),
-                        ));
+pub fn blockers_q(mut ts_33: Rc<List<RT>>, mut rest_34: Rc<List<u64>>) -> Rc<List<u64>> {
+    let mut __trmc_acc: Vec<u64> = Vec::new();
+    loop {
+        match &*ts_33.clone() {
+            List::Nil => {
+                let mut __res: Rc<List<u64>> = rest_34.clone();
+                while let Some(__h) = __trmc_acc.pop() {
+                    __res = Rc::new(List::Con(__h, __res));
+                }
+                return __res;
+            }
+            List::Con(h__, t__) => {
+                let head_36: RT = h__.clone();
+                let tail_37: Rc<List<RT>> = t__.clone();
+                match &head_36.clone() {
+                    RT::RT(f0__, f1__) => {
+                        let num_40: u64 = f0__.clone();
+                        let fenced_41: bool = f1__.clone();
+                        if fenced_41 {
+                            let __t0 = tail_37.clone();
+                            let __t1 = rest_34.clone();
+                            ts_33 = __t0;
+                            rest_34 = __t1;
+                            continue;
+                        } else {
+                            __trmc_acc.push(num_40);
+                            let __t0 = tail_37.clone();
+                            let __t1 = rest_34.clone();
+                            ts_33 = __t0;
+                            rest_34 = __t1;
+                            continue;
+                        }
                     }
                 }
             }

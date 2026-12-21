@@ -504,22 +504,35 @@ pub fn id_of(u_336: U) -> u64 {
     }
 }
 
-pub fn drop_id(x_130: u64, q_131: Rc<List<U>>) -> Rc<List<U>> {
-    match &*q_131 {
-        List::Nil => {
-            return Rc::new(List::Nil);
-        }
-        List::Con(h__, t__) => {
-            let head_323: U = h__.clone();
-            let tail_324: Rc<List<U>> = t__.clone();
-            let __mc_0: bool = (x_130 == id_of(head_323.clone()));
-            if __mc_0 {
-                return drop_id(x_130, tail_324.clone());
-            } else {
-                return Rc::new(List::Con(
-                    head_323.clone(),
-                    drop_id(x_130, tail_324.clone()),
-                ));
+pub fn drop_id(mut x_130: u64, mut q_131: Rc<List<U>>) -> Rc<List<U>> {
+    let mut __trmc_acc: Vec<U> = Vec::new();
+    loop {
+        match &*q_131.clone() {
+            List::Nil => {
+                let mut __res: Rc<List<U>> = Rc::new(List::Nil);
+                while let Some(__h) = __trmc_acc.pop() {
+                    __res = Rc::new(List::Con(__h, __res));
+                }
+                return __res;
+            }
+            List::Con(h__, t__) => {
+                let head_323: U = h__.clone();
+                let tail_324: Rc<List<U>> = t__.clone();
+                let __mc_0: bool = (x_130 == id_of(head_323.clone()));
+                if __mc_0 {
+                    let __t0 = x_130;
+                    let __t1 = tail_324.clone();
+                    x_130 = __t0;
+                    q_131 = __t1;
+                    continue;
+                } else {
+                    __trmc_acc.push(head_323.clone());
+                    let __t0 = x_130;
+                    let __t1 = tail_324.clone();
+                    x_130 = __t0;
+                    q_131 = __t1;
+                    continue;
+                }
             }
         }
     }
@@ -533,19 +546,35 @@ pub fn remove_if(h_520: u64, r_521: Rc<List<u64>>, b_522: bool) -> Rc<List<u64>>
     }
 }
 
-pub fn remove(x_134: u64, xs_135: Rc<List<u64>>) -> Rc<List<u64>> {
-    match &*xs_135 {
-        List::Nil => {
-            return Rc::new(List::Nil);
-        }
-        List::Con(h__, t__) => {
-            let head_515: u64 = h__.clone();
-            let tail_516: Rc<List<u64>> = t__.clone();
-            let __mc_0: bool = (x_134 == head_515);
-            if __mc_0 {
-                return remove(x_134, tail_516.clone());
-            } else {
-                return Rc::new(List::Con(head_515, remove(x_134, tail_516.clone())));
+pub fn remove(mut x_134: u64, mut xs_135: Rc<List<u64>>) -> Rc<List<u64>> {
+    let mut __trmc_acc: Vec<u64> = Vec::new();
+    loop {
+        match &*xs_135.clone() {
+            List::Nil => {
+                let mut __res: Rc<List<u64>> = Rc::new(List::Nil);
+                while let Some(__h) = __trmc_acc.pop() {
+                    __res = Rc::new(List::Con(__h, __res));
+                }
+                return __res;
+            }
+            List::Con(h__, t__) => {
+                let head_515: u64 = h__.clone();
+                let tail_516: Rc<List<u64>> = t__.clone();
+                let __mc_0: bool = (x_134 == head_515);
+                if __mc_0 {
+                    let __t0 = x_134;
+                    let __t1 = tail_516.clone();
+                    x_134 = __t0;
+                    xs_135 = __t1;
+                    continue;
+                } else {
+                    __trmc_acc.push(head_515);
+                    let __t0 = x_134;
+                    let __t1 = tail_516.clone();
+                    x_134 = __t0;
+                    xs_135 = __t1;
+                    continue;
+                }
             }
         }
     }
@@ -728,15 +757,27 @@ pub fn grant(u_801: U, h_802: Hold) -> Hold {
     }
 }
 
-pub fn snoc(xs_805: Rc<List<u64>>, y_806: u64) -> Rc<List<u64>> {
-    match &*xs_805 {
-        List::Nil => {
-            return Rc::new(List::Con(y_806, Rc::new(List::Nil)));
-        }
-        List::Con(h__, t__) => {
-            let head_962: u64 = h__.clone();
-            let tail_963: Rc<List<u64>> = t__.clone();
-            return Rc::new(List::Con(head_962, snoc(tail_963.clone(), y_806)));
+pub fn snoc(mut xs_805: Rc<List<u64>>, mut y_806: u64) -> Rc<List<u64>> {
+    let mut __trmc_acc: Vec<u64> = Vec::new();
+    loop {
+        match &*xs_805.clone() {
+            List::Nil => {
+                let mut __res: Rc<List<u64>> = Rc::new(List::Con(y_806, Rc::new(List::Nil)));
+                while let Some(__h) = __trmc_acc.pop() {
+                    __res = Rc::new(List::Con(__h, __res));
+                }
+                return __res;
+            }
+            List::Con(h__, t__) => {
+                let head_962: u64 = h__.clone();
+                let tail_963: Rc<List<u64>> = t__.clone();
+                __trmc_acc.push(head_962);
+                let __t0 = tail_963.clone();
+                let __t1 = y_806;
+                xs_805 = __t0;
+                y_806 = __t1;
+                continue;
+            }
         }
     }
 }
@@ -1553,18 +1594,27 @@ pub fn holds_ok_b(s_3: St) -> bool {
     }
 }
 
-pub fn snocu(q_943: Rc<List<U>>, u_944: U) -> Rc<List<U>> {
-    match &*q_943 {
-        List::Nil => {
-            return Rc::new(List::Con(u_944.clone(), Rc::new(List::Nil)));
-        }
-        List::Con(h__, t__) => {
-            let head_1089: U = h__.clone();
-            let tail_1090: Rc<List<U>> = t__.clone();
-            return Rc::new(List::Con(
-                head_1089.clone(),
-                snocu(tail_1090.clone(), u_944.clone()),
-            ));
+pub fn snocu(mut q_943: Rc<List<U>>, mut u_944: U) -> Rc<List<U>> {
+    let mut __trmc_acc: Vec<U> = Vec::new();
+    loop {
+        match &*q_943.clone() {
+            List::Nil => {
+                let mut __res: Rc<List<U>> = Rc::new(List::Con(u_944.clone(), Rc::new(List::Nil)));
+                while let Some(__h) = __trmc_acc.pop() {
+                    __res = Rc::new(List::Con(__h, __res));
+                }
+                return __res;
+            }
+            List::Con(h__, t__) => {
+                let head_1089: U = h__.clone();
+                let tail_1090: Rc<List<U>> = t__.clone();
+                __trmc_acc.push(head_1089.clone());
+                let __t0 = tail_1090.clone();
+                let __t1 = u_944.clone();
+                q_943 = __t0;
+                u_944 = __t1;
+                continue;
+            }
         }
     }
 }
@@ -1801,48 +1851,71 @@ pub fn queue(s_1368: St) -> Rc<List<U>> {
     }
 }
 
-pub fn ids(xs_1399: Rc<List<U>>) -> Rc<List<u64>> {
-    match &*xs_1399 {
-        List::Nil => {
-            return Rc::new(List::Nil);
-        }
-        List::Con(h__, t__) => {
-            let head_1415: U = h__.clone();
-            let tail_1416: Rc<List<U>> = t__.clone();
-            return Rc::new(List::Con(id_of(head_1415.clone()), ids(tail_1416.clone())));
+pub fn ids(mut xs_1399: Rc<List<U>>) -> Rc<List<u64>> {
+    let mut __trmc_acc: Vec<u64> = Vec::new();
+    loop {
+        match &*xs_1399.clone() {
+            List::Nil => {
+                let mut __res: Rc<List<u64>> = Rc::new(List::Nil);
+                while let Some(__h) = __trmc_acc.pop() {
+                    __res = Rc::new(List::Con(__h, __res));
+                }
+                return __res;
+            }
+            List::Con(h__, t__) => {
+                let head_1415: U = h__.clone();
+                let tail_1416: Rc<List<U>> = t__.clone();
+                __trmc_acc.push(id_of(head_1415.clone()));
+                let __t0 = tail_1416.clone();
+                xs_1399 = __t0;
+                continue;
+            }
         }
     }
 }
 
 pub fn order(
-    fuel_1405: u64,
-    q_1406: Rc<List<U>>,
-    now_1407: u64,
-    bound_1408: u64,
-    p_1409: Pick,
+    mut fuel_1405: u64,
+    mut q_1406: Rc<List<U>>,
+    mut now_1407: u64,
+    mut bound_1408: u64,
+    mut p_1409: Pick,
 ) -> Rc<List<U>> {
-    if fuel_1405 == 0 {
-        return Rc::new(List::Nil);
-    } else {
-        let pred_1419: u64 = fuel_1405 - 1;
-        match &p_1409 {
-            Pick::PNone => {
-                return Rc::new(List::Nil);
+    let mut __trmc_acc: Vec<U> = Vec::new();
+    loop {
+        if fuel_1405 == 0 {
+            let mut __res: Rc<List<U>> = Rc::new(List::Nil);
+            while let Some(__h) = __trmc_acc.pop() {
+                __res = Rc::new(List::Con(__h, __res));
             }
-            Pick::PSome(f0__) => {
-                let u_1421: U = f0__.clone();
-                let c0__: u64 = id_of(u_1421.clone());
-                let c1__: Rc<List<U>> = drop_id(c0__, q_1406.clone());
-                return Rc::new(List::Con(
-                    u_1421.clone(),
-                    order(
-                        pred_1419,
-                        c1__.clone(),
-                        now_1407,
-                        bound_1408,
-                        pick(c1__.clone(), nothing(), now_1407, bound_1408),
-                    ),
-                ));
+            return __res;
+        } else {
+            let pred_1419: u64 = fuel_1405 - 1;
+            match &p_1409.clone() {
+                Pick::PNone => {
+                    let mut __res: Rc<List<U>> = Rc::new(List::Nil);
+                    while let Some(__h) = __trmc_acc.pop() {
+                        __res = Rc::new(List::Con(__h, __res));
+                    }
+                    return __res;
+                }
+                Pick::PSome(f0__) => {
+                    let u_1421: U = f0__.clone();
+                    let c0__: u64 = id_of(u_1421.clone());
+                    let c1__: Rc<List<U>> = drop_id(c0__, q_1406.clone());
+                    __trmc_acc.push(u_1421.clone());
+                    let __t0 = pred_1419;
+                    let __t1 = c1__.clone();
+                    let __t2 = now_1407;
+                    let __t3 = bound_1408;
+                    let __t4 = pick(c1__.clone(), nothing(), now_1407, bound_1408);
+                    fuel_1405 = __t0;
+                    q_1406 = __t1;
+                    now_1407 = __t2;
+                    bound_1408 = __t3;
+                    p_1409 = __t4;
+                    continue;
+                }
             }
         }
     }
