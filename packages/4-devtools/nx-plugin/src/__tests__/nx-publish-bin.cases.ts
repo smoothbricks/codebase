@@ -267,6 +267,7 @@ for (const [version, installed] of DECLARED_NX) {
         ...Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('NX_') && key !== 'CI')),
         NX_DAEMON: 'false',
         NX_NO_CLOUD: 'true',
+        NX_NATIVE_FILE_CACHE_DIRECTORY: join(root, 'native-file-cache'),
         NX_SELF_HOSTED_REMOTE_CACHE_STORE_SECONDS_PER_MIB: '1',
       };
       const terminal = 'passed ✓\n\u001b[32mgreen\u001b[0m\n';
@@ -385,22 +386,6 @@ for (const [version, installed] of DECLARED_NX) {
       },
     });
     const origin = new URL('nx', server.url).href;
-    // No inherited NX_* or CI: each checkout's Nx keeps its cache and task database in its own .nx.
-    const base = {
-      ...Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('NX_') && key !== 'CI')),
-      NX_DAEMON: 'false',
-      NX_NO_CLOUD: 'true',
-      NX_TUI: 'false',
-      NX_ISOLATE_PLUGINS: 'false',
-    };
-    // The landed run reads no project cache: stock 23.2.1 does not read the store bound and would store every result of
-    // its own, so the store holds only what the publisher sent. The publish and the other checkout read it under the
-    // bound every job carries.
-    const reading = {
-      ...base,
-      NX_SELF_HOSTED_REMOTE_CACHE_SERVER: origin,
-      NX_SELF_HOSTED_REMOTE_CACHE_STORE_SECONDS_PER_MIB: '1',
-    };
     async function run(cwd: string, env: Record<string, string | undefined>, args: readonly string[]) {
       const child = Bun.spawn(['node', ...args], { cwd, env, stdin: 'ignore', stdout: 'pipe', stderr: 'pipe' });
       const [status, stdout, stderr] = await Promise.all([
@@ -411,6 +396,23 @@ for (const [version, installed] of DECLARED_NX) {
       return { status, stdout, stderr };
     }
     const root = await mkdtemp(join(tmpdir(), 'nx-publish-round-trip-'));
+    // No inherited NX_* or CI: each checkout's Nx keeps its cache and task database in its own .nx.
+    const base = {
+      ...Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('NX_') && key !== 'CI')),
+      NX_DAEMON: 'false',
+      NX_NO_CLOUD: 'true',
+      NX_TUI: 'false',
+      NX_ISOLATE_PLUGINS: 'false',
+      NX_NATIVE_FILE_CACHE_DIRECTORY: join(root, 'native-file-cache'),
+    };
+    // The landed run reads no project cache: stock 23.2.1 does not read the store bound and would store every result of
+    // its own, so the store holds only what the publisher sent. The publish and the other checkout read it under the
+    // bound every job carries.
+    const reading = {
+      ...base,
+      NX_SELF_HOSTED_REMOTE_CACHE_SERVER: origin,
+      NX_SELF_HOSTED_REMOTE_CACHE_STORE_SECONDS_PER_MIB: '1',
+    };
     try {
       const [landed, other] = [join(root, 'landed'), join(root, 'other')];
       for (const checkout of [landed, other]) {
