@@ -22,6 +22,7 @@ import {
   refuse,
   rtId,
   type Stmt,
+  stmtReadsVar,
   type TcoCtx,
   tsRel,
   type Ty,
@@ -796,6 +797,16 @@ function stsStmt(s: Stmt, ind: string, tco: TcoCtx | null, ctx: StsEmitCtx): str
       if (pureCondLet) nextLetEnv.set(s.n, s.e);
       else nextLetEnv.delete(s.n);
       const nextCtx: StsEmitCtx = { ...ctx, knownU32Vars: nextKnown, varMaxBounds: nextBounds, letEnv: nextLetEnv };
+      if (s.ty.k === 'bool' && s.body.k === 'match' && s.body.ty.k === 'bool' && s.body.scrut === s.n) {
+        const tArm = s.body.arms.find((a) => a.ctor === 'True')?.body ?? s.body.dflt;
+        const fArm = s.body.arms.find((a) => a.ctor === 'False')?.body ?? s.body.dflt;
+        if (tArm !== null && fArm !== null && !stmtReadsVar(tArm, s.n) && !stmtReadsVar(fArm, s.n)) {
+          const condCode = stsExpr(s.e, ctx);
+          const tCode = stsStmt(tArm, `${ind}  `, tco, nextCtx);
+          const fCode = stsStmt(fArm, `${ind}  `, tco, nextCtx);
+          return `${ind}if (${condCode}) {\n${tCode}${ind}} else {\n${fCode}${ind}}\n`;
+        }
+      }
       const bodyCode = stsStmt(s.body, ind, tco, nextCtx);
       if (pureCondLet && !new RegExp(`\\b${s.n}\\b`).test(bodyCode)) {
         return bodyCode;

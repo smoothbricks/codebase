@@ -237,7 +237,7 @@ function cancelPredPlusOneInExpr(root: Expr, predName: string, scrutName: string
   return simplifyLinearNatExpr(acc);
 }
 
-function cancelPredPlusOneInStmt(s: Stmt, predName: string, scrutName: string): Stmt {
+export function cancelPredPlusOneInStmt(s: Stmt, predName: string, scrutName: string): Stmt {
   switch (s.k) {
     case 'ret':
       return { k: 'ret', e: cancelPredPlusOneInExpr(s.e, predName, scrutName) };
@@ -651,11 +651,41 @@ function sameCheapAtomExpr(a: Expr | undefined, b: Expr | undefined): boolean {
   return false;
 }
 
+function invertRelOp(op: Rel): Rel {
+  switch (op) {
+    case '<':
+      return '>=';
+    case '<=':
+      return '>';
+    case '>':
+      return '<=';
+    case '>=':
+      return '<';
+    case '==':
+      return '!=';
+    case '!=':
+      return '==';
+  }
+}
+
+function detectBoolNotFn(f: Fn): boolean {
+  const p0 = f.params[0];
+  if (f.recursive || f.params.length !== 1 || p0 === undefined || p0.ty.k !== 'bool' || f.ret.k !== 'bool') {
+    return false;
+  }
+  if (f.body.k !== 'match' || f.body.scrut !== p0.name || !isExhaustiveBoolMatch(f.body)) return false;
+  const tArm = f.body.arms.find((a) => a.ctor === 'True')?.body;
+  const fArm = f.body.arms.find((a) => a.ctor === 'False')?.body;
+  return tArm?.k === 'ret' && tArm.e.k === 'bool' && !tArm.e.v && fArm?.k === 'ret' && fArm.e.k === 'bool' && fArm.e.v;
+}
+
 export function inlineTrivialPrimCalls(fns: ReadonlyMap<string, Fn>, f: Fn): Fn {
   const muxRules = new Map<string, BoolMuxRule>();
+  const notFns = new Set<string>();
   for (const [fnName, cand] of fns) {
     const rule = detectBoolMuxRule(cand);
     if (rule !== null) muxRules.set(fnName, rule);
+    if (detectBoolNotFn(cand)) notFns.add(fnName);
   }
   const callCounts = new Map<string, number>();
   const countCallsExpr = (node: Expr): void => {
@@ -701,6 +731,14 @@ export function inlineTrivialPrimCalls(fns: ReadonlyMap<string, Fn>, f: Fn): Fn 
         return { ...e, args: e.args.map(inlineExpr) };
       case 'call': {
         const args = e.args.map(inlineExpr);
+        if (notFns.has(e.f) && args.length === 1 && args[0] !== undefined) {
+          const a0 = args[0];
+          if (a0.k === 'bool') return { k: 'bool', v: !a0.v };
+          if (a0.k === 'cmp') return { ...a0, op: invertRelOp(a0.op) };
+          if (a0.k === 'call' && notFns.has(a0.f) && a0.args.length === 1 && a0.args[0] !== undefined) {
+            return a0.args[0];
+          }
+        }
         const mux = muxRules.get(e.f);
         if (mux !== undefined && args.length === 3) {
           const condArg = args[mux.condIdx];
@@ -764,8 +802,30 @@ export function inlineTrivialPrimCalls(fns: ReadonlyMap<string, Fn>, f: Fn): Fn 
     switch (s.k) {
       case 'ret':
         return { k: 'ret', e: inlineExpr(s.e) };
-      case 'let':
-        return { ...s, e: inlineExpr(s.e), body: inlineStmt(s.body) };
+      case 'let': {
+        const nextE = inlineExpr(s.e);
+        const nextBody = inlineStmt(s.body);
+        if (
+          s.ty.k === 'bool' &&
+          nextE.k === 'call' &&
+          notFns.has(nextE.f) &&
+          nextE.args.length === 1 &&
+          nextE.args[0] !== undefined &&
+          nextBody.k === 'match' &&
+          nextBody.ty.k === 'bool' &&
+          nextBody.scrut === s.n &&
+          isExhaustiveBoolMatch(nextBody) &&
+          !nextBody.arms.some((a) => stmtReadsVar(a.body, s.n)) &&
+          (nextBody.dflt === null || !stmtReadsVar(nextBody.dflt, s.n))
+        ) {
+          const swappedArms = nextBody.arms.map((a) => ({
+            ...a,
+            ctor: a.ctor === 'True' ? 'False' : a.ctor === 'False' ? 'True' : a.ctor,
+          }));
+          return { ...s, e: nextE.args[0], body: { ...nextBody, arms: swappedArms } };
+        }
+        return { ...s, e: nextE, body: nextBody };
+      }
       case 'unreachable':
         return s;
       case 'match':
@@ -1386,6 +1446,12 @@ function etaReduceExpr(root: Expr, rules: ReadonlyMap<string, EtaCtorRule>): Exp
       return rule.scrutVar;
     }
   }
+  if (step.k === 'cons') {
+    const rule = rules.get(`List${tyName(step.el)}::Con`);
+    if (rule !== undefined && etaRuleMatchesCtorArgs(rule, [step.h, step.t])) {
+      return rule.scrutVar;
+    }
+  }
   return step;
 }
 
@@ -1619,7 +1685,7 @@ export function simplifyCanonicalFn(f: Fn, fns?: ReadonlyMap<string, Fn>): Fn {
                 args: a.binds.map((b): Expr => ({ k: 'var', n: b.n, ty: b.ty })),
               });
             }
-            if (s.ty.k === 'adt' && a.binds.length > 0) {
+            if ((s.ty.k === 'adt' || s.ty.k === 'list') && a.binds.length > 0) {
               const adtKey = tyName(s.ty);
               armEta.set(`${adtKey}::${a.ctor}`, {
                 adtKey,

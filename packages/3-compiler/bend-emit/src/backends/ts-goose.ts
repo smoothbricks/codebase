@@ -17,6 +17,7 @@ import {
   seedOf,
   showVal,
   type Stmt,
+  stmtReadsVar,
   type TcoCtx,
   tsRel,
   type Ty,
@@ -505,8 +506,16 @@ function tsStmt(s: Stmt, ind: string, tco: TcoCtx | null): string {
         return `${ind}let __res: ${tco.recordRetTy} = ${tsExpr(s.e)};\n${ind}while (__rf_top !== null) { __res = ${foldExpr}; __rf_top = __rf_top.prev; }\n${ind}return __res;\n`;
       }
       return `${ind}return ${tsExpr(s.e)};\n`;
-    case 'let':
+    case 'let': {
+      if (s.ty.k === 'bool' && s.body.k === 'match' && s.body.ty.k === 'bool' && s.body.scrut === s.n) {
+        const tArm = s.body.arms.find((a) => a.ctor === 'True')?.body ?? s.body.dflt;
+        const fArm = s.body.arms.find((a) => a.ctor === 'False')?.body ?? s.body.dflt;
+        if (tArm !== null && fArm !== null && !stmtReadsVar(tArm, s.n) && !stmtReadsVar(fArm, s.n)) {
+          return `${ind}if (${tsExpr(s.e)}) {\n${tsStmt(tArm, `${ind}  `, tco)}${ind}} else {\n${tsStmt(fArm, `${ind}  `, tco)}${ind}}\n`;
+        }
+      }
       return `${ind}const ${s.n} = ${tsExpr(s.e)};\n${tsStmt(s.body, ind, tco)}`;
+    }
     case 'unreachable':
       return `${ind}throw new Error("unreachable");\n`;
     case 'match': {

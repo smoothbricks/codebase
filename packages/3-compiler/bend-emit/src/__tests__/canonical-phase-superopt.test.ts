@@ -1323,3 +1323,160 @@ def collect_empty():
     }
   });
 });
+
+test('Wave 9: generalized list Con eta-reduction, Bool.not cmp inversion, interprocedural tail-helper inlining, and Rust owned-ADT move destructuring', async () => {
+  const src = `import Base
+
+type PairLists is Data:
+  PairLists{left: +List<Nat>, right: +List<Nat>}
+
+def bnot(b: Bool) -> Bool:
+  match b:
+    case True{}:
+      False{}
+    case False{}:
+      True{}
+
+def eq_n(+a: Nat, +b: Nat) -> Bool:
+  match a b:
+    case 0n 0n:
+      True{}
+    case 0n 1n+q:
+      False{}
+    case 1n+p 0n:
+      False{}
+    case 1n+p 1n+q:
+      eq_n(p, q)
+
+def le_n(+a: Nat, +b: Nat) -> Bool:
+  match a b:
+    case 0n b:
+      True{}
+    case 1n+p 0n:
+      False{}
+    case 1n+p 1n+q:
+      le_n(p, q)
+
+def add_n(+a: Nat, +b: Nat) -> Nat:
+  match a:
+    case 0n:
+      b
+    case 1n+p:
+      1n+add_n(p, b)
+
+def ins_pick(gt: Bool, +x: Nat, +h: Nat, +t: +List<Nat>, rec: +List<Nat>) -> +List<Nat>:
+  match gt:
+    case True{}:
+      x <> (h <> t)
+    case False{}:
+      h <> rec
+
+def insert_sorted(+x: Nat, +xs: +List<Nat>) -> +List<Nat>:
+  match xs:
+    case Nil{}:
+      [x]
+    case Con{+h, +t}:
+      ins_pick(bnot(le_n(h, x)), x, h, t, insert_sorted(x, t))
+
+def merge_into(src_list: +List<Nat>, acc: +List<Nat>) -> +List<Nat>:
+  match src_list:
+    case []:
+      acc
+    case h <> t:
+      merge_into(t, insert_sorted(h, acc))
+
+def pair_merge(p: PairLists) -> +List<Nat>:
+  match p:
+    case PairLists{l, r}:
+      merge_into(l, r)
+
+def scale_pos(+p1: Nat, +m1: Nat) -> Nat:
+  add_n(add_n(p1, 1n), add_n(m1, 1n))
+
+def scale_nonzero(+p: Nat, +m: Nat) -> Nat:
+  match p:
+    case 0n:
+      0n
+    case 1n+pp:
+      match m:
+        case 0n:
+          p
+        case 1n+mm:
+          scale_pos(pp, mm)
+
+law insert_empty:
+  {insert_sorted(3n, []) == [3n] : +List<Nat>}
+
+def insert_empty():
+  {==}
+
+law pair_empty:
+  {pair_merge(PairLists{[], [1n]}) == [1n] : +List<Nat>}
+
+def pair_empty():
+  {==}
+
+law scale_two:
+  {scale_nonzero(2n, 3n) == 5n : Nat}
+
+def scale_two():
+  {==}
+`;
+
+  await withTempDir(async (dir) => {
+    const bendPath = join(dir, 'wave9_superopt.bend');
+    writeFileSync(bendPath, src);
+    const book = await checkBendFile(bendPath);
+    const fns = ['insert_sorted', 'pair_merge', 'scale_nonzero'];
+    const laws = ['insert_empty', 'pair_empty', 'scale_two'];
+
+    const stsEm = book.emit({
+      target: {
+        kind: 'sts-module',
+        modelName: 'wave9_superopt.bend',
+        flags: ['--sts-module', '--proven-kernel'],
+        natRepr: 'u32',
+      },
+      functions: fns,
+      laws,
+      claimMode: 'proven-kernel',
+    });
+    const rsEm = book.emit({
+      target: { kind: 'rust-module', modelName: 'wave9_superopt.bend', flags: ['--rust-module', '--proven-kernel'] },
+      functions: fns,
+      laws,
+      claimMode: 'proven-kernel',
+    });
+    if (stsEm.kind !== 'module' || rsEm.kind !== 'module') throw new Error('expected module emission');
+
+    // P1 & P2 & P3: insert_sorted inverts bnot(h <= x) to h > x, fuses single-use __mc_0, and eta-reduces (h <> t) -> xs!
+    expect(stsEm.source).not.toContain('bnot');
+    expect(stsEm.source).not.toContain('__mc_0');
+    const stsInsert = stsEm.source.split('export function insert_sorted(')[1]?.split('\n}\n')[0] ?? '';
+    expect(stsInsert).toContain('tail: xs_');
+
+    // P4: scale_pos is tail-inlined into scale_nonzero and (pp + 1) / (mm + 1) cancel directly to p + m with zero - 1!
+    expect(stsEm.source).not.toContain('scale_pos');
+    const stsScale = stsEm.source.split('export function scale_nonzero(')[1]?.split('\n}\n')[0] ?? '';
+    expect(stsScale).not.toContain('- 1');
+
+    // P5: pair_merge destructures PairLists by value (`match p_`) with ZERO .clone(), and merge_into moves acc with ZERO .clone()!
+    const rsPair = rsEm.source.split('pub fn pair_merge(')[1]?.split('\n}\n')[0] ?? '';
+    expect(rsPair).not.toContain('.clone()');
+    const rsMerge = rsEm.source.split('pub fn merge_into(')[1]?.split('\n}\n')[0] ?? '';
+    expect(rsMerge).not.toMatch(/acc_\d+\.clone\(\)/);
+    expect(rsEm.source).toMatch(/return acc_\d+;/);
+
+    const rustc = findTool('rustc');
+    if (rustc !== null) {
+      const rsFile = join(dir, 'wave9.rs');
+      writeFileSync(rsFile, rsEm.source);
+      const rc = spawnSync(
+        rustc,
+        ['--edition', '2024', '--crate-type', 'lib', rsFile, '-o', join(dir, 'libwave9.rlib')],
+        { encoding: 'utf8' },
+      );
+      expect(rc.status).toBe(0);
+    }
+  });
+});

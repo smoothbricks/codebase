@@ -10,6 +10,7 @@ import {
   simplifyLinearNatFn,
 } from './canonical-superopt.js';
 import { adtCtors } from './frontend.js';
+import { inlineSingleUseTailHelpers } from './interproc-superopt.js';
 import {
   type AdtTy,
   type Arm,
@@ -1403,6 +1404,13 @@ export function lower(order: readonly Fn[]): Fn[] {
   const preMuxMap = new Map(cur.map((f) => [f.name, f]));
   const preRecordProjs = detectRecordProjections(preMuxMap);
   cur = cur.map((f) => inlineLazyBoolMuxCalls(preMuxMap, preRecordProjs, f));
+  cur = inlineSingleUseTailHelpers(cur);
+  {
+    const postInlineMap = new Map(cur.map((f) => [f.name, f]));
+    cur = cur.map((f) =>
+      simplifyCanonicalFn(simplifyLinearNatFn(inlineTrivialPrimCalls(postInlineMap, f)), postInlineMap),
+    );
+  }
   const diffListMap = new Map(cur.map((f) => [f.name, f]));
   const diffHelpers = detectDiffListPrefixHelpers(diffListMap);
   cur = cur.map((f) => simplifyCanonicalFn(inlineDiffListTailCallsForTrma(diffHelpers, f), diffListMap));
