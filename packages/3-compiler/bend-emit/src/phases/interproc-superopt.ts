@@ -799,7 +799,10 @@ export function inlineSingleUseTailHelpers(order: readonly Fn[]): Fn[] {
             }
             return false;
           });
-          const singleUseNonRecCont = !origFn.recursive && totalCalls === 1 && nodes <= 28;
+          const singleUseNonRecCont =
+            !origFn.recursive &&
+            totalCalls === 1 &&
+            (nodes <= 16 || (nodes <= 28 && ce.args.some((a) => !isInlineCheapAtom(a))));
           if (!enablesSpecialization && !singleUseNonRecCont) return s;
 
           for (let i = 0; i < callee.params.length; i++) {

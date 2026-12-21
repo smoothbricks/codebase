@@ -889,17 +889,27 @@ function etaRuleMatchesCtorArgs(rule: EtaCtorRule, args: readonly Expr[]): boole
   return true;
 }
 
+function etaRuleKey(adtKey: string, ctor: string, bindNames: readonly string[]): string {
+  return `${adtKey}::${ctor}::${bindNames.join(',')}`;
+}
+
 function etaReduceExpr(root: Expr, rules: ReadonlyMap<string, EtaCtorRule>): Expr {
   if (rules.size === 0) return root;
   const step = withChildren(root, (ch) => etaReduceExpr(ch, rules));
-  if (step.k === 'ctor' && step.args.length > 0) {
-    const rule = rules.get(`${tyName(step.ty)}::${step.ctor}`);
+  if (step.k === 'ctor' && step.args.length > 0 && step.args.every((a) => a.k === 'var')) {
+    const key = etaRuleKey(
+      tyName(step.ty),
+      step.ctor,
+      step.args.map((a) => (a.k === 'var' ? a.n : '')),
+    );
+    const rule = rules.get(key);
     if (rule !== undefined && etaRuleMatchesCtorArgs(rule, step.args)) {
       return rule.scrutVar;
     }
   }
-  if (step.k === 'cons') {
-    const rule = rules.get(`List${tyName(step.el)}::Con`);
+  if (step.k === 'cons' && step.h.k === 'var' && step.t.k === 'var') {
+    const key = etaRuleKey(`List${tyName(step.el)}`, 'Con', [step.h.n, step.t.n]);
+    const rule = rules.get(key);
     if (rule !== undefined && etaRuleMatchesCtorArgs(rule, [step.h, step.t])) {
       return rule.scrutVar;
     }
@@ -1356,10 +1366,11 @@ export function simplifyCanonicalFn(f: Fn, fns?: ReadonlyMap<string, Fn>): Fn {
             }
             if ((s.ty.k === 'adt' || s.ty.k === 'list') && a.binds.length > 0) {
               const adtKey = tyName(s.ty);
-              armEta.set(`${adtKey}::${a.ctor}`, {
+              const bindNames = a.binds.map((b) => b.n);
+              armEta.set(etaRuleKey(adtKey, a.ctor, bindNames), {
                 adtKey,
                 ctor: a.ctor,
-                bindNames: a.binds.map((b) => b.n),
+                bindNames,
                 scrutVar: { k: 'var', n: s.scrut, ty: s.ty },
               });
             }
