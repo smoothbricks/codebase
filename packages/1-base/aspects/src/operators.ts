@@ -293,6 +293,14 @@ export function isStride<T extends readonly number[], Start extends number, Step
   }
   const n = xs.length;
   if (n === 0) return true;
+  const mask = getAspectMask(xs);
+  if ((mask & ASPECT_STRIDE) !== 0 && (mask & ASPECT_SORTED_ASC) !== 0) {
+    if (xs[0] !== start) return false;
+    if (n === 1) return true;
+    const second = start + step;
+    const last = start + (n - 1) * step;
+    return Number.isSafeInteger(last) && xs[1] === second;
+  }
   let expected: number = start;
   for (let i = 0; i < n; i++) {
     if (i > 0) {
@@ -301,6 +309,9 @@ export function isStride<T extends readonly number[], Start extends number, Step
       expected = next;
     }
     if (xs[i] !== expected) return false;
+  }
+  if (Object.isFrozen(xs)) {
+    tagAspectMask(xs, step === 0 ? ASPECT_ARRAY_CONSTANT_RUN : ASPECT_ARRAY_SORTED_ASC | ASPECT_STRIDE | ASPECT_UNIQUE);
   }
   return true;
 }
@@ -500,4 +511,257 @@ export function uniformLptFewestThreadsWithin(count: number, wall: number, want:
   }
   const bestPerThread = Math.floor((count + cap - 1) / cap);
   return Math.max(1, Math.floor((count + bestPerThread - 1) / bestPerThread));
+}
+
+/** Canonical non-negative safe-integer arithmetic-progression envelope `start + i * step` (`0 <= i < count`). */
+export interface StrideEnvelope {
+  readonly start: number;
+  readonly step: number;
+}
+
+const FROZEN_STRIDE_ENVELOPE = new WeakMap<readonly number[], StrideEnvelope | null>();
+
+/**
+ * Infers a canonical non-negative safe-integer arithmetic-progression envelope `{ start, step }`
+ * from an ascending or descending dense array `xs`, or returns `null` if `xs` is not an
+ * arithmetic progression of non-negative safe integers. Memoizes in O(1) on `Object.isFrozen(xs)`
+ * and fast-paths pre-tagged `ASPECT_CONSTANT_RUN` / `ASPECT_STRIDE` arrays in O(1).
+ */
+export function inferStride(xs: readonly number[]): StrideEnvelope | null {
+  const n = xs.length;
+  if (n === 0) return { start: 0, step: 0 };
+  const mask = getAspectMask(xs);
+  if ((mask & ASPECT_CONSTANT_RUN) !== 0) {
+    const first = xs[0];
+    if (first !== undefined && Number.isSafeInteger(first) && first >= 0) {
+      return { start: first, step: 0 };
+    }
+  }
+  if ((mask & ASPECT_STRIDE) !== 0) {
+    const a0 = xs[0];
+    const last = xs[n - 1];
+    if (
+      a0 !== undefined &&
+      last !== undefined &&
+      Number.isSafeInteger(a0) &&
+      Number.isSafeInteger(last) &&
+      a0 >= 0 &&
+      last >= 0
+    ) {
+      if (n === 1) return { start: a0, step: 0 };
+      const a1 = xs[1];
+      if (a1 !== undefined && Number.isSafeInteger(a1)) {
+        const diff = a1 - a0;
+        if (diff >= 0 && (mask & ASPECT_SORTED_ASC) !== 0 && a0 + (n - 1) * diff === last) {
+          return { start: a0, step: diff };
+        }
+        if (diff <= 0 && (mask & ASPECT_SORTED_DESC) !== 0 && last + (n - 1) * -diff === a0) {
+          return { start: last, step: -diff };
+        }
+      }
+    }
+  }
+  const frozen = Object.isFrozen(xs);
+  if (frozen && FROZEN_STRIDE_ENVELOPE.has(xs)) {
+    return FROZEN_STRIDE_ENVELOPE.get(xs) ?? null;
+  }
+  const first = xs[0];
+  if (first === undefined || !Number.isSafeInteger(first) || first < 0 || !(0 in xs)) {
+    if (frozen) FROZEN_STRIDE_ENVELOPE.set(xs, null);
+    return null;
+  }
+  if (n === 1) {
+    const env: StrideEnvelope = { start: first, step: 0 };
+    if (frozen) {
+      tagAspectMask(xs, ASPECT_ARRAY_CONSTANT_RUN);
+      FROZEN_STRIDE_ENVELOPE.set(xs, env);
+    }
+    return env;
+  }
+  const second = xs[1];
+  if (second === undefined || !Number.isSafeInteger(second) || second < 0 || !(1 in xs)) {
+    if (frozen) FROZEN_STRIDE_ENVELOPE.set(xs, null);
+    return null;
+  }
+  const signedStep = second - first;
+  let prev = second;
+  for (let i = 2; i < n; i++) {
+    const cur = xs[i];
+    if (cur === undefined || !Number.isSafeInteger(cur) || cur < 0 || cur - prev !== signedStep || !(i in xs)) {
+      if (frozen) FROZEN_STRIDE_ENVELOPE.set(xs, null);
+      return null;
+    }
+    prev = cur;
+  }
+  const env: StrideEnvelope = signedStep >= 0 ? { start: first, step: signedStep } : { start: prev, step: -signedStep };
+  if (frozen) {
+    if (signedStep === 0) {
+      tagAspectMask(xs, ASPECT_ARRAY_CONSTANT_RUN);
+    } else if (signedStep > 0) {
+      tagAspectMask(xs, ASPECT_ARRAY_SORTED_ASC | ASPECT_STRIDE | ASPECT_UNIQUE);
+    } else {
+      tagAspectMask(xs, ASPECT_ARRAY_SORTED_DESC | ASPECT_STRIDE | ASPECT_UNIQUE);
+    }
+    FROZEN_STRIDE_ENVELOPE.set(xs, env);
+  }
+  return env;
+}
+
+/**
+ * Closed-form O(1) Boustrophedon LPT makespan for `count` arithmetic-progression tasks
+ * `start + i * step` (`0 <= i < count`, `start >= 0`, `step >= 0`) scheduled across `threads` lanes.
+ */
+export function strideLptMakespan(start: number, step: number, count: number, threads: number): number {
+  if (
+    !Number.isSafeInteger(start) ||
+    start < 0 ||
+    !Number.isSafeInteger(step) ||
+    step < 0 ||
+    !Number.isSafeInteger(count) ||
+    count < 0 ||
+    !Number.isSafeInteger(threads)
+  ) {
+    throw new RangeError(
+      'strideLptMakespan requires non-negative safe integers start, step, count, and safe integer threads',
+    );
+  }
+  if (count === 0) return 0;
+  const hi = start + (count - 1) * step;
+  if (!Number.isSafeInteger(hi)) {
+    throw new RangeError('strideLptMakespan progression exceeds Number.MAX_SAFE_INTEGER');
+  }
+  if (hi === 0) return 0;
+  const t = Math.min(Math.max(1, threads), count);
+  const twoT = 2 * t;
+  const p = Math.floor(count / twoT);
+  const r = count - p * twoT;
+  const base = p * (2 * hi - (2 * p * t - 1) * step);
+  let total = base;
+  if (r > 0) {
+    const hiRem = hi - 2 * p * t * step;
+    if (r <= t) {
+      total = base + hiRem;
+    } else {
+      const paired = 2 * hiRem - (2 * t - 1) * step;
+      total = base + (paired > hiRem ? paired : hiRem);
+    }
+  }
+  if (!Number.isSafeInteger(total)) {
+    throw new RangeError('strideLptMakespan exceeds Number.MAX_SAFE_INTEGER');
+  }
+  return total;
+}
+
+/**
+ * Closed-form O(1) LPT liveness minimum thread count in `1..min(max(1, want), count)`
+ * for `count` arithmetic-progression tasks `start + i * step` under `idleMs`.
+ */
+export function strideLptMinimumThreads(
+  start: number,
+  step: number,
+  count: number,
+  want: number,
+  idleMs: number,
+): number {
+  if (
+    !Number.isSafeInteger(start) ||
+    start < 0 ||
+    !Number.isSafeInteger(step) ||
+    step < 0 ||
+    !Number.isSafeInteger(count) ||
+    count < 0 ||
+    !Number.isSafeInteger(want)
+  ) {
+    throw new RangeError(
+      'strideLptMinimumThreads requires non-negative safe integers start, step, count, and safe integer want',
+    );
+  }
+  if (count === 0) return 1;
+  const hi = start + (count - 1) * step;
+  if (!Number.isSafeInteger(hi)) {
+    throw new RangeError('strideLptMinimumThreads progression exceeds Number.MAX_SAFE_INTEGER');
+  }
+  const cap = Math.min(Math.max(1, want), count);
+  if (hi <= idleMs || cap <= 1) return 1;
+  if (step === 0 || step > idleMs) return cap;
+  const needed = Math.max(2, 1 + Math.ceil((hi - idleMs) / step));
+  return needed <= cap ? needed : cap;
+}
+
+/**
+ * Closed-form O(log(min(want, count))) fewest threads in `1..min(max(1, want), count)`
+ * whose arithmetic-progression LPT makespan meets `targetMs` (or minimizes makespan with
+ * smallest-thread tie-breaking when unreachable).
+ */
+function strideMakespanRaw(start: number, step: number, count: number, threads: number): number {
+  if (count === 0) return 0;
+  const hi = start + (count - 1) * step;
+  if (!Number.isSafeInteger(hi)) {
+    throw new RangeError('strideLptMakespan progression exceeds Number.MAX_SAFE_INTEGER');
+  }
+  if (hi === 0) return 0;
+  const t = Math.min(Math.max(1, threads), count);
+  const twoT = 2 * t;
+  const p = Math.floor(count / twoT);
+  const r = count - p * twoT;
+  const base = p * (2 * hi - (2 * p * t - 1) * step);
+  let total = base;
+  if (r > 0) {
+    const hiRem = hi - 2 * p * t * step;
+    if (r <= t) {
+      total = base + hiRem;
+    } else {
+      const paired = 2 * hiRem - (2 * t - 1) * step;
+      total = base + (paired > hiRem ? paired : hiRem);
+    }
+  }
+  if (!Number.isSafeInteger(total)) {
+    throw new RangeError('strideLptMakespan exceeds Number.MAX_SAFE_INTEGER');
+  }
+  return total;
+}
+
+export function strideLptFewestThreadsWithin(
+  start: number,
+  step: number,
+  count: number,
+  want: number,
+  targetMs: number,
+): number {
+  const s0 = start + 0;
+  const d0 = step + 0;
+  const n0 = count + 0;
+  const w0 = want + 0;
+  if (
+    !Number.isSafeInteger(start) ||
+    start < 0 ||
+    !Number.isSafeInteger(step) ||
+    step < 0 ||
+    !Number.isSafeInteger(count) ||
+    count < 0 ||
+    !Number.isSafeInteger(want)
+  ) {
+    throw new RangeError(
+      'strideLptFewestThreadsWithin requires non-negative safe integers start, step, count, and safe integer want',
+    );
+  }
+  if (n0 === 0) return 1;
+  if (d0 === 0) return uniformLptFewestThreadsWithin(n0, s0, w0, targetMs);
+  const cap = Math.min(Math.max(1, w0), n0);
+  if (cap <= 1) return 1;
+  const totalWork = strideSum(s0, d0, n0);
+  if (totalWork <= targetMs) return 1;
+  const minMakespanAtCap = strideMakespanRaw(s0, d0, n0, cap);
+  const effectiveTarget = targetMs >= minMakespanAtCap ? targetMs : minMakespanAtCap;
+  let lo = effectiveTarget > 0 ? Math.max(1, Math.min(cap, Math.ceil(totalWork / effectiveTarget))) : 1;
+  let hi = cap;
+  while (lo < hi) {
+    const mid = lo + Math.floor((hi - lo) / 2);
+    if (strideMakespanRaw(s0, d0, n0, mid) <= effectiveTarget) {
+      hi = mid;
+    } else {
+      lo = mid + 1;
+    }
+  }
+  return lo;
 }

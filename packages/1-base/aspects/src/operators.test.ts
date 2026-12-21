@@ -153,9 +153,15 @@ describe('@smoothbricks/aspects operator & sequence predicates', () => {
 
 import {
   ASPECT_ARRAY_CONSTANT_RUN,
+  ASPECT_ARRAY_SORTED_DESC,
   ASPECT_CONSTANT_RUN,
+  ASPECT_STRIDE,
   getAspectMask,
   hasAspectMask,
+  inferStride,
+  strideLptFewestThreadsWithin,
+  strideLptMakespan,
+  strideLptMinimumThreads,
   tagAspectMask,
   uniformLptFewestThreadsWithin,
   uniformLptMakespan,
@@ -223,4 +229,91 @@ test('closed-form O(1) uniform LPT kernels match full per-lane simulation across
       }
     }
   }
+});
+
+test('isStride bitflag coloring, inferStride, and Boustrophedon O(1) Stride LPT kernels match full LPT simulation', () => {
+  const ascFrozen = Object.freeze([10, 25, 40, 55, 70]);
+  expect(isStride(ascFrozen, 10, 15)).toBe(true);
+  expect(hasAspectMask(ascFrozen, ASPECT_ARRAY_SORTED_ASC | ASPECT_STRIDE | ASPECT_UNIQUE)).toBe(1);
+  expect(isStride(ascFrozen, 10, 20)).toBe(false);
+  expect(isStride(ascFrozen, 0, 15)).toBe(false);
+  expect(inferStride(ascFrozen)).toEqual({ start: 10, step: 15 });
+
+  const descFrozen = Object.freeze([70, 55, 40, 25, 10]);
+  expect(inferStride(descFrozen)).toEqual({ start: 10, step: 15 });
+  expect(hasAspectMask(descFrozen, ASPECT_ARRAY_SORTED_DESC | ASPECT_STRIDE | ASPECT_UNIQUE)).toBe(1);
+  expect(inferStride([10, 25, 41])).toBeNull();
+
+  const simStride = (
+    start: number,
+    step: number,
+    count: number,
+    threads: number,
+  ): { makespan: number; maxGap: number } => {
+    if (count === 0) return { makespan: 0, maxGap: 0 };
+    const t = Math.min(Math.max(1, threads), count);
+    const lanes = Array.from({ length: t }, () => 0);
+    const ends: number[] = [];
+    for (let k = count - 1; k >= 0; k--) {
+      const w = start + k * step;
+      lanes.sort((a, b) => a - b);
+      const end = (lanes[0] ?? 0) + w;
+      lanes[0] = end;
+      ends.push(end);
+    }
+    ends.sort((a, b) => a - b);
+    let maxGap = ends[0] ?? 0;
+    for (let i = 1; i < ends.length; i++) {
+      const g = (ends[i] ?? 0) - (ends[i - 1] ?? 0);
+      if (g > maxGap) maxGap = g;
+    }
+    return { makespan: Math.max(...lanes), maxGap };
+  };
+
+  for (const start of [0, 1, 5]) {
+    for (const step of [0, 1, 4, 9]) {
+      for (let count = 0; count <= 14; count++) {
+        for (let want = 1; want <= 6; want++) {
+          const sim = simStride(start, step, count, want);
+          expect(strideLptMakespan(start, step, count, want)).toBe(sim.makespan);
+
+          const cap = count === 0 ? 1 : Math.min(want, count);
+          for (const idle of [0, 2, 4, 9, 15, 40]) {
+            let expMinT = cap;
+            for (let t = 1; t <= cap; t++) {
+              if (simStride(start, step, count, t).maxGap <= idle) {
+                expMinT = t;
+                break;
+              }
+            }
+            expect(strideLptMinimumThreads(start, step, count, want, idle)).toBe(expMinT);
+          }
+
+          for (const target of [0, 5, 18, 45, 120]) {
+            let expFewest = 1;
+            if (count > 0) {
+              let bestW = Number.POSITIVE_INFINITY;
+              for (let t = 1; t <= cap; t++) {
+                const mw = simStride(start, step, count, t).makespan;
+                if (mw <= target) {
+                  expFewest = t;
+                  bestW = -1;
+                  break;
+                }
+                if (mw < bestW) {
+                  bestW = mw;
+                  expFewest = t;
+                }
+              }
+            }
+            expect(strideLptFewestThreadsWithin(start, step, count, want, target)).toBe(expFewest);
+          }
+        }
+      }
+    }
+  }
+
+  expect(strideLptMakespan(1, 2, 1_000_000, 10)).toBe(100_000_000_000);
+  expect(strideLptMinimumThreads(1, 2, 1_000_000, 18, 1_999_990)).toBe(6);
+  expect(strideLptFewestThreadsWithin(1, 2, 1_000_000, 20, 100_000_000_000)).toBe(10);
 });
