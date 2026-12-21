@@ -297,8 +297,9 @@ describe('the native CLI against the Node CLI on copies of one churned Cargo tar
           const probe = join(copyBase, '.txg-probe');
           await writeFile(probe, Buffer.alloc(65536, 0xab));
           const deadline = Date.now() + 10_000;
+          const sleepBuf = new Int32Array(new SharedArrayBuffer(4));
           while (Date.now() < deadline && (await lstat(probe)).blocks <= 1) {
-            await new Promise((r) => setTimeout(r, 100));
+            Atomics.wait(sleepBuf, 0, 0, 100);
           }
           await rm(probe, { force: true });
         }

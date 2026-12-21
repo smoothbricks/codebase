@@ -103,7 +103,10 @@ describe('smoo-nx-exec with a fresh daemon', () => {
         providerSockets = providerSocketDirectory(workspace, fixtureRuntime?.runtime ?? null);
         if (providerSockets !== null) providerDirectories.push(providerSockets);
         if (fixtureRuntime !== null) providerDirectories.push(fixtureRuntime.holder);
-        runtimeEnv = fixtureRuntime === null ? {} : { DEVENV_RUNTIME: fixtureRuntime.runtime };
+        runtimeEnv = {
+          NX_NATIVE_FILE_CACHE_DIRECTORY: join(workspace, '.nx', 'native-file-cache'),
+          ...(fixtureRuntime === null ? {} : { DEVENV_RUNTIME: fixtureRuntime.runtime }),
+        };
         ownEnv = providerSockets === null ? { ...runtimeEnv } : { ...runtimeEnv, NX_SOCKET_DIR: providerSockets };
         caller = join(root, 'caller');
         await mkdir(caller);

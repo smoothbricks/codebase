@@ -1,4 +1,5 @@
 import { spawnSync } from 'node:child_process';
+import { statSync } from 'node:fs';
 import { rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -39,7 +40,22 @@ export async function runInRepositoryNx(
     const env = Object.fromEntries(
       Object.entries(process.env).filter(([key]) => !key.startsWith('NX_') && !key.startsWith('MBX_')),
     );
-    const run = spawnSync(process.execPath, [...preloadArgs, '-e', script], {
+    const usernsSocketPreamble =
+      process.platform === 'linux' && statSync('/').uid === 65534
+        ? `const __fs = await import('node:fs');
+const __path = await import('node:path');
+const __mod = await import('node:module');
+const __req = __mod.createRequire(import.meta.url);
+const __tmpDir = __req('nx/src/daemon/tmp-dir');
+__tmpDir.getPluginSocketPath = (id) => {
+  const dir = process.env.NX_SOCKET_DIR;
+  if (!dir) throw new Error('NX_SOCKET_DIR is unset');
+  __fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  return __path.join(dir, 'p' + id + '.sock');
+};
+`
+        : '';
+    const run = spawnSync(process.execPath, [...preloadArgs, '-e', usernsSocketPreamble + script], {
       cwd: workspaceRoot,
       encoding: 'utf8',
       maxBuffer: 256 * 1024 * 1024,
