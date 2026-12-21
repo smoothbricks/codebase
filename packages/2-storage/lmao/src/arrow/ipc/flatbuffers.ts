@@ -1,3 +1,4 @@
+import type { Ascii, Aspect, Int32, Utf8 } from '@smoothbricks/aspects';
 // Arrow IPC v5 data model, column value accessors, and minimal zero-dependency FlatBuffers codec.
 import { getValidityBitKernel } from '../kernels.js';
 
@@ -237,6 +238,27 @@ export function getFixedBinaryValue(col: ArrowColumnData, row: number): Uint8Arr
 
 // ── Minimal Bottom-Up FlatBuffers Builder (Zero External Deps) ───────────────
 
+/**
+ * Pack 7-bit ASCII code units into `dst[dstOff .. dstOff + len)`, narrowing `text` to `Aspect<string, Ascii | Utf8>`.
+ *
+ * @establish Ascii, Utf8
+ */
+function tryWriteAsciiBytes(
+  text: string,
+  len: Int32,
+  dst: Uint8Array,
+  dstOff: Int32,
+): text is Aspect<string, Ascii | Utf8> {
+  for (let i = 0; i < len; i = (i + 1) | 0) {
+    const c = text.charCodeAt(i) | 0;
+    if (c >= 0x80) {
+      return false;
+    }
+    dst[(dstOff + i) | 0] = c;
+  }
+  return true;
+}
+
 export class FlatBufferBuilder {
   private buf: Uint8Array;
   private dv: DataView;
@@ -251,6 +273,14 @@ export class FlatBufferBuilder {
     this.buf = new Uint8Array(initialSize);
     this.dv = new DataView(this.buf.buffer);
     this.space = initialSize;
+  }
+
+  reset(): void {
+    this.space = this.buf.length;
+    this.minAlign = 1;
+    this.vtableLen = 0;
+    this.objectStart = 0;
+    this.vectorNumElems = 0;
   }
 
   offset(): number {
@@ -347,8 +377,20 @@ export class FlatBufferBuilder {
   }
 
   createString(s: string): number {
-    const encoded = UTF8_ENCODER.encode(s);
+    const n = s.length | 0;
+    const savedSpace = this.space;
+    const savedMinAlign = this.minAlign;
     this.addInt8(0); // NUL terminator
+    this.startVector(1, n, 1);
+    const dstOff = (this.space - n) | 0;
+    if (tryWriteAsciiBytes(s, n, this.buf, dstOff)) {
+      this.space = dstOff;
+      return this.endVector();
+    }
+    this.space = savedSpace;
+    this.minAlign = savedMinAlign;
+    const encoded = UTF8_ENCODER.encode(s);
+    this.addInt8(0);
     this.startVector(1, encoded.length, 1);
     this.space -= encoded.length;
     this.buf.set(encoded, this.space);
@@ -789,8 +831,10 @@ export function buildFooterBytes(
   schema: ArrowSchema,
   dictionaries: readonly FileBlockEntry[],
   recordBatches: readonly FileBlockEntry[],
+  sharedFb?: FlatBufferBuilder,
 ): Uint8Array {
-  const fb = new FlatBufferBuilder(512);
+  const fb = sharedFb ?? new FlatBufferBuilder(512);
+  if (sharedFb !== undefined) fb.reset();
   const schemaOff = buildSchemaTable(fb, schema);
 
   // Dictionary blocks vector (24B per Block struct, align 8)
