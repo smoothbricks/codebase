@@ -636,7 +636,8 @@ type NatBinOp =
   | 'shr'
   | 'pow'
   | 'geom';
-type NatUnOp = 'double' | 'tri' | 'sum_sq' | 'tetra' | 'popcount' | 'ctz_z0' | 'ctz_z64' | 'bit_len' | 'log2';
+type NatUnOp =
+  'double' | 'tri' | 'sum_sq' | 'tetra' | 'prefix_xor' | 'popcount' | 'ctz_z0' | 'ctz_z64' | 'bit_len' | 'log2';
 type U32BinOp = 'add' | 'sub' | 'mul' | 'div' | 'mod' | 'bit_and' | 'bit_or' | 'bit_xor' | 'min' | 'max';
 type U32UnOp = 'inc' | 'not' | 'shl1' | 'shr1';
 type U32ShiftOp = 'shl' | 'shr';
@@ -699,6 +700,30 @@ type RecordTrmcSpec = {
   readonly wrappers: ReadonlyMap<string, RecordTrmcWrapperDef>;
 };
 
+type RightFoldCapturedArg = { readonly argIdx: number; readonly ty: Ty };
+type RightFoldSpec =
+  | {
+      readonly k: 'call';
+      readonly stepFn: string;
+      readonly totalArity: number;
+      readonly recIdx: number;
+      readonly captured: readonly RightFoldCapturedArg[];
+    }
+  | {
+      readonly k: 'bin';
+      readonly binKind: 'natbin';
+      readonly op: NatBinOp;
+      readonly recIdx: 0 | 1;
+      readonly captured: readonly [RightFoldCapturedArg];
+    }
+  | {
+      readonly k: 'bin';
+      readonly binKind: 'u32bin';
+      readonly op: U32BinOp;
+      readonly recIdx: 0 | 1;
+      readonly captured: readonly [RightFoldCapturedArg];
+    };
+
 type OptionTrmcSpec = {
   readonly adt: AdtTy;
   readonly noneCtor: string;
@@ -718,7 +743,8 @@ type Fn = {
   trmc?: boolean;
   recordTrmc?: RecordTrmcSpec;
   optionTrmc?: OptionTrmcSpec;
-  additiveAcc?: { name: string; rawName: string; ty: Ty };
+  rightFold?: RightFoldSpec;
+  additiveAcc?: { name: string; rawName: string; ty: Ty; init?: number };
   gooseBody?: Stmt;
 };
 
@@ -1235,6 +1261,11 @@ function evalNatUn(op: NatUnOp, a: number): number {
     if (a <= 1) return 0;
     if (a > 119086) throw new Error('Nat past 2^48');
     return Number((BigInt(a - 1) * BigInt(a) * BigInt(a + 1)) / 6n);
+  }
+  if (op === 'prefix_xor') {
+    if (a <= 0) return 0;
+    const r = a % 4;
+    return r === 0 ? 0 : r === 1 ? a - 1 : r === 2 ? 1 : a;
   }
   if (op === 'bit_len') {
     if (a === 0) return 0;
@@ -2409,6 +2440,36 @@ function structuralNatUnary(f: Fn): Expr | undefined {
     }
     const deg3 = extractCubicNatPolyFromUnaryStep(e0, a.name, p0.n, f.name, zVal);
     if (deg3 !== null) return deg3;
+    if (e0.k === 'natbin' && e0.op === 'bit_xor') {
+      const other = isSelfCallOn(e0.b, p0.n) ? e0.a : isSelfCallOn(e0.a, p0.n) ? e0.b : null;
+      if (other !== null && !exprCalls(other, f.name)) {
+        const xLin = extractLinearNatTerms(other, new Set([p0.n, a.name]), null);
+        if (xLin !== null && xLin.selfCalls === 0) {
+          const scrutC = xLin.coeffs.get(a.name) ?? 0;
+          const pSlope = (xLin.coeffs.get(p0.n) ?? 0) + scrutC;
+          const cShift = xLin.constOffset + scrutC;
+          const aVar: Expr = { k: 'var', n: a.name, ty: NAT };
+          if (pSlope === 1 && cShift >= 0) {
+            const hiArg: Expr = cShift === 0 ? aVar : { k: 'natbin', op: 'add', a: aVar, b: { k: 'nat', v: cShift } };
+            const pxHi: Expr = { k: 'natun', op: 'prefix_xor', a: hiArg };
+            const baseXor = Number(BigInt(zVal) ^ BigInt(evalNatUn('prefix_xor', cShift)));
+            return baseXor === 0 ? pxHi : { k: 'natbin', op: 'bit_xor', a: pxHi, b: { k: 'nat', v: baseXor } };
+          }
+          if (pSlope === 0 && cShift >= 0) {
+            const oddPart: Expr =
+              cShift === 0
+                ? { k: 'nat', v: 0 }
+                : {
+                    k: 'natbin',
+                    op: 'mul',
+                    a: { k: 'natbin', op: 'mod', a: aVar, b: { k: 'nat', v: 2 } },
+                    b: { k: 'nat', v: cShift },
+                  };
+            return zVal === 0 ? oddPart : { k: 'natbin', op: 'bit_xor', a: { k: 'nat', v: zVal }, b: oddPart };
+          }
+        }
+      }
+    }
     return undefined;
   }
   const readZeroSucc = (st: Stmt, scrutName: string): { readonly zeroBody: Stmt; readonly succArm: Arm } | null => {
@@ -3049,6 +3110,32 @@ function structuralNatTailOrPolyMulti(f: Fn, allowSelfTailAcc: boolean): Expr | 
             return buildNatPolyExpr(aVar, bVar, zLin.constOffset, beta, alpha);
           }
         }
+        // Tail-recursive prefix-XOR accumulator: Zero -> b, Succ(p) -> f(p, bit_xor(b, p + c))
+        if (bBaseCoeff === 1 && zLin.constOffset === 0 && recAcc.k === 'natbin' && recAcc.op === 'bit_xor') {
+          const xorTerm =
+            recAcc.a.k === 'var' && recAcc.a.n === bParam.name
+              ? recAcc.b
+              : recAcc.b.k === 'var' && recAcc.b.n === bParam.name
+                ? recAcc.a
+                : null;
+          if (xorTerm !== null) {
+            const tLin = extractLinearNatTerms(xorTerm, new Set([pb.n, aParam.name]), null);
+            if (tLin !== null && tLin.selfCalls === 0) {
+              const sc = tLin.coeffs.get(aParam.name) ?? 0;
+              const pSlope = (tLin.coeffs.get(pb.n) ?? 0) + sc;
+              const cShift = tLin.constOffset + sc;
+              if (pSlope === 1 && cShift >= 0) {
+                const hiArg: Expr =
+                  cShift === 0 ? aVar : { k: 'natbin', op: 'add', a: aVar, b: { k: 'nat', v: cShift } };
+                const pxHi: Expr = { k: 'natun', op: 'prefix_xor', a: hiArg };
+                const cPx = evalNatUn('prefix_xor', cShift);
+                const rangeXor: Expr =
+                  cPx === 0 ? pxHi : { k: 'natbin', op: 'bit_xor', a: pxHi, b: { k: 'nat', v: cPx } };
+                return { k: 'natbin', op: 'bit_xor', a: bVar, b: rangeXor };
+              }
+            }
+          }
+        }
         // Tail-recursive saturating subtraction: Zero -> b, Succ(p) -> f(p, sub(b, k))
         if (
           bBaseCoeff === 1 &&
@@ -3097,6 +3184,58 @@ function structuralNatTailOrPolyMulti(f: Fn, allowSelfTailAcc: boolean): Expr | 
           const alpha = (stepLin.coeffs.get(pb.n) ?? 0) + scrutCoeff;
           const beta = stepLin.constOffset + scrutCoeff;
           return buildNatPolyExpr(aVar, bVar, zLin.constOffset, beta, alpha);
+        }
+      }
+    }
+
+    // 2b. Non-tail binary shifted range XOR: Zero -> c0 (or b), Succ(p) -> bit_xor(b + p + c, f(p, b))
+    if (
+      (bBaseCoeff === 0 || bBaseCoeff === 1) &&
+      zLin.constOffset >= 0 &&
+      sArm.body.e.k === 'natbin' &&
+      sArm.body.e.op === 'bit_xor'
+    ) {
+      const isRecCall = (x: Expr): boolean =>
+        x.k === 'call' &&
+        x.f === f.name &&
+        x.args.length === 2 &&
+        x.args[scrutIdx]?.k === 'var' &&
+        x.args[scrutIdx]?.n === pb.n &&
+        x.args[bIdx]?.k === 'var' &&
+        x.args[bIdx]?.n === bParam.name;
+      const xorOther = isRecCall(sArm.body.e.b) ? sArm.body.e.a : isRecCall(sArm.body.e.a) ? sArm.body.e.b : null;
+      if (xorOther !== null) {
+        const tLin = extractLinearNatTerms(xorOther, new Set([bParam.name, pb.n, aParam.name]), null);
+        if (tLin !== null && tLin.selfCalls === 0) {
+          const sc = tLin.coeffs.get(aParam.name) ?? 0;
+          const pSlope = (tLin.coeffs.get(pb.n) ?? 0) + sc;
+          const bSlope = tLin.coeffs.get(bParam.name) ?? 0;
+          const cShift = tLin.constOffset + sc;
+          if (pSlope === 1 && (bSlope === 0 || bSlope === 1) && cShift >= 0) {
+            const loBase: Expr =
+              bSlope === 1
+                ? cShift === 0
+                  ? bVar
+                  : { k: 'natbin', op: 'add', a: bVar, b: { k: 'nat', v: cShift } }
+                : { k: 'nat', v: cShift };
+            const hiArg: Expr =
+              bSlope === 1
+                ? { k: 'natbin', op: 'add', a: loBase, b: aVar }
+                : cShift === 0
+                  ? aVar
+                  : { k: 'natbin', op: 'add', a: aVar, b: { k: 'nat', v: cShift } };
+            const pxHi: Expr = { k: 'natun', op: 'prefix_xor', a: hiArg };
+            const pxLo: Expr =
+              bSlope === 1
+                ? { k: 'natun', op: 'prefix_xor', a: loBase }
+                : { k: 'nat', v: evalNatUn('prefix_xor', cShift) };
+            let res: Expr = pxLo.k === 'nat' && pxLo.v === 0 ? pxHi : { k: 'natbin', op: 'bit_xor', a: pxHi, b: pxLo };
+            if (bBaseCoeff === 1) res = { k: 'natbin', op: 'bit_xor', a: res, b: bVar };
+            if (zLin.constOffset > 0) {
+              res = { k: 'natbin', op: 'bit_xor', a: res, b: { k: 'nat', v: zLin.constOffset } };
+            }
+            return res;
+          }
         }
       }
     }
@@ -4247,7 +4386,51 @@ function inlineLazyBoolMuxCalls(
                 checkRes.ok && checkRes.sawMod && callArgs.every((other, j) => j === idx || !exprCalls(other, f.name))
               );
             });
-          if (!avoidsEagerWork && !exposesListTrmc && !exposesRecordTrmc) return s;
+          const treeExposesRightFoldOnParam = (
+            node: BoolDecisionTree,
+            paramName: string,
+            paramIdx: number,
+          ): { readonly ok: boolean; readonly sawId: boolean; readonly sawStep: boolean } => {
+            if (node.k === 'branch') {
+              if (node.scrutIdx === paramIdx) return { ok: false, sawId: false, sawStep: false };
+              const tR = treeExposesRightFoldOnParam(node.tNode, paramName, paramIdx);
+              if (!tR.ok) return { ok: false, sawId: false, sawStep: false };
+              const fR = treeExposesRightFoldOnParam(node.fNode, paramName, paramIdx);
+              if (!fR.ok) return { ok: false, sawId: false, sawStep: false };
+              return { ok: true, sawId: tR.sawId || fR.sawId, sawStep: tR.sawStep || fR.sawStep };
+            }
+            const uses = countRawVarUsesExpr(node.e, paramName);
+            if (uses === 0) return { ok: true, sawId: false, sawStep: false };
+            if (uses !== 1) return { ok: false, sawId: false, sawStep: false };
+            if (node.e.k === 'var' && node.e.n === paramName) {
+              return { ok: true, sawId: true, sawStep: false };
+            }
+            if (node.e.k === 'call') {
+              const hitIdx = node.e.args.findIndex((a) => countRawVarUsesExpr(a, paramName) > 0);
+              const hitArg = hitIdx >= 0 ? node.e.args[hitIdx] : undefined;
+              if (hitArg !== undefined && hitArg.k === 'var' && hitArg.n === paramName) {
+                return { ok: true, sawId: false, sawStep: true };
+              }
+            }
+            if (node.e.k === 'natbin' || node.e.k === 'u32bin') {
+              const aIsVar = node.e.a.k === 'var' && node.e.a.n === paramName;
+              const bIsVar = node.e.b.k === 'var' && node.e.b.n === paramName;
+              if (aIsVar || bIsVar) return { ok: true, sawId: false, sawStep: true };
+            }
+            return { ok: false, sawId: false, sawStep: false };
+          };
+          const exposesRightFold =
+            f.recursive &&
+            callArgs.some((arg, idx) => {
+              const p = callee.params[idx];
+              if (p === undefined || arg.k !== 'call' || arg.f !== f.name) return false;
+              if (arg.args.some((a) => exprCalls(a, f.name))) return false;
+              const rf = treeExposesRightFoldOnParam(tree, p.name, idx);
+              return (
+                rf.ok && rf.sawId && rf.sawStep && callArgs.every((other, j) => j === idx || !exprCalls(other, f.name))
+              );
+            });
+          if (!avoidsEagerWork && !exposesListTrmc && !exposesRecordTrmc && !exposesRightFold) return s;
 
           const preLets: { n: string; ty: Ty; e: Expr }[] = [];
           const baseSubst = new Map<string, Expr>();
@@ -4714,7 +4897,9 @@ function tryPromoteAdditiveTailRec(f: Fn): Fn {
         if (s.scrut === accName) return null;
         const arms: Arm[] = [];
         for (const a of s.arms) {
-          if (a.binds.some((b) => b.n === accName)) return null;
+          for (let bi = 0; bi < a.binds.length; bi++) {
+            if (a.binds[bi]?.n === accName) return null;
+          }
           const b = rewrite(a.body);
           if (b === null) return null;
           arms.push({ ...a, body: b });
@@ -4763,6 +4948,288 @@ function tryPromoteAdditiveTailRec(f: Fn): Fn {
   };
   const nextBody = rewrite(f.body);
   if (nextBody === null || !sawRecStep) return f;
+  return {
+    ...f,
+    gooseBody: f.body,
+    body: nextBody,
+    tailRecursive: true,
+    additiveAcc: accParam,
+  };
+}
+
+function exprCannotThrowNatOverflow(e: Expr, fnsMap: ReadonlyMap<string, Fn>, depth = 0): boolean {
+  if (depth > 4) return false;
+  switch (e.k) {
+    case 'var':
+    case 'nat':
+    case 'u32':
+    case 'bool':
+    case 'nil':
+      return true;
+    case 'u32bin':
+    case 'u32shift':
+    case 'cmp':
+      return exprCannotThrowNatOverflow(e.a, fnsMap, depth) && exprCannotThrowNatOverflow(e.b, fnsMap, depth);
+    case 'u32un':
+    case 'u32tonat':
+    case 'u32fromnat':
+    case 'booltonat':
+      return exprCannotThrowNatOverflow(e.a, fnsMap, depth);
+    case 'natun':
+      return (
+        (e.op === 'popcount' ||
+          e.op === 'ctz_z0' ||
+          e.op === 'ctz_z64' ||
+          e.op === 'bit_len' ||
+          e.op === 'log2' ||
+          e.op === 'prefix_xor') &&
+        exprCannotThrowNatOverflow(e.a, fnsMap, depth)
+      );
+    case 'natbin':
+      return (
+        (e.op === 'sub' ||
+          e.op === 'div' ||
+          e.op === 'mod' ||
+          e.op === 'min' ||
+          e.op === 'max' ||
+          e.op === 'bit_and' ||
+          e.op === 'bit_or' ||
+          e.op === 'bit_xor') &&
+        exprCannotThrowNatOverflow(e.a, fnsMap, depth) &&
+        exprCannotThrowNatOverflow(e.b, fnsMap, depth)
+      );
+    case 'cons':
+      return exprCannotThrowNatOverflow(e.h, fnsMap, depth) && exprCannotThrowNatOverflow(e.t, fnsMap, depth);
+    case 'ctor':
+      return e.args.every((a) => exprCannotThrowNatOverflow(a, fnsMap, depth));
+    case 'call': {
+      const callee = fnsMap.get(e.f);
+      if (callee === undefined || callee.recursive) return false;
+      if (!e.args.every((a) => exprCannotThrowNatOverflow(a, fnsMap, depth))) return false;
+      const stmtSafe = (st: Stmt): boolean => {
+        if (st.k === 'unreachable') return false;
+        if (st.k === 'ret') return exprCannotThrowNatOverflow(st.e, fnsMap, depth + 1);
+        if (st.k === 'let') return exprCannotThrowNatOverflow(st.e, fnsMap, depth + 1) && stmtSafe(st.body);
+        return st.arms.every((a) => stmtSafe(a.body)) && (st.dflt === null || stmtSafe(st.dflt));
+      };
+      return stmtSafe(callee.body);
+    }
+    default:
+      return false;
+  }
+}
+
+type AssociativeMonoidSpec = {
+  readonly op: 'mul' | 'min' | 'max' | 'bit_and' | 'bit_or' | 'bit_xor';
+  readonly identity: number;
+  readonly absorbent: number | null;
+};
+
+function tryPromoteAssociativeMonoidTailRec(fnsMap: ReadonlyMap<string, Fn>, f: Fn): Fn {
+  if (!f.recursive || f.tailRecursive || f.params[0] === undefined) return f;
+  if (f.ret.k !== 'nat' && f.ret.k !== 'u32') return f;
+  const isNat = f.ret.k === 'nat';
+  const binKind = isNat ? 'natbin' : 'u32bin';
+
+  // Detect the unique associative monoid op wrapping self-recursive calls in f.body
+  let detectedOp: AssociativeMonoidSpec['op'] | null = null;
+  let allExprsSafe = true;
+  const scan = (s: Stmt): boolean => {
+    switch (s.k) {
+      case 'unreachable':
+        return true;
+      case 'let':
+        if (exprCalls(s.e, f.name)) return false;
+        if (!exprCannotThrowNatOverflow(s.e, fnsMap)) allExprsSafe = false;
+        return scan(s.body);
+      case 'match':
+        return s.arms.every((a) => scan(a.body)) && (s.dflt === null || scan(s.dflt));
+      case 'ret': {
+        if (!exprCalls(s.e, f.name)) {
+          if (!exprCannotThrowNatOverflow(s.e, fnsMap)) allExprsSafe = false;
+          return true;
+        }
+        if (s.e.k === 'call' && s.e.f === f.name) {
+          if (s.e.args.some((a) => exprCalls(a, f.name))) return false;
+          if (!s.e.args.every((a) => exprCannotThrowNatOverflow(a, fnsMap))) allExprsSafe = false;
+          return true;
+        }
+        if (
+          s.e.k === binKind &&
+          (s.e.op === 'mul' ||
+            s.e.op === 'min' ||
+            s.e.op === 'max' ||
+            s.e.op === 'bit_and' ||
+            s.e.op === 'bit_or' ||
+            s.e.op === 'bit_xor')
+        ) {
+          // On unbounded Safe-Nat, mul can throw < 2^48 in right-to-left order when left operand is 0,
+          // and bit_and requires an unbounded all-ones mask; restrict mul and bit_and to U32.
+          if (isNat && (s.e.op === 'mul' || s.e.op === 'bit_and')) return false;
+          // On Nat, if operands/tail can throw < 2^48, reordering could suppress or shift an overflow error.
+          if (
+            s.e.a.k === 'call' &&
+            s.e.a.f === f.name &&
+            !s.e.a.args.some((x) => exprCalls(x, f.name)) &&
+            !exprCalls(s.e.b, f.name)
+          ) {
+            if (detectedOp !== null && detectedOp !== s.e.op) return false;
+            detectedOp = s.e.op;
+            if (
+              !exprCannotThrowNatOverflow(s.e.b, fnsMap) ||
+              !s.e.a.args.every((x) => exprCannotThrowNatOverflow(x, fnsMap))
+            ) {
+              allExprsSafe = false;
+            }
+            return true;
+          }
+          if (
+            s.e.b.k === 'call' &&
+            s.e.b.f === f.name &&
+            !s.e.b.args.some((x) => exprCalls(x, f.name)) &&
+            !exprCalls(s.e.a, f.name)
+          ) {
+            if (detectedOp !== null && detectedOp !== s.e.op) return false;
+            detectedOp = s.e.op;
+            if (
+              !exprCannotThrowNatOverflow(s.e.a, fnsMap) ||
+              !s.e.b.args.every((x) => exprCannotThrowNatOverflow(x, fnsMap))
+            ) {
+              allExprsSafe = false;
+            }
+            return true;
+          }
+        }
+        return false;
+      }
+    }
+  };
+  if (!scan(f.body) || detectedOp === null) return f;
+  if (isNat && !allExprsSafe) return f;
+
+  const chosenOp: AssociativeMonoidSpec['op'] = detectedOp;
+  const spec: AssociativeMonoidSpec = (() => {
+    switch (chosenOp) {
+      case 'mul':
+        return { op: 'mul', identity: 1, absorbent: 0 };
+      case 'min':
+        return { op: 'min', identity: isNat ? MAX_SAFE_NAT : 0xffffffff, absorbent: allExprsSafe ? 0 : null };
+      case 'max':
+        return { op: 'max', identity: 0, absorbent: !isNat && allExprsSafe ? 0xffffffff : null };
+      case 'bit_and':
+        return { op: 'bit_and', identity: 0xffffffff, absorbent: 0 };
+      case 'bit_or':
+        return { op: 'bit_or', identity: 0, absorbent: !isNat && allExprsSafe ? 0xffffffff : null };
+      default:
+        return { op: 'bit_xor', identity: 0, absorbent: null };
+    }
+  })();
+
+  const accName = '__acc__';
+  const accParam: { name: string; rawName: string; ty: Ty; init: number } = {
+    name: accName,
+    rawName: accName,
+    ty: f.ret,
+    init: spec.identity,
+  };
+  const accVar: Expr = { k: 'var', n: accName, ty: f.ret };
+  const isConst = (e: Expr, v: number): boolean =>
+    (e.k === 'nat' || e.k === 'u32') && e.v >>> 0 === v >>> 0 && e.v === v;
+  const mkLit = (v: number): Expr => (isNat ? { k: 'nat', v } : { k: 'u32', v: v >>> 0 });
+  const mkOp = (a: Expr, b: Expr): Expr =>
+    isNat ? { k: 'natbin', op: spec.op, a, b } : { k: 'u32bin', op: spec.op, a, b };
+
+  const uid = { n: 0 };
+  let sawStep = false;
+  const emitStep = (other: Expr, recArgs: readonly Expr[]): Stmt => {
+    sawStep = true;
+    if (isConst(other, spec.identity)) {
+      return { k: 'ret', e: { k: 'call', f: f.name, args: [...recArgs, accVar] } };
+    }
+    if (spec.absorbent !== null && isConst(other, spec.absorbent)) {
+      return { k: 'ret', e: mkLit(spec.absorbent) };
+    }
+    const nextAcc = mkOp(accVar, other);
+    if (spec.absorbent === null) {
+      return { k: 'ret', e: { k: 'call', f: f.name, args: [...recArgs, nextAcc] } };
+    }
+    const maName = `__ma_${uid.n++}`;
+    const mzName = `__mz_${uid.n++}`;
+    const maVar: Expr = { k: 'var', n: maName, ty: f.ret };
+    const absLit = mkLit(spec.absorbent);
+    return {
+      k: 'let',
+      n: maName,
+      ty: f.ret,
+      e: nextAcc,
+      body: {
+        k: 'let',
+        n: mzName,
+        ty: BOOL,
+        e: { k: 'cmp', op: '==', ty: isNat ? 'nat' : 'u32', a: maVar, b: absLit },
+        body: {
+          k: 'match',
+          scrut: mzName,
+          ty: BOOL,
+          arms: [
+            { ctor: 'True', binds: [], body: { k: 'ret', e: absLit } },
+            { ctor: 'False', binds: [], body: { k: 'ret', e: { k: 'call', f: f.name, args: [...recArgs, maVar] } } },
+          ],
+          dflt: null,
+        },
+      },
+    };
+  };
+
+  const rewrite = (s: Stmt): Stmt | null => {
+    switch (s.k) {
+      case 'unreachable':
+        return s;
+      case 'let': {
+        if (exprCalls(s.e, f.name) || s.n === accName) return null;
+        const b = rewrite(s.body);
+        return b === null ? null : { ...s, body: b };
+      }
+      case 'match': {
+        if (s.scrut === accName) return null;
+        const arms: Arm[] = [];
+        for (const a of s.arms) {
+          if (a.binds.some((b) => b.n === accName)) return null;
+          const b = rewrite(a.body);
+          if (b === null) return null;
+          arms.push({ ...a, body: b });
+        }
+        let dflt: Stmt | null = null;
+        if (s.dflt !== null) {
+          dflt = rewrite(s.dflt);
+          if (dflt === null) return null;
+        }
+        return { ...s, arms, dflt };
+      }
+      case 'ret': {
+        if (!exprCalls(s.e, f.name)) {
+          if (isConst(s.e, spec.identity)) return { k: 'ret', e: accVar };
+          if (spec.absorbent !== null && isConst(s.e, spec.absorbent)) return { k: 'ret', e: mkLit(spec.absorbent) };
+          return { k: 'ret', e: mkOp(accVar, s.e) };
+        }
+        if (s.e.k === 'call' && s.e.f === f.name && !s.e.args.some((a) => exprCalls(a, f.name))) {
+          sawStep = true;
+          return { k: 'ret', e: { k: 'call', f: f.name, args: [...s.e.args, accVar] } };
+        }
+        if (s.e.k === binKind && s.e.op === spec.op) {
+          if (s.e.a.k === 'call' && s.e.a.f === f.name && !exprCalls(s.e.b, f.name)) {
+            return emitStep(s.e.b, s.e.a.args);
+          }
+          if (s.e.b.k === 'call' && s.e.b.f === f.name && !exprCalls(s.e.a, f.name)) {
+            return emitStep(s.e.a, s.e.b.args);
+          }
+        }
+        return null;
+      }
+    }
+  };
+  const nextBody = rewrite(f.body);
+  if (nextBody === null || !sawStep) return f;
   return {
     ...f,
     gooseBody: f.body,
@@ -4995,56 +5462,86 @@ function detectRecordStepWrappers(
     const ctors = adtCtors(f.ret);
     const onlyCtor = ctors[0];
     if (ctors.length !== 1 || onlyCtor === undefined || onlyCtor.fields.length === 0) continue;
-    if (onlyCtor.fields.some((fl) => fl.ty.k === 'adt' && tyName(fl.ty) === adtN)) continue;
-
-    for (let recIdx = 0; recIdx < f.params.length; recIdx++) {
-      const recParam = f.params[recIdx];
-      if (recParam === undefined || recParam.ty.k !== 'adt' || tyName(recParam.ty) !== adtN) continue;
-      if (f.params.some((p, j) => j !== recIdx && p.ty.k === 'adt' && tyName(p.ty) === adtN)) continue;
-
-      let updates: RecordFieldStepOp[] | null = null;
-      const arm0 = f.body.k === 'match' && f.body.arms.length === 1 ? f.body.arms[0] : undefined;
-      if (
-        f.body.k === 'match' &&
-        f.body.scrut === recParam.name &&
-        f.body.dflt === null &&
-        arm0 !== undefined &&
-        arm0.ctor === onlyCtor.name &&
-        arm0.binds.length === onlyCtor.fields.length &&
-        arm0.body.k === 'ret'
-      ) {
-        const bindNames = new Set(arm0.binds.map((b) => b.n));
-        updates = extractCtorFieldStepUpdates(
-          arm0.body.e,
-          f.ret,
-          (x, fieldIdx) => x.k === 'var' && x.n === arm0.binds[fieldIdx]?.n,
-          (payload) => exprReadsVar(payload, recParam.name) || [...bindNames].some((bn) => exprReadsVar(payload, bn)),
-        );
-      } else if (f.body.k === 'ret') {
-        updates = extractCtorFieldStepUpdates(
-          f.body.e,
-          f.ret,
-          (x, fieldIdx) => {
-            if (x.k !== 'call' || x.args.length !== 1) return false;
-            const pi = projs.get(x.f);
-            return (
-              pi !== undefined &&
-              pi.adtName === adtN &&
-              pi.fieldIdx === fieldIdx &&
-              x.args[0]?.k === 'var' &&
-              x.args[0].n === recParam.name
-            );
-          },
-          (payload) => exprReadsVar(payload, recParam.name),
-        );
+    let hasSelfAdtField = false;
+    for (let fi = 0; fi < onlyCtor.fields.length; fi++) {
+      const fl = onlyCtor.fields[fi];
+      if (fl !== undefined && fl.ty.k === 'adt' && tyName(fl.ty) === adtN) {
+        hasSelfAdtField = true;
+        break;
       }
-      if (updates !== null && updates.some((u) => u.k !== 'id')) {
+    }
+    if (hasSelfAdtField) continue;
+
+    let recIdx = -1;
+    let adtParamCount = 0;
+    for (let j = 0; j < f.params.length; j++) {
+      const p = f.params[j];
+      if (p !== undefined && p.ty.k === 'adt' && tyName(p.ty) === adtN) {
+        recIdx = j;
+        adtParamCount++;
+      }
+    }
+    if (adtParamCount !== 1) continue;
+    const recParam = f.params[recIdx];
+    if (recParam === undefined) continue;
+
+    let updates: RecordFieldStepOp[] | null = null;
+    const arm0 = f.body.k === 'match' && f.body.arms.length === 1 ? f.body.arms[0] : undefined;
+    if (
+      f.body.k === 'match' &&
+      f.body.scrut === recParam.name &&
+      f.body.dflt === null &&
+      arm0 !== undefined &&
+      arm0.ctor === onlyCtor.name &&
+      arm0.binds.length === onlyCtor.fields.length &&
+      arm0.body.k === 'ret'
+    ) {
+      const bindList = arm0.binds;
+      updates = extractCtorFieldStepUpdates(
+        arm0.body.e,
+        f.ret,
+        (x, fieldIdx) => x.k === 'var' && x.n === bindList[fieldIdx]?.n,
+        (payload) => {
+          if (exprReadsVar(payload, recParam.name)) return true;
+          for (let bi = 0; bi < bindList.length; bi++) {
+            const bn = bindList[bi]?.n;
+            if (bn !== undefined && exprReadsVar(payload, bn)) return true;
+          }
+          return false;
+        },
+      );
+    } else if (f.body.k === 'ret') {
+      updates = extractCtorFieldStepUpdates(
+        f.body.e,
+        f.ret,
+        (x, fieldIdx) => {
+          if (x.k !== 'call' || x.args.length !== 1) return false;
+          const pi = projs.get(x.f);
+          return (
+            pi !== undefined &&
+            pi.adtName === adtN &&
+            pi.fieldIdx === fieldIdx &&
+            x.args[0]?.k === 'var' &&
+            x.args[0].n === recParam.name
+          );
+        },
+        (payload) => exprReadsVar(payload, recParam.name),
+      );
+    }
+    if (updates !== null) {
+      let hasNonId = false;
+      for (let ui = 0; ui < updates.length; ui++) {
+        if (updates[ui]?.k !== 'id') {
+          hasNonId = true;
+          break;
+        }
+      }
+      if (hasNonId) {
         out.set(f.name, {
           fnName: f.name,
           adtName: adtN,
           def: { recIdx, params: f.params, updates },
         });
-        break;
       }
     }
   }
@@ -5388,6 +5885,140 @@ function tryDetectOptionTrmc(
   };
 }
 
+function matchRightFoldStep(
+  e: Expr,
+  selfName: string,
+  spec: RightFoldSpec,
+): { readonly capturedExprs: readonly Expr[]; readonly selfArgs: readonly Expr[] } | null {
+  if (spec.k === 'call') {
+    if (e.k !== 'call' || e.f !== spec.stepFn || e.args.length !== spec.totalArity) return null;
+    const rec = e.args[spec.recIdx];
+    if (rec === undefined || rec.k !== 'call' || rec.f !== selfName || rec.args.some((a) => exprCalls(a, selfName))) {
+      return null;
+    }
+    const capturedExprs: Expr[] = [];
+    for (const c of spec.captured) {
+      const arg = e.args[c.argIdx];
+      if (arg === undefined || exprCalls(arg, selfName)) return null;
+      capturedExprs.push(arg);
+    }
+    return { capturedExprs, selfArgs: rec.args };
+  }
+  if (e.k !== spec.binKind || e.op !== spec.op) return null;
+  const rec = spec.recIdx === 0 ? e.a : e.b;
+  const other = spec.recIdx === 0 ? e.b : e.a;
+  if (
+    rec.k !== 'call' ||
+    rec.f !== selfName ||
+    rec.args.some((a) => exprCalls(a, selfName)) ||
+    exprCalls(other, selfName)
+  ) {
+    return null;
+  }
+  return { capturedExprs: [other], selfArgs: rec.args };
+}
+
+function tryDetectRightFold(fnsMap: ReadonlyMap<string, Fn>, f: Fn): RightFoldSpec | undefined {
+  if (!f.recursive || f.tailRecursive || f.params[0] === undefined) return undefined;
+  let proto: RightFoldSpec | undefined;
+  let sawStep = false;
+  const sameSpec = (a: RightFoldSpec, b: RightFoldSpec): boolean => {
+    if (a.k !== b.k) return false;
+    if (a.k === 'call' && b.k === 'call') {
+      return a.stepFn === b.stepFn && a.totalArity === b.totalArity && a.recIdx === b.recIdx;
+    }
+    if (a.k === 'bin' && b.k === 'bin') {
+      return a.binKind === b.binKind && a.op === b.op && a.recIdx === b.recIdx;
+    }
+    return false;
+  };
+  const check = (s: Stmt): number => {
+    switch (s.k) {
+      case 'unreachable':
+        return 1;
+      case 'let':
+        return !exprCalls(s.e, f.name) && check(s.body) === 1 ? 1 : 0;
+      case 'match':
+        return s.arms.every((a) => check(a.body) === 1) && (s.dflt === null || check(s.dflt) === 1) ? 1 : 0;
+      case 'ret': {
+        if (!exprCalls(s.e, f.name)) return 1;
+        if (s.e.k === 'call' && s.e.f === f.name) {
+          return !s.e.args.some((a) => exprCalls(a, f.name)) ? 1 : 0;
+        }
+        if (s.e.k === 'call' && s.e.f !== f.name) {
+          const helper = fnsMap.get(s.e.f);
+          if (
+            helper === undefined ||
+            helper.params.length < 2 ||
+            helper.params.length !== s.e.args.length ||
+            !sameTy(helper.ret, f.ret)
+          ) {
+            return 0;
+          }
+          let recIdx = -1;
+          for (let i = 0; i < s.e.args.length; i++) {
+            const arg = s.e.args[i];
+            if (arg !== undefined && exprCalls(arg, f.name)) {
+              if (recIdx !== -1) return 0;
+              recIdx = i;
+            }
+          }
+          if (recIdx < 0) return 0;
+          const recArg = s.e.args[recIdx];
+          const recParam = helper.params[recIdx];
+          if (
+            recArg === undefined ||
+            recParam === undefined ||
+            !sameTy(recParam.ty, f.ret) ||
+            recArg.k !== 'call' ||
+            recArg.f !== f.name ||
+            recArg.args.some((a) => exprCalls(a, f.name))
+          ) {
+            return 0;
+          }
+          const captured: RightFoldCapturedArg[] = [];
+          for (let i = 0; i < helper.params.length; i++) {
+            if (i === recIdx) continue;
+            const hp = helper.params[i];
+            if (hp === undefined) return 0;
+            captured.push({ argIdx: i, ty: hp.ty });
+          }
+          const cand: RightFoldSpec = {
+            k: 'call',
+            stepFn: s.e.f,
+            totalArity: helper.params.length,
+            recIdx,
+            captured,
+          };
+          if (proto !== undefined && !sameSpec(proto, cand)) return 0;
+          proto = cand;
+          sawStep = true;
+          return 1;
+        }
+        if ((s.e.k === 'natbin' && f.ret.k === 'nat') || (s.e.k === 'u32bin' && f.ret.k === 'u32')) {
+          const aCalls = exprCalls(s.e.a, f.name);
+          const bCalls = exprCalls(s.e.b, f.name);
+          if (aCalls === bCalls) return 0;
+          const recIdx: 0 | 1 = aCalls ? 0 : 1;
+          const rec = aCalls ? s.e.a : s.e.b;
+          if (rec.k !== 'call' || rec.f !== f.name || rec.args.some((a) => exprCalls(a, f.name))) return 0;
+          const cand: RightFoldSpec =
+            s.e.k === 'natbin'
+              ? { k: 'bin', binKind: 'natbin', op: s.e.op, recIdx, captured: [{ argIdx: 1 - recIdx, ty: NAT }] }
+              : { k: 'bin', binKind: 'u32bin', op: s.e.op, recIdx, captured: [{ argIdx: 1 - recIdx, ty: U32 }] };
+          if (proto !== undefined && !sameSpec(proto, cand)) return 0;
+          proto = cand;
+          sawStep = true;
+          return 1;
+        }
+        return 0;
+      }
+    }
+  };
+  if (check(f.body) !== 1 || !sawStep || proto === undefined) return undefined;
+  return proto;
+}
+
 function lower(order: readonly Fn[]): Fn[] {
   const fns = new Map(order.map((f) => [f.name, f]));
   let cur = order.map((f) => lowerNatRelation(fns, f));
@@ -5412,13 +6043,16 @@ function lower(order: readonly Fn[]): Fn[] {
   return cur.map((f) => {
     const shared = shareCalls(lowered, f);
     const withTco = { ...shared, tailRecursive: isSelfTailRecursive(shared) };
-    const promotedScalar = tryPromoteAdditiveTailRec(withTco);
+    const promotedAdd = tryPromoteAdditiveTailRec(withTco);
+    const promotedScalar = tryPromoteAssociativeMonoidTailRec(lowered, promotedAdd);
     const promoted = tryPromoteAdtAdditiveTailRec(bumpHelpers, promotedScalar);
     if (isSelfTrmc(promoted)) return { ...promoted, trmc: true };
     const recTrmc = tryDetectRecordTrmc(recProjs, recStepWrappers, promoted);
     if (recTrmc !== undefined) return { ...promoted, recordTrmc: recTrmc };
     const optTrmc = tryDetectOptionTrmc(optConsWrappers, promoted);
-    return optTrmc !== undefined ? { ...promoted, optionTrmc: optTrmc } : promoted;
+    if (optTrmc !== undefined) return { ...promoted, optionTrmc: optTrmc };
+    const rf = tryDetectRightFold(lowered, promoted);
+    return rf !== undefined ? { ...promoted, rightFold: rf } : promoted;
   });
 }
 
@@ -5793,6 +6427,7 @@ type TcoCtx = {
   trmcElTy?: string;
   recordTrmc?: RecordTrmcSpec;
   optionTrmc?: OptionTrmcSpec;
+  rightFold?: RightFoldSpec;
   recordRetTy?: string;
 };
 
@@ -5950,6 +6585,35 @@ function rsStmt(s: Stmt, ind: string, tco: TcoCtx | null): string {
         const an = tyName(spec.adt);
         return `${ind}let __res: ${an} = ${rsExpr(s.e)};\n${ind}if __trmc_acc.is_empty() { return __res; }\n${ind}match __res { ${an}::${id(spec.noneCtor)} => return ${an}::${id(spec.noneCtor)}, ${an}::${id(spec.someCtor)}(__rf0) => { let mut __list = __rf0; while let Some(__h) = __trmc_acc.pop() { __list = Rc::new(List::Con(__h, __list)); } return ${an}::${id(spec.someCtor)}(__list); } }\n`;
       }
+      if (tco?.rightFold !== undefined && tco.recordRetTy !== undefined) {
+        const spec = tco.rightFold;
+        const step = matchRightFoldStep(s.e, tco.name, spec);
+        if (step !== null) {
+          const frameVal =
+            step.capturedExprs.length === 1
+              ? rsExpr(step.capturedExprs[0] ?? refuse('missing capturedExpr'))
+              : `(${step.capturedExprs.map(rsExpr).join(', ')})`;
+          const pushCode = `${ind}__rf_acc.push(${frameVal});\n`;
+          const temps = step.selfArgs.map((a, i) => `${ind}let __t${i} = ${rsExpr(a)};\n`).join('');
+          const assigns = tco.params.map((p, i) => `${ind}${p.name} = __t${i};\n`).join('');
+          return `${pushCode}${temps}${assigns}${ind}continue;\n`;
+        }
+        const pat = spec.captured.length === 1 ? '__rf_0' : `(${spec.captured.map((_, i) => `__rf_${i}`).join(', ')})`;
+        let foldExpr: string;
+        if (spec.k === 'call') {
+          const argsArr = Array.from({ length: spec.totalArity }, () => '__res');
+          spec.captured.forEach((c, i) => {
+            argsArr[c.argIdx] = `__rf_${i}`;
+          });
+          foldExpr = `${id(spec.stepFn)}(${argsArr.join(', ')})`;
+        } else {
+          const lhs = spec.recIdx === 0 ? '__res' : '__rf_0';
+          const rhs = spec.recIdx === 0 ? '__rf_0' : '__res';
+          foldExpr =
+            spec.binKind === 'natbin' ? rsNatBin(spec.op, lhs, rhs) : `${rtId(`u32_${spec.op}`)}(${lhs}, ${rhs})`;
+        }
+        return `${ind}let mut __res: ${tco.recordRetTy} = ${rsExpr(s.e)};\n${ind}while let Some(${pat}) = __rf_acc.pop() { __res = ${foldExpr}; }\n${ind}return __res;\n`;
+      }
       return `${ind}return ${rsExpr(s.e)};\n`;
     case 'let':
       return `${ind}let ${s.n}: ${rsTy(s.ty)} = ${rsExpr(s.e)};\n${rsStmt(s.body, ind, tco)}`;
@@ -6026,6 +6690,8 @@ function rsNatHelpers(ops: ReadonlySet<NatBinOp | NatUnOp>): string {
     o += `fn ${rtId('nat_sum_sq')}(a: u64) -> u64 { if a <= 1 { return 0; } assert!(a <= 94519, "Nat past 2^48"); let p = if (a & 1) == 0 { (a >> 1) * (a - 1) } else { a * ((a - 1) >> 1) }; let q = (a << 1) - 1; if p % 3 == 0 { (p / 3) * q } else { p * (q / 3) } }\n`;
   if (ops.has('tetra'))
     o += `fn ${rtId('nat_tetra')}(a: u64) -> u64 { if a <= 1 { return 0; } assert!(a <= 119086, "Nat past 2^48"); let p = if (a & 1) == 0 { (a >> 1) * (a - 1) } else { a * ((a - 1) >> 1) }; let q = a + 1; if p % 3 == 0 { (p / 3) * q } else { p * (q / 3) } }\n`;
+  if (ops.has('prefix_xor'))
+    o += `fn ${rtId('nat_prefix_xor')}(a: u64) -> u64 { match a & 3 { 0 => 0, 1 => a - 1, 2 => 1, _ => a } }\n`;
   if (ops.has('sub')) o += `fn ${rtId('nat_sub')}(a: u64, b: u64) -> u64 { a.saturating_sub(b) }\n`;
   if (ops.has('mul'))
     o += `fn ${rtId('nat_mul')}(a: u64, b: u64) -> u64 { let p = a.checked_mul(b).expect("Nat past 2^48"); assert!(p < (1u64 << 48), "Nat past 2^48"); p }\n`;
@@ -6129,7 +6795,9 @@ function emitRust(p: Program, module: string | null = null): string {
       const params = f.params.map((x) => `mut ${x.name}: ${rsTy(x.ty)}`).join(', ');
       const tcoParams = f.additiveAcc !== undefined ? [...f.params, f.additiveAcc] : f.params;
       const accDecl =
-        f.additiveAcc !== undefined ? `  let mut ${f.additiveAcc.name}: ${rsTy(f.additiveAcc.ty)} = 0;\n` : '';
+        f.additiveAcc !== undefined
+          ? `  let mut ${f.additiveAcc.name}: ${rsTy(f.additiveAcc.ty)} = ${f.additiveAcc.ty.k === 'u32' ? `${(f.additiveAcc.init ?? 0) >>> 0}u32` : `${f.additiveAcc.init ?? 0}u64`};\n`
+          : '';
       const tco: TcoCtx = { name: f.name, params: tcoParams };
       o += `\npub fn ${id(f.name)}(${params}) -> ${rsTy(f.ret)} {\n${accDecl}  loop {\n${rsStmt(f.body, '    ', tco)}  }\n}\n`;
     } else if (f.trmc === true && f.ret.k === 'list') {
@@ -6150,6 +6818,15 @@ function emitRust(p: Program, module: string | null = null): string {
       const elTy = rsTy(f.optionTrmc.elTy);
       const tco: TcoCtx = { name: f.name, params: f.params, optionTrmc: f.optionTrmc };
       o += `\npub fn ${id(f.name)}(${params}) -> ${rsTy(f.ret)} {\n  let mut __trmc_acc: Vec<${elTy}> = Vec::new();\n  loop {\n${rsStmt(f.body, '    ', tco)}  }\n}\n`;
+    } else if (f.rightFold !== undefined) {
+      const params = f.params.map((x) => `mut ${x.name}: ${rsTy(x.ty)}`).join(', ');
+      const frameTy =
+        f.rightFold.captured.length === 1
+          ? rsTy((f.rightFold.captured[0] ?? refuse('missing captured')).ty)
+          : `(${f.rightFold.captured.map((c) => rsTy(c.ty)).join(', ')})`;
+      const retRs = rsTy(f.ret);
+      const tco: TcoCtx = { name: f.name, params: f.params, rightFold: f.rightFold, recordRetTy: retRs };
+      o += `\npub fn ${id(f.name)}(${params}) -> ${retRs} {\n  let mut __rf_acc: Vec<${frameTy}> = Vec::new();\n  loop {\n${rsStmt(f.body, '    ', tco)}  }\n}\n`;
     } else {
       o += `\npub fn ${id(f.name)}(${f.params.map((x) => `${x.name}: ${rsTy(x.ty)}`).join(', ')}) -> ${rsTy(f.ret)} {\n${rsStmt(f.body, '  ', null)}}\n`;
     }
@@ -6380,6 +7057,8 @@ function gsNatHelpers(ops: ReadonlySet<NatBinOp | NatUnOp>): string {
     o += `fn ${rtId('nat_sum_sq')}(a: i64) -> i64 { if a <= 1 { return 0; } assert(a <= 94519); var p = 0; if a % 2 == 0 { p = (a / 2) * (a - 1); } else { p = a * ((a - 1) / 2); } let q = 2 * a - 1; if p % 3 == 0 { return (p / 3) * q; } return p * (q / 3); }\n`;
   if (ops.has('tetra'))
     o += `fn ${rtId('nat_tetra')}(a: i64) -> i64 { if a <= 1 { return 0; } assert(a <= 119086); var p = 0; if a % 2 == 0 { p = (a / 2) * (a - 1); } else { p = a * ((a - 1) / 2); } let q = a + 1; if p % 3 == 0 { return (p / 3) * q; } return p * (q / 3); }\n`;
+  if (ops.has('prefix_xor'))
+    o += `fn ${rtId('nat_prefix_xor')}(a: i64) -> i64 { if a <= 0 { return 0; } let r = a % 4; if r == 0 { return 0; } if r == 1 { return a - 1; } if r == 2 { return 1; } return a; }\n`;
   if (ops.has('sub')) o += `fn ${rtId('nat_sub')}(a: i64, b: i64) -> i64 { if a > b { return a - b; } return 0; }\n`;
   if (ops.has('mul') || ops.has('tri') || ops.has('pow') || ops.has('geom'))
     o += `fn ${rtId('nat_mul')}(a: i64, b: i64) -> i64 { if a != 0 && b > (((1 << 48) - 1) / a) { assert(false); } let p = a * b; assert(p < (1 << 48)); return p; }\n`;
@@ -6698,6 +7377,35 @@ function tsStmt(s: Stmt, ind: string, tco: TcoCtx | null): string {
         }
         return `${ind}const __res: ${tco.recordRetTy} = ${tsExpr(s.e)};\n${ind}if (__trmc_last === null) return __res;\n${ind}switch (__res.$) { case "${spec.noneCtor}": return __res; case "${spec.someCtor}": { __trmc_last.tail = __res.${spec.someFieldName}; return { $: "${spec.someCtor}", ${spec.someFieldName}: __trmc_head }; } }\n`;
       }
+      if (tco?.rightFold !== undefined && tco.recordRetTy !== undefined) {
+        const spec = tco.rightFold;
+        const step = matchRightFoldStep(s.e, tco.name, spec);
+        if (step !== null) {
+          const fields = step.capturedExprs.map((ce, i) => `a${i}: ${tsExpr(ce)}, `).join('');
+          const pushCode = `${ind}__rf_top = { ${fields}prev: __rf_top };\n`;
+          const temps = step.selfArgs
+            .map(
+              (a, i) =>
+                `${ind}const __t${i}: ${tsTy(tco.params[i]?.ty ?? refuse('tail call arity'))} = ${tsExpr(a)};\n`,
+            )
+            .join('');
+          const assigns = tco.params.map((p, i) => `${ind}${p.name} = __t${i};\n`).join('');
+          return `${pushCode}${temps}${assigns}${ind}continue tail;\n`;
+        }
+        let foldExpr: string;
+        if (spec.k === 'call') {
+          const argsArr = Array.from({ length: spec.totalArity }, () => '__res');
+          spec.captured.forEach((c, i) => {
+            argsArr[c.argIdx] = `__rf_top.a${i}`;
+          });
+          foldExpr = `${id(spec.stepFn)}(${argsArr.join(', ')})`;
+        } else {
+          const lhs = spec.recIdx === 0 ? '__res' : '__rf_top.a0';
+          const rhs = spec.recIdx === 0 ? '__rf_top.a0' : '__res';
+          foldExpr = `${rtId(`${spec.binKind === 'natbin' ? 'nat' : 'u32'}_${spec.op}`)}(${lhs}, ${rhs})`;
+        }
+        return `${ind}let __res: ${tco.recordRetTy} = ${tsExpr(s.e)};\n${ind}while (__rf_top !== null) { __res = ${foldExpr}; __rf_top = __rf_top.prev; }\n${ind}return __res;\n`;
+      }
       return `${ind}return ${tsExpr(s.e)};\n`;
     case 'let':
       return `${ind}const ${s.n} = ${tsExpr(s.e)};\n${tsStmt(s.body, ind, tco)}`;
@@ -6756,6 +7464,8 @@ function tsNatHelpers(ops: ReadonlySet<NatBinOp | NatUnOp>, ex: string): string 
     o += `${ex}function ${rtId('nat_sum_sq')}(a: number): number { if (a > 94519) throw new Error("Nat past 2^48"); if (a <= 1) return 0; const p = (a & 1) === 0 ? (a / 2) * (a - 1) : a * ((a - 1) / 2); const q = 2 * a - 1; return p % 3 === 0 ? (p / 3) * q : p * (q / 3); }\n`;
   if (ops.has('tetra'))
     o += `${ex}function ${rtId('nat_tetra')}(a: number): number { if (a > 119086) throw new Error("Nat past 2^48"); if (a <= 1) return 0; const p = (a & 1) === 0 ? (a / 2) * (a - 1) : a * ((a - 1) / 2); const q = a + 1; return p % 3 === 0 ? (p / 3) * q : p * (q / 3); }\n`;
+  if (ops.has('prefix_xor'))
+    o += `${ex}function ${rtId('nat_prefix_xor')}(a: number): number { if (a <= 0) return 0; const r = a % 4; return r === 0 ? 0 : r === 1 ? a - 1 : r === 2 ? 1 : a; }\n`;
   if (ops.has('sub'))
     o += `${ex}function ${rtId('nat_sub')}(a: number, b: number): number { return a > b ? a - b : 0; }\n`;
   if (ops.has('mul'))
@@ -6992,6 +7702,8 @@ function stsNatHelpers(ops: ReadonlySet<NatBinOp | NatUnOp>, natRepr: StsNatRepr
       o += `${cf}function ${rtId('nat_sum_sq')}(a: ${u32T}): ${rU} { const x: ${u32T} = a >>> 0; const t = (x & 1) === 0 ? Math.imul(x >>> 1, (x - 1) | 0) : Math.imul(x | 0, (x - 1) >>> 1); return Math.imul(Math.imul(t, ((x << 1) - 1) | 0), -1431655765) >>> 0; }\n`;
     if (ops.has('tetra'))
       o += `${cf}function ${rtId('nat_tetra')}(a: ${u32T}): ${rU} { const x: ${u32T} = a >>> 0; const t = (x & 1) === 0 ? Math.imul(x >>> 1, (x - 1) | 0) : Math.imul(x | 0, (x - 1) >>> 1); return Math.imul(Math.imul(t, (x + 1) | 0), -1431655765) >>> 0; }\n`;
+    if (ops.has('prefix_xor'))
+      o += `${cf}function ${rtId('nat_prefix_xor')}(a: ${u32T}): ${rU} { const x: ${u32T} = a >>> 0; const r = x & 3; return (r === 0 ? 0 : r === 1 ? (x - 1) >>> 0 : r === 2 ? 1 : x) >>> 0; }\n`;
     if (ops.has('sub'))
       o += `${cf}function ${rtId('nat_sub')}(a: ${u32T}, b: ${u32T}): ${rU} { const x = a >>> 0; const y = b >>> 0; return x > y ? ((x - y) >>> 0) : 0; }\n`;
     if (ops.has('mul'))
@@ -7041,6 +7753,8 @@ function stsNatHelpers(ops: ReadonlySet<NatBinOp | NatUnOp>, natRepr: StsNatRepr
     o += `function ${rtId('nat_sum_sq')}(a: number): number { if (a > 94519) throw new Error("Nat past 2^48"); if (a <= 1) return 0; const p = (a & 1) === 0 ? (a / 2) * (a - 1) : a * ((a - 1) / 2); const q = 2 * a - 1; return p % 3 === 0 ? (p / 3) * q : p * (q / 3); }\n`;
   if (ops.has('tetra'))
     o += `function ${rtId('nat_tetra')}(a: number): number { if (a > 119086) throw new Error("Nat past 2^48"); if (a <= 1) return 0; const p = (a & 1) === 0 ? (a / 2) * (a - 1) : a * ((a - 1) / 2); const q = a + 1; return p % 3 === 0 ? (p / 3) * q : p * (q / 3); }\n`;
+  if (ops.has('prefix_xor'))
+    o += `${cf}function ${rtId('nat_prefix_xor')}(a: number): ${rN} { if (a <= 0) return 0; const r = a % 4; return r === 0 ? 0 : r === 1 ? a - 1 : r === 2 ? 1 : a; }\n`;
   if (ops.has('sub'))
     o += `${cf}function ${rtId('nat_sub')}(a: number, b: number): ${rN} { return a > b ? a - b : 0; }\n`;
   if (ops.has('mul'))
@@ -7237,6 +7951,9 @@ function stsNatMaxBound(
       if (e.op === 'tetra') {
         const ba = stsNatMaxBound(e.a, varBounds, condRules);
         return ba <= 1 ? 0 : ((ba - 1) * ba * (ba + 1)) / 6;
+      }
+      if (e.op === 'prefix_xor') {
+        return stsNatMaxBound(e.a, varBounds, condRules);
       }
       if (e.op === 'popcount') return 48;
       if (e.op === 'ctz_z0') return 47;
@@ -7779,6 +8496,10 @@ function stsExpr(e: Expr, ctx: StsEmitCtx): string {
         const ua = stsU32Operand(e.a, ctx);
         return `(${ua} === 0 ? 0 : ((31 - Math.clz32(${ua})) >>> 0))`;
       }
+      if (ctx.natRepr === 'u32' && e.op === 'prefix_xor' && isStsCheapAtom(e.a)) {
+        const ua = stsU32Operand(e.a, ctx);
+        return `(((${ua} & 3) === 0 ? 0 : (${ua} & 3) === 1 ? (${ua} - 1) >>> 0 : (${ua} & 3) === 2 ? 1 : ${ua}) >>> 0)`;
+      }
       if (ctx.natRepr === 'u32' && e.op === 'tri' && isStsCheapAtom(e.a)) {
         const ua = stsU32Operand(e.a, ctx);
         return `((((${ua} & 1) === 0 ? Math.imul(${ua} >>> 1, (${ua} - 1) | 0) : Math.imul(${ua} | 0, (${ua} - 1) >>> 1)) >>> 0))`;
@@ -8059,6 +8780,41 @@ function stsStmt(s: Stmt, ind: string, tco: TcoCtx | null, ctx: StsEmitCtx): str
         }
         return `${ind}const __res: ${tco.recordRetTy} = ${stsExpr(s.e, ctx)};\n${ind}if (__trmc_last === null) return __res;\n${ind}switch (__res.$) { case "${spec.noneCtor}": return __res; case "${spec.someCtor}": { __trmc_last.tail = __res.${spec.someFieldName}; return { $: "${spec.someCtor}", ${spec.someFieldName}: __trmc_head }; } }\n`;
       }
+      if (tco?.rightFold !== undefined && tco.recordRetTy !== undefined) {
+        const spec = tco.rightFold;
+        const step = matchRightFoldStep(s.e, tco.name, spec);
+        if (step !== null) {
+          const fields = step.capturedExprs.map((ce, i) => `a${i}: ${stsExpr(ce, ctx)}, `).join('');
+          const pushCode = `${ind}__rf_top = { ${fields}prev: __rf_top };\n`;
+          const temps = step.selfArgs
+            .map(
+              (a, i) =>
+                `${ind}const __t${i}: ${stsTy(tco.params[i]?.ty ?? refuse('tail call arity'), ctx)} = ${stsExpr(a, ctx)};\n`,
+            )
+            .join('');
+          const assigns = tco.params.map((p, i) => `${ind}${p.name} = __t${i};\n`).join('');
+          return `${pushCode}${temps}${assigns}${ind}continue tail;\n`;
+        }
+        let foldExpr: string;
+        if (spec.k === 'call') {
+          const argsArr = Array.from({ length: spec.totalArity }, () => '__res');
+          spec.captured.forEach((c, i) => {
+            argsArr[c.argIdx] = `__rf_top.a${i}`;
+          });
+          foldExpr = `${id(spec.stepFn)}(${argsArr.join(', ')})`;
+        } else {
+          const lhs = spec.recIdx === 0 ? '__res' : '__rf_top.a0';
+          const rhs = spec.recIdx === 0 ? '__rf_top.a0' : '__res';
+          if (spec.binKind === 'natbin') {
+            ctx.used.natOps.add(spec.op);
+            foldExpr = `${rtId(`nat_${spec.op}`)}(${lhs}, ${rhs})`;
+          } else {
+            ctx.used.u32Ops.add(spec.op);
+            foldExpr = `${rtId(`u32_${spec.op}`)}(${lhs}, ${rhs})`;
+          }
+        }
+        return `${ind}let __res: ${tco.recordRetTy} = ${stsExpr(s.e, ctx)};\n${ind}while (__rf_top !== null) { __res = ${foldExpr}; __rf_top = __rf_top.prev; }\n${ind}return __res;\n`;
+      }
       if (
         ctx.natRepr !== 'u32' &&
         stsNatSubtreeMayOverflow(s.e, ctx.varMaxBounds, ctx.condRules) &&
@@ -8203,10 +8959,14 @@ function isPureStsArithExpr(e: Expr): boolean {
 
 function inlineStsPureScalarFns(fns: readonly Fn[]): Fn[] {
   let cur = [...fns];
+  const rfStepFns = new Set<string>();
+  for (const f of cur) {
+    if (f.rightFold?.k === 'call') rfStepFns.add(f.rightFold.stepFn);
+  }
   for (let pass = 0; pass < 3; pass++) {
     const rules = new Map<string, StsExprInlineRule>();
     for (const f of cur) {
-      if (f.recursive) continue;
+      if (f.recursive || rfStepFns.has(f.name)) continue;
       if (f.ret.k !== 'nat' && f.ret.k !== 'u32') continue;
       if (f.params.some((p) => p.ty.k !== 'nat' && p.ty.k !== 'u32' && p.ty.k !== 'bool')) continue;
       if (f.body.k === 'ret' && isPureStsArithExpr(f.body.e)) {
@@ -8287,6 +9047,29 @@ function hoistStsTernaryOperands(f: Fn, condRules: ReadonlyMap<string, StsCondIn
           const lets: { n: string; ty: Ty; e: Expr }[] = [];
           const args = s.e.args.map((a) => hoistInStrictExpr(a, lets));
           return wrapLets(lets, { k: 'ret', e: { ...s.e, args } });
+        }
+        if (f.rightFold !== undefined && matchRightFoldStep(s.e, f.name, f.rightFold) !== null) {
+          const lets: { n: string; ty: Ty; e: Expr }[] = [];
+          const rfRecIdx = f.rightFold.recIdx;
+          if (s.e.k === 'call') {
+            const args = s.e.args.map((a, idx) =>
+              idx === rfRecIdx && a.k === 'call'
+                ? { ...a, args: a.args.map((sa) => hoistInStrictExpr(sa, lets)) }
+                : hoistInStrictExpr(a, lets),
+            );
+            return wrapLets(lets, { k: 'ret', e: { ...s.e, args } });
+          }
+          if (s.e.k === 'natbin' || s.e.k === 'u32bin') {
+            const a =
+              rfRecIdx === 0 && s.e.a.k === 'call'
+                ? { ...s.e.a, args: s.e.a.args.map((sa) => hoistInStrictExpr(sa, lets)) }
+                : hoistInStrictExpr(s.e.a, lets);
+            const b =
+              rfRecIdx === 1 && s.e.b.k === 'call'
+                ? { ...s.e.b, args: s.e.b.args.map((sa) => hoistInStrictExpr(sa, lets)) }
+                : hoistInStrictExpr(s.e.b, lets);
+            return wrapLets(lets, { k: 'ret', e: { ...s.e, a, b } });
+          }
         }
         const lets: { n: string; ty: Ty; e: Expr }[] = [];
         const bodyExpr = hoistInStrictExpr(s.e, lets);
@@ -8560,6 +9343,22 @@ function emitSts(
           return;
         }
       }
+      if (ownerFn.rightFold !== undefined) {
+        const step = matchRightFoldStep(s.e, ownerFn.name, ownerFn.rightFold);
+        if (step !== null) {
+          if (
+            ownerFn.rightFold.k === 'call' &&
+            fnByName.has(ownerFn.rightFold.stepFn) &&
+            !liveFnNames.has(ownerFn.rightFold.stepFn)
+          ) {
+            liveFnNames.add(ownerFn.rightFold.stepFn);
+            reachQueue.push(ownerFn.rightFold.stepFn);
+          }
+          for (const ce of step.capturedExprs) markCallsInExpr(ce);
+          for (const arg of step.selfArgs) markCallsInExpr(arg);
+          return;
+        }
+      }
       markCallsInExpr(s.e);
     } else if (s.k === 'let') {
       markCallsInExpr(s.e);
@@ -8603,7 +9402,9 @@ function emitSts(
     if (f.tailRecursive) {
       const tcoParams = f.additiveAcc !== undefined ? [...f.params, f.additiveAcc] : f.params;
       const accDecl =
-        f.additiveAcc !== undefined ? `  let ${f.additiveAcc.name}: ${stsTy(f.additiveAcc.ty, tyCtx)} = 0;\n` : '';
+        f.additiveAcc !== undefined
+          ? `  let ${f.additiveAcc.name}: ${stsTy(f.additiveAcc.ty, tyCtx)} = ${f.additiveAcc.ty.k === 'u32' ? (f.additiveAcc.init ?? 0) >>> 0 : (f.additiveAcc.init ?? 0)};\n`
+          : '';
       if (f.additiveAcc !== undefined) {
         varMaxBounds.set(
           f.additiveAcc.name,
@@ -8755,6 +9556,18 @@ function emitSts(
         };
         const trmcDecls = `  let __trmc_head: List<${elTy}> = NIL;\n  let __trmc_last: { $: "Con"; head: ${elTy}; tail: List<${elTy}> } | null = null;\n`;
         fnOut += `\n${checkFreeDoc}${exp}function ${id(f.name)}(${paramsStr}): ${retTy} {\n${trmcDecls}  tail: for (;;) {\n${stsStmt(f.body, '    ', trmcTco, trmcCtx)}  }\n}\n`;
+      } else if (customBody === null && f.rightFold !== undefined) {
+        const rfTyName = `__Rf_${id(f.name)}`;
+        const rfFields = f.rightFold.captured.map((c, i) => `readonly a${i}: ${stsTy(c.ty, tyCtx)}; `).join('');
+        const rfTypeDecl = `type ${rfTyName} = { ${rfFields}readonly prev: ${rfTyName} | null };\n`;
+        const rfCtx: StsEmitCtx = { ...fnCtx, u32VarMap: new Map() };
+        const rfTco: TcoCtx = {
+          name: f.name,
+          params: f.params,
+          rightFold: f.rightFold,
+          recordRetTy: rawRet,
+        };
+        fnOut += `\n${rfTypeDecl}${checkFreeDoc}${exp}function ${id(f.name)}(${paramsStr}): ${retTy} {\n  let __rf_top: ${rfTyName} | null = null;\n  tail: for (;;) {\n${stsStmt(f.body, '    ', rfTco, rfCtx)}  }\n}\n`;
       } else {
         fnOut += `\n${checkFreeDoc}${exp}function ${id(f.name)}(${paramsStr}): ${retTy} {\n${hoisted}${customBody ?? stsStmt(f.body, '  ', null, fnCtx)}}\n`;
       }
@@ -8849,7 +9662,9 @@ function emitTs(p: Program, module: string | null = null): string {
     if (f.tailRecursive) {
       const tcoParams = f.additiveAcc !== undefined ? [...f.params, f.additiveAcc] : f.params;
       const accDecl =
-        f.additiveAcc !== undefined ? `  let ${f.additiveAcc.name}: ${tsTy(f.additiveAcc.ty)} = 0;\n` : '';
+        f.additiveAcc !== undefined
+          ? `  let ${f.additiveAcc.name}: ${tsTy(f.additiveAcc.ty)} = ${f.additiveAcc.ty.k === 'u32' ? (f.additiveAcc.init ?? 0) >>> 0 : (f.additiveAcc.init ?? 0)};\n`
+          : '';
       const tco: TcoCtx = { name: f.name, params: tcoParams };
       o += `\nexport function ${id(f.name)}(${f.params.map((x) => `${x.name}: ${tsTy(x.ty)}`).join(', ')}): ${tsTy(f.ret)} {\n${accDecl}  tail: for (;;) {\n${tsStmt(f.body, '    ', tco)}  }\n}\n`;
     } else if (f.trmc === true && f.ret.k === 'list') {
@@ -8874,6 +9689,13 @@ function emitTs(p: Program, module: string | null = null): string {
       const tco: TcoCtx = { name: f.name, params: f.params, optionTrmc: f.optionTrmc, recordRetTy: retTs };
       const trmcDecls = `  let __trmc_head: List<${elTy}> = NIL;\n  let __trmc_last: { $: "Con"; head: ${elTy}; tail: List<${elTy}> } | null = null;\n`;
       o += `\nexport function ${id(f.name)}(${f.params.map((x) => `${x.name}: ${tsTy(x.ty)}`).join(', ')}): ${retTs} {\n${trmcDecls}  tail: for (;;) {\n${tsStmt(f.body, '    ', tco)}  }\n}\n`;
+    } else if (f.rightFold !== undefined) {
+      const retTs = tsTy(f.ret);
+      const rfTyName = `__Rf_${id(f.name)}`;
+      const rfFields = f.rightFold.captured.map((c, i) => `readonly a${i}: ${tsTy(c.ty)}; `).join('');
+      const rfTypeDecl = `type ${rfTyName} = { ${rfFields}readonly prev: ${rfTyName} | null };\n`;
+      const tco: TcoCtx = { name: f.name, params: f.params, rightFold: f.rightFold, recordRetTy: retTs };
+      o += `\n${rfTypeDecl}export function ${id(f.name)}(${f.params.map((x) => `${x.name}: ${tsTy(x.ty)}`).join(', ')}): ${retTs} {\n  let __rf_top: ${rfTyName} | null = null;\n  tail: for (;;) {\n${tsStmt(f.body, '    ', tco)}  }\n}\n`;
     } else {
       o += `\nexport function ${id(f.name)}(${f.params.map((x) => `${x.name}: ${tsTy(x.ty)}`).join(', ')}): ${tsTy(f.ret)} {\n${tsStmt(f.body, '  ', null)}}\n`;
     }
@@ -8988,6 +9810,8 @@ function goNatUnFn(op: NatUnOp): string {
       return 'natSumSq';
     case 'tetra':
       return 'natTetra';
+    case 'prefix_xor':
+      return 'natPrefixXor';
     case 'popcount':
       return 'natPopcount';
     case 'ctz_z0':
@@ -9170,6 +9994,9 @@ function goNatHelpers(ops: ReadonlySet<NatBinOp | NatUnOp>): string {
   if (ops.has('tetra'))
     out +=
       'func natTetra(a uint64) uint64 { if a <= 1 { return 0 }; if a > 119086 { panic("Nat past 2^48") }; var p uint64; if (a & 1) == 0 { p = (a >> 1) * (a - 1) } else { p = a * ((a - 1) >> 1) }; q := a + 1; if p%3 == 0 { return (p / 3) * q }; return p * (q / 3) }\n';
+  if (ops.has('prefix_xor'))
+    out +=
+      'func natPrefixXor(a uint64) uint64 { switch a & 3 { case 0: return 0; case 1: return a - 1; case 2: return 1; default: return a } }\n';
   if (ops.has('sub')) out += 'func natSub(a, b uint64) uint64 { if a > b { return a - b }; return 0 }\n';
   if (ops.has('mul') || ops.has('tri') || ops.has('pow') || ops.has('geom'))
     out +=
@@ -9255,7 +10082,10 @@ ${goNatHelpers(p.natOps)}${goU32Helpers(p.u32Ops)}`;
     goReads(f.body, used);
     if (f.tailRecursive) {
       const tcoParams = f.additiveAcc !== undefined ? [...f.params, f.additiveAcc] : f.params;
-      const accDecl = f.additiveAcc !== undefined ? `\tvar ${f.additiveAcc.name} ${goTy(f.additiveAcc.ty)} = 0\n` : '';
+      const accDecl =
+        f.additiveAcc !== undefined
+          ? `\tvar ${f.additiveAcc.name} ${goTy(f.additiveAcc.ty)} = ${f.additiveAcc.ty.k === 'u32' ? (f.additiveAcc.init ?? 0) >>> 0 : (f.additiveAcc.init ?? 0)}\n`
+          : '';
       const tco: TcoCtx = { name: f.name, params: tcoParams };
       out += `\nfunc ${goName('Fn', f.name)}(${f.params.map((x) => `${x.name} ${goTy(x.ty)}`).join(', ')}) ${goTy(f.ret)} {\n${accDecl}tail:\n\tfor {\n${goStmt(f.body, used, '\t\t', tco)}\t}\n}\n`;
     } else {
@@ -10063,7 +10893,10 @@ function emitBook({
     const supportsRecTrmc =
       target.kind === 'sts-module' || target.kind === 'ts-module' || target.kind === 'rust-module';
     const runtimeCallsOf = (fnItem: Fn): Set<string> => {
-      if (!supportsRecTrmc || (fnItem.recordTrmc === undefined && fnItem.optionTrmc === undefined)) {
+      if (
+        !supportsRecTrmc ||
+        (fnItem.recordTrmc === undefined && fnItem.optionTrmc === undefined && fnItem.rightFold === undefined)
+      ) {
         return new Set(calls(fnItem.body));
       }
       const acc = new Set<string>();
@@ -10088,6 +10921,15 @@ function emitBook({
             const step = matchOptionTrmcStep(st.e, fnItem.name, fnItem.optionTrmc);
             if (step !== null) {
               walkE(step.elem);
+              for (const arg of step.selfArgs) walkE(arg);
+              return;
+            }
+          }
+          if (fnItem.rightFold !== undefined) {
+            const step = matchRightFoldStep(st.e, fnItem.name, fnItem.rightFold);
+            if (step !== null) {
+              if (fnItem.rightFold.k === 'call') acc.add(fnItem.rightFold.stepFn);
+              for (const ce of step.capturedExprs) walkE(ce);
               for (const arg of step.selfArgs) walkE(arg);
               return;
             }

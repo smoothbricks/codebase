@@ -30,7 +30,8 @@ export type CNatBinOp =
   | 'shr'
   | 'pow'
   | 'geom';
-export type CNatUnOp = 'double' | 'tri' | 'sum_sq' | 'tetra' | 'popcount' | 'ctz_z0' | 'ctz_z64' | 'bit_len' | 'log2';
+export type CNatUnOp =
+  'double' | 'tri' | 'sum_sq' | 'tetra' | 'prefix_xor' | 'popcount' | 'ctz_z0' | 'ctz_z64' | 'bit_len' | 'log2';
 export type CU32BinOp = 'add' | 'sub' | 'mul' | 'div' | 'mod' | 'bit_and' | 'bit_or' | 'bit_xor' | 'min' | 'max';
 export type CU32UnOp = 'inc' | 'not' | 'shl1' | 'shr1';
 export type CU32ShiftOp = 'shl' | 'shr';
@@ -73,7 +74,7 @@ export type CFn = {
   body: CStmt;
   recursive: boolean;
   tailRecursive: boolean;
-  additiveAcc?: CParam;
+  additiveAcc?: CParam & { init?: number };
 };
 
 export type CCtorField = { name: string; ty: CTy };
@@ -412,6 +413,11 @@ function cNatHelpers(ops: ReadonlySet<CNatBinOp | CNatUnOp>): string {
   if (ops.has('tetra')) {
     parts.push(
       'static inline uint64_t bend_nat_tetra(uint64_t a) {\n  if (a <= UINT64_C(1)) return UINT64_C(0);\n  uint64_t p = (a & UINT64_C(1)) == UINT64_C(0) ? (a >> 1) * (a - UINT64_C(1)) : a * ((a - UINT64_C(1)) >> 1);\n  uint64_t q = a + UINT64_C(1);\n  return (p % UINT64_C(3)) == UINT64_C(0) ? (p / UINT64_C(3)) * q : p * (q / UINT64_C(3));\n}',
+    );
+  }
+  if (ops.has('prefix_xor')) {
+    parts.push(
+      'static inline uint64_t bend_nat_prefix_xor(uint64_t a) {\n  switch (a & UINT64_C(3)) {\n    case UINT64_C(0): return UINT64_C(0);\n    case UINT64_C(1): return a - UINT64_C(1);\n    case UINT64_C(2): return UINT64_C(1);\n    default: return a;\n  }\n}',
     );
   }
   if (ops.has('sub')) {
@@ -1276,7 +1282,7 @@ ${initLines}
       const tcoParams = f.additiveAcc !== undefined ? [...f.params, f.additiveAcc] : f.params;
       const accInit =
         f.additiveAcc !== undefined
-          ? `  ${cTy(f.additiveAcc.ty)} ${cVar(f.additiveAcc.name)} = ${f.additiveAcc.ty.k === 'u32' ? 'UINT32_C(0)' : 'UINT64_C(0)'};\n`
+          ? `  ${cTy(f.additiveAcc.ty)} ${cVar(f.additiveAcc.name)} = ${f.additiveAcc.ty.k === 'u32' ? `UINT32_C(${(f.additiveAcc.init ?? 0) >>> 0})` : `UINT64_C(${f.additiveAcc.init ?? 0})`};\n`
           : '';
       const tco: CTcoCtx = { name: f.name, params: tcoParams };
       fnDefs.push(

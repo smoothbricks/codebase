@@ -3588,3 +3588,339 @@ test('compiles TRMA (append & diff-list prefix builders), multi-field Record-TRM
     }
   });
 });
+
+test('Wave 5: folds Peano prefix-XOR and shifted range-XOR to O(1) NoThrow<CheckFree<UInt32>> across backends and rejects mutants', async () => {
+  await withTempDir(async (dir) => {
+    const bendPath = join(dir, 'wave5_prefix_xor.bend');
+    const stsU32Path = join(dir, 'wave5_prefix_xor_u32.ts');
+    const stsF64Path = join(dir, 'wave5_prefix_xor_f64.ts');
+    const rsPath = join(dir, 'wave5_prefix_xor.rs');
+    const cPath = join(dir, 'wave5_prefix_xor.c');
+    writeFileSync(
+      bendPath,
+      `import Base
+
+def odd(n: Nat) -> Bool:
+  match n:
+    case 0n:
+      False{}
+    case 1n+p:
+      Bool.not(odd(p))
+
+def half(n: Nat) -> Nat:
+  match n:
+    case 0n:
+      0n
+    case 1n+0n:
+      0n
+    case 1n+1n+p:
+      1n+half(p)
+
+def bit_of(b: Bool) -> Nat:
+  match b:
+    case False{}:
+      0n
+    case True{}:
+      1n
+
+def bit_xor_go(+k: Nat, +a: Nat, +b: Nat) -> Nat:
+  match k:
+    case 0n:
+      0n
+    case 1n+kp:
+      Nat.add(bit_of(Bool.xor(odd(a), odd(b))), Nat.mul(2n, bit_xor_go(kp, half(a), half(b))))
+
+def bit_xor(+a: Nat, +b: Nat) -> Nat:
+  bit_xor_go(Nat.add(a, b), a, b)
+
+def xor_below(+n: Nat) -> Nat:
+  match n:
+    case 0n:
+      0n
+    case 1n+p:
+      bit_xor(p, xor_below(p))
+
+def xor_upto(+n: Nat) -> Nat:
+  match n:
+    case 0n:
+      0n
+    case 1n+p:
+      bit_xor(1n+p, xor_upto(p))
+
+def xor_range(+count: Nat, +start: Nat) -> Nat:
+  match count:
+    case 0n:
+      0n
+    case 1n+p:
+      bit_xor(Nat.add(start, p), xor_range(p, start))
+
+def xor_const(n: Nat) -> Nat:
+  match n:
+    case 0n:
+      7n
+    case 1n+p:
+      bit_xor(13n, xor_const(p))
+
+def mutant_scaled_xor(+n: Nat) -> Nat:
+  match n:
+    case 0n:
+      0n
+    case 1n+p:
+      bit_xor(Nat.mul(2n, p), mutant_scaled_xor(p))
+
+law wave5_xor_sanity:
+  {(xor_below(4n), xor_upto(3n), xor_range(4n, 0n), xor_const(1n), mutant_scaled_xor(3n)) == (0n, 0n, 0n, 10n, 6n) : Nat & Nat & Nat & Nat & Nat}
+
+def wave5_xor_sanity():
+  {==}
+`,
+      'utf8',
+    );
+
+    const fns = 'xor_below,xor_upto,xor_range,xor_const,mutant_scaled_xor';
+    await run([
+      bendPath,
+      '--sts-module',
+      stsU32Path,
+      '--nat-repr',
+      'u32',
+      '--proven-kernel',
+      '--fns',
+      fns,
+      '--laws',
+      'wave5_xor_sanity',
+    ]);
+    await run([bendPath, '--sts-module', stsF64Path, '--proven-kernel', '--fns', fns, '--laws', 'wave5_xor_sanity']);
+    await run([bendPath, '--rust-module', rsPath, '--proven-kernel', '--fns', fns, '--laws', 'wave5_xor_sanity']);
+    await run([bendPath, '--c-module', cPath, '--proven-kernel', '--fns', fns, '--laws', 'wave5_xor_sanity']);
+
+    const stsU32Src = readFileSync(stsU32Path, 'utf8');
+    const rsSrc = readFileSync(rsPath, 'utf8');
+    const cSrc = readFileSync(cPath, 'utf8');
+
+    for (const fnName of ['xor_below', 'xor_upto', 'xor_range', 'xor_const']) {
+      const fnBody = stsU32Src.split(`export function ${fnName}(`)[1]?.split('\n}\n')[0] ?? '';
+      expect(fnBody).toContain('NoThrow<CheckFree<UInt32>>');
+      expect(fnBody).not.toContain('tail: for (;;)');
+      expect(fnBody).not.toContain(`${fnName}(`);
+    }
+    // Mutant scaled XOR (2*p) must NOT mis-fold to prefix_xor(n), and instead promotes cleanly to an O(1)-stack XOR loop!
+    const mutBody = stsU32Src.split('export function mutant_scaled_xor(')[1]?.split('\n}\n')[0] ?? '';
+    expect(mutBody).not.toContain('nat_prefix_xor');
+    expect(mutBody).toContain('tail: for (;;)');
+
+    expect(rsSrc).toContain('nat_prefix_xor');
+    expect(cSrc).toContain('bend_nat_prefix_xor');
+
+    const modU32: unknown = await import(stsU32Path);
+    const modF64: unknown = await import(stsF64Path);
+    const xorBelowU32 = getExportFn(modU32, 'xor_below');
+    const xorUptoU32 = getExportFn(modU32, 'xor_upto');
+    const xorRangeU32 = getExportFn(modU32, 'xor_range');
+    const xorConstU32 = getExportFn(modU32, 'xor_const');
+    const mutXorU32 = getExportFn(modU32, 'mutant_scaled_xor');
+    const xorBelowF64 = getExportFn(modF64, 'xor_below');
+
+    let running = 0;
+    let runningMut = 0;
+    for (let n = 0; n <= 72; n++) {
+      expect(xorBelowU32(n)).toBe(running >>> 0);
+      expect(xorBelowF64(n)).toBe(running);
+      expect(mutXorU32(n)).toBe(runningMut >>> 0);
+      expect(xorConstU32(n)).toBe((n & 1) === 0 ? 7 : 7 ^ 13);
+      running ^= n;
+      expect(xorUptoU32(n)).toBe(running >>> 0);
+      runningMut ^= 2 * n;
+    }
+
+    for (let start = 0; start <= 19; start++) {
+      let rAcc = 0;
+      for (let count = 0; count <= 25; count++) {
+        expect(xorRangeU32(count, start)).toBe(rAcc >>> 0);
+        rAcc ^= start + count;
+      }
+    }
+
+    // O(1) evaluation at n = 1,000,000,000 (10^9 mod 4 === 0 -> 0; 10^9 + 1 mod 4 === 1 -> 10^9)
+    expect(xorBelowU32(1_000_000_000)).toBe(0);
+    expect(xorBelowU32(1_000_000_001)).toBe(1_000_000_000);
+    // Above 2^32 in Safe-Nat f64 mode: 2^40 + 1 = 1099511627777 (mod 4 === 1 -> 1099511627776)
+    expect(xorBelowF64(1_099_511_627_777)).toBe(1_099_511_627_776);
+
+    const scriptc = findTool('scriptc');
+    if (scriptc !== null) {
+      const llPath = join(dir, 'wave5_prefix_xor.ll');
+      const sc = spawnSync(
+        scriptc,
+        ['build', stsU32Path, '--tier', 'static-only', '--keep-exports', '--emit=llvm', '-o', llPath],
+        { encoding: 'utf8' },
+      );
+      expect(sc.status).toBe(0);
+      expect(sc.stderr).not.toContain('SC6101');
+    }
+  });
+});
+
+test('Wave 5: promotes associative/absorbent monoid right-folds with O(1) early-exit and lowers filtered Right-Fold loops without mis-reordering non-associative folds', async () => {
+  await withTempDir(async (dir) => {
+    const bendPath = join(dir, 'wave5_monoid_rf.bend');
+    const stsPath = join(dir, 'wave5_monoid_rf.ts');
+    const rsPath = join(dir, 'wave5_monoid_rf.rs');
+    writeFileSync(
+      bendPath,
+      `import Base
+
+type Pick is Data:
+  PNone{}
+  PSome{val: Nat}
+
+def mul_if(keep: Bool, x: U32, rest: U32) -> U32:
+  match keep:
+    case True{}:
+      U32.mul(x, rest)
+    case False{}:
+      rest
+
+def prod_kept(xs: List<U32>, +skip: U32) -> U32:
+  match xs:
+    case Nil{}:
+      1
+    case Con{+h, t}:
+      mul_if(U32.is_ne(h, skip), h, prod_kept(t, skip))
+
+def min_u32(xs: List<U32>) -> U32:
+  match xs:
+    case Nil{}:
+      4294967295
+    case Con{h, t}:
+      U32.min(h, min_u32(t))
+
+def max_u32(xs: List<U32>) -> U32:
+  match xs:
+    case Nil{}:
+      0
+    case Con{h, t}:
+      U32.max(h, max_u32(t))
+
+def band_u32(xs: List<U32>) -> U32:
+  match xs:
+    case Nil{}:
+      4294967295
+    case Con{h, t}:
+      U32.and(h, band_u32(t))
+
+def bor_u32(xs: List<U32>) -> U32:
+  match xs:
+    case Nil{}:
+      0
+    case Con{h, t}:
+      U32.or(h, bor_u32(t))
+
+def pick_lt(+x: Nat, +y: Nat, b: Bool) -> Pick:
+  match b:
+    case True{}:
+      PSome{x}
+    case False{}:
+      PSome{y}
+
+def pick_y(+x: Nat, r: Pick) -> Pick:
+  match r:
+    case PNone{}:
+      PSome{x}
+    case PSome{+y}:
+      pick_lt(x, y, Nat.is_lt(x, y))
+
+def pick_x(+x: Nat, ok: Bool, r: Pick) -> Pick:
+  match ok:
+    case True{}:
+      pick_y(x, r)
+    case False{}:
+      r
+
+def pick_min_above(xs: List<Nat>, +floor: Nat) -> Pick:
+  match xs:
+    case Nil{}:
+      PNone{}
+    case Con{+h, t}:
+      pick_x(h, Nat.is_le(floor, h), pick_min_above(t, floor))
+
+def non_assoc_sub_fold(xs: List<Nat>) -> Nat:
+  match xs:
+    case Nil{}:
+      0n
+    case Con{h, t}:
+      Nat.sub(h, non_assoc_sub_fold(t))
+
+law wave5_monoid_sanity:
+  {(prod_kept([3, 99, 5], 99), min_u32([7, 2, 9]), max_u32([7, 9, 2]), band_u32([7, 3]), bor_u32([4, 1]), pick_min_above([2n, 8n, 5n], 4n), non_assoc_sub_fold([10n, 3n, 1n])) == (15, 2, 9, 3, 5, PSome{5n}, 8n) : U32 & U32 & U32 & U32 & U32 & Pick & Nat}
+
+def wave5_monoid_sanity():
+  {==}
+`,
+      'utf8',
+    );
+
+    const fns = 'prod_kept,min_u32,max_u32,band_u32,bor_u32,pick_min_above,non_assoc_sub_fold';
+    await run([bendPath, '--sts-module', stsPath, '--proven-kernel', '--fns', fns, '--laws', 'wave5_monoid_sanity']);
+    await run([bendPath, '--rust-module', rsPath, '--proven-kernel', '--fns', fns, '--laws', 'wave5_monoid_sanity']);
+
+    const stsSrc = readFileSync(stsPath, 'utf8');
+    const rsSrc = readFileSync(rsPath, 'utf8');
+    for (const fnName of [
+      'prod_kept',
+      'min_u32',
+      'max_u32',
+      'band_u32',
+      'bor_u32',
+      'pick_min_above',
+      'non_assoc_sub_fold',
+    ]) {
+      const stsFn = stsSrc.split(`export function ${fnName}(`)[1]?.split('\n}\n')[0] ?? '';
+      expect(stsFn).toContain('tail: for (;;)');
+      expect(stsFn).not.toContain(`${fnName}(`);
+
+      const rsFn = rsSrc.split(`pub fn ${fnName}(`)[1]?.split('\n}\n')[0] ?? '';
+      expect(rsFn).toContain('loop {');
+      expect(rsFn).not.toContain(`${fnName}(`);
+    }
+
+    const mod: unknown = await import(stsPath);
+    const prodKept = getExportFn(mod, 'prod_kept');
+    const minU32 = getExportFn(mod, 'min_u32');
+    const maxU32 = getExportFn(mod, 'max_u32');
+    const bandU32 = getExportFn(mod, 'band_u32');
+    const borU32 = getExportFn(mod, 'bor_u32');
+    const pickMinAbove = getExportFn(mod, 'pick_min_above');
+    const nonAssocSubFold = getExportFn(mod, 'non_assoc_sub_fold');
+
+    type NumList = { readonly $: 'Nil' } | { readonly $: 'Con'; readonly head: number; readonly tail: NumList };
+    const toList = (arr: readonly number[]): NumList => {
+      let l: NumList = { $: 'Nil' };
+      for (let i = arr.length - 1; i >= 0; i--) {
+        l = { $: 'Con', head: arr[i] ?? 0, tail: l };
+      }
+      return l;
+    };
+
+    expect(prodKept(toList([3, 99, 5, 7]), 99)).toBe(105);
+    // 100,000-element list with absorbent 0 at index 1 (and absorbent 0xffffffff for max/bor) -> zero stack overflow + instant O(1) short-circuit
+    let bigTail: NumList = { $: 'Nil' };
+    for (let i = 100_000; i >= 1; i--) {
+      bigTail = { $: 'Con', head: (i % 97) + 2, tail: bigTail };
+    }
+    const zeroHeadList: NumList = { $: 'Con', head: 7, tail: { $: 'Con', head: 0, tail: bigTail } };
+    const maxHeadList: NumList = { $: 'Con', head: 7, tail: { $: 'Con', head: 0xffff_ffff, tail: bigTail } };
+    expect(prodKept(zeroHeadList, 999)).toBe(0);
+    expect(minU32(zeroHeadList)).toBe(0);
+    expect(bandU32(zeroHeadList)).toBe(0);
+    expect(maxU32(maxHeadList)).toBe(0xffff_ffff);
+    expect(borU32(maxHeadList)).toBe(0xffff_ffff);
+
+    // Filtered Right-Fold on 100,000 elements where only a handful >= 98 pass the filter
+    expect(pickMinAbove(bigTail, 98)).toEqual({ $: 'PSome', val: 98 });
+    expect(pickMinAbove(bigTail, 500)).toEqual({ $: 'PNone' });
+
+    // Non-associative subtraction fold MUST preserve exact right-to-left evaluation: 10 - (3 - (1 - 0)) = 8 (NOT ((10 - 3) - 1) = 6)
+    expect(nonAssocSubFold(toList([10, 3, 1]))).toBe(8);
+  });
+});
