@@ -30,14 +30,14 @@ import {
   ENTRY_TYPE_SPAN_START,
   ENTRY_TYPE_TRACE,
   ENTRY_TYPE_WARN,
-} from '../lib/schema/systemSchema.js';
+} from '../../lib/schema/systemSchema.js';
 import {
   ENTRY_TYPE_NAMES as ARROW_ENTRY_TYPE_NAMES,
   entryCodeToKind,
   entryKindToCode,
   SpanArena,
   Utf8StringSlab,
-} from './arena.js';
+} from '../arena.js';
 import {
   arenaSliceToRecordBatch,
   type ArrowColumnData,
@@ -51,7 +51,7 @@ import {
   encodeRecordBatchesToIpcFile,
   encodeRecordBatchesToIpcStream,
   getUtf8Value,
-} from './arrow_ipc.js';
+} from '../arrow_ipc.js';
 import {
   advanceWatermarkKernel,
   align8Kernel,
@@ -98,11 +98,11 @@ import {
   sliceValidityBitmapKernel,
   validateArrowFileMagicKernel,
   validateIpcFrameHeaderKernel,
-} from './kernels.js';
-import { queryTrace, queryTraces, summarizeNumericValues } from './query_engine.js';
-import { instantiateWasmKernels } from './wasm-loader.js';
+} from '../kernels.js';
+import { queryTrace, queryTraces, summarizeNumericValues } from '../query_engine.js';
+import { instantiateWasmKernels } from '../wasm-loader.js';
 
-const PACKAGE_ROOT = resolve(import.meta.dir, '../..');
+const PACKAGE_ROOT = resolve(import.meta.dir, '../../..');
 const REPO_ROOT = resolve(PACKAGE_ROOT, '../..');
 
 function buildEnvRecord(): Record<string, string> {

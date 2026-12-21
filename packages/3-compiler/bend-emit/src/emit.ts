@@ -2,12 +2,12 @@
 import { readFileSync } from 'node:fs';
 import { basename } from 'node:path';
 import * as Bend from '../vendor/bend2/bend.js';
+import { emitGo, emitRunner } from './backends/go.js';
+import { emitRust } from './backends/rust.js';
+import { emitSts } from './backends/sts.js';
+import { emitGoose, emitTs } from './backends/ts-goose.js';
 import { blake3Hex } from './blake3.js';
 import { type CompileBitcodeOptions, compileCToBitcode, emitC11, resolveCPrefix } from './c-emit.js';
-import { emitGo, emitRunner } from './emit-go.js';
-import { emitRust } from './emit-rust.js';
-import { emitSts } from './emit-sts.js';
-import { emitGoose, emitTs } from './emit-ts-goose.js';
 import {
   adtCtors,
   baseCtorsOf,
@@ -19,7 +19,7 @@ import {
   INTRINSIC,
   verifyUsedBaseNatIntrinsics,
   verifyUsedBaseU32Intrinsics,
-} from './frontend.js';
+} from './phases/frontend.js';
 import {
   type AdtTy,
   BEND_REVISION,
@@ -49,14 +49,15 @@ import {
   tyName,
   type U32Op,
   type Val,
-} from './ir.js';
+} from './phases/ir.js';
 import {
   lower,
   matchOptionTrmcStep,
   matchRecordTrmcStmt,
   matchRightFoldStep,
   pruneLiveLoweredFns,
-} from './loop-superopt.js';
+} from './phases/loop-superopt.js';
+import type { StsNatRepr } from './phases/sts-analysis.js';
 import {
   generateSkeletons,
   isProofDef,
@@ -65,7 +66,6 @@ import {
   type SkeletonOptions,
   type SkeletonResult,
 } from './skeleton.js';
-import type { StsNatRepr } from './sts-analysis.js';
 
 export type { CompileBitcodeOptions, SkeletonDef, SkeletonLeafCounts, SkeletonOptions, SkeletonResult, StsNatRepr };
 export { BEND_REVISION, compileCToBitcode, Refused };

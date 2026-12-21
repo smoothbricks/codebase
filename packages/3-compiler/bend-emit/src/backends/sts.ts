@@ -1,6 +1,6 @@
 // Scoped TypeScript (--sts-module) and Production TypeScript (--proven-kernel --ts-module) code emitter.
-import { simplifyLinearNatExpr } from './canonical-superopt.js';
-import { adtCtors, ctorInfoFor } from './frontend.js';
+import { simplifyLinearNatExpr } from '../phases/canonical-superopt.js';
+import { adtCtors, ctorInfoFor } from '../phases/frontend.js';
 import {
   type Arm,
   BEND_REVISION,
@@ -27,14 +27,14 @@ import {
   type Ty,
   tyName,
   type U32Op,
-} from './ir.js';
+} from '../phases/ir.js';
 import {
   type MatchedRecordTrmcStep,
   matchOptionTrmcStep,
   matchRecordTrmcStmt,
   matchRightFoldStep,
-} from './loop-superopt.js';
-import { structuralNatTailOrPolyMulti, verifyMultiNatExprCandidate } from './recurrence-superopt.js';
+} from '../phases/loop-superopt.js';
+import { structuralNatTailOrPolyMulti, verifyMultiNatExprCandidate } from '../phases/recurrence-superopt.js';
 import {
   canEvalModU32,
   canSingleCheckMonotoneF64,
@@ -56,7 +56,7 @@ import {
   stsU32Helpers,
   type StsUsedHelpers,
   u32ModMaskExpr,
-} from './sts-analysis.js';
+} from '../phases/sts-analysis.js';
 
 function stsU32Operand(e: Expr, ctx: StsEmitCtx): string {
   return isGuaranteedStsU32Expr(e, ctx) ? stsExpr(e, ctx) : `((${stsExpr(e, ctx)}) >>> 0)`;

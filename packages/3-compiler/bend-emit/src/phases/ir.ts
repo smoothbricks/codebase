@@ -1,6 +1,6 @@
 // Canonical Bend IR types, shared compiler session state, and pure AST queries/rewrites.
-import * as Bend from '../vendor/bend2/bend.js';
-import type { CU32Op } from './c-emit.js';
+import * as Bend from '../../vendor/bend2/bend.js';
+import type { CU32Op } from '../c-emit.js';
 
 export type H = Bend.HTerm;
 

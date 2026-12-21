@@ -1,5 +1,5 @@
 // Coq/Goose model emitter and TypeScript law/corpus/machine driver emitter.
-import { adtCtors, baseCtorsOf, ctorInfoFor } from './frontend.js';
+import { adtCtors, baseCtorsOf, ctorInfoFor } from '../phases/frontend.js';
 import {
   type Arm,
   compilerState,
@@ -24,13 +24,13 @@ import {
   tyName,
   type U32Op,
   valExpr,
-} from './ir.js';
+} from '../phases/ir.js';
 import {
   type MatchedRecordTrmcStep,
   matchOptionTrmcStep,
   matchRecordTrmcStmt,
   matchRightFoldStep,
-} from './loop-superopt.js';
+} from '../phases/loop-superopt.js';
 
 function gsTy(t: Ty): string {
   switch (t.k) {

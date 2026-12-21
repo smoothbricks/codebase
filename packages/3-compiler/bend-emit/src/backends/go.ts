@@ -1,5 +1,5 @@
 // Go target emitter and multi-target differential conformance runner generator.
-import { adtCtors, baseCtorsOf } from './frontend.js';
+import { adtCtors, baseCtorsOf } from '../phases/frontend.js';
 import {
   type AdtTy,
   children,
@@ -21,7 +21,7 @@ import {
   tyName,
   type U32Op,
   valExpr,
-} from './ir.js';
+} from '../phases/ir.js';
 
 function goName(role: string, name: string): string {
   return /^[A-Za-z0-9_]+$/.test(name)

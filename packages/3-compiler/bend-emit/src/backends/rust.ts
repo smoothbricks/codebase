@@ -1,5 +1,5 @@
 // Rust target emitter (with single-use moves, Copy-field derefs, and direct Record-TRMC base construction).
-import { adtCtors, baseCtorsOf } from './frontend.js';
+import { adtCtors, baseCtorsOf } from '../phases/frontend.js';
 import {
   type Arm,
   children,
@@ -25,14 +25,14 @@ import {
   type U32Op,
   type Val,
   valExpr,
-} from './ir.js';
+} from '../phases/ir.js';
 import {
   collectMutatedLoopParams,
   type MatchedRecordTrmcStep,
   matchOptionTrmcStep,
   matchRecordTrmcStmt,
   matchRightFoldStep,
-} from './loop-superopt.js';
+} from '../phases/loop-superopt.js';
 
 function rsTy(t: Ty): string {
   switch (t.k) {

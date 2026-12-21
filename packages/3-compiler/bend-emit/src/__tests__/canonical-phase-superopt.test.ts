@@ -2,9 +2,9 @@ import { expect, test } from 'bun:test';
 import { spawnSync } from 'node:child_process';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { asObject, findTool, getExportFn, withTempDir } from './__tests__/sts-test-helpers.js';
-import { run } from './cli.js';
-import { checkBendFile } from './emit.js';
+import { run } from '../cli.js';
+import { checkBendFile } from '../emit.js';
+import { asObject, findTool, getExportFn, withTempDir } from './sts-test-helpers.js';
 
 test('folds affine-exponential (ones_mask / geom), degree-3 (sum_sq / tetra), and lazy Nat-coalescing (first) across u32, Safe-Nat, and scriptc', async () => {
   await withTempDir(async (dir) => {

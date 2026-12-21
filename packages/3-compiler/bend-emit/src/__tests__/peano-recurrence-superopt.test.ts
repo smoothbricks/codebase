@@ -2,9 +2,9 @@ import { expect, test } from 'bun:test';
 import { spawnSync } from 'node:child_process';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { asObject, findTool, getExportFn, strictTypeErrors, withTempDir } from './__tests__/sts-test-helpers.js';
-import { run } from './cli.js';
-import { checkBendFile } from './emit.js';
+import { run } from '../cli.js';
+import { checkBendFile } from '../emit.js';
+import { asObject, findTool, getExportFn, strictTypeErrors, withTempDir } from './sts-test-helpers.js';
 
 test('generalized repo Peano idioms fold to O(1) closed form and --proven-kernel --ts-module stays zero-dependency', async () => {
   await withTempDir(async (dir) => {

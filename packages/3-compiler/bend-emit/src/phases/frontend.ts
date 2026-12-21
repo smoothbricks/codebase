@@ -1,6 +1,7 @@
 // Bend2 elaborated-core frontend: type/term lifting, closure digests, and reference evaluator.
-import * as Bend from '../vendor/bend2/bend.js';
-import { blake3Hex } from './blake3.js';
+import * as Bend from '../../vendor/bend2/bend.js';
+import { blake3Hex } from '../blake3.js';
+import { defIsProven } from '../skeleton.js';
 import {
   type AdtTy,
   type Arm,
@@ -34,7 +35,6 @@ import {
   type U32ToNatOp,
   type U32UnOp,
 } from './ir.js';
-import { defIsProven } from './skeleton.js';
 
 export function tyOf(t0: H): Ty {
   let t = Bend.term_force(t0);
