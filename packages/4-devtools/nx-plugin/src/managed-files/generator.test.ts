@@ -17,6 +17,13 @@ import { assertNoManagedConflicts } from './tree.js';
 
 const repository = 'https://github.com/example/workspace.git';
 const projects: WorkspaceProjects = { library: { root: 'packages/library', targets: { build: {}, test: {} } } };
+const deployedProjects: WorkspaceProjects = {
+  library: {
+    root: 'packages/library',
+    tags: ['stage-deploy-target'],
+    targets: { deploy: { options: { command: 'wrangler deploy' } }, 'test-browser': {}, 'e2e-deployment': {} },
+  },
+};
 const temporaryRoots: string[] = [];
 afterEach(() => {
   for (const root of temporaryRoots.splice(0)) rmSync(root, { recursive: true, force: true });
@@ -80,7 +87,7 @@ describe('managed-files generator', () => {
       }));
       flushChanges(root, tree.listChanges());
       const generated = new FsTree(root, false);
-      await generate(generated);
+      await generate(generated, deployedProjects);
       const producer = renderPublishWorkflowYaml({
         repoName: 'example/workspace',
         actionsProvider,
@@ -173,15 +180,33 @@ describe('managed-files generator', () => {
 
   it('uses inferred graph targets rather than requiring explicit package target configuration', async () => {
     const tree = workspace();
-    await generate(tree, {
-      library: {
-        root: 'packages/library',
-        tags: ['stage-deploy-target'],
-        targets: { deploy: { options: { command: 'wrangler deploy' } }, 'test-browser': {}, 'e2e-deployment': {} },
-      },
+    const path = '.github/workflows/ci.yml';
+    const proof = [
+      '        run: smoo github-ci nx-smart --target e2e-deployment --mode run-many --stage "${{ needs.main.outputs.deployment-stage }}" --stream-output --name "E2E Tests (Deployed Stage)" --step 4',
+      `      ${INLINE_LOCAL_BEGIN}`,
+      '      - run: ./verify-stage "${{ needs.main.outputs.deployment-stage }}"',
+      `      ${INLINE_LOCAL_END}`,
+    ].join('\n');
+    const policy = [
+      '        id: managed-drift',
+      `        ${INLINE_LOCAL_BEGIN}`,
+      '        env:',
+      '          POLICY_MODE: strict',
+      `        ${INLINE_LOCAL_END}`,
+      '        run: smoo monorepo check --warn',
+      `      ${INLINE_LOCAL_BEGIN}`,
+      '      - run: ./report-drift "${{ steps.managed-drift.outputs.drifted }}"',
+      `      ${INLINE_LOCAL_END}`,
+    ].join('\n');
+    tree.write(path, `${policy}\n${proof}\n`);
+    await generate(tree, deployedProjects);
+    const workflow = tree.read(path, 'utf8') ?? '';
+    expect(workflow).toContain(proof);
+    expect(workflow.slice(0, workflow.indexOf('  pr-validation:'))).toContain(policy);
+    expect(Bun.YAML.parse(workflow)).toMatchObject({
+      jobs: { 'pr-validation': { needs: 'main' }, 'e2e-deployment': { needs: 'main' } },
     });
-    expect(tree.read('.github/workflows/ci.yml', 'utf8')).toContain('E2E Tests');
-    expect(tree.read('.github/workflows/ci.yml', 'utf8')).toContain('Browser Tests');
+    expect(workflow).toContain('Browser Tests');
     expect(tree.exists('.github/workflows/pr-preview-cleanup.yml')).toBe(true);
     expect(readJson<PackageJson>(tree, 'packages/library/package.json').nx?.targets).toBeUndefined();
   });
