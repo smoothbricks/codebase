@@ -971,6 +971,9 @@ def step_phase(+p: Phase) -> Phase:
 
 def div_const(+x: U32) -> U32:
   U32.div(x, 8)
+
+def div_const_nz(+x: U32) -> U32:
+  U32.div(x, 7)
 `,
       'utf8',
     );
@@ -978,7 +981,7 @@ def div_const(+x: U32) -> U32:
     await run([
       bendPath,
       '--fns',
-      'floor_cost,step_phase,div_const',
+      'floor_cost,step_phase,div_const,div_const_nz',
       '--code-only',
       '--nat-repr',
       'u32',
@@ -1004,7 +1007,8 @@ def div_const(+x: U32) -> U32:
     expect(src).toContain('switch (p_');
     expect(src).toContain('case 0:');
     expect(src).not.toContain('{ $: "Init" }');
-    // NonZero constant divisor lowers to u32_div_nz.
+    // Power-of-two U32.div(x, 8) strength-reduces to >>> 3; non-power-of-two NonZero divisor lowers to u32_div_nz.
+    expect(src).toContain('>>> 3');
     expect(src).toContain('u32_div_nz(');
     expect(strictTypeErrors(stsPath)).toEqual([]);
 
@@ -1012,12 +1016,14 @@ def div_const(+x: U32) -> U32:
     const floorCost = getExportFn(mod, 'floor_cost');
     const stepPhase = getExportFn(mod, 'step_phase');
     const divConst = getExportFn(mod, 'div_const');
+    const divConstNz = getExportFn(mod, 'div_const_nz');
     expect(floorCost(5, 20)).toBe(23);
     expect(floorCost(100, 10)).toBe(107);
     expect(stepPhase(0)).toBe(1);
     expect(stepPhase(1)).toBe(2);
     expect(stepPhase(2)).toBe(2);
     expect(divConst(64)).toBe(8);
+    expect(divConstNz(63)).toBe(9);
   });
 });
 
@@ -3922,5 +3928,321 @@ def wave5_monoid_sanity():
 
     // Non-associative subtraction fold MUST preserve exact right-to-left evaluation: 10 - (3 - (1 - 0)) = 8 (NOT ((10 - 3) - 1) = 6)
     expect(nonAssocSubFold(toList([10, 3, 1]))).toBe(8);
+  });
+});
+
+test('Wave 6: folds fuel-bounded Euclidean div/mod wrappers to O(1) NoThrow<CheckFree<...>>, fails closed on constant-fuel/zero-div mutants, and strength-reduces power-of-two mul/div/mod', async () => {
+  await withTempDir(async (dir) => {
+    const bendPath = join(dir, 'wave6_divmod.bend');
+    const stsSafePath = join(dir, 'wave6_divmod_safe.sts.ts');
+    const stsU32Path = join(dir, 'wave6_divmod_u32.sts.ts');
+    const rsPath = join(dir, 'wave6_divmod.rs');
+
+    writeFileSync(
+      bendPath,
+      `import Base
+
+def mux_nat(done: Bool, a: Nat, b: Nat) -> Nat:
+  match done:
+    case True{}:
+      a
+    case False{}:
+      b
+
+def rem_go(fuel: Nat, +r: Nat, +d: Nat) -> Nat:
+  match fuel:
+    case 0n:
+      r
+    case 1n+fp:
+      match d:
+        case 0n:
+          r
+        case 1n+dp:
+          mux_nat(Nat.is_lt(r, Nat.add(1n, dp)), r, rem_go(fp, Nat.sub(r, Nat.add(1n, dp)), Nat.add(1n, dp)))
+
+def euclid_rem(+a: Nat, b: Nat) -> Nat:
+  rem_go(Nat.add(1n, a), a, b)
+
+def quot_go(fuel: Nat, +r: Nat, +d: Nat, +acc: Nat) -> Nat:
+  match fuel:
+    case 0n:
+      acc
+    case 1n+fp:
+      mux_nat(Nat.is_lt(r, d), acc, quot_go(fp, Nat.sub(r, d), d, Nat.add(1n, acc)))
+
+def euclid_quot(+a: Nat, b: Nat) -> Nat:
+  match b:
+    case 0n:
+      0n
+    case 1n+bp:
+      quot_go(Nat.add(1n, a), a, Nat.add(1n, bp), 0n)
+
+def quot3_go(fuel: Nat, +r: Nat, +dp: Nat) -> Nat:
+  match fuel:
+    case 0n:
+      0n
+    case 1n+fp:
+      mux_nat(Nat.is_lt(r, Nat.add(1n, dp)), 0n, Nat.add(1n, quot3_go(fp, Nat.sub(r, Nat.add(1n, dp)), dp)))
+
+def euclid_quot_pred(+a: Nat, b: Nat) -> Nat:
+  match b:
+    case 0n:
+      0n
+    case 1n+bp:
+      quot3_go(a, a, bp)
+
+def mutant_fixed_fuel_rem(a: Nat, b: Nat) -> Nat:
+  rem_go(4n, a, b)
+
+def mutant_bad_zero_quot(+a: Nat, b: Nat) -> Nat:
+  match b:
+    case 0n:
+      1n
+    case 1n+bp:
+      quot_go(Nat.add(1n, a), a, Nat.add(1n, bp), 0n)
+
+def alg_nat_pow2(+x: Nat) -> Nat:
+  Nat.add(Nat.div(x, 8n), Nat.add(Nat.mod(x, 16n), Nat.sub(x, x)))
+
+def alg_u32_pow2(+u: U32) -> U32:
+  U32.add(U32.mul(u, 8), U32.add(U32.div(u, 32), U32.add(U32.mod(u, 64), U32.xor(u, u))))
+
+law wave6_divmod_sanity:
+  {(euclid_rem(17n, 5n), euclid_quot(17n, 5n), euclid_quot_pred(17n, 5n), mutant_fixed_fuel_rem(10n, 1n), mutant_bad_zero_quot(5n, 0n), alg_nat_pow2(25n), alg_u32_pow2(100)) == (2n, 3n, 3n, 6n, 1n, 12n, 839) : Nat & Nat & Nat & Nat & Nat & Nat & U32}
+
+def wave6_divmod_sanity():
+  {==}
+`,
+      'utf8',
+    );
+
+    const fns =
+      'euclid_rem,euclid_quot,euclid_quot_pred,mutant_fixed_fuel_rem,mutant_bad_zero_quot,alg_nat_pow2,alg_u32_pow2';
+    const goodFns = 'euclid_rem,euclid_quot,euclid_quot_pred,alg_nat_pow2,alg_u32_pow2';
+    await run([
+      bendPath,
+      '--sts-module',
+      stsSafePath,
+      '--proven-kernel',
+      '--fns',
+      fns,
+      '--laws',
+      'wave6_divmod_sanity',
+    ]);
+    await run([
+      bendPath,
+      '--sts-module',
+      stsU32Path,
+      '--proven-kernel',
+      '--nat-repr',
+      'u32',
+      '--fns',
+      goodFns,
+      '--laws',
+      'wave6_divmod_sanity',
+    ]);
+    await run([
+      bendPath,
+      '--rust-module',
+      rsPath,
+      '--proven-kernel',
+      '--fns',
+      goodFns,
+      '--laws',
+      'wave6_divmod_sanity',
+    ]);
+
+    const stsSafeSrc = readFileSync(stsSafePath, 'utf8');
+    expect(stsSafeSrc).toContain('& 15');
+    const stsU32Src = readFileSync(stsU32Path, 'utf8');
+    const rsSrc = readFileSync(rsPath, 'utf8');
+
+    expect(stsU32Src).not.toContain('rem_go');
+    expect(stsU32Src).not.toContain('quot_go');
+    expect(stsU32Src).not.toContain('quot3_go');
+    expect(rsSrc).not.toContain('rem_go');
+    expect(rsSrc).not.toContain('quot_go');
+    expect(rsSrc).not.toContain('quot3_go');
+
+    const rsAlgU32 = rsSrc.split('pub fn alg_u32_pow2(')[1]?.split('\n}\n')[0] ?? '';
+    expect(rsAlgU32).not.toContain('u32_div');
+    expect(rsAlgU32).not.toContain('u32_mod');
+    expect(rsAlgU32).not.toContain('u32_mul');
+    expect(rsAlgU32).not.toContain('u32_bit_xor');
+    const rsAlgNat = rsSrc.split('pub fn alg_nat_pow2(')[1]?.split('\n}\n')[0] ?? '';
+    expect(rsAlgNat).not.toContain('nat_div');
+    expect(rsAlgNat).not.toContain('nat_mod');
+    expect(rsAlgNat).not.toContain('nat_sub');
+
+    const safeMod: unknown = await import(stsSafePath);
+    const euclidRem = getExportFn(safeMod, 'euclid_rem');
+    const euclidQuot = getExportFn(safeMod, 'euclid_quot');
+    const euclidQuotPred = getExportFn(safeMod, 'euclid_quot_pred');
+    const mutantFixedFuelRem = getExportFn(safeMod, 'mutant_fixed_fuel_rem');
+    const mutantBadZeroQuot = getExportFn(safeMod, 'mutant_bad_zero_quot');
+    const algNatPow2 = getExportFn(safeMod, 'alg_nat_pow2');
+    const algU32Pow2 = getExportFn(safeMod, 'alg_u32_pow2');
+
+    for (let a = 0; a <= 24; a++) {
+      for (let b = 0; b <= 24; b++) {
+        const wantRem = b === 0 ? a : a % b;
+        const wantQuot = b === 0 ? 0 : Math.floor(a / b);
+        expect(euclidRem(a, b)).toBe(wantRem);
+        expect(euclidQuot(a, b)).toBe(wantQuot);
+        expect(euclidQuotPred(a, b)).toBe(wantQuot);
+      }
+    }
+
+    expect(euclidRem(1_000_000_007, 97)).toBe(1_000_000_007 % 97);
+    expect(euclidQuot(1_000_000_007, 97)).toBe(Math.floor(1_000_000_007 / 97));
+    expect(euclidQuotPred(1_000_000_007, 97)).toBe(Math.floor(1_000_000_007 / 97));
+    const big46 = 70_368_744_177_663;
+    expect(euclidRem(big46, 1024)).toBe(1023);
+    expect(euclidQuot(big46, 1024)).toBe(Math.floor(big46 / 1024));
+    expect(algNatPow2(big46)).toBe(Math.floor(big46 / 8) + (big46 % 16));
+    expect(algU32Pow2(0x1234_5678)).toBe(
+      (((Math.imul(0x1234_5678, 8) >>> 0) + (0x1234_5678 >>> 5)) >>> 0) + (0x1234_5678 & 63),
+    );
+
+    expect(mutantFixedFuelRem(100, 1)).toBe(96);
+    expect(mutantBadZeroQuot(10, 0)).toBe(1);
+
+    const scriptc = findTool('scriptc');
+    if (scriptc !== null) {
+      for (const [stsFile, tag] of [
+        [stsSafePath, 'safe'],
+        [stsU32Path, 'u32'],
+      ] as const) {
+        const llPath = join(dir, `wave6_${tag}.ll`);
+        const sc = spawnSync(
+          scriptc,
+          ['build', stsFile, '--tier', 'static-only', '--keep-exports', '--emit=llvm', '-o', llPath],
+          { encoding: 'utf8' },
+        );
+        expect(sc.status).toBe(0);
+      }
+    }
+  });
+});
+
+test('Wave 6: eliminates invariant loop parameter temps/reassignments across targets and elides redundant Rust match-scrutinee/single-use clones', async () => {
+  await withTempDir(async (dir) => {
+    const bendPath = join(dir, 'wave6_loop_clones.bend');
+    const stsPath = join(dir, 'wave6_loop_clones.sts.ts');
+    const tsPath = join(dir, 'wave6_loop_clones.ts');
+    const rsPath = join(dir, 'wave6_loop_clones.rs');
+    const cPath = join(dir, 'wave6_loop_clones.c');
+    const hPath = join(dir, 'wave6_loop_clones.h');
+
+    writeFileSync(
+      bendPath,
+      `import Base
+
+type Entry is Data:
+  MkEntry{key: U32, payload: U32}
+
+def mux_entry(hit: Bool, a: Entry, b: Entry) -> Entry:
+  match hit:
+    case True{}:
+      a
+    case False{}:
+      b
+
+def find_or_fallback(xs: List<Entry>, +want: U32, +fallback: Entry, +unused_tag: Entry) -> Entry:
+  match xs:
+    case Nil{}:
+      fallback
+    case Con{h, t}:
+      match h:
+        case MkEntry{+k, p}:
+          mux_entry(U32.is_eq(k, want), MkEntry{k, p}, find_or_fallback(t, want, fallback, unused_tag))
+
+def prepend_if(hit: Bool, h: Entry, rest: List<Entry>) -> List<Entry>:
+  match hit:
+    case True{}:
+      Con{h, rest}
+    case False{}:
+      rest
+
+def keep_matching(xs: List<Entry>, +want: U32) -> List<Entry>:
+  match xs:
+    case Nil{}:
+      []
+    case Con{+h, t}:
+      match h:
+        case MkEntry{k, _}:
+          prepend_if(U32.is_eq(k, want), h, keep_matching(t, want))
+
+def wrap_once(e: Entry) -> List<Entry>:
+  [e]
+
+law wave6_loop_sanity:
+  {(find_or_fallback([MkEntry{1, 10}, MkEntry{2, 20}], 2, MkEntry{0, 99}, MkEntry{0, 0}), keep_matching([MkEntry{1, 10}, MkEntry{2, 20}], 2), wrap_once(MkEntry{1, 10})) == (MkEntry{2, 20}, [MkEntry{2, 20}], [MkEntry{1, 10}]) : Entry & List<Entry> & List<Entry>}
+
+def wave6_loop_sanity():
+  {==}
+`,
+      'utf8',
+    );
+
+    const fns = 'find_or_fallback,keep_matching,wrap_once';
+    await run([bendPath, '--sts-module', stsPath, '--proven-kernel', '--fns', fns, '--laws', 'wave6_loop_sanity']);
+    await run([bendPath, '--ts-module', tsPath, '--fns', fns, '--laws', 'wave6_loop_sanity']);
+    await run([bendPath, '--rust-module', rsPath, '--proven-kernel', '--fns', fns, '--laws', 'wave6_loop_sanity']);
+    await run([
+      bendPath,
+      '--c-module',
+      cPath,
+      '--c-header',
+      hPath,
+      '--c-arena',
+      '--fns',
+      fns,
+      '--laws',
+      'wave6_loop_sanity',
+    ]);
+
+    const stsSrc = readFileSync(stsPath, 'utf8');
+    const tsSrc = readFileSync(tsPath, 'utf8');
+    const rsSrc = readFileSync(rsPath, 'utf8');
+    const cSrc = readFileSync(cPath, 'utf8');
+
+    const stsFind = stsSrc.split('export function find_or_fallback(')[1]?.split('\n}\n')[0] ?? '';
+    expect(stsFind).toContain('__t0');
+    expect(stsFind).not.toContain('__t1');
+    expect(stsFind).not.toContain('__t2');
+    expect(stsFind).not.toContain('__t3');
+
+    const tsKeep = tsSrc.split('export function keep_matching(')[1]?.split('\n}\n')[0] ?? '';
+    expect(tsKeep).toContain('__t0');
+    expect(tsKeep).not.toContain('__t1');
+
+    const cFind = cSrc.split('find_or_fallback(').pop() ?? '';
+    expect(cFind).toContain('tco_0');
+    expect(cFind).not.toContain('tco_1');
+    expect(cFind).not.toContain('tco_2');
+    expect(cFind).not.toContain('tco_3');
+    expect(cFind).toContain('(void)unused_tag_');
+
+    expect(rsSrc).toMatch(
+      /pub fn find_or_fallback\(mut xs_\d+: Rc<List<Entry>>, want_\d+: u32, fallback_\d+: Entry, unused_tag_\d+: Entry\)/,
+    );
+    expect(rsSrc).toMatch(/pub fn keep_matching\(mut xs_\d+: Rc<List<Entry>>, want_\d+: u32\)/);
+    expect(rsSrc).not.toContain('.clone() {');
+    const rsFind = rsSrc.split('pub fn find_or_fallback(')[1]?.split('\n}\n')[0] ?? '';
+    expect(rsFind).not.toContain('__t1');
+    expect(rsFind).not.toContain('__t2');
+    expect(rsFind).not.toContain('__t3');
+    const rsWrap = rsSrc.split('pub fn wrap_once(')[1]?.split('\n}\n')[0] ?? '';
+    expect(rsWrap).not.toContain('.clone()');
+
+    const rustc = findTool('rustc');
+    if (rustc !== null) {
+      const rlibPath = join(dir, 'libwave6.rlib');
+      const rc = spawnSync(rustc, ['--edition', '2024', '--crate-type', 'lib', rsPath, '-o', rlibPath], {
+        encoding: 'utf8',
+      });
+      expect(rc.status).toBe(0);
+    }
   });
 });

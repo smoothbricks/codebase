@@ -369,25 +369,36 @@ function exprChildren(e: CExpr): CExpr[] {
   }
 }
 
-function collectUsedVars(s: CStmt, used: Set<string>): void {
+function collectUsedVars(
+  s: CStmt,
+  used: Set<string>,
+  tco: { readonly name: string; readonly params: readonly CParam[] } | null = null,
+): void {
   const walkExpr = (e: CExpr): void => {
     if (e.k === 'var') used.add(e.n);
     else for (const child of exprChildren(e)) walkExpr(child);
   };
   switch (s.k) {
     case 'ret':
-      walkExpr(s.e);
+      if (tco !== null && s.e.k === 'call' && s.e.f === tco.name) {
+        s.e.args.forEach((a, i) => {
+          const p = tco.params[i];
+          if (p === undefined || !(a.k === 'var' && a.n === p.name)) walkExpr(a);
+        });
+      } else {
+        walkExpr(s.e);
+      }
       break;
     case 'unreachable':
       break;
     case 'let':
       walkExpr(s.e);
-      collectUsedVars(s.body, used);
+      collectUsedVars(s.body, used, tco);
       break;
     case 'match':
       used.add(s.scrut);
-      for (const a of s.arms) collectUsedVars(a.body, used);
-      if (s.dflt !== null) collectUsedVars(s.dflt, used);
+      for (const a of s.arms) collectUsedVars(a.body, used, tco);
+      if (s.dflt !== null) collectUsedVars(s.dflt, used, tco);
       break;
   }
 }
@@ -1151,14 +1162,18 @@ ${initLines}
     switch (s.k) {
       case 'ret':
         if (tco !== null && s.e.k === 'call' && s.e.f === tco.name) {
-          const temps = s.e.args
-            .map((a, i) => {
-              const p = tco.params[i];
-              if (p === undefined) return refuse('tail call arity');
-              return `${ind}  ${cTy(p.ty)} tco_${i} = ${cExpr(a)};\n`;
-            })
-            .join('');
-          const assigns = tco.params.map((p, i) => `${ind}  ${cVar(p.name)} = tco_${i};\n`).join('');
+          let temps = '';
+          let assigns = '';
+          s.e.args.forEach((a, i) => {
+            const p = tco.params[i];
+            if (p === undefined) {
+              refuse('tail call arity');
+              return;
+            }
+            if (a.k === 'var' && a.n === p.name) return;
+            temps += `${ind}  ${cTy(p.ty)} tco_${i} = ${cExpr(a)};\n`;
+            assigns += `${ind}  ${cVar(p.name)} = tco_${i};\n`;
+          });
           return `${ind}{\n${temps}${assigns}${ind}  continue;\n${ind}}\n`;
         }
         return `${ind}return ${cExpr(s.e)};\n`;
@@ -1270,8 +1285,9 @@ ${initLines}
       staticProtos.push(`static ${sigLine};`);
     }
 
+    const tcoParams = f.tailRecursive && f.additiveAcc !== undefined ? [...f.params, f.additiveAcc] : f.params;
     const used = new Set<string>();
-    collectUsedVars(f.body, used);
+    collectUsedVars(f.body, used, f.tailRecursive ? { name: f.name, params: tcoParams } : null);
     const unusedSilencers = [
       ...(useArena ? ['  (void)bend_arena;\n'] : []),
       ...f.params.filter((p) => !used.has(p.name)).map((p) => `  (void)${cVar(p.name)};\n`),
@@ -1279,7 +1295,6 @@ ${initLines}
 
     const linkage = isExported ? '' : 'static ';
     if (f.tailRecursive) {
-      const tcoParams = f.additiveAcc !== undefined ? [...f.params, f.additiveAcc] : f.params;
       const accInit =
         f.additiveAcc !== undefined
           ? `  ${cTy(f.additiveAcc.ty)} ${cVar(f.additiveAcc.name)} = ${f.additiveAcc.ty.k === 'u32' ? `UINT32_C(${(f.additiveAcc.init ?? 0) >>> 0})` : `UINT64_C(${f.additiveAcc.init ?? 0})`};\n`
