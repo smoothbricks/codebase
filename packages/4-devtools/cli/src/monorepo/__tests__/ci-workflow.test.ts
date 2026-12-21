@@ -999,7 +999,13 @@ describe('renderCiWorkflowYaml with deploy configuration', () => {
       needs?: string | string[];
       environment: string;
       if?: string;
-      steps: Array<{ run?: string; if?: string; uses?: string; 'working-directory'?: string; with?: { name?: string } }>;
+      steps: Array<{
+        run?: string;
+        if?: string;
+        uses?: string;
+        'working-directory'?: string;
+        with?: { name?: string };
+      }>;
     };
     const { jobs } = typia.assert<{
       jobs: { main: Job; 'pr-validation': Job; 'e2e-deployment': Job; 'deploy-production': Job };
@@ -1011,16 +1017,34 @@ describe('renderCiWorkflowYaml with deploy configuration', () => {
     expect(JSON.stringify(validation)).not.toMatch(/EXAMPLE_GITHUB_CLIENT_SECRET|GIT_CRYPT_KEY_B64|CLOUDFLARE/);
 
     // Evaluate the generated guards on fixture events. Actions allows hyphens in property names.
-    function evaluate(event: string, result = 'success', stage = 'preview', e2eResult = 'success', deployResult = result) {
+    function evaluate(
+      event: string,
+      result = 'success',
+      stage = 'preview',
+      e2eResult = 'success',
+      deployResult = result,
+    ) {
       const github = {
-        event_name: ['trunk', 'other'].includes(event) ? 'push' : event === 'manual' ? 'workflow_dispatch' : 'pull_request',
-        event: { action: event === 'fork' ? 'opened' : event, pull_request: { head: { repo: { full_name: event === 'fork' ? 'fork' : 'repo' } } } },
+        event_name: ['trunk', 'other'].includes(event)
+          ? 'push'
+          : event === 'manual'
+            ? 'workflow_dispatch'
+            : 'pull_request',
+        event: {
+          action: event === 'fork' ? 'opened' : event,
+          pull_request: { head: { repo: { full_name: event === 'fork' ? 'fork' : 'repo' } } },
+        },
         repository: 'repo',
         ref: `refs/heads/${event}`,
       };
-      const needs = { main: { result, outputs: { 'deployment-stage': stage } }, 'e2e-deployment': { result: e2eResult } };
+      const needs = {
+        main: { result, outputs: { 'deployment-stage': stage } },
+        'e2e-deployment': { result: e2eResult },
+      };
       const context = {
-        github, needs, fromJSON: JSON.parse,
+        github,
+        needs,
+        fromJSON: JSON.parse,
         contains: (values: string[], value: string) => values.includes(value),
         cancelled: () => result === 'cancelled',
         success: () => result === 'success',
@@ -1083,23 +1107,38 @@ describe('renderCiWorkflowYaml with deploy configuration', () => {
   });
 
   it('restores validation prerequisites without deploy permissions or push-only work and numbers each job locally', () => {
-    const workflow = renderCiWorkflowYaml(options({
-      deploy: true,
-      e2eDeployment: true,
-      browserTests: true,
-      cargoCredentials: { registryTokenEnvs: ['CARGO_REGISTRIES_EXAMPLE_TOKEN'] },
-      sourceCheckouts: [{ path: '../sibling', repository: 'https://git.example.net/sibling.git' }],
-      remoteCache: { server: 'https://nx-cache.example.net', auth: 'oidc' },
-      privateNpm: { scope: '@example', readTokenEnv: 'READ_TOKEN' },
-    }));
-    type Job = { env: Record<string, string>; permissions: Record<string, string>; steps: Array<{ run?: string; id?: string; uses?: string }> };
-    const { jobs } = typia.assert<{ jobs: { main: Job; 'pr-validation': Job; 'e2e-deployment': Job } }>(Bun.YAML.parse(workflow));
+    const workflow = renderCiWorkflowYaml(
+      options({
+        deploy: true,
+        e2eDeployment: true,
+        browserTests: true,
+        cargoCredentials: { registryTokenEnvs: ['CARGO_REGISTRIES_EXAMPLE_TOKEN'] },
+        sourceCheckouts: [{ path: '../sibling', repository: 'https://git.example.net/sibling.git' }],
+        remoteCache: { server: 'https://nx-cache.example.net', auth: 'oidc' },
+        privateNpm: { scope: '@example', readTokenEnv: 'READ_TOKEN' },
+      }),
+    );
+    type Job = {
+      env: Record<string, string>;
+      permissions: Record<string, string>;
+      steps: Array<{ run?: string; id?: string; uses?: string }>;
+    };
+    const { jobs } = typia.assert<{ jobs: { main: Job; 'pr-validation': Job; 'e2e-deployment': Job } }>(
+      Bun.YAML.parse(workflow),
+    );
     const validation = jobs['pr-validation'];
     expect(validation.env).toEqual(jobs.main.env);
-    expect(validation.permissions).toEqual({ actions: 'read', contents: 'read', 'id-token': 'write', statuses: 'write' });
+    expect(validation.permissions).toEqual({
+      actions: 'read',
+      contents: 'read',
+      'id-token': 'write',
+      statuses: 'write',
+    });
     expect(validation.steps.slice(1, 7)).toEqual(jobs.main.steps.slice(0, 6));
     expect(validation.steps.flatMap((step) => step.run?.match(/--target \S+/g) ?? [])).toEqual([
-      '--target lint', '--target test', '--target test-browser',
+      '--target lint',
+      '--target test',
+      '--target test-browser',
     ]);
     const policy = jobs.main.steps.find((step) => step.id === 'managed-drift');
     expect(policy?.run).toBe('smoo monorepo check --warn');
@@ -1118,9 +1157,22 @@ describe('renderCiWorkflowYaml with deploy configuration', () => {
       { deploy: false, e2eDeployment: false },
       { e2eDeployment: false },
       { actionsProvider: 'forgejo' },
-      { crossTestArchives: [{ triple: 'aarch64-apple-darwin', path: '.cache/nextest/archive-aarch64-apple-darwin.tar.zst' }] },
+      {
+        crossTestArchives: [
+          { triple: 'aarch64-apple-darwin', path: '.cache/nextest/archive-aarch64-apple-darwin.tar.zst' },
+        ],
+      },
       { platformTargetGlobs: ['*-macos'], platformProducer: { kind: 'linux-cross', preflight: 'true' } },
-      { goCrossTestManifests: [{ project: 'lib', triple: 'aarch64-apple-darwin', target: 'go-cross-test-build-aarch64-apple-darwin', path: 'dist/go-tests.json' }] },
+      {
+        goCrossTestManifests: [
+          {
+            project: 'lib',
+            triple: 'aarch64-apple-darwin',
+            target: 'go-cross-test-build-aarch64-apple-darwin',
+            path: 'dist/go-tests.json',
+          },
+        ],
+      },
     ] satisfies Partial<CiWorkflowDefinitionOptions>[]) {
       const workflow = renderCiWorkflowYaml(options({ deploy: true, e2eDeployment: true, ...overrides }));
       expect(Bun.YAML.parse(workflow)).toMatchObject({ jobs: { main: { name: 'Validate' } } });
