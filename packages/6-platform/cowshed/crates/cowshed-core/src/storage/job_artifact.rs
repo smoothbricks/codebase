@@ -3934,6 +3934,142 @@ fn read_records_under_lock(
         return Err(integrity(0, "invalid records file magic"));
     }
 
+    let body_len = usize::try_from(original_len - RECORD_MAGIC.len() as u64)
+        .map_err(|_| integrity(RECORD_MAGIC.len(), "records length does not fit platform"))?;
+    let mut body = Vec::new();
+    body.try_reserve_exact(body_len)
+        .map_err(|_| ArtifactError::BufferAllocation)?;
+    body.resize(body_len, 0);
+    file.read_exact(&mut body)
+        .map_err(|error| io_error(path, error))?;
+
+    struct RawFrame {
+        frame_start: usize,
+        payload_start: usize,
+        payload_end: usize,
+        digest_bytes: [u8; 32],
+        frame_len: usize,
+    }
+
+    let mut raw_frames = Vec::new();
+    let mut scan_offset = RECORD_MAGIC.len();
+    let mut incomplete_at: Option<usize> = None;
+    while (scan_offset as u64) < original_len {
+        let frame_start = scan_offset;
+        let body_pos = frame_start - RECORD_MAGIC.len();
+        let remaining = body.len() - body_pos;
+        let present = remaining.min(FRAME_HEADER_BYTES);
+        let (payload_len, frame_len) =
+            match frame_extent(&body[body_pos..body_pos + present], remaining)
+                .map_err(|message| integrity(frame_start, message))?
+            {
+                FrameExtent::Incomplete => {
+                    incomplete_at = Some(frame_start);
+                    break;
+                }
+                FrameExtent::Complete {
+                    payload_len,
+                    frame_len,
+                } => (payload_len, frame_len),
+            };
+        let payload_start = body_pos + FRAME_HEADER_BYTES;
+        let payload_end = payload_start + payload_len;
+        let digest_end = payload_end + 32;
+        let trailer_end = digest_end + BATCH_TRAILER.len();
+        if &body[digest_end..trailer_end] != BATCH_TRAILER {
+            return Err(integrity(frame_start, "invalid complete batch trailer"));
+        }
+        let mut digest_bytes = [0_u8; 32];
+        digest_bytes.copy_from_slice(&body[payload_end..digest_end]);
+        raw_frames.push(RawFrame {
+            frame_start,
+            payload_start,
+            payload_end,
+            digest_bytes,
+            frame_len,
+        });
+        scan_offset = scan_offset
+            .checked_add(frame_len)
+            .ok_or_else(|| integrity(frame_start, "records offset overflow"))?;
+    }
+
+    let decode_raw =
+        |raw: &RawFrame| -> Result<(usize, RecordBatch, Sha256Digest, usize), ArtifactError> {
+            let payload = &body[raw.payload_start..raw.payload_end];
+            let digest = Sha256Digest::from_bytes(raw.digest_bytes);
+            if Sha256Digest::compute(payload) != digest {
+                return Err(integrity(raw.frame_start, "complete batch digest mismatch"));
+            }
+            let batch = decode_single_batch(payload).map_err(|error| {
+                integrity(raw.frame_start, &format!("invalid Arrow IPC: {error}"))
+            })?;
+            Ok((raw.frame_start, batch, digest, raw.frame_len))
+        };
+
+    let decoded_frames: Vec<(usize, RecordBatch, Sha256Digest, usize)> = if raw_frames.len() >= 8 {
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .min(8)
+            .min(raw_frames.len());
+        if workers > 1 {
+            let chunk_size = raw_frames.len().div_ceil(workers);
+            let body_ref = body.as_slice();
+            let chunks: Vec<Result<Vec<(usize, RecordBatch, Sha256Digest, usize)>, ArtifactError>> =
+                std::thread::scope(|scope| {
+                    let handles: Vec<_> = raw_frames
+                        .chunks(chunk_size)
+                        .map(|chunk| {
+                            scope.spawn(move || {
+                                let mut out = Vec::with_capacity(chunk.len());
+                                for raw in chunk {
+                                    let payload = &body_ref[raw.payload_start..raw.payload_end];
+                                    let digest = Sha256Digest::from_bytes(raw.digest_bytes);
+                                    if Sha256Digest::compute(payload) != digest {
+                                        return Err(integrity(
+                                            raw.frame_start,
+                                            "complete batch digest mismatch",
+                                        ));
+                                    }
+                                    let batch = decode_single_batch(payload).map_err(|error| {
+                                        integrity(
+                                            raw.frame_start,
+                                            &format!("invalid Arrow IPC: {error}"),
+                                        )
+                                    })?;
+                                    out.push((raw.frame_start, batch, digest, raw.frame_len));
+                                }
+                                Ok(out)
+                            })
+                        })
+                        .collect();
+                    handles
+                        .into_iter()
+                        .map(|h| {
+                            h.join().unwrap_or_else(|_| {
+                                Err(integrity(0, "record decode worker panicked"))
+                            })
+                        })
+                        .collect()
+                });
+            let mut all = Vec::with_capacity(raw_frames.len());
+            for chunk in chunks {
+                all.extend(chunk?);
+            }
+            all
+        } else {
+            raw_frames
+                .iter()
+                .map(decode_raw)
+                .collect::<Result<Vec<_>, _>>()?
+        }
+    } else {
+        raw_frames
+            .iter()
+            .map(decode_raw)
+            .collect::<Result<Vec<_>, _>>()?
+    };
+
     let mut offset = RECORD_MAGIC.len();
     let mut previous_sequence: Option<u64> = None;
     let mut terminal_jobs = BTreeMap::<WorkspaceIncarnation, BTreeSet<JobId>>::new();
@@ -3942,23 +4078,7 @@ fn read_records_under_lock(
     // Once a record in an earlier layout is met: that layout. From then on each frame's leading
     // `job_id` column is read and nothing else.
     let mut aside: Option<u64> = None;
-    while (offset as u64) < original_len {
-        let frame_start = offset;
-        let remaining = usize::try_from(original_len - offset as u64).map_err(|_| {
-            integrity(
-                frame_start,
-                "remaining records length does not fit platform",
-            )
-        })?;
-        let Some((batch, batch_sha256, frame_len)) =
-            read_frame(&mut file, path, frame_start, remaining)?
-        else {
-            // A store being set aside moves as it is; only a store that stays is cut.
-            if aside.is_none() {
-                truncate_incomplete(&mut file, path, frame_start)?;
-            }
-            break;
-        };
+    for (frame_start, batch, batch_sha256, frame_len) in decoded_frames {
         let next_offset = offset
             .checked_add(frame_len)
             .ok_or_else(|| integrity(frame_start, "records offset overflow"))?;
@@ -4033,6 +4153,12 @@ fn read_records_under_lock(
             record,
         })?;
         offset = next_offset;
+    }
+
+    if let Some(frame_start) = incomplete_at
+        && aside.is_none()
+    {
+        truncate_incomplete(&mut file, path, frame_start)?;
     }
 
     if let Some(layout) = aside {

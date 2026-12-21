@@ -1366,6 +1366,13 @@ pub struct ArtifactStoreSink {
 }
 
 impl ArtifactStoreSink {
+    pub fn from_store(store: ArtifactStore) -> Self {
+        Self {
+            store,
+            tokens: BTreeMap::new(),
+        }
+    }
+
     pub fn open(
         workspace_root: impl Into<PathBuf>,
         owned_repo_ids: &OwnedRepoIds,
@@ -4856,12 +4863,6 @@ impl WorkspaceSupervisor {
         C: CommitmentSink + Send + 'static,
     {
         config.validate()?;
-        // A supervisor serves exactly the block, TMPDIR and runtime link its sandbox records, so
-        // this is where the workspace's `.cowshed/env` is brought up to date with its metadata.
-        // The TMPDIR it names exists before any host shell can source it.
-        AnchoredDirectory::create(&config.sandbox.exec_temp_dir)
-            .map_err(private_environment_error)?;
-        publish_host_environment(&config.sandbox)?;
         let artifacts = ArtifactStoreSink::open(
             config.workspace_root.clone(),
             &config.owned_repo_ids,
@@ -4869,6 +4870,35 @@ impl WorkspaceSupervisor {
             config.artifacts.clone(),
             config.census.clone(),
         )?;
+        Self::start_with_artifact_sink(config, artifacts, commitments)
+    }
+
+    pub fn start_with_artifact_store<C>(
+        config: WorkspaceSupervisorConfig,
+        store: ArtifactStore,
+        commitments: C,
+    ) -> Result<WorkspaceSupervisorHandle>
+    where
+        C: CommitmentSink + Send + 'static,
+    {
+        Self::start_with_artifact_sink(config, ArtifactStoreSink::from_store(store), commitments)
+    }
+
+    fn start_with_artifact_sink<C>(
+        config: WorkspaceSupervisorConfig,
+        artifacts: ArtifactStoreSink,
+        commitments: C,
+    ) -> Result<WorkspaceSupervisorHandle>
+    where
+        C: CommitmentSink + Send + 'static,
+    {
+        config.validate()?;
+        // A supervisor serves exactly the block, TMPDIR and runtime link its sandbox records, so
+        // this is where the workspace's `.cowshed/env` is brought up to date with its metadata.
+        // The TMPDIR it names exists before any host shell can source it.
+        AnchoredDirectory::create(&config.sandbox.exec_temp_dir)
+            .map_err(private_environment_error)?;
+        publish_host_environment(&config.sandbox)?;
         let scratch = config
             .scratch
             .clone()

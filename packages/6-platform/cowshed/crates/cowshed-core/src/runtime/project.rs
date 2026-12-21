@@ -4427,7 +4427,8 @@ impl<H: RuntimeStorageHost> StorageProjectRuntimeHost<H> {
                     if let Some(error) = undiscovered {
                         return Err(error);
                     }
-                    let candidate = binding_from_git(&git, binding_repo_id.as_ref()).await?;
+                    let remotes = git.remotes().await?;
+                    let candidate = binding_from_remotes(&remotes, binding_repo_id.as_ref())?;
                     let repo_id = candidate
                         .primary()
                         .map_err(native_integrity_error)?
@@ -4439,7 +4440,13 @@ impl<H: RuntimeStorageHost> StorageProjectRuntimeHost<H> {
                     )?;
                     let layout = crate::storage::StorageLayout::new(storage.store(), &repo_id)
                         .map_err(native_integrity_error)?;
-                    let binding = load_or_validate_binding(&layout, candidate, &git).await?;
+                    let binding = load_or_validate_binding_with_remotes(
+                        &layout,
+                        candidate,
+                        &remotes,
+                        git.root(),
+                    )
+                    .await?;
                     (repo_id, layout, binding, lease)
                 }
             }
@@ -11053,12 +11060,13 @@ self.finish_retire_intent(&workspace).await?;
         let listener = super::supervisor_socket::bind(&socket).await?;
         // Writer custody of this same flock, held through serving errors and cancellation.
         config.group_ledger_lease = Some(listener.publication_lease());
-        self.seal_lost_jobs(&socket, &mut config).await?;
+        let artifact_store = self.seal_lost_jobs(&socket, &mut config).await?;
         // Every commitment goes to this process's own sink, the host's default, and is kept for
         // controllers that forward the workspace's commitments into sinks of their own.
         let feed = super::commitment_feed::CommitmentFeed::default();
-        let actor = super::supervisor::WorkspaceSupervisor::start(
+        let actor = super::supervisor::WorkspaceSupervisor::start_with_artifact_store(
             config,
+            artifact_store,
             super::commitment_feed::FeedingSink {
                 inner: self.commitments.clone(),
                 feed: feed.clone(),
@@ -11146,7 +11154,7 @@ self.finish_retire_intent(&workspace).await?;
         &mut self,
         socket: &Path,
         config: &mut super::supervisor::WorkspaceSupervisorConfig,
-    ) -> Result<()> {
+    ) -> Result<crate::storage::job_artifact::ArtifactStore> {
         use super::supervisor::{CommitmentDraft, CommitmentSink as _};
 
         let ledger = super::job_groups::ledger_path(socket);
@@ -11183,15 +11191,16 @@ self.finish_retire_intent(&workspace).await?;
             config.artifacts.clone(),
             config.census.clone(),
         );
-        let sealed = tokio::task::spawn_blocking(move || {
-            crate::storage::job_artifact::ArtifactStore::open(
+        let (store, sealed) = tokio::task::spawn_blocking(move || {
+            let mut store = crate::storage::job_artifact::ArtifactStore::open(
                 root,
                 owned,
                 incarnation,
                 artifacts,
                 census,
-            )?
-            .seal_unterminated()
+            )?;
+            let sealed = store.seal_unterminated()?;
+            Ok::<_, crate::storage::job_artifact::ArtifactError>((store, sealed))
         })
         .await
         .map_err(|error| CowshedError::internal(format!("sealing lost jobs failed: {error}")))?
@@ -11238,7 +11247,7 @@ self.finish_retire_intent(&workspace).await?;
             let _ = publisher.health().await;
         }
         if sealed.is_empty() {
-            return Ok(());
+            return Ok(store);
         }
         cowshed_os::eprintln!(
             "cowshed: sealed jobs {:?} of workspace {} as lost with the supervisor that ran them",
@@ -11265,7 +11274,7 @@ self.finish_retire_intent(&workspace).await?;
                 })
                 .await?;
         }
-        Ok(())
+        Ok(store)
     }
 
     /// Refuse a verb that needs `operation` on a store whose substrate has none, before anything
@@ -20819,10 +20828,11 @@ async fn project_binding_from_workspace_origin(
     Ok(Some((repo_id, layout, binding)))
 }
 
-async fn load_or_validate_binding(
+async fn load_or_validate_binding_with_remotes(
     layout: &crate::storage::StorageLayout,
     candidate: RepositoryBinding,
-    git: &crate::git::GitRepository,
+    remotes: &[crate::git::RemoteUrl],
+    git_root: &Path,
 ) -> Result<RepositoryBinding> {
     let candidate_repo_id = candidate
         .primary()
@@ -20837,15 +20847,14 @@ async fn load_or_validate_binding(
             "repair the repository binding before opening cowshed",
         ));
     }
-    let remotes = git.remotes().await?;
     // Re-adoption after a server move lands here with a persisted binding recording the old
     // transport; the same heal that fixes open fixes it, persisted immediately for the same
     // reason: every later reader must see the URL Git actually uses.
     match reconcile_binding_with_remotes(
         &binding,
-        &remotes,
+        remotes,
         BindingRemoteValidation::Strict,
-        git.root(),
+        git_root,
     )? {
         Some(updated) => {
             persist_binding(layout, &updated).await?;

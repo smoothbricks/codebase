@@ -3373,52 +3373,56 @@ impl GitRepository {
         // judged. On resume every link still holds either the source's bytes or the absolute
         // target an earlier pass derived from those same bytes, so the source remains the
         // producer to resolve against.
-        match repository {
-            WorkspaceRepository::LinkedWorktree => {
-                timed_async(
-                    "fork",
-                    "links",
-                    self.restore_inherited_links_with_cache(origin.source, !clean && !resuming),
-                )
-                .await?;
-                // Registration may have replaced the cloned `.git` directory with a pointer
-                // before a kill. Resume that state machine before preparing workspace Git.
-                let source_head = Self::from_root(&self.store_root, origin.source)
-                    .head_oid()
-                    .await?;
-                self.adopt_as_linked_worktree_resumable(
-                    name,
-                    origin.main,
-                    Some(source_head.as_str()),
-                    start,
-                    clean,
-                    resuming,
-                )
-                .await?;
-            }
-            WorkspaceRepository::Standalone => {
-                self.prepare_workspace_inner(
-                    name,
-                    origin.main,
-                    origin.source,
-                    start,
-                    !clean && !resuming,
-                    resuming,
-                )
-                .await?;
-            }
-        }
         // A sandboxed child reads this file as its whole global Git configuration. Capturing at
         // mint is what makes `git commit` in a fresh workspace author as the operator instead of
         // failing for want of an identity. Only the source's context resolves the operator's
         // `includeIf gitdir:` rules, and a fork of a workspace that already inherited one no
-        // longer needs the operator's global file at all.
-        timed_async(
+        // longer needs the operator's global file at all. It reads only `origin.source` and writes
+        // `.cowshed/gitconfig`, so it runs concurrently with checkout ref/remote setup.
+        let prepare = async {
+            match repository {
+                WorkspaceRepository::LinkedWorktree => {
+                    timed_async(
+                        "fork",
+                        "links",
+                        self.restore_inherited_links_with_cache(origin.source, !clean && !resuming),
+                    )
+                    .await?;
+                    // Registration may have replaced the cloned `.git` directory with a pointer
+                    // before a kill. Resume that state machine before preparing workspace Git.
+                    let source_head = Self::from_root(&self.store_root, origin.source)
+                        .head_oid()
+                        .await?;
+                    self.adopt_as_linked_worktree_resumable(
+                        name,
+                        origin.main,
+                        Some(source_head.as_str()),
+                        start,
+                        clean,
+                        resuming,
+                    )
+                    .await
+                }
+                WorkspaceRepository::Standalone => self
+                    .prepare_workspace_inner(
+                        name,
+                        origin.main,
+                        origin.source,
+                        start,
+                        !clean && !resuming,
+                        resuming,
+                    )
+                    .await
+                    .map(|_| ()),
+            }
+        };
+        let identity = timed_async(
             "fork",
             "identity",
             self.inherit_identity_from(origin.source),
-        )
-        .await
+        );
+        tokio::try_join!(prepare, identity)?;
+        Ok(())
     }
 
     /// Opt-in clean discards tracked edits and nonignored untracked paths, keeping ignored warmth.
@@ -3518,14 +3522,18 @@ impl GitRepository {
         .await?;
         // A clone of main carries main's branches as captured; the prune below removes them, so
         // they are recorded first as the remote's, where main's branches belong.
-        if source == main_mount {
-            timed_async(
-                "fork",
-                "main-branches",
-                self.track_carried_main_branches(name, main_remote.remote_name()),
+        let carried_heads = if source == main_mount {
+            Some(
+                timed_async(
+                    "fork",
+                    "main-branches",
+                    self.track_carried_main_branches(name, main_remote.remote_name()),
+                )
+                .await?,
             )
-            .await?;
-        }
+        } else {
+            None
+        };
 
         timed_async("fork", "branch", async {
             if branch_ready {
@@ -3540,7 +3548,7 @@ impl GitRepository {
         timed_async(
             "fork",
             "inherited-branches",
-            self.prune_inherited_branches(name),
+            self.prune_inherited_branches_with_heads(name, carried_heads),
         )
         .await?;
         Ok(main_remote)
@@ -3562,7 +3570,11 @@ impl GitRepository {
     /// clone itself moves no objects and reads nothing outside the workspace; automatic
     /// maintenance stays off, as for every fetch cowshed runs. A replay rewrites the same captured
     /// tips and leaves out the workspace's own branch, and HEAD names that branch once switched.
-    async fn track_carried_main_branches(&self, name: &str, remote: &str) -> Result<()> {
+    async fn track_carried_main_branches(
+        &self,
+        name: &str,
+        remote: &str,
+    ) -> Result<std::collections::BTreeMap<Vec<u8>, Vec<u8>>> {
         let (_, own_ref) = workspace_branch(name);
         // The full ref, not `--short`: once `<remote>/HEAD` exists, git shortens `refs/heads/main`
         // to `heads/main`, which names no tracking ref.
@@ -3595,7 +3607,7 @@ impl GitRepository {
         }
         let head = match head.status.code() {
             Some(0) => parse_one_string(&head.stdout, "main's checked-out branch")?,
-            Some(1) => return Ok(()),
+            Some(1) => return Ok(heads),
             _ => return Err(git_internal("read main's checked-out branch", &head)),
         };
         match head.strip_prefix("refs/heads/") {
@@ -3608,9 +3620,10 @@ impl GitRepository {
                 ensure_git_success(
                     "name main's checked-out branch as the main remote's HEAD",
                     output,
-                )
+                )?;
+                Ok(heads)
             }
-            _ => Ok(()),
+            _ => Ok(heads),
         }
     }
 
@@ -3621,11 +3634,17 @@ impl GitRepository {
     /// is a copy of the source's as it stood at capture, and the source decides its fate. A copy
     /// kept here would be a branch work can land on unseen, and one `rm` must judge against main
     /// forever after. Replaying is safe: a deleted branch is no longer listed.
-    async fn prune_inherited_branches(&self, name: &str) -> Result<()> {
+    async fn prune_inherited_branches_with_heads(
+        &self,
+        name: &str,
+        prefetched_heads: Option<std::collections::BTreeMap<Vec<u8>, Vec<u8>>>,
+    ) -> Result<()> {
         let (_, own) = workspace_branch(name);
-        let carried: Vec<OsString> = self
-            .ref_tips(&["refs/heads"])
-            .await?
+        let heads = match prefetched_heads {
+            Some(heads) => heads,
+            None => self.ref_tips(&["refs/heads"]).await?,
+        };
+        let carried: Vec<OsString> = heads
             .into_keys()
             .filter(|branch| branch.as_slice() != own.as_bytes())
             .filter_map(|branch| {
