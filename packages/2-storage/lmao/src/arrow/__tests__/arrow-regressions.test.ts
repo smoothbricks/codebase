@@ -1211,3 +1211,67 @@ describe('scriptc/WASM32 kernels match the TypeScript kernels on all 16 exports'
     expect(summary.seekAtOrAboveTarget).toBe(54);
   });
 });
+
+describe('SpanArena O(1) OpenSpanIndex churn, setAttrAt, and post-compaction bitmap hygiene', () => {
+  test('sustains 1,000+ out-of-order open/finish churn cycles without hash tombstones or stale validity bits', () => {
+    const arena = new SpanArena({
+      capacity: 128,
+      maxOpenSpans: 16,
+      threadId: 909n,
+      attributes: [
+        { name: 'route', kind: 'dict_u32' },
+        { name: 'cost', kind: 'f64' },
+      ],
+    });
+    const routeCol = arena.resolveAttrIndex('route');
+    const costCol = arena.resolveAttrIndex('cost');
+    expect(routeCol).toBe(0);
+    expect(costCol).toBe(1);
+    expect(arena.resolveAttrIndex('missing')).toBe(-1);
+
+    const openIds: number[] = [];
+    let ts = 100n;
+    for (let i = 0; i < 12; i += 1) {
+      const r = arena.openSpan({
+        traceId: 'trace-churn',
+        name: `root-${i}`,
+        timestampNs: (ts += 10n),
+        packageName: '@smoothbricks/lmao',
+      });
+      if (!r.ok) throw new Error(r.error.message);
+      openIds.push(r.value.spanId);
+      expect(arena.setAttrAt(r.value.row, routeCol, `/r/${i}`).ok).toBe(true);
+      expect(arena.setAttrAt(r.value.row, costCol, i * 2.5).ok).toBe(true);
+    }
+
+    // 40 rotations x 25 out-of-order open/finish cycles = 1,000+ hash insertions & backward-shift deletions
+    for (let rot = 0; rot < 40; rot += 1) {
+      for (let step = 0; step < 25; step += 1) {
+        const victim = (rot * 7 + step * 5) % openIds.length;
+        const oldSid = openIds[victim] ?? 0;
+        expect(arena.appendRow({ spanId: oldSid, kind: 'info', timestampNs: (ts += 1n), message: 'ok' }).ok).toBe(true);
+        expect(arena.finishSpan({ spanId: oldSid, outcome: 'span-ok', timestampNs: (ts += 1n) }).ok).toBe(true);
+        expect(arena.appendRow({ spanId: oldSid, kind: 'info', timestampNs: (ts += 1n) }).ok).toBe(false);
+
+        const next = arena.openSpan({ traceId: 'trace-churn', name: `s-${rot}-${step}`, timestampNs: (ts += 1n) });
+        if (!next.ok) throw new Error(next.error.message);
+        openIds[victim] = next.value.spanId;
+      }
+      expect(arena.flushBatch(false).ok).toBe(true);
+      const cmp = arena.compactAfterFlush();
+      expect(cmp.ok).toBe(true);
+      if (cmp.ok) expect(cmp.value).toBe(12);
+    }
+
+    // Newly opened span after compaction without packageName or attrs must have null validity bits (not stale 1s!)
+    const plain = arena.openSpan({ traceId: 'trace-churn', name: 'plain-after-compact', timestampNs: (ts += 10n) });
+    if (!plain.ok) throw new Error(plain.error.message);
+    const batch = arenaSliceToRecordBatch(arena, plain.value.row, plain.value.row + 1);
+    const pkgCol = batch.columns.find((c) => c.field.name === 'package_name');
+    const routeOut = batch.columns.find((c) => c.field.name === 'route');
+    const costOut = batch.columns.find((c) => c.field.name === 'cost');
+    expect(pkgCol?.nullCount).toBe(1);
+    expect(routeOut?.nullCount).toBe(1);
+    expect(costOut?.nullCount).toBe(1);
+  });
+});
