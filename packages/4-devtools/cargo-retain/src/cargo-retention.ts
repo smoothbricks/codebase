@@ -255,36 +255,61 @@ function skipJsonSpace(reader: JsonReader): void {
   }
 }
 
-/** The string at the cursor: found by its closing quote, decoded by `JSON.parse`, which also refuses bad escapes. */
+/** The string at the cursor: unescaped printable strings slice directly; escapes/control bytes defer to `JSON.parse`. */
 function readJsonString(reader: JsonReader): string {
   const start = reader.at;
-  reader.at += 1;
-  while (reader.at < reader.text.length) {
-    const code = reader.text.charCodeAt(reader.at);
+  const text = reader.text;
+  const len = text.length;
+  let at = start + 1;
+  let needsParse = false;
+  while (at < len) {
+    const code = text.charCodeAt(at);
     if (code === 0x22) {
-      reader.at += 1;
-      const decoded: unknown = JSON.parse(reader.text.slice(start, reader.at));
+      reader.at = at + 1;
+      if (!needsParse) return text.slice(start + 1, at);
+      const decoded: unknown = JSON.parse(text.slice(start, reader.at));
       if (typeof decoded !== 'string') throw jsonError(reader, 'a string was expected');
       return decoded;
     }
-    reader.at += code === 0x5c ? 2 : 1;
+    if (code === 0x5c) {
+      needsParse = true;
+      at += 2;
+    } else {
+      if (code < 0x20) needsParse = true;
+      at += 1;
+    }
   }
+  reader.at = at;
   throw jsonError(reader, 'a string is not closed');
 }
 
 function readJsonInteger(reader: JsonReader): bigint {
+  const text = reader.text;
+  const len = text.length;
   const start = reader.at;
-  if (reader.text.charCodeAt(reader.at) === 0x2d) reader.at += 1;
-  while (reader.at < reader.text.length) {
-    const code = reader.text.charCodeAt(reader.at);
+  let at = start;
+  const neg = text.charCodeAt(at) === 0x2d;
+  if (neg) at += 1;
+  const digitStart = at;
+  let acc = 0;
+  while (at < len) {
+    const code = text.charCodeAt(at);
     if (code < 0x30 || code > 0x39) break;
-    reader.at += 1;
+    if (at - digitStart < 15) acc = acc * 10 + (code - 0x30);
+    at += 1;
   }
-  const next = reader.text.charCodeAt(reader.at);
+  reader.at = at;
+  const next = text.charCodeAt(at);
   if (next === 0x2e || next === 0x65 || next === 0x45) throw jsonError(reader, 'a non-integer number');
-  const digits = reader.text.slice(start, reader.at);
-  if (!INTEGER.test(digits)) throw jsonError(reader, `a malformed number ${digits}`);
-  return BigInt(digits);
+  const digitLen = at - digitStart;
+  if (digitLen === 0 || (digitLen > 1 && text.charCodeAt(digitStart) === 0x30)) {
+    const digits = text.slice(start, at);
+    if (!INTEGER.test(digits)) throw jsonError(reader, `a malformed number ${digits}`);
+  }
+  if (digitLen <= 15) {
+    return BigInt(neg ? -acc : acc);
+  }
+  return BigInt(text.slice(start, at));
 }
 
 function readJsonLiteral(reader: JsonReader, word: string, value: boolean | null): boolean | null {
@@ -437,11 +462,26 @@ export function fingerprintIdentity(pkg: string, kind: string, fingerprint: Carg
   return [JSON.stringify(pkg), JSON.stringify(kind), ...fields].join('\u0000');
 }
 
+const HEX_DIGITS = '0123456789abcdef';
+const HEX_LUT: readonly string[] = Array.from(
+  { length: 256 },
+  (_, b) => (HEX_DIGITS[b >>> 4] ?? '0') + (HEX_DIGITS[b & 15] ?? '0'),
+);
+
 /** The hash file's spelling of a fingerprint hash: its little-endian bytes in hex (Cargo's `util::to_hex`). */
 function hashText(hash: bigint): string {
-  let text = '';
-  for (let byte = 0n; byte < 8n; byte += 1n) text += ((hash >> (8n * byte)) & 0xffn).toString(16).padStart(2, '0');
-  return text;
+  const lo = Number(hash & 0xffff_ffffn) >>> 0;
+  const hi = Number((hash >> 32n) & 0xffff_ffffn) >>> 0;
+  return (
+    (HEX_LUT[lo & 0xff] ?? '00') +
+    (HEX_LUT[(lo >>> 8) & 0xff] ?? '00') +
+    (HEX_LUT[(lo >>> 16) & 0xff] ?? '00') +
+    (HEX_LUT[(lo >>> 24) & 0xff] ?? '00') +
+    (HEX_LUT[hi & 0xff] ?? '00') +
+    (HEX_LUT[(hi >>> 8) & 0xff] ?? '00') +
+    (HEX_LUT[(hi >>> 16) & 0xff] ?? '00') +
+    (HEX_LUT[(hi >>> 24) & 0xff] ?? '00')
+  );
 }
 
 /**

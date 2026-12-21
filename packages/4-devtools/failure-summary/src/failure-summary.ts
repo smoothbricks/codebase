@@ -8,6 +8,9 @@ const DIAGNOSTIC =
 const PROGRESS =
   /^\s*(?:\(pass\) |\(skip\) |PASS\s+\[|SKIP\s+\[|Compiling |Checking |Finished |Downloaded |Downloading |\d+ (?:pass|fail|skip)$|Ran \d+ tests?|Command exited with status |\[trace\]|DEBUG |\[NX |Time taken for |bun test v|--shard=)|^\.{3,}/;
 const FAILED_TEST = /^\s*(?:\(fail\)|\u2717\s)/;
+const TASK_ITEM = /^- (\S+)$/;
+const NX_RUN_LINE = /^(?:> |\S\s+)nx run (\S+)/;
+const SECTION_BOUNDARY = /^\s*NX\s|^Failed tasks:|^Tasks (?:not run|stopped|the run ended)/;
 
 /** A summary is not a verdict: it selects diagnostic text, never changes it or excuses a failed command. */
 function diagnostics(lines: readonly string[]): string[] {
@@ -42,57 +45,126 @@ function diagnostics(lines: readonly string[]): string[] {
   ];
 }
 
+function readTrimmedLine(text: string, start: number, end: number): string {
+  return text.slice(start, end).trimEnd();
+}
+
 /** Nx's final named list, never an earlier task's own nested run. */
-function taskList(lines: readonly string[], header: string): string[] {
-  const at = lines.lastIndexOf(header);
+function taskListFromText(text: string, header: string, minPos = 0): string[] {
+  let searchFrom = minPos;
+  let bodyStart = -1;
+  while (searchFrom <= text.length) {
+    const idx = text.indexOf(header, searchFrom);
+    if (idx < 0) break;
+    const nl = text.indexOf('\n', idx + header.length);
+    const lineEnd = nl < 0 ? text.length : nl;
+    if ((idx === 0 || text.charCodeAt(idx - 1) === 0x0a) && readTrimmedLine(text, idx, lineEnd) === header) {
+      bodyStart = nl < 0 ? text.length + 1 : nl + 1;
+    }
+    if (nl < 0) break;
+    searchFrom = nl + 1;
+  }
+  if (bodyStart < 0) return [];
   const tasks = new Set<string>();
-  for (const line of at < 0 ? [] : lines.slice(at + 1)) {
-    const task = /^- (\S+)$/.exec(line)?.[1];
+  let pos = bodyStart;
+  while (pos <= text.length) {
+    const nl = text.indexOf('\n', pos);
+    const lineEnd = nl < 0 ? text.length : nl;
+    const line = readTrimmedLine(text, pos, lineEnd);
+    const task = line.startsWith('- ') ? TASK_ITEM.exec(line)?.[1] : undefined;
     if (task !== undefined) tasks.add(task);
     else if (line !== '' || tasks.size > 0) break;
+    if (nl < 0) break;
+    pos = nl + 1;
   }
   return [...tasks];
 }
 
-/** Reporting only: the caller must retain the raw output and propagate the gate's actual exit status. */
-export function summarizeFailures(output: string): string {
-  const lines = output
-    .replace(ANSI, '')
-    .split('\n')
-    .map((line) => line.trimEnd());
-  const failed = taskList(lines, 'Failed tasks:');
-  const stopped = taskList(lines, 'Tasks stopped before they finished:');
-  const unfinished = taskList(lines, 'Tasks the run ended without finishing:');
+function collectFailedTaskBodies(text: string): Map<string, string[]> {
   const bodies = new Map<string, string[]>();
-  let body: string[] | undefined;
-  for (const line of lines) {
-    // Full failed-task logs start with '> nx run'; successful compact lines also end the preceding body.
-    const command = /^(?:> |\S\s+)nx run (\S+)/.exec(line)?.[1];
-    if (command !== undefined) {
-      body = undefined;
-      if (line.startsWith('> nx run ')) {
-        body = bodies.get(command) ?? [];
+  const len = text.length;
+  let pos = 0;
+  while (pos <= len) {
+    let hdrStart = -1;
+    let searchAt = pos;
+    while (searchAt <= len) {
+      const idx = text.indexOf('> nx run ', searchAt);
+      if (idx < 0) break;
+      if (idx === 0 || text.charCodeAt(idx - 1) === 0x0a) {
+        hdrStart = idx;
+        break;
+      }
+      searchAt = idx + 9;
+    }
+    if (hdrStart < 0) break;
+    const hdrNl = text.indexOf('\n', hdrStart);
+    const hdrEnd = hdrNl < 0 ? len : hdrNl;
+    const hdrLine = readTrimmedLine(text, hdrStart, hdrEnd);
+    const command = NX_RUN_LINE.exec(hdrLine)?.[1];
+    if (hdrNl < 0) {
+      if (command !== undefined) {
+        const body = bodies.get(command) ?? [];
         bodies.set(command, body);
         body.push('');
       }
-    } else if (/^\s*NX\s|^Failed tasks:|^Tasks (?:not run|stopped|the run ended)/.test(line)) {
-      body = undefined;
-    } else {
-      body?.push(line);
+      break;
+    }
+    pos = hdrNl + 1;
+    if (command === undefined) continue;
+
+    const body = bodies.get(command) ?? [];
+    bodies.set(command, body);
+    body.push('');
+
+    while (pos <= len) {
+      const nl = text.indexOf('\n', pos);
+      const lineEnd = nl < 0 ? len : nl;
+      const line = readTrimmedLine(text, pos, lineEnd);
+      if (NX_RUN_LINE.test(line)) {
+        if (!line.startsWith('> nx run ')) {
+          pos = nl < 0 ? len + 1 : nl + 1;
+        }
+        break;
+      }
+      if (SECTION_BOUNDARY.test(line)) {
+        pos = nl < 0 ? len + 1 : nl + 1;
+        break;
+      }
+      body.push(line);
+      if (nl < 0) {
+        pos = len + 1;
+        break;
+      }
+      pos = nl + 1;
     }
   }
+  return bodies;
+}
+
+/** Reporting only: the caller must retain the raw output and propagate the gate's actual exit status. */
+export function summarizeFailures(output: string): string {
+  const clean = output.includes('\x1b') ? output.replace(ANSI, '') : output;
+  const failed = taskListFromText(clean, 'Failed tasks:');
+  const tasksHdrAt = clean.indexOf('Tasks ');
+  const stopped = tasksHdrAt < 0 ? [] : taskListFromText(clean, 'Tasks stopped before they finished:', tasksHdrAt);
+  const unfinished =
+    tasksHdrAt < 0 ? [] : taskListFromText(clean, 'Tasks the run ended without finishing:', tasksHdrAt);
   const sections: string[] = [];
-  for (const task of failed) {
-    const messages = diagnostics(bodies.get(task) ?? []);
-    sections.push(
-      `failed ${task}\n${
-        messages.length > 0 ? messages.join('\n\n') : 'diagnostic unavailable: this run printed no task output'
-      }`,
-    );
+  if (failed.length > 0) {
+    const bodies = collectFailedTaskBodies(clean);
+    for (const task of failed) {
+      const messages = diagnostics(bodies.get(task) ?? []);
+      sections.push(
+        `failed ${task}\n${
+          messages.length > 0 ? messages.join('\n\n') : 'diagnostic unavailable: this run printed no task output'
+        }`,
+      );
+    }
   }
   for (const task of stopped) sections.push(`stopped ${task}: Nx stopped it before it finished`);
   for (const task of unfinished) sections.push(`unfinished ${task}: the run ended without finishing it`);
   if (sections.length === 0) {
+    const lines = clean.split('\n').map((line) => line.trimEnd());
     sections.push(
       `Gate failed without a task-level failure summary:\n${
         diagnostics(lines).join('\n\n') || 'diagnostic unavailable: this run printed no output'
