@@ -3993,20 +3993,19 @@ fn read_records_under_lock(
             .ok_or_else(|| integrity(frame_start, "records offset overflow"))?;
     }
 
-    let decode_raw =
-        |raw: &RawFrame| -> Result<(usize, RecordBatch, Sha256Digest, usize), ArtifactError> {
-            let payload = &body[raw.payload_start..raw.payload_end];
-            let digest = Sha256Digest::from_bytes(raw.digest_bytes);
-            if Sha256Digest::compute(payload) != digest {
-                return Err(integrity(raw.frame_start, "complete batch digest mismatch"));
-            }
-            let batch = decode_single_batch(payload).map_err(|error| {
-                integrity(raw.frame_start, &format!("invalid Arrow IPC: {error}"))
-            })?;
-            Ok((raw.frame_start, batch, digest, raw.frame_len))
-        };
+    type DecodedFrame = (usize, RecordBatch, Sha256Digest, usize);
+    let decode_raw = |raw: &RawFrame| -> Result<DecodedFrame, ArtifactError> {
+        let payload = &body[raw.payload_start..raw.payload_end];
+        let digest = Sha256Digest::from_bytes(raw.digest_bytes);
+        if Sha256Digest::compute(payload) != digest {
+            return Err(integrity(raw.frame_start, "complete batch digest mismatch"));
+        }
+        let batch = decode_single_batch(payload)
+            .map_err(|error| integrity(raw.frame_start, &format!("invalid Arrow IPC: {error}")))?;
+        Ok((raw.frame_start, batch, digest, raw.frame_len))
+    };
 
-    let decoded_frames: Vec<(usize, RecordBatch, Sha256Digest, usize)> = if raw_frames.len() >= 8 {
+    let decoded_frames: Vec<DecodedFrame> = if raw_frames.len() >= 8 {
         let workers = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(1)
@@ -4015,7 +4014,7 @@ fn read_records_under_lock(
         if workers > 1 {
             let chunk_size = raw_frames.len().div_ceil(workers);
             let body_ref = body.as_slice();
-            let chunks: Vec<Result<Vec<(usize, RecordBatch, Sha256Digest, usize)>, ArtifactError>> =
+            let chunks: Vec<Result<Vec<DecodedFrame>, ArtifactError>> =
                 std::thread::scope(|scope| {
                     let handles: Vec<_> = raw_frames
                         .chunks(chunk_size)
