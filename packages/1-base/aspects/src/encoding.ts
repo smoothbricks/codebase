@@ -393,6 +393,97 @@ export function asNix32String(value: string, message = 'Expected canonical Nix32
   return assertAspect(value, isNix32String, message);
 }
 
+const HEX_DIGITS_LOWER = '0123456789abcdef';
+const HEX_BYTE_LOWER: readonly string[] = Array.from(
+  { length: 256 },
+  (_, byte) => `${HEX_DIGITS_LOWER[byte >>> 4]}${HEX_DIGITS_LOWER[byte & 0xf]}`,
+);
+
+/**
+ * Zero-padStart canonical lowercase hexadecimal encoder using a 256-entry 2-char lookup table,
+ * with unrolled O(1) 16-byte (W3C 128-bit TraceId / UUID) and 32-byte (256-bit digest) fast paths
+ * and 4-byte unrolled loop for general buffers. Directly establishes `HexLowerString`.
+ *
+ * @establish EncodedText(hex), HexLower, CanonicalEncoding, InjectiveEncoding, Ascii, Utf8, NoAsciiUpper, NoC0Control, NoNulBytes, NoPercentOrPlus, NoJsonEscape
+ */
+export function encodeHexLower(bytes: Uint8Array): HexLowerString;
+export function encodeHexLower(bytes: Uint8Array): string {
+  const len = bytes.byteLength;
+  if (len === 0) return '';
+  if (len === 16) {
+    return (
+      (HEX_BYTE_LOWER[bytes[0] ?? 0] ?? '') +
+      (HEX_BYTE_LOWER[bytes[1] ?? 0] ?? '') +
+      (HEX_BYTE_LOWER[bytes[2] ?? 0] ?? '') +
+      (HEX_BYTE_LOWER[bytes[3] ?? 0] ?? '') +
+      (HEX_BYTE_LOWER[bytes[4] ?? 0] ?? '') +
+      (HEX_BYTE_LOWER[bytes[5] ?? 0] ?? '') +
+      (HEX_BYTE_LOWER[bytes[6] ?? 0] ?? '') +
+      (HEX_BYTE_LOWER[bytes[7] ?? 0] ?? '') +
+      (HEX_BYTE_LOWER[bytes[8] ?? 0] ?? '') +
+      (HEX_BYTE_LOWER[bytes[9] ?? 0] ?? '') +
+      (HEX_BYTE_LOWER[bytes[10] ?? 0] ?? '') +
+      (HEX_BYTE_LOWER[bytes[11] ?? 0] ?? '') +
+      (HEX_BYTE_LOWER[bytes[12] ?? 0] ?? '') +
+      (HEX_BYTE_LOWER[bytes[13] ?? 0] ?? '') +
+      (HEX_BYTE_LOWER[bytes[14] ?? 0] ?? '') +
+      (HEX_BYTE_LOWER[bytes[15] ?? 0] ?? '')
+    );
+  }
+  if (len === 32) {
+    return (
+      (HEX_BYTE_LOWER[bytes[0] ?? 0] ?? '') +
+      (HEX_BYTE_LOWER[bytes[1] ?? 0] ?? '') +
+      (HEX_BYTE_LOWER[bytes[2] ?? 0] ?? '') +
+      (HEX_BYTE_LOWER[bytes[3] ?? 0] ?? '') +
+      (HEX_BYTE_LOWER[bytes[4] ?? 0] ?? '') +
+      (HEX_BYTE_LOWER[bytes[5] ?? 0] ?? '') +
+      (HEX_BYTE_LOWER[bytes[6] ?? 0] ?? '') +
+      (HEX_BYTE_LOWER[bytes[7] ?? 0] ?? '') +
+      (HEX_BYTE_LOWER[bytes[8] ?? 0] ?? '') +
+      (HEX_BYTE_LOWER[bytes[9] ?? 0] ?? '') +
+      (HEX_BYTE_LOWER[bytes[10] ?? 0] ?? '') +
+      (HEX_BYTE_LOWER[bytes[11] ?? 0] ?? '') +
+      (HEX_BYTE_LOWER[bytes[12] ?? 0] ?? '') +
+      (HEX_BYTE_LOWER[bytes[13] ?? 0] ?? '') +
+      (HEX_BYTE_LOWER[bytes[14] ?? 0] ?? '') +
+      (HEX_BYTE_LOWER[bytes[15] ?? 0] ?? '') +
+      (HEX_BYTE_LOWER[bytes[16] ?? 0] ?? '') +
+      (HEX_BYTE_LOWER[bytes[17] ?? 0] ?? '') +
+      (HEX_BYTE_LOWER[bytes[18] ?? 0] ?? '') +
+      (HEX_BYTE_LOWER[bytes[19] ?? 0] ?? '') +
+      (HEX_BYTE_LOWER[bytes[20] ?? 0] ?? '') +
+      (HEX_BYTE_LOWER[bytes[21] ?? 0] ?? '') +
+      (HEX_BYTE_LOWER[bytes[22] ?? 0] ?? '') +
+      (HEX_BYTE_LOWER[bytes[23] ?? 0] ?? '') +
+      (HEX_BYTE_LOWER[bytes[24] ?? 0] ?? '') +
+      (HEX_BYTE_LOWER[bytes[25] ?? 0] ?? '') +
+      (HEX_BYTE_LOWER[bytes[26] ?? 0] ?? '') +
+      (HEX_BYTE_LOWER[bytes[27] ?? 0] ?? '') +
+      (HEX_BYTE_LOWER[bytes[28] ?? 0] ?? '') +
+      (HEX_BYTE_LOWER[bytes[29] ?? 0] ?? '') +
+      (HEX_BYTE_LOWER[bytes[30] ?? 0] ?? '') +
+      (HEX_BYTE_LOWER[bytes[31] ?? 0] ?? '')
+    );
+  }
+  let out = '';
+  let i = 0;
+  const end4 = len - 3;
+  while (i < end4) {
+    out +=
+      (HEX_BYTE_LOWER[bytes[i] ?? 0] ?? '') +
+      (HEX_BYTE_LOWER[bytes[i + 1] ?? 0] ?? '') +
+      (HEX_BYTE_LOWER[bytes[i + 2] ?? 0] ?? '') +
+      (HEX_BYTE_LOWER[bytes[i + 3] ?? 0] ?? '');
+    i += 4;
+  }
+  while (i < len) {
+    out += HEX_BYTE_LOWER[bytes[i] ?? 0] ?? '';
+    i += 1;
+  }
+  return out;
+}
+
 /** Checked admission helper returning `NormalizedRelPathString` or throwing `RangeError`. */
 export function asNormalizedRelPath(
   value: string,

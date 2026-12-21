@@ -1,6 +1,7 @@
 import { describe, expect, test } from 'bun:test';
 import type { Aspect } from './brands.js';
 import { type ConstantValue, isDenseIntervalI32, type SortedAsc, type SortedDesc, type UniqueKeys } from './bytes.js';
+import { encodeHexLower, isHexLowerString } from './encoding.js';
 import './globals.js';
 import {
   ASPECT_ARRAY_DEFAULT,
@@ -8,6 +9,7 @@ import {
   ASPECT_ARRAY_SORTED_UNIQUE,
   ASPECT_BIDIR,
   ASPECT_CONTIGUOUS,
+  ASPECT_DENSE_INTERVAL,
   ASPECT_FINITE,
   ASPECT_FORWARD,
   ASPECT_INPUT,
@@ -25,11 +27,20 @@ import {
   aspectsAfterTake,
   bitSummaryMayContain,
   computeBitSummary,
+  computeMax,
+  computeMin,
+  computePopcountTotal,
+  computeQuantileLinear,
+  computeRank,
+  computeSeek,
+  computeSum,
   computeXorSummary,
+  freezeSortedNumericAsc,
   isConstantRun,
   isPrefixSum,
   isStride,
   prefixXorU32,
+  sortNumericAscInPlace,
   strideContains,
   strideIndexOf,
   strideSum,
@@ -529,4 +540,102 @@ test('prefixXorU32, strideXorSummary, and computeXorSummary match brute-force XO
   const partA = strideXorSummary(17, 37, mSplit);
   const partB = strideXorSummary(17 + mSplit * 37, 37, 1_000_000_000 - mSplit);
   expect((partA ^ partB) >>> 0).toBe(bigXor);
+});
+
+test('Wave 6: encodeHexLower, computeSum/Min/Max/PopcountTotal/Rank/Seek/QuantileLinear, and sortNumericAscInPlace', () => {
+  // 1. encodeHexLower across 0..64 byte lengths and all 256 byte values
+  expect<string>(encodeHexLower(new Uint8Array(0))).toBe('');
+  const all256 = new Uint8Array(256);
+  for (let i = 0; i < 256; i++) all256[i] = i;
+  for (const len of [1, 7, 15, 16, 17, 31, 32, 33, 64, 256]) {
+    const slice = all256.subarray(0, len);
+    let want = '';
+    for (let i = 0; i < len; i++) want += (slice[i] ?? 0).toString(16).padStart(2, '0');
+    const got = encodeHexLower(slice);
+    expect<string>(got).toBe(want);
+    expect(isHexLowerString(got)).toBe(true);
+  }
+
+  // 2. Aspect-dispatched reductions and order-statistics across ConstantRun, DenseInterval, Stride, SortedAsc, SortedDesc, and unsorted
+  const dense = tagAspectMask(
+    Array.from({ length: 80 }, (_, i) => 10 + i),
+    ASPECT_DENSE_INTERVAL,
+  );
+  const strideAsc = Array.from({ length: 80 }, (_, i) => 5 + i * 7);
+  expect(isStride(strideAsc, 5, 7)).toBe(true);
+  const strideDesc = tagAspectMask(
+    Array.from({ length: 80 }, (_, i) => 600 - i * 7),
+    ASPECT_ARRAY_SORTED_DESC | ASPECT_STRIDE,
+  );
+  const constRun = tagAspectMask(
+    Array.from({ length: 80 }, () => 42),
+    ASPECT_ARRAY_CONSTANT_RUN,
+  );
+  const sortedAsc = tagAspectMask([2, 5, 5, 9, 14, 21, 35, 100], ASPECT_ARRAY_SORTED_ASC);
+  const sortedDesc = tagAspectMask([100, 35, 21, 14, 9, 5, 5, 2], ASPECT_ARRAY_SORTED_DESC);
+  const unsorted = [21, 2, 100, 5, 14, 5, 35, 9];
+
+  const pop32 = (v0: number): number => {
+    let v = v0 >>> 0;
+    let c = 0;
+    while (v !== 0) {
+      v &= v - 1;
+      c++;
+    }
+    return c;
+  };
+
+  for (const seq of [dense, strideAsc, strideDesc, constRun, sortedAsc, sortedDesc, unsorted]) {
+    let refSum = 0;
+    let refMin = Number.POSITIVE_INFINITY;
+    let refMax = Number.NEGATIVE_INFINITY;
+    let refPop = 0;
+    for (const x of seq) {
+      refSum += x;
+      if (x < refMin) refMin = x;
+      if (x > refMax) refMax = x;
+      refPop += pop32(x);
+    }
+    expect(computeSum(seq)).toBe(refSum);
+    expect(computeMin(seq)).toBe(refMin);
+    expect(computeMax(seq)).toBe(refMax);
+    expect(computePopcountTotal(seq)).toBe(refPop);
+
+    const ascCopy = [...seq].sort((a, b) => a - b);
+    for (const q of [0, 0.25, 0.5, 0.75, 0.99, 1]) {
+      const pos = (ascCopy.length - 1) * q;
+      const lo = Math.floor(pos);
+      const hi = Math.ceil(pos);
+      const wantQ = (ascCopy[lo] ?? 0) + ((ascCopy[hi] ?? 0) - (ascCopy[lo] ?? 0)) * (pos - lo);
+      expect(computeQuantileLinear(seq, q)).toBeCloseTo(wantQ, 9);
+    }
+
+    for (const target of [-10, 2, 5, 6, 10, 42, 43, 89, 100, 999]) {
+      const wantRank = seq.filter((x) => x < target).length;
+      const ge = seq.filter((x) => x >= target);
+      const wantSeek = ge.length === 0 ? null : Math.min(...ge);
+      expect(computeRank(seq, target)).toBe(wantRank);
+      expect(computeSeek(seq, target)).toBe(wantSeek);
+    }
+  }
+
+  expect(computeSum([])).toBe(0);
+  expect(computeMin([])).toBeNull();
+  expect(computeMax([])).toBeNull();
+  expect(computePopcountTotal([])).toBe(0);
+  expect(computeQuantileLinear([], 0.5)).toBeNull();
+
+  // 3. sortNumericAscInPlace across >32 elements (Float64Array native path), uniform run, pre-sorted, and NaN
+  const bigUnsorted = Array.from({ length: 128 }, (_, i) => ((i * 73 + 19) % 113) - 30);
+  const expectedSorted = [...bigUnsorted].sort((a, b) => a - b);
+  const sortedInPlace = sortNumericAscInPlace(bigUnsorted);
+  expect([...sortedInPlace]).toEqual(expectedSorted);
+  // Soundness: mutable unfrozen array does NOT cache a WeakMap mask that subsequent mutation could invalidate!
+  expect(hasAspectMask(sortedInPlace, ASPECT_SORTED_ASC)).toBe(0);
+  const sealedSorted = freezeSortedNumericAsc(Array.from({ length: 128 }, (_, i) => ((i * 73 + 19) % 113) - 30));
+  expect([...sealedSorted]).toEqual(expectedSorted);
+  expect(hasAspectMask(sealedSorted, ASPECT_SORTED_ASC)).toBe(1);
+
+  const uniformArr = freezeSortedNumericAsc(Array.from({ length: 64 }, () => 7.5));
+  expect(hasAspectMask(uniformArr, ASPECT_CONSTANT_RUN)).toBe(1);
 });

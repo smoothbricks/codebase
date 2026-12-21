@@ -1271,3 +1271,516 @@ export function strideIntersection(a: BoundedStrideRange, b: BoundedStrideRange)
   }
   return { start: Number(first), step: Number(lcm), count: Number(cnt) };
 }
+
+// ── Wave 6: Aspect-Dispatched Reductions, Binary-Search Order-Statistics & Native Float64 Sort ──
+
+const FROZEN_SUM_SUMMARIES = new WeakMap<readonly number[], number>();
+const FROZEN_MIN_SUMMARIES = new WeakMap<readonly number[], number>();
+const FROZEN_MAX_SUMMARIES = new WeakMap<readonly number[], number>();
+const FROZEN_POPCOUNT_SUMMARIES = new WeakMap<readonly number[], number>();
+
+function popcountU32Swar(v0: number): number {
+  let v = v0 >>> 0;
+  v = (v - ((v >>> 1) & 0x55555555)) >>> 0;
+  v = ((v & 0x33333333) + ((v >>> 2) & 0x33333333)) >>> 0;
+  return (Math.imul((v + (v >>> 4)) & 0x0f0f0f0f, 0x01010101) >>> 24) >>> 0;
+}
+
+/**
+ * Aspect-dispatched numeric sum over `xs`:
+ * - O(1) WeakMap lookup on frozen arrays
+ * - O(1) `n * xs[0]` on `ASPECT_CONSTANT_RUN`
+ * - O(1) Gauss arithmetic-progression `strideSum` on `ASPECT_DENSE_INTERVAL` and `ASPECT_STRIDE`
+ * - Single-pass linear fallback otherwise.
+ */
+export function computeSum<T extends readonly number[]>(xs: T): number {
+  const n = xs.length;
+  if (n === 0) return 0;
+  const cached = FROZEN_SUM_SUMMARIES.get(xs);
+  if (cached !== undefined) return cached;
+  const mask = getAspectMask(xs);
+  let res: number | null = null;
+  if ((mask & ASPECT_CONSTANT_RUN) !== 0) {
+    const v = xs[0];
+    if (v !== undefined && !Number.isNaN(v)) {
+      res = v * n;
+    }
+  } else if ((mask & ASPECT_DENSE_INTERVAL) !== 0) {
+    const x0 = xs[0];
+    if (x0 !== undefined && Number.isSafeInteger(x0)) {
+      const s = x0 * n + (n % 2 === 0 ? (n / 2) * (n - 1) : n * ((n - 1) / 2));
+      if (Number.isSafeInteger(s)) res = s;
+    }
+  } else if ((mask & ASPECT_STRIDE) !== 0 && n >= 2) {
+    const x0 = xs[0];
+    const x1 = xs[1];
+    if (x0 !== undefined && x1 !== undefined && Number.isSafeInteger(x0) && Number.isSafeInteger(x1)) {
+      const step = x1 - x0;
+      const halfPairs = n % 2 === 0 ? (n / 2) * (n - 1) : n * ((n - 1) / 2);
+      const s = x0 * n + step * halfPairs;
+      if (Number.isSafeInteger(s)) res = s;
+    }
+  }
+  if (res === null) {
+    let acc = 0;
+    for (let i = 0; i < n; i++) {
+      acc += xs[i] ?? 0;
+    }
+    res = acc;
+  }
+  if (Object.isFrozen(xs)) {
+    FROZEN_SUM_SUMMARIES.set(xs, res);
+  }
+  return res;
+}
+
+/**
+ * Aspect-dispatched minimum over `xs` (returns `null` on empty input):
+ * - O(1) WeakMap lookup on frozen arrays
+ * - O(1) endpoint lookup on `ASPECT_CONSTANT_RUN`, `ASPECT_SORTED_ASC`, `ASPECT_SORTED_DESC`, `ASPECT_DENSE_INTERVAL`, and `ASPECT_STRIDE`
+ * - Single-pass linear fallback otherwise (propagating `NaN` if encountered).
+ */
+export function computeMin<T extends readonly number[]>(xs: T): number | null {
+  const n = xs.length;
+  if (n === 0) return null;
+  const cached = FROZEN_MIN_SUMMARIES.get(xs);
+  if (cached !== undefined) return cached;
+  const mask = getAspectMask(xs);
+  let res: number | null = null;
+  if ((mask & (ASPECT_CONSTANT_RUN | ASPECT_SORTED_ASC | ASPECT_DENSE_INTERVAL)) !== 0) {
+    const first = xs[0];
+    const last = xs[n - 1];
+    if (first !== undefined && last !== undefined && !Number.isNaN(first) && !Number.isNaN(last)) {
+      res = first;
+    }
+  } else if ((mask & ASPECT_SORTED_DESC) !== 0) {
+    const first = xs[0];
+    const last = xs[n - 1];
+    if (first !== undefined && last !== undefined && !Number.isNaN(first) && !Number.isNaN(last)) {
+      res = last;
+    }
+  } else if ((mask & ASPECT_STRIDE) !== 0) {
+    const first = xs[0];
+    const last = xs[n - 1];
+    if (first !== undefined && last !== undefined && !Number.isNaN(first) && !Number.isNaN(last)) {
+      res = first <= last ? first : last;
+    }
+  }
+  if (res === null) {
+    let best = xs[0] ?? 0;
+    if (Number.isNaN(best)) {
+      res = Number.NaN;
+    } else {
+      for (let i = 1; i < n; i++) {
+        const v = xs[i] ?? 0;
+        if (Number.isNaN(v)) {
+          best = Number.NaN;
+          break;
+        }
+        if (v < best) best = v;
+      }
+      res = best;
+    }
+  }
+  if (Object.isFrozen(xs)) {
+    FROZEN_MIN_SUMMARIES.set(xs, res);
+  }
+  return res;
+}
+
+/**
+ * Aspect-dispatched maximum over `xs` (returns `null` on empty input):
+ * - O(1) WeakMap lookup on frozen arrays
+ * - O(1) endpoint lookup on `ASPECT_CONSTANT_RUN`, `ASPECT_SORTED_ASC`, `ASPECT_SORTED_DESC`, `ASPECT_DENSE_INTERVAL`, and `ASPECT_STRIDE`
+ * - Single-pass linear fallback otherwise (propagating `NaN` if encountered).
+ */
+export function computeMax<T extends readonly number[]>(xs: T): number | null {
+  const n = xs.length;
+  if (n === 0) return null;
+  const cached = FROZEN_MAX_SUMMARIES.get(xs);
+  if (cached !== undefined) return cached;
+  const mask = getAspectMask(xs);
+  let res: number | null = null;
+  if ((mask & ASPECT_CONSTANT_RUN) !== 0) {
+    const first = xs[0];
+    if (first !== undefined && !Number.isNaN(first)) res = first;
+  } else if ((mask & (ASPECT_SORTED_ASC | ASPECT_DENSE_INTERVAL)) !== 0) {
+    const first = xs[0];
+    const last = xs[n - 1];
+    if (first !== undefined && last !== undefined && !Number.isNaN(first) && !Number.isNaN(last)) {
+      res = last;
+    }
+  } else if ((mask & ASPECT_SORTED_DESC) !== 0) {
+    const first = xs[0];
+    const last = xs[n - 1];
+    if (first !== undefined && last !== undefined && !Number.isNaN(first) && !Number.isNaN(last)) {
+      res = first;
+    }
+  } else if ((mask & ASPECT_STRIDE) !== 0) {
+    const first = xs[0];
+    const last = xs[n - 1];
+    if (first !== undefined && last !== undefined && !Number.isNaN(first) && !Number.isNaN(last)) {
+      res = first >= last ? first : last;
+    }
+  }
+  if (res === null) {
+    let best = xs[0] ?? 0;
+    if (Number.isNaN(best)) {
+      res = Number.NaN;
+    } else {
+      for (let i = 1; i < n; i++) {
+        const v = xs[i] ?? 0;
+        if (Number.isNaN(v)) {
+          best = Number.NaN;
+          break;
+        }
+        if (v > best) best = v;
+      }
+      res = best;
+    }
+  }
+  if (Object.isFrozen(xs)) {
+    FROZEN_MAX_SUMMARIES.set(xs, res);
+  }
+  return res;
+}
+
+/**
+ * Aspect-dispatched 32-bit unsigned total popcount (`sum_i popcount32(xs[i] >>> 0)`):
+ * - O(1) WeakMap lookup on frozen arrays
+ * - O(1) `n * popcount32(xs[0])` on `ASPECT_CONSTANT_RUN`
+ * - O(log^2 2^32) Euclidean floor-sum `stridePopcountTotal` on `ASPECT_DENSE_INTERVAL` and `ASPECT_STRIDE` (`n >= 64`)
+ * - 32-bit SWAR single-pass fallback otherwise.
+ */
+export function computePopcountTotal<T extends readonly number[]>(xs: T): number {
+  const n = xs.length;
+  if (n === 0) return 0;
+  const cached = FROZEN_POPCOUNT_SUMMARIES.get(xs);
+  if (cached !== undefined) return cached;
+  const mask = getAspectMask(xs);
+  let res: number | null = null;
+  if ((mask & ASPECT_CONSTANT_RUN) !== 0) {
+    res = popcountU32Swar(xs[0] ?? 0) * n;
+  } else if ((mask & ASPECT_DENSE_INTERVAL) !== 0 && n >= 64) {
+    const x0 = xs[0];
+    const s0 = (x0 ?? 0) + 0;
+    if (x0 !== undefined && Number.isSafeInteger(x0)) {
+      res = strideBitStatsRaw(s0, 1, n).popTotal;
+    }
+  } else if ((mask & ASPECT_STRIDE) !== 0 && n >= 64) {
+    const x0 = xs[0];
+    const x1 = xs[1];
+    const s0 = (x0 ?? 0) + 0;
+    const s1 = (x1 ?? 0) + 0;
+    if (x0 !== undefined && x1 !== undefined && Number.isSafeInteger(x0) && Number.isSafeInteger(x1)) {
+      res = strideBitStatsRaw(s0, s1 - s0, n).popTotal;
+    }
+  }
+  if (res === null) {
+    let total = 0;
+    for (let i = 0; i < n; i++) {
+      total += popcountU32Swar(xs[i] ?? 0);
+    }
+    res = total;
+  }
+  if (Object.isFrozen(xs)) {
+    FROZEN_POPCOUNT_SUMMARIES.set(xs, res);
+  }
+  return res;
+}
+
+/**
+ * Aspect-dispatched order-statistic rank (exact count of elements in `xs` strictly below `target`):
+ * - O(1) on `ASPECT_CONSTANT_RUN`, `ASPECT_DENSE_INTERVAL`, and ascending/descending safe-integer `ASPECT_STRIDE`
+ * - O(log N) binary search on `ASPECT_SORTED_ASC` and `ASPECT_SORTED_DESC`
+ * - O(N) linear scan fallback otherwise.
+ */
+export function computeRank<T extends readonly number[]>(xs: T, target: number): number {
+  if (Number.isNaN(target)) {
+    throw new RangeError('computeRank requires a non-NaN target');
+  }
+  const n = xs.length;
+  if (n === 0) return 0;
+  const mask = getAspectMask(xs);
+  if ((mask & ASPECT_CONSTANT_RUN) !== 0) {
+    const v = xs[0];
+    if (v !== undefined && !Number.isNaN(v)) {
+      return v < target ? n : 0;
+    }
+  }
+  if ((mask & ASPECT_DENSE_INTERVAL) !== 0) {
+    const x0 = xs[0];
+    const s0 = (x0 ?? 0) + 0;
+    if (x0 !== undefined && Number.isSafeInteger(x0) && Number.isSafeInteger(s0 + (n - 1))) {
+      return strideRankRaw(s0, 1, n, target);
+    }
+  }
+  if ((mask & ASPECT_STRIDE) !== 0 && n >= 2) {
+    const x0 = xs[0];
+    const x1 = xs[1];
+    const s0 = (x0 ?? 0) + 0;
+    const s1 = (x1 ?? 0) + 0;
+    if (x0 !== undefined && x1 !== undefined && Number.isSafeInteger(x0) && Number.isSafeInteger(x1)) {
+      const step = s1 - s0;
+      const lastVal = s0 + (n - 1) * step;
+      const lastNum = lastVal + 0;
+      if (Number.isSafeInteger(lastVal)) {
+        if (step >= 0) {
+          return strideRankRaw(s0, step, n, target);
+        }
+        return strideRankRaw(lastNum, -step, n, target);
+      }
+    }
+  }
+  if ((mask & ASPECT_SORTED_ASC) !== 0) {
+    const last = xs[n - 1];
+    if (last !== undefined && !Number.isNaN(last)) {
+      let lo = 0;
+      let hi = n;
+      while (lo < hi) {
+        const mid = (lo + hi) >>> 1;
+        if ((xs[mid] ?? 0) < target) lo = mid + 1;
+        else hi = mid;
+      }
+      return lo;
+    }
+  }
+  if ((mask & ASPECT_SORTED_DESC) !== 0) {
+    const first = xs[0];
+    const last = xs[n - 1];
+    if (first !== undefined && last !== undefined && !Number.isNaN(first) && !Number.isNaN(last)) {
+      // Elements are descending: find first index `lo` where `xs[lo] < target`; count is `n - lo`.
+      let lo = 0;
+      let hi = n;
+      while (lo < hi) {
+        const mid = (lo + hi) >>> 1;
+        if ((xs[mid] ?? 0) >= target) lo = mid + 1;
+        else hi = mid;
+      }
+      return n - lo;
+    }
+  }
+  let count = 0;
+  for (let i = 0; i < n; i++) {
+    const v = xs[i];
+    if (v !== undefined && v < target) count += 1;
+  }
+  return count;
+}
+
+/**
+ * Aspect-dispatched lower-bound seek (least member in `xs` `>= target`, or `null` if none exists):
+ * - O(1) on `ASPECT_CONSTANT_RUN`, `ASPECT_DENSE_INTERVAL`, and ascending/descending safe-integer `ASPECT_STRIDE`
+ * - O(log N) binary search on `ASPECT_SORTED_ASC` and `ASPECT_SORTED_DESC`
+ * - O(N) linear scan fallback otherwise.
+ */
+export function computeSeek<T extends readonly number[]>(xs: T, target: number): number | null {
+  if (Number.isNaN(target)) {
+    throw new RangeError('computeSeek requires a non-NaN target');
+  }
+  const n = xs.length;
+  if (n === 0) return null;
+  const mask = getAspectMask(xs);
+  if ((mask & ASPECT_CONSTANT_RUN) !== 0) {
+    const v = xs[0];
+    if (v !== undefined && !Number.isNaN(v)) {
+      return v >= target ? v : null;
+    }
+  }
+  if ((mask & ASPECT_DENSE_INTERVAL) !== 0) {
+    const x0 = xs[0];
+    const s0 = (x0 ?? 0) + 0;
+    if (x0 !== undefined && Number.isSafeInteger(x0) && Number.isSafeInteger(s0 + (n - 1))) {
+      const r = strideRankRaw(s0, 1, n, target);
+      return r < n ? s0 + r : null;
+    }
+  }
+  if ((mask & ASPECT_STRIDE) !== 0 && n >= 2) {
+    const x0 = xs[0];
+    const x1 = xs[1];
+    const s0 = (x0 ?? 0) + 0;
+    const s1 = (x1 ?? 0) + 0;
+    if (x0 !== undefined && x1 !== undefined && Number.isSafeInteger(x0) && Number.isSafeInteger(x1)) {
+      const step = s1 - s0;
+      const lastVal = s0 + (n - 1) * step;
+      const lastNum = lastVal + 0;
+      if (Number.isSafeInteger(lastVal)) {
+        if (step >= 0) {
+          const r = strideRankRaw(s0, step, n, target);
+          return r < n ? s0 + r * step : null;
+        }
+        const absStep = -step;
+        const r = strideRankRaw(lastNum, absStep, n, target);
+        return r < n ? lastNum + r * absStep : null;
+      }
+    }
+  }
+  if ((mask & ASPECT_SORTED_ASC) !== 0) {
+    const last = xs[n - 1];
+    if (last !== undefined && !Number.isNaN(last)) {
+      let lo = 0;
+      let hi = n;
+      while (lo < hi) {
+        const mid = (lo + hi) >>> 1;
+        if ((xs[mid] ?? 0) < target) lo = mid + 1;
+        else hi = mid;
+      }
+      return lo < n ? (xs[lo] ?? null) : null;
+    }
+  }
+  if ((mask & ASPECT_SORTED_DESC) !== 0) {
+    const first = xs[0];
+    const last = xs[n - 1];
+    if (first !== undefined && last !== undefined && !Number.isNaN(first) && !Number.isNaN(last)) {
+      // Last index `lo - 1` where `xs[idx] >= target` holds the least value >= target.
+      let lo = 0;
+      let hi = n;
+      while (lo < hi) {
+        const mid = (lo + hi) >>> 1;
+        if ((xs[mid] ?? 0) >= target) lo = mid + 1;
+        else hi = mid;
+      }
+      return lo > 0 ? (xs[lo - 1] ?? null) : null;
+    }
+  }
+  let best: number | null = null;
+  for (let i = 0; i < n; i++) {
+    const v = xs[i];
+    if (v !== undefined && v >= target && (best === null || v < best)) {
+      best = v;
+    }
+  }
+  return best;
+}
+
+function sortNumericAscRaw(xs: number[]): { readonly hasNaN: boolean; readonly allEqual: boolean } {
+  const n = xs.length;
+  if (n <= 1) {
+    return { hasNaN: n === 1 && Number.isNaN(xs[0] ?? 0), allEqual: n === 0 || !Number.isNaN(xs[0] ?? 0) };
+  }
+  const mask = getAspectMask(xs);
+  if (Object.isFrozen(xs) && (mask & (ASPECT_SORTED_ASC | ASPECT_CONSTANT_RUN)) !== 0) {
+    return { hasNaN: false, allEqual: (mask & ASPECT_CONSTANT_RUN) !== 0 };
+  }
+  let prev = xs[0] ?? 0;
+  let hasNaN = Number.isNaN(prev);
+  let nonDecreasing = !hasNaN;
+  let allEqual = !hasNaN;
+  for (let i = 1; i < n; i++) {
+    const cur = xs[i] ?? 0;
+    if (Number.isNaN(cur)) {
+      hasNaN = true;
+      nonDecreasing = false;
+      allEqual = false;
+      break;
+    }
+    if (cur < prev) {
+      nonDecreasing = false;
+      allEqual = false;
+    } else if (cur !== prev) {
+      allEqual = false;
+    }
+    prev = cur;
+  }
+  if (allEqual || nonDecreasing) {
+    return { hasNaN: false, allEqual };
+  }
+  if (!hasNaN && n >= 32) {
+    const f64 = Float64Array.from(xs);
+    f64.sort();
+    for (let i = 0; i < n; i++) {
+      xs[i] = f64[i] ?? 0;
+    }
+    return { hasNaN: false, allEqual: false };
+  }
+  xs.sort((a, b) => a - b);
+  return { hasNaN, allEqual: false };
+}
+
+/**
+ * Sorts a mutable numeric array `xs` ascending in-place:
+ * - O(N) single-pass early return when `xs` is already non-decreasing
+ * - Native C++ `Float64Array.prototype.sort()` (zero JS comparator callbacks) for `n >= 32` when `NaN`-free.
+ * Does not attach a persistent runtime WeakMap mask to unfrozen arrays so subsequent mutations stay sound;
+ * use `freezeSortedNumericAsc` when sealing an array for O(1) downstream `computeQuantileLinear`/`computeMax`.
+ *
+ * @establish Sorted(asc,self)
+ */
+export function sortNumericAscInPlace<T extends number[]>(xs: T): WithAspect<T, SortedAsc>;
+export function sortNumericAscInPlace<T extends number[]>(xs: T): T {
+  sortNumericAscRaw(xs);
+  return xs;
+}
+
+/**
+ * Sorts `xs` ascending in-place, freezes `xs`, and attaches `ASPECT_ARRAY_CONSTANT_RUN` (when uniform)
+ * or `ASPECT_ARRAY_SORTED_ASC` so all downstream `computeMin`/`computeMax`/`computeQuantileLinear`/`computeRank`
+ * queries collapse to O(1) or O(log N) while remaining 100% mutation-proof.
+ *
+ * @establish Sorted(asc,self)
+ */
+export function freezeSortedNumericAsc(xs: number[]): WithAspect<readonly number[], SortedAsc>;
+export function freezeSortedNumericAsc(xs: number[]): readonly number[] {
+  const { hasNaN, allEqual } = sortNumericAscRaw(xs);
+  const frozen = Object.freeze(xs);
+  if (!hasNaN) {
+    tagAspectMask(frozen, allEqual ? ASPECT_ARRAY_CONSTANT_RUN : ASPECT_ARRAY_SORTED_ASC);
+  }
+  return frozen;
+}
+
+/**
+ * Aspect-dispatched linear-interpolation quantile (`q` in `[0, 1]`, returns `null` on empty input):
+ * - O(1) on `ASPECT_CONSTANT_RUN`, `ASPECT_DENSE_INTERVAL`, `ASPECT_STRIDE`, `ASPECT_SORTED_ASC`, and `ASPECT_SORTED_DESC`
+ * - Native C++ `Float64Array.prototype.sort()` copy fallback on unsorted inputs without mutating `xs`.
+ */
+export function computeQuantileLinear<T extends readonly number[]>(xs: T, q: number): number | null {
+  if (!(q >= 0 && q <= 1)) {
+    throw new RangeError('computeQuantileLinear requires q in [0, 1]');
+  }
+  const n = xs.length;
+  if (n === 0) return null;
+  if (n === 1) return xs[0] ?? null;
+  const pos = (n - 1) * q;
+  const lo = Math.floor(pos);
+  const hi = Math.ceil(pos);
+  const frac = pos - lo;
+  const mask = getAspectMask(xs);
+  if ((mask & ASPECT_CONSTANT_RUN) !== 0) {
+    const v = xs[0];
+    if (v !== undefined && !Number.isNaN(v)) return v;
+  }
+  if ((mask & ASPECT_DENSE_INTERVAL) !== 0) {
+    const x0 = xs[0];
+    if (x0 !== undefined && Number.isSafeInteger(x0)) {
+      return x0 + pos;
+    }
+  }
+  if ((mask & ASPECT_STRIDE) !== 0) {
+    const x0 = xs[0];
+    const x1 = xs[1];
+    if (x0 !== undefined && x1 !== undefined && !Number.isNaN(x0) && !Number.isNaN(x1)) {
+      const step = x1 - x0;
+      if (step >= 0) {
+        return x0 + pos * step;
+      }
+      const minVal = x0 + (n - 1) * step;
+      return minVal + pos * -step;
+    }
+  }
+  if ((mask & ASPECT_SORTED_ASC) !== 0) {
+    const vLo = xs[lo] ?? 0;
+    const vHi = xs[hi] ?? 0;
+    return lo === hi ? vLo : vLo + (vHi - vLo) * frac;
+  }
+  if ((mask & ASPECT_SORTED_DESC) !== 0) {
+    const vLo = xs[n - 1 - lo] ?? 0;
+    const vHi = xs[n - 1 - hi] ?? 0;
+    return lo === hi ? vLo : vLo + (vHi - vLo) * frac;
+  }
+  const buf = Float64Array.from(xs);
+  buf.sort();
+  const vLo = buf[lo] ?? 0;
+  const vHi = buf[hi] ?? 0;
+  return lo === hi ? vLo : vLo + (vHi - vLo) * frac;
+}

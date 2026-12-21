@@ -7,6 +7,18 @@
 //   top, attr, notes, recent, last, open, errors, traces, trace, startup, orphans.
 
 import {
+  computeMax,
+  computeMin,
+  computePopcountTotal,
+  computeQuantileLinear,
+  computeRank,
+  computeSeek,
+  computeSum,
+  encodeHexLower,
+  freezeSortedNumericAsc,
+  sortNumericAscInPlace,
+} from '@smoothbricks/aspects';
+import {
   type ArrowColumnData,
   type ArrowIpcError,
   type ArrowRecordBatch,
@@ -221,12 +233,7 @@ function formatAttrCell(col: ArrowColumnData, row: number): string | null {
   }
   if (kind === 'fixed_size_binary') {
     const bytes = getFixedBinaryValue(col, row);
-    if (bytes === null) return null;
-    let hex = '';
-    for (let i = 0; i < bytes.byteLength; i += 1) {
-      hex += bytes[i].toString(16).padStart(2, '0');
-    }
-    return hex;
+    return bytes === null ? null : encodeHexLower(bytes);
   }
   const n = getNumberValue(col, row);
   return n === null ? null : String(n);
@@ -642,18 +649,6 @@ function ingestBatch(
 
 // ── Numeric & Formatting Helpers ─────────────────────────────────────────────
 
-function quantileLinear(sorted: readonly number[], q: number): number | null {
-  const n = sorted.length;
-  if (n === 0) return null;
-  if (n === 1) return sorted[0];
-  const pos = (n - 1) * q;
-  const lo = Math.floor(pos);
-  const hi = Math.ceil(pos);
-  if (lo === hi) return sorted[lo];
-  const frac = pos - lo;
-  return sorted[lo] + (sorted[hi] - sorted[lo]) * frac;
-}
-
 export function fmtDurMs(durMs: number | null): string {
   if (durMs === null || Number.isNaN(durMs)) {
     return 'open';
@@ -827,18 +822,18 @@ export function queryTop(sources: readonly Uint8Array[], n = 30, cpuAttrName = '
 
   const rows: TopSpanRow[] = [];
   for (const [name, g] of groups) {
-    g.durs.sort((a, b) => a - b);
-    g.cpus.sort((a, b) => a - b);
+    const sortedDurs = freezeSortedNumericAsc(g.durs);
+    const sortedCpus = freezeSortedNumericAsc(g.cpus);
     rows.push({
       name,
       count: g.count,
       totalMs: g.totalMs,
       exclusiveMs: g.exclusiveMs,
-      p50Ms: quantileLinear(g.durs, 0.5),
-      p99Ms: quantileLinear(g.durs, 0.99),
-      maxMs: g.durs.length > 0 ? g.durs[g.durs.length - 1] : null,
+      p50Ms: computeQuantileLinear(sortedDurs, 0.5),
+      p99Ms: computeQuantileLinear(sortedDurs, 0.99),
+      maxMs: computeMax(sortedDurs),
       cpuMs: g.cpuSum,
-      cpuP50Ms: quantileLinear(g.cpus, 0.5),
+      cpuP50Ms: computeQuantileLinear(sortedCpus, 0.5),
       failed: g.failed,
       open: g.open,
     });
@@ -1753,4 +1748,53 @@ export function formatStartupReport(res: StartupResult): string {
     );
   }
   return lines.join('\n');
+}
+
+export interface NumericColumnSummary {
+  readonly count: number;
+  readonly sum: number;
+  readonly min: number | null;
+  readonly max: number | null;
+  readonly p50: number | null;
+  readonly p99: number | null;
+  readonly popcountTotal: number;
+  readonly rankBelowTarget: number | null;
+  readonly seekAtOrAboveTarget: number | null;
+}
+
+/**
+ * Aspect-dispatched numeric summary over a column or metric slice (collapsing to O(1) / O(log N)
+ * on `ConstantRun`, `DenseInterval`, `Stride`, and `Sorted` arrays via `@smoothbricks/aspects`).
+ */
+export function summarizeNumericValues<T extends readonly number[]>(
+  values: T,
+  seekTarget?: number,
+): NumericColumnSummary {
+  if (Object.isFrozen(values)) {
+    return {
+      count: values.length,
+      sum: computeSum(values),
+      min: computeMin(values),
+      max: computeMax(values),
+      p50: computeQuantileLinear(values, 0.5),
+      p99: computeQuantileLinear(values, 0.99),
+      popcountTotal: computePopcountTotal(values),
+      rankBelowTarget: seekTarget !== undefined ? computeRank(values, seekTarget) : null,
+      seekAtOrAboveTarget: seekTarget !== undefined ? computeSeek(values, seekTarget) : null,
+    };
+  }
+  const copy = [...values];
+  sortNumericAscInPlace(copy);
+  const sealed = freezeSortedNumericAsc(copy);
+  return {
+    count: values.length,
+    sum: computeSum(values),
+    min: computeMin(sealed),
+    max: computeMax(sealed),
+    p50: computeQuantileLinear(sealed, 0.5),
+    p99: computeQuantileLinear(sealed, 0.99),
+    popcountTotal: computePopcountTotal(values),
+    rankBelowTarget: seekTarget !== undefined ? computeRank(values, seekTarget) : null,
+    seekAtOrAboveTarget: seekTarget !== undefined ? computeSeek(values, seekTarget) : null,
+  };
 }

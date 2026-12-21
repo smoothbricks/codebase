@@ -3,6 +3,7 @@ import { spawnSync } from 'node:child_process';
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { isStride } from '@smoothbricks/aspects';
 import {
   ENTRY_TYPE_BUFFER_CAPACITY,
   ENTRY_TYPE_BUFFER_SPANS,
@@ -120,6 +121,7 @@ import {
   queryTop,
   queryTrace,
   queryTraces,
+  summarizeNumericValues,
 } from './query_engine.js';
 import { clearWasmModuleCache, getWasmModuleCacheSize, instantiateWasmKernels } from './wasm-loader.js';
 
@@ -2297,5 +2299,17 @@ describe('scriptc/WASM32 kernels match the TypeScript kernels on all 16 exports'
         }
       }
     }
+  });
+
+  test('summarizes numeric slices in O(1)/O(log N) via @smoothbricks/aspects in summarizeNumericValues', () => {
+    const stride = Object.freeze(Array.from({ length: 100 }, (_, i) => 10 + i * 4));
+    expect(isStride(stride, 10, 4)).toBe(true);
+    const summary = summarizeNumericValues(stride, 52);
+    expect(summary.count).toBe(100);
+    expect(summary.min).toBe(10);
+    expect(summary.max).toBe(406);
+    expect(summary.sum).toBe(20800);
+    expect(summary.rankBelowTarget).toBe(11);
+    expect(summary.seekAtOrAboveTarget).toBe(54);
   });
 });

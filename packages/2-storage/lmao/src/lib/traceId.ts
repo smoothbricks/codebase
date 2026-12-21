@@ -1,3 +1,4 @@
+import { encodeHexLower } from '@smoothbricks/aspects';
 /**
  * TraceId - Branded string type for trace identification
  *
@@ -19,8 +20,8 @@ export const MAX_TRACE_ID_LENGTH = 128;
 /** Branded type for validated trace IDs */
 export type TraceId = string & { readonly __brand: 'TraceId' };
 
-function brandTraceId(value: string): TraceId;
-function brandTraceId(value: string): string {
+function brandTraceId<S extends string>(value: S): TraceId;
+function brandTraceId<S extends string>(value: S): string {
   return value;
 }
 
@@ -69,11 +70,7 @@ export function isValidTraceId(value: unknown): value is TraceId {
  * Built from an explicit digit table rather than from `toString(16)` so the
  * parity check over all 256 bytes tests the table instead of restating it.
  */
-const HEX_DIGITS = '0123456789abcdef';
-const HEX_BYTE: readonly string[] = Array.from(
-  { length: 256 },
-  (_, byte) => `${HEX_DIGITS[byte >>> 4]}${HEX_DIGITS[byte & 0xf]}`,
-);
+// Canonical 256-entry 16-byte unrolled lowercase hex encoder shared via @smoothbricks/aspects.
 
 /**
  * Encode 16 already-chosen bytes as a W3C trace id.
@@ -88,26 +85,8 @@ const HEX_BYTE: readonly string[] = Array.from(
  * the entry point for adopting an incoming distributed-trace id from bytes.
  */
 export function traceIdFromBytes(bytes: Uint8Array): TraceId {
-  // 16 table loads into one rope; see HEX_BYTE for why the toString(16) loop went.
-  const hex =
-    HEX_BYTE[bytes[0]] +
-    HEX_BYTE[bytes[1]] +
-    HEX_BYTE[bytes[2]] +
-    HEX_BYTE[bytes[3]] +
-    HEX_BYTE[bytes[4]] +
-    HEX_BYTE[bytes[5]] +
-    HEX_BYTE[bytes[6]] +
-    HEX_BYTE[bytes[7]] +
-    HEX_BYTE[bytes[8]] +
-    HEX_BYTE[bytes[9]] +
-    HEX_BYTE[bytes[10]] +
-    HEX_BYTE[bytes[11]] +
-    HEX_BYTE[bytes[12]] +
-    HEX_BYTE[bytes[13]] +
-    HEX_BYTE[bytes[14]] +
-    HEX_BYTE[bytes[15]];
-
-  return brandTraceId(hex);
+  const slice16 = bytes.byteLength === 16 ? bytes : bytes.subarray(0, 16);
+  return brandTraceId(encodeHexLower(slice16));
 }
 
 /**
