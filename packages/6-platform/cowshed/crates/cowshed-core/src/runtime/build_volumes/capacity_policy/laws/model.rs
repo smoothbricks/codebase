@@ -27,12 +27,12 @@ fn nat_add(a: u64, b: u64) -> u64 {
     assert!(s < (1u64 << 48), "Nat past 2^48");
     s
 }
-fn list_append<T: Clone>(a: &Rc<List<T>>, b: Rc<List<T>>) -> Rc<List<T>> {
-    if matches!(&**a, List::Nil) {
+fn list_append<T: Clone>(a: &List<T>, b: Rc<List<T>>) -> Rc<List<T>> {
+    if matches!(a, List::Nil) {
         return b;
     }
     let mut xs = Vec::new();
-    let mut c: &List<T> = &**a;
+    let mut c: &List<T> = a;
     while let List::Con(h, t) = c {
         xs.push(h.clone());
         c = &**t;
@@ -44,7 +44,7 @@ fn list_append<T: Clone>(a: &Rc<List<T>>, b: Rc<List<T>>) -> Rc<List<T>> {
     r
 }
 
-#[derive(Clone, PartialEq)]
+#[derive(Copy, Clone, PartialEq)]
 pub enum CapacityPlan {
     KeepCurrent,
     GrowToTarget(u64),
@@ -65,7 +65,7 @@ pub fn show_CapacityPlan(x: &CapacityPlan) -> String {
     s
 }
 
-#[derive(Clone, PartialEq)]
+#[derive(Copy, Clone, PartialEq)]
 pub enum ResizeDecision {
     RefuseNotGrowing,
     RefuseBusy,
@@ -115,9 +115,7 @@ pub fn ge(a_8: u64, b_9: u64) -> bool {
 
 pub fn adopted_capacity_of(landing_25: u64, plan_26: CapacityPlan) -> u64 {
     match plan_26 {
-        CapacityPlan::KeepCurrent => {
-            return landing_25;
-        }
+        CapacityPlan::KeepCurrent => return landing_25,
         CapacityPlan::GrowToTarget(f0__) => {
             let target_32: u64 = f0__;
             return target_32;
@@ -156,9 +154,7 @@ pub fn adoption_capacity_plan(landing_29: u64, target_30: u64) -> CapacityPlan {
 pub fn adopted_capacity(landing_12: u64, target_13: u64) -> u64 {
     let __ms_0: CapacityPlan = adoption_capacity_plan(landing_12, target_13);
     match __ms_0 {
-        CapacityPlan::KeepCurrent => {
-            return landing_12;
-        }
+        CapacityPlan::KeepCurrent => return landing_12,
         CapacityPlan::GrowToTarget(f0__) => {
             let target_32_m1: u64 = f0__;
             return target_32_m1;

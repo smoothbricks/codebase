@@ -1239,20 +1239,8 @@ function first_wait(prev_1735: WaitReason, next_1736: WaitReason): WaitReason {
     case 'WaitNone': {
       return next_1736;
     }
-    case 'WaitCpu': {
-      return { $: 'WaitCpu' };
-    }
-    case 'WaitMemory': {
-      return { $: 'WaitMemory' };
-    }
-    case 'WaitAlone': {
-      return { $: 'WaitAlone' };
-    }
-    case 'WaitSettle': {
-      return { $: 'WaitSettle' };
-    }
-    case 'WaitLock': {
-      return { $: 'WaitLock' };
+    default: {
+      return prev_1735;
     }
   }
 }

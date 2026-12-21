@@ -414,6 +414,9 @@ type Tag is Data:
 type PairScalar is Data:
   MkPair{+tag: Tag, +weight: Nat}
 
+type BoxList is Data:
+  MkBox{items: +List<PairScalar>, +extra: Nat}
+
 def nat_add_p(+a: Nat, +b: Nat) -> Nat:
   match a:
     case 0n:
@@ -481,10 +484,32 @@ def combine_metrics(+xs: +List<PairScalar>, +p: PairScalar, +fallback_tag: Tag) 
   repeat_base = sum_weights(xs)
   choose_metric(t1, base, cnt, repeat_base, w2)
 
+def box_items(b: BoxList) -> +List<PairScalar>:
+  match b:
+    case MkBox{items, extra}:
+      items
+
+def box_extra(b: BoxList) -> Nat:
+  match b:
+    case MkBox{items, extra}:
+      extra
+
+def combine_box_and_sum(b: BoxList, +s: Nat) -> Nat:
+  nat_add_p(box_extra(b), s)
+
+def eval_box_root_borrow(+b: BoxList) -> Nat:
+  combine_box_and_sum(b, sum_weights(box_items(b)))
+
 law metrics_empty:
   {combine_metrics([], MkPair{TagNone{}, 7n}, TagCpu{}) == 7n : Nat}
 
 def metrics_empty():
+  {==}
+
+law box_empty:
+  {eval_box_root_borrow(MkBox{[], 3n}) == 3n : Nat}
+
+def box_empty():
   {==}
 `;
 
@@ -501,8 +526,12 @@ def metrics_empty():
       'pair_weight',
       'choose_metric',
       'combine_metrics',
+      'box_items',
+      'box_extra',
+      'combine_box_and_sum',
+      'eval_box_root_borrow',
     ];
-    const laws = ['metrics_empty'];
+    const laws = ['metrics_empty', 'box_empty'];
 
     const stsEm = book.emit({
       target: {
@@ -585,7 +614,8 @@ fn main() {
   assert!(stats.passed());
   let xs = Rc::new(List::Con(PairScalar::MkPair(Tag::TagMem, 10), Rc::new(List::Con(PairScalar::MkPair(Tag::TagLock, 5), Rc::new(List::Nil)))));
   assert_eq!(combine_metrics(xs.clone(), PairScalar::MkPair(Tag::TagNone, 7), Tag::TagCpu), 22);
-  assert_eq!(combine_metrics(xs, PairScalar::MkPair(Tag::TagNone, 7), Tag::TagNone), 17);
+  assert_eq!(combine_metrics(xs.clone(), PairScalar::MkPair(Tag::TagNone, 7), Tag::TagNone), 17);
+  assert_eq!(eval_box_root_borrow(BoxList::MkBox(xs, 3)), 18);
 }
 `,
       );

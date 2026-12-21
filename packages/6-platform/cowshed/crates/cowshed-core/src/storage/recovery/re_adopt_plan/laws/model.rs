@@ -27,12 +27,12 @@ fn nat_add(a: u64, b: u64) -> u64 {
     assert!(s < (1u64 << 48), "Nat past 2^48");
     s
 }
-fn list_append<T: Clone>(a: &Rc<List<T>>, b: Rc<List<T>>) -> Rc<List<T>> {
-    if matches!(&**a, List::Nil) {
+fn list_append<T: Clone>(a: &List<T>, b: Rc<List<T>>) -> Rc<List<T>> {
+    if matches!(a, List::Nil) {
         return b;
     }
     let mut xs = Vec::new();
-    let mut c: &List<T> = &**a;
+    let mut c: &List<T> = a;
     while let List::Con(h, t) = c {
         xs.push(h.clone());
         c = &**t;
@@ -44,7 +44,7 @@ fn list_append<T: Clone>(a: &Rc<List<T>>, b: Rc<List<T>>) -> Rc<List<T>> {
     r
 }
 
-#[derive(Clone, PartialEq)]
+#[derive(Copy, Clone, PartialEq)]
 pub enum EmptySlotPlan {
     CreateEmpty,
     MountExisting,
@@ -67,7 +67,7 @@ pub fn show_EmptySlotPlan(x: &EmptySlotPlan) -> String {
     s
 }
 
-#[derive(Clone, PartialEq)]
+#[derive(Copy, Clone, PartialEq)]
 pub enum RecordState {
     RecAbsent,
     RecRegisteredOurs,
@@ -88,7 +88,7 @@ pub fn show_RecordState(x: &RecordState) -> String {
     s
 }
 
-#[derive(Clone, PartialEq)]
+#[derive(Copy, Clone, PartialEq)]
 pub enum SwapPlan {
     SwapPublish,
     SwapAlreadyPublished,
@@ -109,7 +109,7 @@ pub fn show_SwapPlan(x: &SwapPlan) -> String {
     s
 }
 
-#[derive(Clone, PartialEq)]
+#[derive(Copy, Clone, PartialEq)]
 pub enum MissingBuildKind {
     MissingNone,
     MissingEmpty,
@@ -128,7 +128,7 @@ pub fn show_MissingBuildKind(x: &MissingBuildKind) -> String {
     s
 }
 
-#[derive(Clone, PartialEq)]
+#[derive(Copy, Clone, PartialEq)]
 pub enum PublishPlan {
     NothingToPublish,
     PublishMissingEmpty,
@@ -153,7 +153,7 @@ pub fn show_PublishPlan(x: &PublishPlan) -> String {
     s
 }
 
-#[derive(Clone, PartialEq)]
+#[derive(Copy, Clone, PartialEq)]
 pub enum MainKind {
     RetainedMain,
     MissingMain,
@@ -170,7 +170,7 @@ pub fn show_MainKind(x: &MainKind) -> String {
     s
 }
 
-#[derive(Clone, PartialEq)]
+#[derive(Copy, Clone, PartialEq)]
 pub enum MissingBuildPlan {
     NoBuild,
     KeepSurviving,
@@ -193,7 +193,7 @@ pub fn show_MissingBuildPlan(x: &MissingBuildPlan) -> String {
     s
 }
 
-#[derive(Clone, PartialEq)]
+#[derive(Copy, Clone, PartialEq)]
 pub enum LinkedCount {
     ZeroLinked,
     OneLinked,
@@ -212,7 +212,7 @@ pub fn show_LinkedCount(x: &LinkedCount) -> String {
     s
 }
 
-#[derive(Clone, PartialEq)]
+#[derive(Copy, Clone, PartialEq)]
 pub enum IntentState {
     NoIntent,
     UnfinishedReAdopt,
@@ -233,7 +233,7 @@ pub fn show_IntentState(x: &IntentState) -> String {
     s
 }
 
-#[derive(Clone, PartialEq)]
+#[derive(Copy, Clone, PartialEq)]
 pub enum EntryAction {
     ResumeRecorded,
     StartFresh,
@@ -273,54 +273,24 @@ pub fn and(a_4: bool, b_5: bool) -> bool {
 
 pub fn is_create_or_mount(p_11: EmptySlotPlan) -> bool {
     match p_11 {
-        EmptySlotPlan::CreateEmpty => {
-            return true;
-        }
-        EmptySlotPlan::MountExisting => {
-            return true;
-        }
-        EmptySlotPlan::RefuseUnownedImage => {
-            return false;
-        }
-        EmptySlotPlan::RefuseForeignRecord => {
-            return false;
-        }
-        EmptySlotPlan::RefuseMissingImage => {
-            return false;
-        }
+        EmptySlotPlan::CreateEmpty => return true,
+        EmptySlotPlan::MountExisting => return true,
+        _ => return false,
     }
 }
 
 pub fn empty_build_slot_plan(image_exists_14: bool, record_15: RecordState) -> EmptySlotPlan {
     if image_exists_14 {
         match record_15 {
-            RecordState::RecAbsent => {
-                return EmptySlotPlan::RefuseUnownedImage;
-            }
-            RecordState::RecRegisteredOurs => {
-                return EmptySlotPlan::MountExisting;
-            }
-            RecordState::RecPublishedOurs => {
-                return EmptySlotPlan::MountExisting;
-            }
-            RecordState::RecForeign => {
-                return EmptySlotPlan::RefuseForeignRecord;
-            }
+            RecordState::RecAbsent => return EmptySlotPlan::RefuseUnownedImage,
+            RecordState::RecForeign => return EmptySlotPlan::RefuseForeignRecord,
+            _ => return EmptySlotPlan::MountExisting,
         }
     } else {
         match record_15 {
-            RecordState::RecAbsent => {
-                return EmptySlotPlan::CreateEmpty;
-            }
-            RecordState::RecRegisteredOurs => {
-                return EmptySlotPlan::CreateEmpty;
-            }
-            RecordState::RecPublishedOurs => {
-                return EmptySlotPlan::RefuseMissingImage;
-            }
-            RecordState::RecForeign => {
-                return EmptySlotPlan::RefuseMissingImage;
-            }
+            RecordState::RecPublishedOurs => return EmptySlotPlan::RefuseMissingImage,
+            RecordState::RecForeign => return EmptySlotPlan::RefuseMissingImage,
+            _ => return EmptySlotPlan::CreateEmpty,
         }
     }
 }
@@ -328,33 +298,15 @@ pub fn empty_build_slot_plan(image_exists_14: bool, record_15: RecordState) -> E
 pub fn is_foreign_or_unowned(image_exists_8: bool, record_9: RecordState) -> bool {
     if image_exists_8 {
         match record_9 {
-            RecordState::RecAbsent => {
-                return true;
-            }
-            RecordState::RecRegisteredOurs => {
-                return false;
-            }
-            RecordState::RecPublishedOurs => {
-                return false;
-            }
-            RecordState::RecForeign => {
-                return true;
-            }
+            RecordState::RecRegisteredOurs => return false,
+            RecordState::RecPublishedOurs => return false,
+            _ => return true,
         }
     } else {
         match record_9 {
-            RecordState::RecAbsent => {
-                return false;
-            }
-            RecordState::RecRegisteredOurs => {
-                return false;
-            }
-            RecordState::RecPublishedOurs => {
-                return true;
-            }
-            RecordState::RecForeign => {
-                return true;
-            }
+            RecordState::RecPublishedOurs => return true,
+            RecordState::RecForeign => return true,
+            _ => return false,
         }
     }
 }
@@ -377,15 +329,9 @@ pub fn build_swap_plan(staged_exists_16: bool, published_exists_17: bool) -> Swa
 
 pub fn publish_missing_build(missing_build_48: MissingBuildKind) -> PublishPlan {
     match missing_build_48 {
-        MissingBuildKind::MissingNone => {
-            return PublishPlan::NothingToPublish;
-        }
-        MissingBuildKind::MissingEmpty => {
-            return PublishPlan::PublishMissingEmpty;
-        }
-        MissingBuildKind::MissingKept => {
-            return PublishPlan::SeedMissingKept;
-        }
+        MissingBuildKind::MissingNone => return PublishPlan::NothingToPublish,
+        MissingBuildKind::MissingEmpty => return PublishPlan::PublishMissingEmpty,
+        MissingBuildKind::MissingKept => return PublishPlan::SeedMissingKept,
     }
 }
 
@@ -401,15 +347,9 @@ pub fn publish_missing(
             return PublishPlan::RefuseClaimMismatch;
         } else {
             match missing_build_28 {
-                MissingBuildKind::MissingNone => {
-                    return PublishPlan::NothingToPublish;
-                }
-                MissingBuildKind::MissingEmpty => {
-                    return PublishPlan::PublishMissingEmpty;
-                }
-                MissingBuildKind::MissingKept => {
-                    return PublishPlan::SeedMissingKept;
-                }
+                MissingBuildKind::MissingNone => return PublishPlan::NothingToPublish,
+                MissingBuildKind::MissingEmpty => return PublishPlan::PublishMissingEmpty,
+                MissingBuildKind::MissingKept => return PublishPlan::SeedMissingKept,
             }
         }
     }
@@ -529,15 +469,9 @@ pub fn retained_build_publication_plan(
                     return PublishPlan::RefuseClaimMismatch;
                 } else {
                     match missing_build_19 {
-                        MissingBuildKind::MissingNone => {
-                            return PublishPlan::NothingToPublish;
-                        }
-                        MissingBuildKind::MissingEmpty => {
-                            return PublishPlan::PublishMissingEmpty;
-                        }
-                        MissingBuildKind::MissingKept => {
-                            return PublishPlan::SeedMissingKept;
-                        }
+                        MissingBuildKind::MissingNone => return PublishPlan::NothingToPublish,
+                        MissingBuildKind::MissingEmpty => return PublishPlan::PublishMissingEmpty,
+                        MissingBuildKind::MissingKept => return PublishPlan::SeedMissingKept,
                     }
                 }
             }
@@ -574,35 +508,21 @@ pub fn missing_main_build_plan(
                 return MissingBuildPlan::NoBuild;
             }
         }
-        LinkedCount::OneLinked => {
-            return MissingBuildPlan::KeepSurviving;
-        }
-        LinkedCount::ManyLinked => {
-            return MissingBuildPlan::RefuseIntegrity;
-        }
+        LinkedCount::OneLinked => return MissingBuildPlan::KeepSurviving,
+        LinkedCount::ManyLinked => return MissingBuildPlan::RefuseIntegrity,
     }
 }
 
 pub fn re_adopt_entry(state_66: IntentState) -> EntryAction {
     match state_66 {
-        IntentState::NoIntent => {
-            return EntryAction::StartFresh;
-        }
-        IntentState::UnfinishedReAdopt => {
-            return EntryAction::ResumeRecorded;
-        }
-        IntentState::CompletedReAdopt => {
-            return EntryAction::StartFresh;
-        }
-        IntentState::OtherIntent => {
-            return EntryAction::StartFresh;
-        }
+        IntentState::UnfinishedReAdopt => return EntryAction::ResumeRecorded,
+        _ => return EntryAction::StartFresh,
     }
 }
 
 pub fn law_re_adopt_check(image_exists_0: bool, record_1: RecordState) -> (bool, String) {
-    let a = (is_foreign_or_unowned(image_exists_0, record_1.clone())
-        && is_create_or_mount(empty_build_slot_plan(image_exists_0, record_1.clone())));
+    let a = (is_foreign_or_unowned(image_exists_0, record_1)
+        && is_create_or_mount(empty_build_slot_plan(image_exists_0, record_1)));
     let b = false;
     let sa = show_Bool(&a);
     (sa == show_Bool(&b), sa)

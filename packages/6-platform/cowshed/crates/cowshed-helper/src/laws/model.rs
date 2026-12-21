@@ -27,12 +27,12 @@ fn nat_add(a: u64, b: u64) -> u64 {
     assert!(s < (1u64 << 48), "Nat past 2^48");
     s
 }
-fn list_append<T: Clone>(a: &Rc<List<T>>, b: Rc<List<T>>) -> Rc<List<T>> {
-    if matches!(&**a, List::Nil) {
+fn list_append<T: Clone>(a: &List<T>, b: Rc<List<T>>) -> Rc<List<T>> {
+    if matches!(a, List::Nil) {
         return b;
     }
     let mut xs = Vec::new();
-    let mut c: &List<T> = &**a;
+    let mut c: &List<T> = a;
     while let List::Con(h, t) = c {
         xs.push(h.clone());
         c = &**t;
@@ -44,7 +44,7 @@ fn list_append<T: Clone>(a: &Rc<List<T>>, b: Rc<List<T>>) -> Rc<List<T>> {
     r
 }
 
-#[derive(Clone, PartialEq)]
+#[derive(Copy, Clone, PartialEq)]
 pub enum Owner {
     Unread,
     Read(u64, bool),
@@ -281,9 +281,7 @@ pub fn same(a_44: u64, b_45: u64) -> bool {
 
 pub fn names(o_34: Owner, c_35: u64) -> bool {
     match o_34 {
-        Owner::Unread => {
-            return false;
-        }
+        Owner::Unread => return false,
         Owner::Read(f0__, f1__) => {
             let value_38: u64 = f0__;
             let local_39: bool = f1__;
@@ -294,12 +292,8 @@ pub fn names(o_34: Owner, c_35: u64) -> bool {
 
 pub fn planned(p_51: Plan) -> bool {
     match p_51 {
-        Plan::Refused => {
-            return false;
-        }
-        Plan::Runs(_f0__) => {
-            return true;
-        }
+        Plan::Refused => return false,
+        Plan::Runs(_f0__) => return true,
     }
 }
 
@@ -311,30 +305,25 @@ pub fn guard(ok_83: bool, ns_84: Rc<List<Rc<List<u64>>>>) -> Plan {
     }
 }
 
-pub fn below(mut root_60: Rc<List<u64>>, mut d_61: Rc<List<u64>>) -> bool {
+#[inline]
+fn __ro_below<'a>(mut root_60: &'a List<u64>, mut d_61: &'a List<u64>) -> bool {
     loop {
-        match &*root_60 {
-            List::Nil => match &*d_61 {
-                List::Nil => {
-                    return false;
-                }
-                List::Con(_h__, _t__) => {
-                    return true;
-                }
+        match root_60 {
+            List::Nil => match d_61 {
+                List::Nil => return false,
+                List::Con(_h__, _t__) => return true,
             },
             List::Con(h__, t__) => {
                 let head_100: u64 = *h__;
-                let tail_101: &Rc<List<u64>> = t__;
-                match &*d_61 {
-                    List::Nil => {
-                        return false;
-                    }
+                let tail_101: &'a List<u64> = &**t__;
+                match d_61 {
+                    List::Nil => return false,
                     List::Con(h__, t__) => {
                         let head_102: u64 = *h__;
-                        let tail_103: &Rc<List<u64>> = t__;
+                        let tail_103: &'a List<u64> = &**t__;
                         if (head_100 == head_102) {
-                            let __t0 = tail_101.clone();
-                            let __t1 = tail_103.clone();
+                            let __t0 = tail_101;
+                            let __t1 = tail_103;
                             root_60 = __t0;
                             d_61 = __t1;
                             continue;
@@ -347,18 +336,20 @@ pub fn below(mut root_60: Rc<List<u64>>, mut d_61: Rc<List<u64>>) -> bool {
         }
     }
 }
+pub fn below(root_60: Rc<List<u64>>, d_61: Rc<List<u64>>) -> bool {
+    __ro_below(&*root_60, &*d_61)
+}
 
-pub fn all_below(root_4: Rc<List<u64>>, mut ds_5: Rc<List<Rc<List<u64>>>>) -> bool {
+#[inline]
+fn __ro_all_below<'a>(root_4: &'a List<u64>, mut ds_5: &'a List<Rc<List<u64>>>) -> bool {
     loop {
-        match &*ds_5 {
-            List::Nil => {
-                return true;
-            }
+        match ds_5 {
+            List::Nil => return true,
             List::Con(h__, t__) => {
-                let head_54: Rc<List<u64>> = h__.clone();
-                let tail_55: &Rc<List<Rc<List<u64>>>> = t__;
-                if below(root_4.clone(), head_54) {
-                    let __t1 = tail_55.clone();
+                let head_54: &Rc<List<u64>> = h__;
+                let tail_55: &'a List<Rc<List<u64>>> = &**t__;
+                if __ro_below(root_4, &**head_54) {
+                    let __t1 = tail_55;
                     ds_5 = __t1;
                     continue;
                 } else {
@@ -368,9 +359,13 @@ pub fn all_below(root_4: Rc<List<u64>>, mut ds_5: Rc<List<Rc<List<u64>>>>) -> bo
         }
     }
 }
+pub fn all_below(root_4: Rc<List<u64>>, ds_5: Rc<List<Rc<List<u64>>>>) -> bool {
+    __ro_all_below(&*root_4, &*ds_5)
+}
 
 pub fn cat(xs_72: Rc<List<u64>>, ys_73: Rc<List<u64>>) -> Rc<List<u64>> {
-    return list_append(&xs_72, ys_73);
+    let xs_72: &List<u64> = &*xs_72;
+    return list_append(xs_72, ys_73);
 }
 
 pub fn root_names(r_7: R) -> Rc<List<u64>> {
@@ -380,7 +375,7 @@ pub fn root_names(r_7: R) -> Rc<List<u64>> {
             let parents_69: Rc<List<u64>> = f1__;
             return Rc::new(List::Con(
                 pool_68,
-                list_append(&parents_69, Rc::new(List::Con(0u64, Rc::new(List::Nil)))),
+                list_append(&*parents_69, Rc::new(List::Con(0u64, Rc::new(List::Nil)))),
             ));
         }
     }
@@ -388,9 +383,7 @@ pub fn root_names(r_7: R) -> Rc<List<u64>> {
 
 pub fn args(v_91: Verb) -> Rc<List<Rc<List<u64>>>> {
     match v_91 {
-        Verb::VCheck => {
-            return Rc::new(List::Nil);
-        }
+        Verb::VCheck => return Rc::new(List::Nil),
         Verb::VCreate(f0__) => {
             let d_122: Rc<List<u64>> = f0__;
             return Rc::new(List::Con(d_122, Rc::new(List::Nil)));
@@ -449,49 +442,38 @@ pub fn args(v_91: Verb) -> Rc<List<Rc<List<u64>>>> {
     }
 }
 
-pub fn build_tail(xs_162: Rc<List<u64>>) -> bool {
-    match &*xs_162 {
-        List::Nil => {
-            return false;
-        }
+#[inline]
+fn __ro_build_tail<'a>(xs_162: &'a List<u64>) -> bool {
+    match xs_162 {
+        List::Nil => return false,
         List::Con(h__, t__) => {
             let head_173: u64 = *h__;
-            let tail_174: &Rc<List<u64>> = t__;
-            match tail_174.as_ref() {
-                List::Nil => {
-                    return false;
-                }
+            let tail_174: &'a List<u64> = &**t__;
+            match tail_174 {
+                List::Nil => return false,
                 List::Con(_h__, t__) => {
-                    let tail_176: &Rc<List<u64>> = t__;
-                    match tail_176.as_ref() {
-                        List::Nil => {
-                            return false;
-                        }
+                    let tail_176: &'a List<u64> = &**t__;
+                    match tail_176 {
+                        List::Nil => return false,
                         List::Con(_h__, t__) => {
-                            let tail_178: &Rc<List<u64>> = t__;
-                            match tail_178.as_ref() {
-                                List::Nil => {
-                                    return false;
-                                }
+                            let tail_178: &'a List<u64> = &**t__;
+                            match tail_178 {
+                                List::Nil => return false,
                                 List::Con(h__, t__) => {
                                     let head_179: u64 = *h__;
-                                    let tail_180: &Rc<List<u64>> = t__;
-                                    match tail_180.as_ref() {
-                                        List::Nil => {
-                                            return false;
-                                        }
+                                    let tail_180: &'a List<u64> = &**t__;
+                                    match tail_180 {
+                                        List::Nil => return false,
                                         List::Con(h__, t__) => {
                                             let head_181: u64 = *h__;
-                                            let tail_182: &Rc<List<u64>> = t__;
-                                            match tail_182.as_ref() {
+                                            let tail_182: &'a List<u64> = &**t__;
+                                            match tail_182 {
                                                 List::Nil => {
                                                     return ((head_173 == 1u64)
                                                         && ((head_179 == 3u64)
                                                             && (head_181 != 4u64)));
                                                 }
-                                                List::Con(_h__, _t__) => {
-                                                    return false;
-                                                }
+                                                List::Con(_h__, _t__) => return false,
                                             }
                                         }
                                     }
@@ -504,26 +486,26 @@ pub fn build_tail(xs_162: Rc<List<u64>>) -> bool {
         }
     }
 }
+pub fn build_tail(xs_162: Rc<List<u64>>) -> bool {
+    __ro_build_tail(&*xs_162)
+}
 
-pub fn build_at(mut root_119: Rc<List<u64>>, mut d_120: Rc<List<u64>>) -> bool {
+#[inline]
+fn __ro_build_at<'a>(mut root_119: &'a List<u64>, mut d_120: &'a List<u64>) -> bool {
     loop {
-        match &*root_119 {
-            List::Nil => {
-                return build_tail(d_120);
-            }
+        match root_119 {
+            List::Nil => return __ro_build_tail(d_120),
             List::Con(h__, t__) => {
                 let head_163: u64 = *h__;
-                let tail_164: &Rc<List<u64>> = t__;
-                match &*d_120 {
-                    List::Nil => {
-                        return false;
-                    }
+                let tail_164: &'a List<u64> = &**t__;
+                match d_120 {
+                    List::Nil => return false,
                     List::Con(h__, t__) => {
                         let head_165: u64 = *h__;
-                        let tail_166: &Rc<List<u64>> = t__;
+                        let tail_166: &'a List<u64> = &**t__;
                         if (head_163 == head_165) {
-                            let __t0 = tail_164.clone();
-                            let __t1 = tail_166.clone();
+                            let __t0 = tail_164;
+                            let __t1 = tail_166;
                             root_119 = __t0;
                             d_120 = __t1;
                             continue;
@@ -536,47 +518,22 @@ pub fn build_at(mut root_119: Rc<List<u64>>, mut d_120: Rc<List<u64>>) -> bool {
         }
     }
 }
+pub fn build_at(root_119: Rc<List<u64>>, d_120: Rc<List<u64>>) -> bool {
+    __ro_build_at(&*root_119, &*d_120)
+}
 
-pub fn shape(root_94: Rc<List<u64>>, v_95: Verb) -> bool {
+#[inline]
+fn __ro_shape<'a>(root_94: &'a List<u64>, v_95: Verb) -> bool {
     match v_95 {
-        Verb::VCheck => {
-            return true;
-        }
-        Verb::VCreate(_f0__) => {
-            return true;
-        }
-        Verb::VClone(_f0__, _f1__, _f2__) => {
-            return true;
-        }
-        Verb::VSnapshot(_f0__, _f1__) => {
-            return true;
-        }
-        Verb::VDestroy(_f0__) => {
-            return true;
-        }
-        Verb::VDestroySnap(_f0__, _f1__, _f2__) => {
-            return true;
-        }
-        Verb::VRename(_f0__, _f1__) => {
-            return true;
-        }
-        Verb::VRenameSnap(_f0__, _f1__, _f2__) => {
-            return true;
-        }
         Verb::VPromote(f0__) => {
             let d_116: Rc<List<u64>> = f0__;
-            return build_at(root_94, d_116);
+            return __ro_build_at(root_94, &*d_116);
         }
-        Verb::VMount(_f0__) => {
-            return true;
-        }
-        Verb::VUnmount(_f0__, _f1__) => {
-            return true;
-        }
-        Verb::VSet(_f0__) => {
-            return true;
-        }
+        _ => return true,
     }
+}
+pub fn shape(root_94: Rc<List<u64>>, v_95: Verb) -> bool {
+    __ro_shape(&*root_94, v_95)
 }
 
 pub fn plan(root_12: R, v_13: Verb) -> Plan {
@@ -586,10 +543,11 @@ pub fn plan(root_12: R, v_13: Verb) -> Plan {
             let __rp_1_1: Rc<List<u64>> = f1__;
             let c0__: Rc<List<u64>> = Rc::new(List::Con(
                 __rp_1_0,
-                list_append(&__rp_1_1, Rc::new(List::Con(0u64, Rc::new(List::Nil)))),
+                list_append(&*__rp_1_1, Rc::new(List::Con(0u64, Rc::new(List::Nil)))),
             ));
-            if (all_below(c0__.clone(), args(v_13.clone())) && shape(c0__, v_13.clone())) {
-                return Plan::Runs(args(v_13));
+            let c1__: Rc<List<Rc<List<u64>>>> = args(v_13.clone());
+            if (__ro_all_below(&*c0__, &*c1__) && __ro_shape(&*c0__, v_13)) {
+                return Plan::Runs(c1__);
             } else {
                 return Plan::Refused;
             }
@@ -601,12 +559,8 @@ pub fn admits(root_26: R, o_27: Owner, c_28: u64, v_29: Verb) -> bool {
     if names(o_27, c_28) {
         let __ms_1: Plan = plan(root_26, v_29);
         match __ms_1 {
-            Plan::Refused => {
-                return false;
-            }
-            Plan::Runs(_f0__) => {
-                return true;
-            }
+            Plan::Refused => return false,
+            Plan::Runs(_f0__) => return true,
         }
     } else {
         return false;
@@ -615,9 +569,7 @@ pub fn admits(root_26: R, o_27: Owner, c_28: u64, v_29: Verb) -> bool {
 
 pub fn named(p_9: Plan) -> Rc<List<Rc<List<u64>>>> {
     match p_9 {
-        Plan::Refused => {
-            return Rc::new(List::Nil);
-        }
+        Plan::Refused => return Rc::new(List::Nil),
         Plan::Runs(f0__) => {
             let names_65: Rc<List<Rc<List<u64>>>> = f0__;
             return names_65;
@@ -626,9 +578,9 @@ pub fn named(p_9: Plan) -> Rc<List<Rc<List<u64>>>> {
 }
 
 pub fn law_a_plan_stays_below_its_root(root_0: R, v_1: Verb) -> (bool, String) {
-    let a = all_below(
-        root_names(root_0.clone()),
-        named(plan(root_0.clone(), v_1.clone())),
+    let a = __ro_all_below(
+        &*(root_names(root_0.clone())),
+        &*(named(plan(root_0.clone(), v_1.clone()))),
     );
     let b = true;
     let sa = show_Bool(&a);
@@ -636,8 +588,7 @@ pub fn law_a_plan_stays_below_its_root(root_0: R, v_1: Verb) -> (bool, String) {
 }
 
 pub fn law_admit_check(root_14: R, o_15: Owner, c_16: u64, v_17: Verb) -> (bool, String) {
-    let a =
-        (admits(root_14.clone(), o_15.clone(), c_16, v_17.clone()) && (!names(o_15.clone(), c_16)));
+    let a = (admits(root_14.clone(), o_15, c_16, v_17.clone()) && (!names(o_15, c_16)));
     let b = false;
     let sa = show_Bool(&a);
     (sa == show_Bool(&b), sa)

@@ -291,16 +291,10 @@ export function reach_pick(d_673: List<number>, dt_674: List<number>, tr_675: bo
 
 export function is_node(o_822: Out): boolean {
   switch (o_822.$) {
-    case "ONone": {
-      return false;
-    }
     case "ONode": {
       return true;
     }
-    case "OJs": {
-      return false;
-    }
-    case "OData": {
+    default: {
       return false;
     }
   }
@@ -308,16 +302,10 @@ export function is_node(o_822: Out): boolean {
 
 export function is_js(o_824: Out): boolean {
   switch (o_824.$) {
-    case "ONone": {
-      return false;
-    }
-    case "ONode": {
-      return false;
-    }
     case "OJs": {
       return true;
     }
-    case "OData": {
+    default: {
       return false;
     }
   }
@@ -328,13 +316,7 @@ export function has_out(o_733: Out): boolean {
     case "ONone": {
       return false;
     }
-    case "ONode": {
-      return true;
-    }
-    case "OJs": {
-      return true;
-    }
-    case "OData": {
+    default: {
       return true;
     }
   }
@@ -344,32 +326,20 @@ export function matches(gl_679: Glob, p_680: number, o_681: Out): boolean {
   switch (gl_679.$) {
     case "GNode": {
       switch (o_681.$) {
-        case "ONone": {
-          return false;
-        }
         case "ONode": {
           return true;
         }
-        case "OJs": {
-          return false;
-        }
-        case "OData": {
+        default: {
           return false;
         }
       }
     }
     case "GJs": {
       switch (o_681.$) {
-        case "ONone": {
-          return false;
-        }
-        case "ONode": {
-          return false;
-        }
         case "OJs": {
           return true;
         }
-        case "OData": {
+        default: {
           return false;
         }
       }
@@ -429,32 +399,20 @@ export function sel_hit(g_511: List<Tgt>, d_512: List<number>, dt_513: List<numb
         switch (glob_662.$) {
           case "GNode": {
             switch (__it_1.$) {
-              case "ONone": {
-                return false;
-              }
               case "ONode": {
                 return true;
               }
-              case "OJs": {
-                return false;
-              }
-              case "OData": {
+              default: {
                 return false;
               }
             }
           }
           case "GJs": {
             switch (__it_1.$) {
-              case "ONone": {
-                return false;
-              }
-              case "ONode": {
-                return false;
-              }
               case "OJs": {
                 return true;
               }
-              case "OData": {
+              default: {
                 return false;
               }
             }
@@ -750,37 +708,28 @@ export function lang_eq(a_542: Lang, b_543: Lang): boolean {
         case "Rust": {
           return true;
         }
-        case "Ts": {
-          return false;
-        }
-        case "Other": {
+        default: {
           return false;
         }
       }
     }
     case "Ts": {
       switch (b_543.$) {
-        case "Rust": {
-          return false;
-        }
         case "Ts": {
           return true;
         }
-        case "Other": {
+        default: {
           return false;
         }
       }
     }
     case "Other": {
       switch (b_543.$) {
-        case "Rust": {
-          return false;
-        }
-        case "Ts": {
-          return false;
-        }
         case "Other": {
           return true;
+        }
+        default: {
+          return false;
         }
       }
     }
@@ -800,46 +749,34 @@ export function item_eq(a_391: Item, b_392: Item): boolean {
                 case "Rust": {
                   return true;
                 }
-                case "Ts": {
-                  return false;
-                }
-                case "Other": {
+                default: {
                   return false;
                 }
               }
             }
             case "Ts": {
               switch (lang_539.$) {
-                case "Rust": {
-                  return false;
-                }
                 case "Ts": {
                   return true;
                 }
-                case "Other": {
+                default: {
                   return false;
                 }
               }
             }
             case "Other": {
               switch (lang_539.$) {
-                case "Rust": {
-                  return false;
-                }
-                case "Ts": {
-                  return false;
-                }
                 case "Other": {
                   return true;
+                }
+                default: {
+                  return false;
                 }
               }
             }
           }
         }
-        case "IRun": {
-          return false;
-        }
-        case "IOut": {
+        default: {
           return false;
         }
       }
@@ -847,14 +784,11 @@ export function item_eq(a_391: Item, b_392: Item): boolean {
     case "IRun": {
       const n_549 = a_391.n;
       switch (b_392.$) {
-        case "ISrc": {
-          return false;
-        }
         case "IRun": {
           const n_553 = b_392.n;
           return (n_549 === n_553);
         }
-        case "IOut": {
+        default: {
           return false;
         }
       }
@@ -862,15 +796,12 @@ export function item_eq(a_391: Item, b_392: Item): boolean {
     case "IOut": {
       const p_559 = a_391.p;
       switch (b_392.$) {
-        case "ISrc": {
-          return false;
-        }
-        case "IRun": {
-          return false;
-        }
         case "IOut": {
           const p_565 = b_392.p;
           return (p_559 === p_565);
+        }
+        default: {
+          return false;
         }
       }
     }
@@ -1169,10 +1100,7 @@ export function is_rust(l_805: Lang): boolean {
     case "Rust": {
       return true;
     }
-    case "Ts": {
-      return false;
-    }
-    case "Other": {
+    default: {
       return false;
     }
   }
@@ -1180,13 +1108,10 @@ export function is_rust(l_805: Lang): boolean {
 
 export function is_ts(l_809: Lang): boolean {
   switch (l_809.$) {
-    case "Rust": {
-      return false;
-    }
     case "Ts": {
       return true;
     }
-    case "Other": {
+    default: {
       return false;
     }
   }

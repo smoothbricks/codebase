@@ -605,6 +605,15 @@ export function rsStmt(
         return `${ind}if ${s.scrut} {\n${body(arm('True'), `${ind}  `)}${ind}} else {\n${body(arm('False'), `${ind}  `)}${ind}}\n`;
       if (t.k === 'u32') return refuse('Rust target does not support pattern matching directly on U32');
       const scrutRoot = scope.refRoots.get(s.scrut) ?? s.scrut;
+      const formatMatchArm = (pat: string, decls: string, renderedBody: string): string => {
+        if (decls === '') {
+          const trimmed = renderedBody.trim();
+          if (!trimmed.includes('\n') && (trimmed.startsWith('return ') || trimmed === 'unreachable!()')) {
+            return `${ind}  ${pat} => ${trimmed.endsWith(';') ? trimmed.slice(0, -1) : trimmed},\n`;
+          }
+        }
+        return `${ind}  ${pat} => {\n${decls}${renderedBody}${ind}  }\n`;
+      };
       if (t.k === 'list') {
         const c = arm('Con');
         const [hb, tb] = c?.binds ?? [];
@@ -683,7 +692,13 @@ export function rsStmt(
           : scope.refVars.has(s.scrut)
             ? `${s.scrut}.as_ref()`
             : `&*${s.scrut}`;
-        return `${ind}match ${listTarget} {\n${ind}  List::Nil => {\n${body(arm('Nil'), `${ind}    `, moveSet, scope)}${ind}  }\n${ind}  List::Con(${useH ? 'h__' : '_h__'}, ${useT ? 't__' : '_t__'}) => {\n${hDecl}${tDecl}${body(c, `${ind}    `, conMoves, conScope)}${ind}  }\n${ind}}\n`;
+        const nilArm = formatMatchArm('List::Nil', '', body(arm('Nil'), `${ind}    `, moveSet, scope));
+        const conArm = formatMatchArm(
+          `List::Con(${useH ? 'h__' : '_h__'}, ${useT ? 't__' : '_t__'})`,
+          `${hDecl}${tDecl}`,
+          body(c, `${ind}    `, conMoves, conScope),
+        );
+        return `${ind}match ${listTarget} {\n${nilArm}${conArm}${ind}}\n`;
       }
       const an = tyName(t);
       const ctors = adtCtors(t);
@@ -759,7 +774,11 @@ export function rsStmt(
           sliceVars: armSliceVars,
           extRoots: armExtRoots,
         };
-        out += `${ind}  ${an}::${id(c.name)}${fs.length ? `(${fs.join(', ')})` : ''} => {\n${bindDecls}${body(a, `${ind}    `, armMoves, armScope)}${ind}  }\n`;
+        out += formatMatchArm(
+          `${an}::${id(c.name)}${fs.length ? `(${fs.join(', ')})` : ''}`,
+          bindDecls,
+          body(a, `${ind}    `, armMoves, armScope),
+        );
       }
       if (collapse !== null) {
         const dfltMoves = new Set(moveSet);
@@ -769,7 +788,7 @@ export function rsStmt(
           dfltOwned.delete(s.scrut);
         }
         const dfltScope: RsScope = { ...scope, ownedVars: dfltOwned };
-        out += `${ind}  _ => {\n${rsStmt(collapse.majorityStmt, `${ind}    `, tco, dfltMoves, dfltScope)}${ind}  }\n`;
+        out += formatMatchArm('_', '', rsStmt(collapse.majorityStmt, `${ind}    `, tco, dfltMoves, dfltScope));
       }
       return `${out}${ind}}\n`;
     }

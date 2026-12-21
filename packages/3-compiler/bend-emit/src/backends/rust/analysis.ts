@@ -523,15 +523,21 @@ export function rsCountVarUsesExpr(e: Expr, target: string): number {
   return total;
 }
 
-export function rsHasBorrowAfterOwnedUse(exprs: readonly Expr[], target: string): boolean {
+export function rsHasBorrowAfterOwnedUse(
+  exprs: readonly Expr[],
+  target: string,
+  refRoots?: ReadonlyMap<string, string>,
+): boolean {
   let sawOwned = false;
+  const isBorrowOfTarget = (varName: string): boolean => varName === target || refRoots?.get(varName) === target;
   const walk = (e: Expr): boolean => {
     if (e.k === 'var') {
+      if (refRoots?.get(e.n) === target && sawOwned) return true;
       if (e.n === target) sawOwned = true;
       return false;
     }
     if (e.k === 'append' && rsIsBorrowedAppendLhs(e) && e.a.k === 'var') {
-      if (e.a.n === target && sawOwned) return true;
+      if (isBorrowOfTarget(e.a.n) && sawOwned) return true;
       return walk(e.b);
     }
     if (e.k === 'call') {
@@ -545,12 +551,12 @@ export function rsHasBorrowAfterOwnedUse(exprs: readonly Expr[], target: string)
           }
           const b = rsIsBorrowedNullaryEqArgs(e, eqRule);
           if (b.borrowLhs) {
-            if (lhs.k === 'var' && lhs.n === target && sawOwned) return true;
+            if (lhs.k === 'var' && isBorrowOfTarget(lhs.n) && sawOwned) return true;
           } else if (walk(lhs)) {
             return true;
           }
           if (b.borrowRhs) {
-            if (rhs.k === 'var' && rhs.n === target && sawOwned) return true;
+            if (rhs.k === 'var' && isBorrowOfTarget(rhs.n) && sawOwned) return true;
           } else if (walk(rhs)) {
             return true;
           }
@@ -560,7 +566,7 @@ export function rsHasBorrowAfterOwnedUse(exprs: readonly Expr[], target: string)
       const tpRule = activeRsRules.tagPreds.get(e.f);
       if (tpRule !== undefined && e.args.length === 1 && e.args[0] !== undefined) {
         if (activeRsRules.copyAdts.has(tpRule.adtName)) return walk(e.args[0]);
-        if (e.args[0].k === 'var') return e.args[0].n === target && sawOwned;
+        if (e.args[0].k === 'var') return isBorrowOfTarget(e.args[0].n) && sawOwned;
         return walk(e.args[0]);
       }
       const exp = expandCondInlineCall(e, activeRsRules.conds);
@@ -580,7 +586,7 @@ export function rsHasBorrowAfterOwnedUse(exprs: readonly Expr[], target: string)
           const arg = e.args[i];
           if (arg === undefined) continue;
           if (rsIsBorrowedCallArgWith(e.args, i, calleeRo) && arg.k === 'var') {
-            if (arg.n === target && sawOwned) return true;
+            if (isBorrowOfTarget(arg.n) && sawOwned) return true;
           } else if (walk(arg)) {
             return true;
           }
@@ -918,7 +924,7 @@ export function rsBuildRemMoves(
       !scope.ownedVars.has(v) ||
       scope.refVars.has(v) ||
       scope.sliceVars.has(v) ||
-      rsHasBorrowAfterOwnedUse(exprs, v)
+      rsHasBorrowAfterOwnedUse(exprs, v, scope.refRoots)
     ) {
       continue;
     }

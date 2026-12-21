@@ -84,14 +84,11 @@ export function merge_observation_gap(
       return true;
     } else {
       switch (stepDecision_23.$) {
-        case 'AdmitChildren': {
-          return false;
-        }
-        case 'DiscardRecycled': {
-          return false;
-        }
         case 'RecordUnresolvedGap': {
           return true;
+        }
+        default: {
+          return false;
         }
       }
     }

@@ -30,12 +30,12 @@ fn nat_add(a: u64, b: u64) -> u64 {
 fn nat_max(a: u64, b: u64) -> u64 {
     if a < b { b } else { a }
 }
-fn list_append<T: Clone>(a: &Rc<List<T>>, b: Rc<List<T>>) -> Rc<List<T>> {
-    if matches!(&**a, List::Nil) {
+fn list_append<T: Clone>(a: &List<T>, b: Rc<List<T>>) -> Rc<List<T>> {
+    if matches!(a, List::Nil) {
         return b;
     }
     let mut xs = Vec::new();
-    let mut c: &List<T> = &**a;
+    let mut c: &List<T> = a;
     while let List::Con(h, t) = c {
         xs.push(h.clone());
         c = &**t;
@@ -47,7 +47,7 @@ fn list_append<T: Clone>(a: &Rc<List<T>>, b: Rc<List<T>>) -> Rc<List<T>> {
     r
 }
 
-#[derive(Clone, PartialEq)]
+#[derive(Copy, Clone, PartialEq)]
 pub enum DissentAction {
     ReturnError,
     SleepAndRetry,
@@ -66,7 +66,7 @@ pub fn show_DissentAction(x: &DissentAction) -> String {
     s
 }
 
-#[derive(Clone, PartialEq)]
+#[derive(Copy, Clone, PartialEq)]
 pub enum Intent {
     WhenIdle,
     WithinGrace,
@@ -85,7 +85,7 @@ pub fn show_Intent(x: &Intent) -> String {
     s
 }
 
-#[derive(Clone, PartialEq)]
+#[derive(Copy, Clone, PartialEq)]
 pub enum Mode {
     Normal,
     ForceAfterGrace,
@@ -141,23 +141,14 @@ pub fn eq_bool(a_18: bool, b_19: bool) -> bool {
 
 pub fn forces(a_21: DissentAction) -> bool {
     match a_21 {
-        DissentAction::ReturnError => {
-            return false;
-        }
-        DissentAction::SleepAndRetry => {
-            return false;
-        }
-        DissentAction::ForceOnce => {
-            return true;
-        }
+        DissentAction::ForceOnce => return true,
+        _ => return false,
     }
 }
 
 pub fn decide_dissent_normal(intent_75: Intent, expired_76: bool) -> DissentAction {
     match intent_75 {
-        Intent::WhenIdle => {
-            return DissentAction::ReturnError;
-        }
+        Intent::WhenIdle => return DissentAction::ReturnError,
         Intent::WithinGrace => {
             if expired_76 {
                 return DissentAction::ReturnError;
@@ -178,9 +169,7 @@ pub fn decide_dissent_normal(intent_75: Intent, expired_76: bool) -> DissentActi
 pub fn decide_dissent_mode(intent_70: Intent, mode_71: Mode, expired_72: bool) -> DissentAction {
     match mode_71 {
         Mode::Normal => match intent_70 {
-            Intent::WhenIdle => {
-                return DissentAction::ReturnError;
-            }
+            Intent::WhenIdle => return DissentAction::ReturnError,
             Intent::WithinGrace => {
                 if expired_72 {
                     return DissentAction::ReturnError;
@@ -196,9 +185,7 @@ pub fn decide_dissent_mode(intent_70: Intent, mode_71: Mode, expired_72: bool) -
                 }
             }
         },
-        Mode::ForceAfterGrace => {
-            return DissentAction::ReturnError;
-        }
+        Mode::ForceAfterGrace => return DissentAction::ReturnError,
     }
 }
 
@@ -211,9 +198,7 @@ pub fn decide_dissent(
     if dissented_28 {
         match mode_27 {
             Mode::Normal => match intent_26 {
-                Intent::WhenIdle => {
-                    return DissentAction::ReturnError;
-                }
+                Intent::WhenIdle => return DissentAction::ReturnError,
                 Intent::WithinGrace => {
                     if expired_29 {
                         return DissentAction::ReturnError;
@@ -229,9 +214,7 @@ pub fn decide_dissent(
                     }
                 }
             },
-            Mode::ForceAfterGrace => {
-                return DissentAction::ReturnError;
-            }
+            Mode::ForceAfterGrace => return DissentAction::ReturnError,
         }
     } else {
         return DissentAction::ReturnError;
@@ -240,26 +223,15 @@ pub fn decide_dissent(
 
 pub fn is_release(intent_33: Intent) -> bool {
     match intent_33 {
-        Intent::WhenIdle => {
-            return false;
-        }
-        Intent::WithinGrace => {
-            return false;
-        }
-        Intent::Release => {
-            return true;
-        }
+        Intent::Release => return true,
+        _ => return false,
     }
 }
 
 pub fn is_normal(mode_37: Mode) -> bool {
     match mode_37 {
-        Mode::Normal => {
-            return true;
-        }
-        Mode::ForceAfterGrace => {
-            return false;
-        }
+        Mode::Normal => return true,
+        Mode::ForceAfterGrace => return false,
     }
 }
 
@@ -281,43 +253,22 @@ pub fn not(a_47: bool) -> bool {
 
 pub fn is_when_idle(intent_49: Intent) -> bool {
     match intent_49 {
-        Intent::WhenIdle => {
-            return true;
-        }
-        Intent::WithinGrace => {
-            return false;
-        }
-        Intent::Release => {
-            return false;
-        }
+        Intent::WhenIdle => return true,
+        _ => return false,
     }
 }
 
 pub fn is_return_error(a_51: DissentAction) -> bool {
     match a_51 {
-        DissentAction::ReturnError => {
-            return true;
-        }
-        DissentAction::SleepAndRetry => {
-            return false;
-        }
-        DissentAction::ForceOnce => {
-            return false;
-        }
+        DissentAction::ReturnError => return true,
+        _ => return false,
     }
 }
 
 pub fn is_within_grace(intent_60: Intent) -> bool {
     match intent_60 {
-        Intent::WhenIdle => {
-            return false;
-        }
-        Intent::WithinGrace => {
-            return true;
-        }
-        Intent::Release => {
-            return false;
-        }
+        Intent::WithinGrace => return true,
+        _ => return false,
     }
 }
 
@@ -327,19 +278,16 @@ pub fn detach_policy_ok(
     dissented_10: bool,
     expired_11: bool,
 ) -> bool {
+    let c0__: DissentAction = decide_dissent(intent_8, mode_9, dissented_10, expired_11);
+    let c1__: bool = (c0__ == DissentAction::ForceOnce);
     if eq_bool(
-        (&(decide_dissent(intent_8.clone(), mode_9.clone(), dissented_10, expired_11))
-            == &DissentAction::ForceOnce),
-        ((&intent_8 == &Intent::Release)
-            && ((&mode_9 == &Mode::Normal) && (dissented_10 && expired_11))),
+        c1__,
+        ((intent_8 == Intent::Release)
+            && ((mode_9 == Mode::Normal) && (dissented_10 && expired_11))),
     ) {
-        if ((!(&intent_8 == &Intent::WhenIdle))
-            || (&(decide_dissent(intent_8.clone(), mode_9.clone(), dissented_10, expired_11))
-                == &DissentAction::ReturnError))
-        {
-            if (&intent_8 == &Intent::WithinGrace) {
-                return (!(&(decide_dissent(intent_8, mode_9, dissented_10, expired_11))
-                    == &DissentAction::ForceOnce));
+        if ((!(intent_8 == Intent::WhenIdle)) || (c0__ == DissentAction::ReturnError)) {
+            if (intent_8 == Intent::WithinGrace) {
+                return (!c1__);
             } else {
                 return true;
             }
@@ -353,15 +301,8 @@ pub fn detach_policy_ok(
 
 pub fn sleeps(a_77: DissentAction) -> bool {
     match a_77 {
-        DissentAction::ReturnError => {
-            return false;
-        }
-        DissentAction::SleepAndRetry => {
-            return true;
-        }
-        DissentAction::ForceOnce => {
-            return false;
-        }
+        DissentAction::SleepAndRetry => return true,
+        _ => return false,
     }
 }
 
@@ -383,7 +324,7 @@ pub fn law_detach_policy_check(
     dissented_2: bool,
     expired_3: bool,
 ) -> (bool, String) {
-    let a = detach_policy_ok(intent_0.clone(), mode_1.clone(), dissented_2, expired_3);
+    let a = detach_policy_ok(intent_0, mode_1, dissented_2, expired_3);
     let b = true;
     let sa = show_Bool(&a);
     (sa == show_Bool(&b), sa)
