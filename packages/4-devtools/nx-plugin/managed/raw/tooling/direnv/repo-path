@@ -58,7 +58,12 @@ case "${1:-}" in
     # Bash expands `~` to HOME, or with HOME unset to the passwd home of the real uid: a caller that passes
     # only PATH, such as a formatter or a hook under `env -i`, still reaches the installed cowshed.
     home=~
-    installed="$home/Library/Application Support/dev.cowshed/bin"
+    # Match cowshed-core's host_dirs::support_directory and bin/cowshed without requiring
+    # external binaries such as uname on stripped PATHs.
+    case "${OSTYPE:-}" in
+      darwin*) installed="$home/Library/Application Support/dev.cowshed/bin" ;;
+      *) installed="$home/.local/share/cowshed/bin" ;;
+    esac
     if [[ -f "$root/.cowshed/workspace.json" ]]; then
       # A cowshed workspace is entered only once its supervisor has served it (specs/cowshed/02_workspaces.md,
       # "Workspace environment"). A mint publishes .cowshed/env without TMPDIR and COWSHED_RUNTIME_LINK; the

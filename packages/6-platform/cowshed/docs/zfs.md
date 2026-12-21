@@ -73,7 +73,7 @@ command to run as root on its `next:` line:
 $ cowshed setup
 …
 cowshed: …/bin/cowshed-helper did not act as root for the ZFS root rpool/cowshed, so nothing can change its datasets: … sudo: a password is required; …
-next: printf '%s\n' '#1000 ALL=(root) NOPASSWD: sha256:<digest> /home/you/Library/Application\ Support/dev.cowshed/bin/cowshed-helper' | sudo sh -c 'umask 227 && cat >/etc/sudoers.d/cowshed-helper-1000.new && visudo -cf /etc/sudoers.d/cowshed-helper-1000.new && mv /etc/sudoers.d/cowshed-helper-1000.new /etc/sudoers.d/cowshed-helper-1000' && cowshed setup
+next: printf '%s\n' '#1000 ALL=(root) NOPASSWD: sha256:<digest> /home/you/.local/share/cowshed/bin/cowshed-helper' | sudo sh -c 'umask 227 && cat >/etc/sudoers.d/cowshed-helper-1000.new && visudo -cf /etc/sudoers.d/cowshed-helper-1000.new && mv /etc/sudoers.d/cowshed-helper-1000.new /etc/sudoers.d/cowshed-helper-1000' && cowshed setup
 ```
 
 The entry admits exactly the installed helper: it names its path and pins its SHA-256, because that path is in a

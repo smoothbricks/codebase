@@ -78,7 +78,10 @@ async function commitInInterruptedFork(serve: (fork: string, root: string) => st
     const fork = join(root, 'fork');
     const volume = join(root, 'main-build');
     const tools = join(root, 'bin');
-    const installed = join(root, 'Library/Application Support/dev.cowshed/bin');
+    const installed = join(
+      root,
+      process.platform === 'darwin' ? 'Library/Application Support/dev.cowshed/bin' : '.local/share/cowshed/bin',
+    );
     for (const directory of [main, fork, join(volume, 'nx/workspace-data/d'), join(run, 'nx'), tools, installed]) {
       mkdirSync(directory, { recursive: true });
     }

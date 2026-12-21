@@ -8,6 +8,10 @@ import { dirname, join } from 'node:path';
 import fc from 'fast-check';
 import { managedAssetsRoot } from '../managed-assets.js';
 
+function installedCowshedBin(home: string, platform: NodeJS.Platform = process.platform): string {
+  return join(home, platform === 'darwin' ? 'Library/Application Support/dev.cowshed/bin' : '.local/share/cowshed/bin');
+}
+
 interface RepoPathFixture {
   readonly root: string;
   readonly helper: string;
@@ -40,7 +44,7 @@ async function withRepoPath(run: (fixture: RepoPathFixture) => Promise<void>): P
     }
     const home = join(root, 'private home');
     const venv = join(root, 'active venv');
-    const installed = join(home, 'Library/Application Support/dev.cowshed/bin');
+    const installed = installedCowshedBin(home);
     const entries = [
       join(root, 'tooling/direnv/.devenv/profile/bin'),
       join(root, 'tooling/git-hooks'),
@@ -210,7 +214,23 @@ describe('managed repo-path', () => {
       });
       expect(result.stderr).toBe('');
       expect(result.status).toBe(0);
-      const installed = join(userInfo().homedir, 'Library/Application Support/dev.cowshed/bin');
+      const installed = installedCowshedBin(userInfo().homedir);
+      expect(result.stdout).toBe(`${[installed, ...fixture.entries].join(':')}:${fixture.tools}\n`);
+    });
+  });
+
+  it.each([
+    ['darwin24', 'darwin' as const],
+    ['linux-gnu', 'linux' as const],
+  ])('selects the host support directory for OSTYPE=%s', async (ostype, platform) => {
+    await withRepoPath(async (fixture) => {
+      const result = spawnSync(join(fixture.tools, 'bash'), [fixture.helper], {
+        encoding: 'utf8',
+        env: { HOME: fixture.home, PATH: fixture.tools, OSTYPE: ostype },
+      });
+      expect(result.stderr).toBe('');
+      expect(result.status).toBe(0);
+      const installed = installedCowshedBin(fixture.home, platform);
       expect(result.stdout).toBe(`${[installed, ...fixture.entries].join(':')}:${fixture.tools}\n`);
     });
   });
