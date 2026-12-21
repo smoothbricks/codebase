@@ -176,9 +176,20 @@ describe('the real-APFS serial groups of this repository', () => {
     const shipping = Object.keys(
       createTaskGraph(graph, {}, ['cowshed'], ['cli-native', 'napi-native'], 'production', {}).tasks,
     );
-    const hostExtras = Object.keys(
-      createTaskGraph(graph, {}, ['nx-plugin', 'cli', 'statebus-consumer'], ['test-host'], undefined, {}).tasks,
-    ).concat(Object.keys(createTaskGraph(graph, {}, ['statebus-core'], ['verify-packages'], undefined, {}).tasks));
+    const hostExtras = [
+      ...Object.keys(
+        createTaskGraph(
+          graph,
+          {},
+          ['nx-plugin', 'cli', 'nx-cache-server', 'statebus-consumer'],
+          ['test-host'],
+          undefined,
+          {},
+        ).tasks,
+      ),
+      ...Object.keys(createTaskGraph(graph, {}, ['statebus-core'], ['verify-packages'], undefined, {}).tasks),
+      ...Object.keys(createTaskGraph(graph, {}, ['cowshed'], ['cargo-test'], undefined, {}).tasks),
+    ];
     const landSet = [
       ...new Set([
         ...planned(['lint', 'test', 'build', DEVICE_GROUP, HOST_GROUP, HOST_NAPI, 'cargo-lint-cross']),
@@ -187,7 +198,13 @@ describe('the real-APFS serial groups of this repository', () => {
       ]),
     ].sort();
     const gateSandbox = `${ROOT_PROJECT}:gate-sandbox`;
-    expect(planned(['gate']).filter((id) => id !== gate && id !== gateSandbox && id !== hostGate)).toEqual(landSet);
+    // gate-sandbox excludes cowshed and @smoothbricks/codebase from its wildcard `test` edge and
+    // lists their sandbox-compatible leaf targets directly, while host-e2e owns `cowshed:cargo-test`.
+    // Every leaf task of those three noop aggregates is still in `gate`; only the aggregate nodes themselves are omitted.
+    const splitAggregates = new Set([`${ROOT_PROJECT}:cargo-test`, `${ROOT_PROJECT}:test`, 'cowshed:test']);
+    expect(planned(['gate']).filter((id) => id !== gate && id !== gateSandbox && id !== hostGate)).toEqual(
+      landSet.filter((id) => !splitAggregates.has(id)),
+    );
     expect(planned(['host-e2e']).filter((id) => id !== hostGate)).toEqual(
       [...new Set([...planned([DEVICE_GROUP, HOST_GROUP, HOST_NAPI]), ...hostExtras])].sort(),
     );

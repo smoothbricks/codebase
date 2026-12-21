@@ -36,16 +36,19 @@ function manualTimers() {
   };
 }
 
-let stop: (() => void) | null = null;
-afterEach(() => {
-  stop?.();
-  stop = null;
+let stop: (() => Promise<void>) | null = null;
+afterEach(async () => {
+  if (stop !== null) {
+    const close = stop;
+    stop = null;
+    await close();
+  }
 });
 
 /** A stand-in remote service; `received` resolves once it holds the request. */
 function serve(answer: (received: () => void) => Response | Promise<Response>) {
   const { promise: received, resolve } = Promise.withResolvers<void>();
-  const server = Bun.serve({ port: 0, fetch: () => answer(resolve) });
+  const server = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch: () => answer(resolve) });
   stop = () => server.stop(true);
   return { url: `http://127.0.0.1:${server.port}/repos/o/r/releases`, received };
 }
@@ -88,11 +91,10 @@ describe('remoteRequest', () => {
 
   it('lets a transport failure through as fetch raised it', async () => {
     const clock = manualTimers();
-    const service = serve(() => new Response(''));
-    const url = service.url;
-    stop?.();
-    stop = null;
-    await expect(remoteRequest('read release', url, { method: 'GET' }, clock.timers)).rejects.toThrow();
+    // Port 0 is never bound as a listener, so concurrent shards sharing a port block cannot reuse it.
+    await expect(
+      remoteRequest('read release', 'http://127.0.0.1:0/repos/o/r/releases', { method: 'GET' }, clock.timers),
+    ).rejects.toThrow();
     expect(clock.armed()).toBe(false);
   });
 });

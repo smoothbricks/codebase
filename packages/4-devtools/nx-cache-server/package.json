@@ -56,8 +56,7 @@
       "test": {
         "executor": "nx:noop",
         "dependsOn": [
-          "test-unit",
-          "test-host"
+          "test-unit"
         ]
       },
       "test-unit": {

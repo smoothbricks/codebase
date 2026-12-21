@@ -87,6 +87,7 @@
             "projects": [
               "nx-plugin",
               "cli",
+              "nx-cache-server",
               "statebus-consumer"
             ]
           },
@@ -94,6 +95,12 @@
             "target": "verify-packages",
             "projects": [
               "statebus-core"
+            ]
+          },
+          {
+            "target": "cargo-test",
+            "projects": [
+              "cowshed"
             ]
           }
         ]
@@ -110,7 +117,70 @@
           {
             "target": "test",
             "projects": [
-              "*"
+              "*",
+              "!cowshed",
+              "!@smoothbricks/codebase"
+            ]
+          },
+          {
+            "target": "cargo-test",
+            "projects": [
+              "lmao",
+              "procinfo"
+            ]
+          },
+          {
+            "target": "napi-test",
+            "projects": [
+              "cowshed"
+            ]
+          },
+          {
+            "target": "launcher-test",
+            "projects": [
+              "cowshed"
+            ]
+          },
+          {
+            "target": "cache-advisor-test",
+            "projects": [
+              "cowshed"
+            ]
+          },
+          {
+            "target": "wire-fixtures-test",
+            "projects": [
+              "cowshed"
+            ]
+          },
+          {
+            "target": "capability-probe-test",
+            "projects": [
+              "cowshed"
+            ]
+          },
+          {
+            "target": "apfs-test-root-test",
+            "projects": [
+              "cowshed"
+            ]
+          },
+          {
+            "target": "release-record-test",
+            "projects": [
+              "cowshed"
+            ]
+          },
+          {
+            "target": "wire-test",
+            "projects": [
+              "cowshed"
+            ]
+          },
+          {
+            "target": "declaration-model-test",
+            "projects": [
+              "cowshed"
             ]
           },
           {
