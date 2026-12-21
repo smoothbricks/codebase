@@ -254,8 +254,36 @@ function goStmt(s: Stmt, used: ReadonlySet<string>, ind: string, tco: TcoCtx | n
       return `${ind}return ${goExpr(s.e)}\n`;
     case 'unreachable':
       return `${ind}panic("unreachable Bend pattern")\n`;
-    case 'let':
+    case 'let': {
+      if (s.ty.k === 'bool' && s.body.k === 'match' && s.body.ty.k === 'bool' && s.body.scrut === s.n) {
+        const tArm = s.body.arms.find((a) => a.ctor === 'True')?.body ?? s.body.dflt;
+        const fArm = s.body.arms.find((a) => a.ctor === 'False')?.body ?? s.body.dflt;
+        const armReadsTarget = (st: Stmt): boolean => {
+          const tmp = new Set<string>();
+          goReads(st, tmp);
+          return tmp.has(s.n);
+        };
+        if (tArm !== null && fArm !== null && !armReadsTarget(tArm) && !armReadsTarget(fArm)) {
+          let cond = goExpr(s.e);
+          if (cond.startsWith('(') && cond.endsWith(')')) {
+            let depth = 0;
+            let wrapsAll = true;
+            for (let ci = 0; ci < cond.length; ci++) {
+              const ch = cond[ci];
+              if (ch === '(') depth++;
+              else if (ch === ')') depth--;
+              if (depth === 0 && ci < cond.length - 1) {
+                wrapsAll = false;
+                break;
+              }
+            }
+            if (wrapsAll) cond = cond.slice(1, -1);
+          }
+          return `${ind}if ${cond} {\n${goStmt(tArm, used, `${ind}\t`, tco)}${ind}} else {\n${goStmt(fArm, used, `${ind}\t`, tco)}${ind}}\n`;
+        }
+      }
       return `${ind}${s.n} := ${goExpr(s.e)}\n${goStmt(s.body, used, ind, tco)}`;
+    }
     case 'match': {
       if (s.ty.k === 'u32') return refuse('Go target does not support pattern matching directly on U32');
       const x = s.scrut;

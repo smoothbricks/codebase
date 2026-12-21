@@ -1177,8 +1177,36 @@ ${initLines}
           return `${ind}{\n${temps}${assigns}${ind}  continue;\n${ind}}\n`;
         }
         return `${ind}return ${cExpr(s.e)};\n`;
-      case 'let':
+      case 'let': {
+        if (s.ty.k === 'bool' && s.body.k === 'match' && s.body.ty.k === 'bool' && s.body.scrut === s.n) {
+          const tArm = s.body.arms.find((a) => a.ctor === 'True')?.body ?? s.body.dflt;
+          const fArm = s.body.arms.find((a) => a.ctor === 'False')?.body ?? s.body.dflt;
+          const armReadsTarget = (st: CStmt): boolean => {
+            const tmp = new Set<string>();
+            collectUsedVars(st, tmp, tco);
+            return tmp.has(s.n);
+          };
+          if (tArm !== null && fArm !== null && !armReadsTarget(tArm) && !armReadsTarget(fArm)) {
+            let cond = cExpr(s.e);
+            if (cond.startsWith('(') && cond.endsWith(')')) {
+              let depth = 0;
+              let wrapsAll = true;
+              for (let ci = 0; ci < cond.length; ci++) {
+                const ch = cond[ci];
+                if (ch === '(') depth++;
+                else if (ch === ')') depth--;
+                if (depth === 0 && ci < cond.length - 1) {
+                  wrapsAll = false;
+                  break;
+                }
+              }
+              if (wrapsAll) cond = cond.slice(1, -1);
+            }
+            return `${ind}if (${cond}) {\n${cStmt(tArm, retTy, used, `${ind}  `, tco)}${ind}} else {\n${cStmt(fArm, retTy, used, `${ind}  `, tco)}${ind}}\n`;
+          }
+        }
         return `${ind}${cTy(s.ty)} ${cVar(s.n)} = ${cExpr(s.e)};\n${cStmt(s.body, retTy, used, ind, tco)}`;
+      }
       case 'unreachable':
         return emitUnreachable(ind);
       case 'match': {

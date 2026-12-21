@@ -1480,3 +1480,199 @@ def scale_two():
     }
   });
 });
+
+test('Wave 12: expression-position record projection hoisting & fusion across backends, zero-clone Rust ref chains, last-use moves, and C11/Go Bool let-if fusion', async () => {
+  const src = `import Base
+
+type Box3 is Data:
+  MkBox3{a: +List<Nat>, b: +List<Nat>, +tag: Nat}
+
+type LaneWrap is Data:
+  MkLane{xs: +List<Nat>, +weight: Nat}
+
+def box_a(+x: Box3) -> +List<Nat>:
+  match x:
+    case MkBox3{a, +b, +tag}:
+      a
+
+def box_b(+x: Box3) -> +List<Nat>:
+  match x:
+    case MkBox3{+a, b, +tag}:
+      b
+
+def box_tag(+x: Box3) -> Nat:
+  match x:
+    case MkBox3{+a, +b, tag}:
+      tag
+
+def nat_add_p(+a: Nat, +b: Nat) -> Nat:
+  match a:
+    case 0n:
+      b
+    case 1n+p:
+      1n+nat_add_p(p, b)
+
+def nat_lt_p(+a: Nat, +b: Nat) -> Bool:
+  match a b:
+    case 0n 0n:
+      False{}
+    case 0n 1n+bp:
+      True{}
+    case 1n+ap 0n:
+      False{}
+    case 1n+ap 1n+bp:
+      nat_lt_p(ap, bp)
+
+def list_len_n(+xs: +List<Nat>) -> Nat:
+  match xs:
+    case []:
+      0n
+    case +_h <> t:
+      1n+list_len_n(t)
+
+def swap_and_bump(+x: Box3) -> Box3:
+  MkBox3{box_b(x), box_a(x), 1n+box_tag(x)}
+
+def sum_nonempty_weights(+lanes: +List<LaneWrap>) -> Nat:
+  match lanes:
+    case []:
+      0n
+    case h <> t:
+      match h:
+        case MkLane{xs, w}:
+          match xs:
+            case []:
+              sum_nonempty_weights(t)
+            case +_x <> +_xt:
+              nat_add_p(w, sum_nonempty_weights(t))
+
+def list_head_n(+xs: +List<Nat>) -> Nat:
+  match xs:
+    case []:
+      0n
+    case h <> +_t:
+      h
+
+def double_len(+xs: +List<Nat>) -> Nat:
+  nat_add_p(list_len_n(xs), list_head_n(xs))
+
+def pick_nat(c: Bool, +a: Nat, +b: Nat) -> Nat:
+  match c:
+    case True{}:
+      a
+    case False{}:
+      b
+
+def clamp_low(+x: Nat, +floor: Nat) -> Nat:
+  pick_nat(nat_lt_p(x, floor), nat_add_p(x, 10n), 20n)
+
+law swap_empty:
+  {box_tag(swap_and_bump(MkBox3{[], [], 4n})) == 5n : Nat}
+
+def swap_empty():
+  {==}
+
+law weights_empty:
+  {sum_nonempty_weights([]) == 0n : Nat}
+
+def weights_empty():
+  {==}
+
+law double_empty:
+  {double_len([]) == 0n : Nat}
+
+def double_empty():
+  {==}
+
+law clamp_check:
+  {clamp_low(2n, 5n) == 12n : Nat}
+
+def clamp_check():
+  {==}
+`;
+
+  await withTempDir(async (dir) => {
+    const bendPath = join(dir, 'wave12_superopt.bend');
+    writeFileSync(bendPath, src);
+    const book = await checkBendFile(bendPath);
+    const fns = ['swap_and_bump', 'sum_nonempty_weights', 'double_len', 'clamp_low'];
+    const laws = ['swap_empty', 'weights_empty', 'double_empty', 'clamp_check'];
+
+    const stsEm = book.emit({
+      target: {
+        kind: 'sts-module',
+        modelName: 'wave12_superopt.bend',
+        flags: ['--sts-module', '--proven-kernel'],
+        natRepr: 'u32',
+      },
+      functions: fns,
+      laws,
+      claimMode: 'proven-kernel',
+    });
+    const rsEm = book.emit({
+      target: { kind: 'rust-module', modelName: 'wave12_superopt.bend', flags: ['--rust-module', '--proven-kernel'] },
+      functions: fns,
+      laws,
+      claimMode: 'proven-kernel',
+    });
+    const goEm = book.emit({
+      target: { kind: 'go-module', modelName: 'wave12_superopt.bend', flags: ['--go-module', '--proven-kernel'] },
+      functions: ['clamp_low'],
+      laws: ['clamp_check'],
+      claimMode: 'proven-kernel',
+    });
+    const cEm = book.emit({
+      target: {
+        kind: 'c-module',
+        modelName: 'wave12_superopt.bend',
+        prefix: 'w12',
+        flags: ['--c-module', '--proven-kernel'],
+      },
+      functions: ['clamp_low'],
+      laws: ['clamp_check'],
+      claimMode: 'proven-kernel',
+    });
+    if (stsEm.kind !== 'module' || rsEm.kind !== 'module' || goEm.kind !== 'module' || cEm.kind !== 'c-module') {
+      throw new Error('expected module emissions');
+    }
+
+    // 1. Expression-position single-constructor projections box_a/box_b/box_tag fuse into ONE destructuring match & prune dead getters!
+    expect(stsEm.source).not.toContain('box_a');
+    expect(stsEm.source).not.toContain('box_b');
+    expect(stsEm.source).not.toContain('box_tag');
+    const rsSwap = rsEm.source.split('pub fn swap_and_bump(')[1]?.split('\n}\n')[0] ?? '';
+    expect(rsSwap).not.toContain('box_a');
+    expect(rsSwap).not.toContain('box_b');
+    expect(rsSwap).not.toContain('box_tag');
+    expect(rsSwap).not.toContain('.clone()');
+
+    // 2. Read-only nested List<LaneWrap> -> &LaneWrap -> &Rc<List<u64>> inspection borrows h__ and f0__ without cloning LaneWrap or xs!
+    const rsWeights = rsEm.source.split('pub fn sum_nonempty_weights(')[1]?.split('\n}\n')[0] ?? '';
+    expect(rsWeights).not.toContain('h__.clone()');
+    expect(rsWeights).not.toContain('f0__.clone()');
+
+    // 3. Left-to-right final-use move consumption: 2-use parameter xs clones once on first arg and MOVES on second arg!
+    const rsDouble = rsEm.source.split('pub fn double_len(')[1]?.split('\n}\n')[0] ?? '';
+    expect((rsDouble.match(/\.clone\(\)/g) ?? []).length).toBe(1);
+
+    // 4. Single-use Bool let-if fusion in C11 and Go: direct if (x < floor) without intermediate bool local or double parens!
+    const cClamp = cEm.source.split('w12_clamp_low(')[2]?.split('\n}\n')[0] ?? '';
+    expect(cClamp).not.toContain('bool ');
+    expect(cClamp).toMatch(/if \(x_\d+ < floor_\d+\)/);
+    const goClamp = goEm.source.split('func Fn_clamp_low(')[1]?.split('\n}\n')[0] ?? '';
+    expect(goClamp).not.toContain('switch ');
+    expect(goClamp).toMatch(/if x_\d+ < floor_\d+ \{/);
+
+    const rustc = findTool('rustc');
+    if (rustc !== null) {
+      const rsFile = join(dir, 'wave12.rs');
+      writeFileSync(rsFile, rsEm.source);
+      const rc = spawnSync(
+        rustc,
+        ['--edition', '2024', '--crate-type', 'lib', rsFile, '-o', join(dir, 'libwave12.rlib')],
+        { encoding: 'utf8' },
+      );
+      expect(rc.status).toBe(0);
+    }
+  });
+});

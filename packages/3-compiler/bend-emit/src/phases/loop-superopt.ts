@@ -10,7 +10,11 @@ import {
   simplifyLinearNatFn,
 } from './canonical-superopt.js';
 import { adtCtors } from './frontend.js';
-import { inlineSingleUseTailHelpers } from './interproc-superopt.js';
+import {
+  computeProgramRecursiveAdts,
+  hoistSingleCtorRecordMatches,
+  inlineSingleUseTailHelpers,
+} from './interproc-superopt.js';
 import {
   type AdtTy,
   type Arm,
@@ -1419,18 +1423,20 @@ export function lower(order: readonly Fn[]): Fn[] {
   const recProjs = detectRecordProjections(lowered);
   const recStepWrappers = detectRecordStepWrappers(lowered, recProjs);
   const optConsWrappers = detectOptionConsWrappers(lowered);
-  return cur.map((f) => {
-    const shared = shareCalls(lowered, f);
-    const withTco = { ...shared, tailRecursive: isSelfTailRecursive(shared) };
+  const recAdts = computeProgramRecursiveAdts(cur);
+  const sharedAndHoisted = cur.map((f) => hoistSingleCtorRecordMatches(lowered, recAdts, shareCalls(lowered, f)));
+  const postHoistMap = new Map(sharedAndHoisted.map((f) => [f.name, f]));
+  return sharedAndHoisted.map((f) => {
+    const withTco = { ...f, tailRecursive: isSelfTailRecursive(f) };
     const promotedAdd = tryPromoteAdditiveTailRec(withTco);
-    const promotedScalar = tryPromoteAssociativeMonoidTailRec(lowered, promotedAdd);
+    const promotedScalar = tryPromoteAssociativeMonoidTailRec(postHoistMap, promotedAdd);
     const promoted = tryPromoteAdtAdditiveTailRec(bumpHelpers, promotedScalar);
     if (isSelfTrmc(promoted)) return { ...promoted, trmc: true };
     const recTrmc = tryDetectRecordTrmc(recProjs, recStepWrappers, promoted);
     if (recTrmc !== undefined) return { ...promoted, recordTrmc: recTrmc };
     const optTrmc = tryDetectOptionTrmc(optConsWrappers, promoted);
     if (optTrmc !== undefined) return { ...promoted, optionTrmc: optTrmc };
-    const rf = tryDetectRightFold(lowered, promoted);
+    const rf = tryDetectRightFold(postHoistMap, promoted);
     return rf !== undefined ? { ...promoted, rightFold: rf } : promoted;
   });
 }

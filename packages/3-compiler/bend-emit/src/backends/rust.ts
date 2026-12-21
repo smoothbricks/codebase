@@ -152,73 +152,194 @@ function rsCountVarUsesStmt(
   }
 }
 
-function rsExitReturnMoves(
-  e: Expr,
-  moveSet: ReadonlySet<string>,
-  ownedVars: ReadonlySet<string>,
-  borrowedVars: ReadonlySet<string>,
-): ReadonlySet<string> {
-  if (ownedVars.size === 0) return moveSet;
+type RsScope = {
+  readonly ownedVars: ReadonlySet<string>;
+  readonly loopCarryParams: ReadonlySet<string>;
+  readonly mutatedParams: ReadonlySet<string>;
+  readonly refVars: ReadonlySet<string>;
+  readonly refRoots: ReadonlyMap<string, string>;
+};
+
+const EMPTY_RS_SCOPE: RsScope = {
+  ownedVars: new Set(),
+  loopCarryParams: new Set(),
+  mutatedParams: new Set(),
+  refVars: new Set(),
+  refRoots: new Map(),
+};
+
+function rsIsScalarTy(t: Ty): boolean {
+  return t.k === 'nat' || t.k === 'u32' || t.k === 'bool';
+}
+
+function rsStmtReadsVarInExpr(s: Stmt | undefined, target: string): boolean {
+  if (s === undefined) return false;
+  switch (s.k) {
+    case 'unreachable':
+      return false;
+    case 'ret':
+      return rsCountVarUsesExpr(s.e, target) > 0;
+    case 'let':
+      return rsCountVarUsesExpr(s.e, target) > 0 || (s.n !== target && rsStmtReadsVarInExpr(s.body, target));
+    case 'match': {
+      for (const a of s.arms) {
+        if (!a.binds.some((b) => b.n === target) && rsStmtReadsVarInExpr(a.body, target)) return true;
+      }
+      return s.dflt !== null && rsStmtReadsVarInExpr(s.dflt, target);
+    }
+  }
+}
+
+function rsVarOnlyScrutinized(s: Stmt | undefined, target: string): boolean {
+  return !rsStmtReadsVarInExpr(s, target) && stmtReadsVar(s, target);
+}
+
+function rsHasLiveRefBorrow(s: Stmt, rootVar: string, refRoots: ReadonlyMap<string, string>): boolean {
+  for (const [rv, root] of refRoots) {
+    if (root === rootVar && stmtReadsVar(s, rv)) return true;
+  }
+  return false;
+}
+
+function rsEvaluatedSelfArgs(
+  args: readonly Expr[],
+  tco: TcoCtx,
+): { readonly exprs: Expr[]; readonly reassigned: Set<string> } {
+  const exprs: Expr[] = [];
+  const reassigned = new Set<string>();
+  args.forEach((a, i) => {
+    const p = tco.params[i];
+    if (p === undefined || (a.k === 'var' && a.n === p.name)) return;
+    exprs.push(a);
+    reassigned.add(p.name);
+  });
+  return { exprs, reassigned };
+}
+
+function rsBuildRemMoves(
+  exprs: readonly Expr[],
+  after: Stmt | 'continue' | 'exit',
+  tco: TcoCtx | null,
+  scope: RsScope,
+  reassignedOnContinue?: ReadonlySet<string>,
+  shadowedInAfter?: string,
+): Map<string, number> {
+  const rem = new Map<string, number>();
+  if (scope.ownedVars.size === 0 || exprs.length === 0) return rem;
   const counts = new Map<string, number>();
   const walk = (node: Expr): void => {
     if (node.k === 'var') counts.set(node.n, (counts.get(node.n) ?? 0) + 1);
-    for (const c of children(node)) walk(c);
+    else for (const c of children(node)) walk(c);
   };
-  walk(e);
-  const out = new Set(moveSet);
+  for (const ex of exprs) walk(ex);
   for (const [v, cnt] of counts) {
-    if (cnt === 1 && ownedVars.has(v) && !borrowedVars.has(v)) out.add(v);
+    if (cnt < 1 || !scope.ownedVars.has(v) || scope.refVars.has(v)) continue;
+    if (after === 'exit') {
+      rem.set(v, cnt);
+      continue;
+    }
+    if (after === 'continue') {
+      if (!scope.loopCarryParams.has(v) || reassignedOnContinue?.has(v) === true) {
+        rem.set(v, cnt);
+      }
+      continue;
+    }
+    if (shadowedInAfter === v && tco !== null && scope.loopCarryParams.has(v)) continue;
+    if (rsHasLiveRefBorrow(after, v, scope.refRoots)) continue;
+    const includeUnchanged = tco !== null && scope.loopCarryParams.has(v);
+    if (rsCountVarUsesStmt(after, v, tco, includeUnchanged) === 0) {
+      rem.set(v, cnt);
+    }
   }
-  return out;
+  return rem;
 }
 
-function rsExpr(e: Expr, moveSet: ReadonlySet<string> = new Set()): string {
+function rsExpr(e: Expr, moveSet: ReadonlySet<string> = new Set(), remMoves?: Map<string, number>): string {
   switch (e.k) {
-    case 'var':
-      return e.ty.k === 'nat' || e.ty.k === 'u32' || e.ty.k === 'bool' || moveSet.has(e.n) ? e.n : `${e.n}.clone()`;
+    case 'var': {
+      if (rsIsScalarTy(e.ty)) return e.n;
+      if (remMoves !== undefined) {
+        const rem = remMoves.get(e.n);
+        if (rem !== undefined) {
+          if (rem <= 1) {
+            remMoves.delete(e.n);
+            return e.n;
+          }
+          remMoves.set(e.n, rem - 1);
+          return `${e.n}.clone()`;
+        }
+      }
+      return moveSet.has(e.n) ? e.n : `${e.n}.clone()`;
+    }
     case 'nat':
       return `${e.v}u64`;
     case 'u32':
       return `${e.v}u32`;
     case 'bool':
       return String(e.v);
-    case 'natbin':
-      return rsNatBin(e.op, rsExpr(e.a, moveSet), rsExpr(e.b, moveSet));
+    case 'natbin': {
+      const a = rsExpr(e.a, moveSet, remMoves);
+      const b = rsExpr(e.b, moveSet, remMoves);
+      return rsNatBin(e.op, a, b);
+    }
     case 'natun':
-      return `${rtId(`nat_${e.op}`)}(${rsExpr(e.a, moveSet)})`;
-    case 'u32bin':
-      return `${rtId(`u32_${e.op}`)}(${rsExpr(e.a, moveSet)}, ${rsExpr(e.b, moveSet)})`;
+      return `${rtId(`nat_${e.op}`)}(${rsExpr(e.a, moveSet, remMoves)})`;
+    case 'u32bin': {
+      const a = rsExpr(e.a, moveSet, remMoves);
+      const b = rsExpr(e.b, moveSet, remMoves);
+      return `${rtId(`u32_${e.op}`)}(${a}, ${b})`;
+    }
     case 'u32un':
-      return `${rtId(`u32_${e.op}`)}(${rsExpr(e.a, moveSet)})`;
-    case 'u32shift':
-      return `${rtId(`u32_${e.op}`)}(${rsExpr(e.a, moveSet)}, ${rsExpr(e.b, moveSet)})`;
+      return `${rtId(`u32_${e.op}`)}(${rsExpr(e.a, moveSet, remMoves)})`;
+    case 'u32shift': {
+      const a = rsExpr(e.a, moveSet, remMoves);
+      const b = rsExpr(e.b, moveSet, remMoves);
+      return `${rtId(`u32_${e.op}`)}(${a}, ${b})`;
+    }
     case 'u32tonat':
-      return `${rtId(`u32_${e.op}`)}(${rsExpr(e.a, moveSet)})`;
+      return `${rtId(`u32_${e.op}`)}(${rsExpr(e.a, moveSet, remMoves)})`;
     case 'u32fromnat':
-      return `${rtId('u32_from_nat')}(${rsExpr(e.a, moveSet)})`;
+      return `${rtId('u32_from_nat')}(${rsExpr(e.a, moveSet, remMoves)})`;
     case 'booltonat':
-      return `(if ${rsExpr(e.a, moveSet)} { 1u64 } else { 0u64 })`;
-    case 'cmp':
-      return `(${rsExpr(e.a, moveSet)} ${e.op} ${rsExpr(e.b, moveSet)})`;
-    case 'append':
-      return `${rtId('list_append')}(&${rsExpr(e.a, moveSet)}, ${rsExpr(e.b, moveSet)})`;
+      return `(if ${rsExpr(e.a, moveSet, remMoves)} { 1u64 } else { 0u64 })`;
+    case 'cmp': {
+      const a = rsExpr(e.a, moveSet, remMoves);
+      const b = rsExpr(e.b, moveSet, remMoves);
+      return `(${a} ${e.op} ${b})`;
+    }
+    case 'append': {
+      const a = rsExpr(e.a, moveSet, remMoves);
+      const b = rsExpr(e.b, moveSet, remMoves);
+      return `${rtId('list_append')}(&${a}, ${b})`;
+    }
     case 'nil':
       return 'Rc::new(List::Nil)';
-    case 'cons':
-      return `Rc::new(List::Con(${rsExpr(e.h, moveSet)}, ${rsExpr(e.t, moveSet)}))`;
+    case 'cons': {
+      const h = rsExpr(e.h, moveSet, remMoves);
+      const t = rsExpr(e.t, moveSet, remMoves);
+      return `Rc::new(List::Con(${h}, ${t}))`;
+    }
     case 'ctor': {
       const an = tyName(e.ty);
       const cn = id(e.ctor);
       const raw =
-        e.args.length === 0 ? `${an}::${cn}` : `${an}::${cn}(${e.args.map((a) => rsExpr(a, moveSet)).join(', ')})`;
+        e.args.length === 0
+          ? `${an}::${cn}`
+          : `${an}::${cn}(${e.args.map((a) => rsExpr(a, moveSet, remMoves)).join(', ')})`;
       return compilerState.recursiveAdts.has(an) ? `Rc::new(${raw})` : raw;
     }
     case 'call':
-      return `${id(e.f)}(${e.args.map((a) => rsExpr(a, moveSet)).join(', ')})`;
+      return `${id(e.f)}(${e.args.map((a) => rsExpr(a, moveSet, remMoves)).join(', ')})`;
   }
 }
 
-function rsEmitSelfStepAssigns(args: readonly Expr[], tco: TcoCtx, ind: string, moveSet: ReadonlySet<string>): string {
+function rsEmitSelfStepAssigns(
+  args: readonly Expr[],
+  tco: TcoCtx,
+  ind: string,
+  moveSet: ReadonlySet<string>,
+  remMoves?: Map<string, number>,
+): string {
   let temps = '';
   let assigns = '';
   args.forEach((a, i) => {
@@ -228,7 +349,7 @@ function rsEmitSelfStepAssigns(args: readonly Expr[], tco: TcoCtx, ind: string, 
       return;
     }
     if (a.k === 'var' && a.n === p.name) return;
-    temps += `${ind}let __t${i} = ${rsExpr(a, moveSet)};\n`;
+    temps += `${ind}let __t${i} = ${rsExpr(a, moveSet, remMoves)};\n`;
     assigns += `${ind}${p.name} = __t${i};\n`;
   });
   return `${temps}${assigns}`;
@@ -240,22 +361,36 @@ function rsEmitRecordTrmcStep(
   tco: TcoCtx,
   ind: string,
   moveSet: ReadonlySet<string>,
+  scope: RsScope,
 ): string {
+  const stepExprs: Expr[] = [];
+  for (const lf of spec.listFields) {
+    const up = step.updates[lf.idx];
+    if (up?.k === 'cons') stepExprs.push(up.elem);
+  }
+  for (const af of spec.addFields) {
+    const up = step.updates[af.idx];
+    if (up?.k === 'add') stepExprs.push(up.delta);
+  }
+  const sa = rsEvaluatedSelfArgs(step.selfArgs, tco);
+  stepExprs.push(...sa.exprs);
+  const rem = rsBuildRemMoves(stepExprs, 'continue', tco, scope, sa.reassigned);
+
   let code = '';
   for (const lf of spec.listFields) {
     const up = step.updates[lf.idx];
-    if (up?.k === 'cons') code += `${ind}__trmc_h_${lf.idx}.push(${rsExpr(up.elem, moveSet)});\n`;
+    if (up?.k === 'cons') code += `${ind}__trmc_h_${lf.idx}.push(${rsExpr(up.elem, moveSet, rem)});\n`;
   }
   for (const af of spec.addFields) {
     const up = step.updates[af.idx];
     if (up?.k === 'add') {
       code +=
         af.scalarKind === 'nat'
-          ? `${ind}__trmc_a_${af.idx} = ${rtId('nat_add')}(__trmc_a_${af.idx}, ${rsExpr(up.delta, moveSet)});\n`
-          : `${ind}__trmc_a_${af.idx} = __trmc_a_${af.idx}.wrapping_add(${rsExpr(up.delta, moveSet)});\n`;
+          ? `${ind}__trmc_a_${af.idx} = ${rtId('nat_add')}(__trmc_a_${af.idx}, ${rsExpr(up.delta, moveSet, rem)});\n`
+          : `${ind}__trmc_a_${af.idx} = __trmc_a_${af.idx}.wrapping_add(${rsExpr(up.delta, moveSet, rem)});\n`;
     }
   }
-  code += rsEmitSelfStepAssigns(step.selfArgs, tco, ind, moveSet);
+  code += rsEmitSelfStepAssigns(step.selfArgs, tco, ind, moveSet, rem);
   return `${code}${ind}continue;\n`;
 }
 
@@ -264,28 +399,34 @@ function rsStmt(
   ind: string,
   tco: TcoCtx | null,
   moveSet: ReadonlySet<string> = new Set(),
-  ownedVars: ReadonlySet<string> = new Set(),
-  borrowedVars: ReadonlySet<string> = new Set(),
+  scope: RsScope = EMPTY_RS_SCOPE,
 ): string {
   if (tco?.recordTrmc !== undefined) {
     const recStep = matchRecordTrmcStmt(s, tco.name, tco.recordTrmc);
-    if (recStep !== null) return rsEmitRecordTrmcStep(recStep, tco.recordTrmc, tco, ind, moveSet);
+    if (recStep !== null) return rsEmitRecordTrmcStep(recStep, tco.recordTrmc, tco, ind, moveSet, scope);
   }
   switch (s.k) {
-    case 'ret':
+    case 'ret': {
       if (tco !== null && s.e.k === 'call' && s.e.f === tco.name) {
-        return `${rsEmitSelfStepAssigns(s.e.args, tco, ind, moveSet)}${ind}continue;\n`;
+        const sa = rsEvaluatedSelfArgs(s.e.args, tco);
+        const rem = rsBuildRemMoves(sa.exprs, 'continue', tco, scope, sa.reassigned);
+        return `${rsEmitSelfStepAssigns(s.e.args, tco, ind, moveSet, rem)}${ind}continue;\n`;
       }
       if (tco?.trmcElTy !== undefined) {
         if (s.e.k === 'cons' && s.e.t.k === 'call' && s.e.t.f === tco.name) {
-          const pushCode = `${ind}__trmc_acc.push(${rsExpr(s.e.h, moveSet)});\n`;
-          return `${pushCode}${rsEmitSelfStepAssigns(s.e.t.args, tco, ind, moveSet)}${ind}continue;\n`;
+          const sa = rsEvaluatedSelfArgs(s.e.t.args, tco);
+          const rem = rsBuildRemMoves([s.e.h, ...sa.exprs], 'continue', tco, scope, sa.reassigned);
+          const pushCode = `${ind}__trmc_acc.push(${rsExpr(s.e.h, moveSet, rem)});\n`;
+          return `${pushCode}${rsEmitSelfStepAssigns(s.e.t.args, tco, ind, moveSet, rem)}${ind}continue;\n`;
         }
         if (s.e.k === 'append' && s.e.b.k === 'call' && s.e.b.f === tco.name) {
-          const pushCode = `${ind}{ let mut __c = ${rsExpr(s.e.a, moveSet)}; while let List::Con(__h, __t) = &*__c { __trmc_acc.push(__h.clone()); let __n = __t.clone(); __c = __n; } }\n`;
-          return `${pushCode}${rsEmitSelfStepAssigns(s.e.b.args, tco, ind, moveSet)}${ind}continue;\n`;
+          const sa = rsEvaluatedSelfArgs(s.e.b.args, tco);
+          const rem = rsBuildRemMoves([s.e.a, ...sa.exprs], 'continue', tco, scope, sa.reassigned);
+          const pushCode = `${ind}{ let mut __c = ${rsExpr(s.e.a, moveSet, rem)}; while let List::Con(__h, __t) = &*__c { __trmc_acc.push(__h.clone()); let __n = __t.clone(); __c = __n; } }\n`;
+          return `${pushCode}${rsEmitSelfStepAssigns(s.e.b.args, tco, ind, moveSet, rem)}${ind}continue;\n`;
         }
-        return `${ind}let mut __res: Rc<List<${tco.trmcElTy}>> = ${rsExpr(s.e, rsExitReturnMoves(s.e, moveSet, ownedVars, borrowedVars))};\n${ind}while let Some(__h) = __trmc_acc.pop() { __res = Rc::new(List::Con(__h, __res)); }\n${ind}return __res;\n`;
+        const rem = rsBuildRemMoves([s.e], 'exit', tco, scope);
+        return `${ind}let mut __res: Rc<List<${tco.trmcElTy}>> = ${rsExpr(s.e, moveSet, rem)};\n${ind}while let Some(__h) = __trmc_acc.pop() { __res = Rc::new(List::Con(__h, __res)); }\n${ind}return __res;\n`;
       }
       if (tco?.recordTrmc !== undefined) {
         const spec = tco.recordTrmc;
@@ -299,30 +440,47 @@ function rsStmt(
         ) {
           const listSet = new Set(spec.listFields.map((lf) => lf.idx));
           const addMap = new Map(spec.addFields.map((af) => [af.idx, af]));
-          let prep = '';
-          const fieldExprs: string[] = [];
+          const prepOrder: Expr[] = [];
+          const inlineOrder: Expr[] = [];
           s.e.args.forEach((arg, idx) => {
             const af = addMap.get(idx);
             if (listSet.has(idx)) {
-              prep += `${ind}let mut __list_${idx} = ${rsExpr(arg, moveSet)};\n${ind}while let Some(__h) = __trmc_h_${idx}.pop() { __list_${idx} = Rc::new(List::Con(__h, __list_${idx})); }\n`;
-              fieldExprs.push(`__list_${idx}`);
+              prepOrder.push(arg);
+            } else if (af !== undefined) {
+              const isZeroLit = (arg.k === 'nat' && arg.v === 0) || (arg.k === 'u32' && arg.v >>> 0 === 0);
+              if (!isZeroLit) prepOrder.push(arg);
+            } else {
+              inlineOrder.push(arg);
+            }
+          });
+          const rem = rsBuildRemMoves([...prepOrder, ...inlineOrder], 'exit', tco, scope);
+          let prep = '';
+          const fieldEntries: { idx: number; expr: Expr | null; fixed?: string }[] = [];
+          s.e.args.forEach((arg, idx) => {
+            const af = addMap.get(idx);
+            if (listSet.has(idx)) {
+              prep += `${ind}let mut __list_${idx} = ${rsExpr(arg, moveSet, rem)};\n${ind}while let Some(__h) = __trmc_h_${idx}.pop() { __list_${idx} = Rc::new(List::Con(__h, __list_${idx})); }\n`;
+              fieldEntries.push({ idx, expr: null, fixed: `__list_${idx}` });
             } else if (af !== undefined) {
               const isZeroLit = (arg.k === 'nat' && arg.v === 0) || (arg.k === 'u32' && arg.v >>> 0 === 0);
               if (isZeroLit) {
-                fieldExprs.push(`__trmc_a_${idx}`);
+                fieldEntries.push({ idx, expr: null, fixed: `__trmc_a_${idx}` });
               } else {
                 const fv = `__af_${idx}`;
-                prep += `${ind}let ${fv} = ${rsExpr(arg, moveSet)};\n`;
+                prep += `${ind}let ${fv} = ${rsExpr(arg, moveSet, rem)};\n`;
                 const sumCode =
                   af.scalarKind === 'nat'
                     ? `${rtId('nat_add')}(__trmc_a_${idx}, ${fv})`
                     : `__trmc_a_${idx}.wrapping_add(${fv})`;
-                fieldExprs.push(`if __trmc_a_${idx} == 0 { ${fv} } else { ${sumCode} }`);
+                fieldEntries.push({ idx, expr: null, fixed: `if __trmc_a_${idx} == 0 { ${fv} } else { ${sumCode} }` });
               }
             } else {
-              fieldExprs.push(rsExpr(arg, moveSet));
+              fieldEntries.push({ idx, expr: arg });
             }
           });
+          const fieldExprs = fieldEntries.map((fe) =>
+            fe.expr !== null ? rsExpr(fe.expr, moveSet, rem) : (fe.fixed ?? ''),
+          );
           return `${prep}${ind}return ${an}::${cn}(${fieldExprs.join(', ')});\n`;
         }
         const fVars = spec.fields.map((_, i) => `__rf${i}`);
@@ -348,28 +506,34 @@ function rsStmt(
         const rebuilt = fVars
           .map((v, i) => (listSet.has(i) ? `__list_${i}` : addMap.has(i) ? `__sum_${i}` : v))
           .join(', ');
-        return `${ind}let __res: ${an} = ${rsExpr(s.e, moveSet)};\n${ind}if ${emptyCond} { return __res; }\n${ind}match __res { ${an}::${cn}(${fVars.join(', ')}) => { ${mergeCode}return ${an}::${cn}(${rebuilt}); } }\n`;
+        const rem = rsBuildRemMoves([s.e], 'exit', tco, scope);
+        return `${ind}let __res: ${an} = ${rsExpr(s.e, moveSet, rem)};\n${ind}if ${emptyCond} { return __res; }\n${ind}match __res { ${an}::${cn}(${fVars.join(', ')}) => { ${mergeCode}return ${an}::${cn}(${rebuilt}); } }\n`;
       }
       if (tco?.optionTrmc !== undefined) {
         const spec = tco.optionTrmc;
         const step = matchOptionTrmcStep(s.e, tco.name, spec);
         if (step !== null) {
-          const pushCode = `${ind}__trmc_acc.push(${rsExpr(step.elem, moveSet)});\n`;
-          return `${pushCode}${rsEmitSelfStepAssigns(step.selfArgs, tco, ind, moveSet)}${ind}continue;\n`;
+          const sa = rsEvaluatedSelfArgs(step.selfArgs, tco);
+          const rem = rsBuildRemMoves([step.elem, ...sa.exprs], 'continue', tco, scope, sa.reassigned);
+          const pushCode = `${ind}__trmc_acc.push(${rsExpr(step.elem, moveSet, rem)});\n`;
+          return `${pushCode}${rsEmitSelfStepAssigns(step.selfArgs, tco, ind, moveSet, rem)}${ind}continue;\n`;
         }
         const an = tyName(spec.adt);
-        return `${ind}let __res: ${an} = ${rsExpr(s.e, moveSet)};\n${ind}if __trmc_acc.is_empty() { return __res; }\n${ind}match __res { ${an}::${id(spec.noneCtor)} => return ${an}::${id(spec.noneCtor)}, ${an}::${id(spec.someCtor)}(__rf0) => { let mut __list = __rf0; while let Some(__h) = __trmc_acc.pop() { __list = Rc::new(List::Con(__h, __list)); } return ${an}::${id(spec.someCtor)}(__list); } }\n`;
+        const rem = rsBuildRemMoves([s.e], 'exit', tco, scope);
+        return `${ind}let __res: ${an} = ${rsExpr(s.e, moveSet, rem)};\n${ind}if __trmc_acc.is_empty() { return __res; }\n${ind}match __res { ${an}::${id(spec.noneCtor)} => return ${an}::${id(spec.noneCtor)}, ${an}::${id(spec.someCtor)}(__rf0) => { let mut __list = __rf0; while let Some(__h) = __trmc_acc.pop() { __list = Rc::new(List::Con(__h, __list)); } return ${an}::${id(spec.someCtor)}(__list); } }\n`;
       }
       if (tco?.rightFold !== undefined && tco.recordRetTy !== undefined) {
         const spec = tco.rightFold;
         const step = matchRightFoldStep(s.e, tco.name, spec);
         if (step !== null) {
+          const sa = rsEvaluatedSelfArgs(step.selfArgs, tco);
+          const rem = rsBuildRemMoves([...step.capturedExprs, ...sa.exprs], 'continue', tco, scope, sa.reassigned);
           const frameVal =
             step.capturedExprs.length === 1
-              ? rsExpr(step.capturedExprs[0] ?? refuse('missing capturedExpr'), moveSet)
-              : `(${step.capturedExprs.map((ce) => rsExpr(ce, moveSet)).join(', ')})`;
+              ? rsExpr(step.capturedExprs[0] ?? refuse('missing capturedExpr'), moveSet, rem)
+              : `(${step.capturedExprs.map((ce) => rsExpr(ce, moveSet, rem)).join(', ')})`;
           const pushCode = `${ind}__rf_acc.push(${frameVal});\n`;
-          return `${pushCode}${rsEmitSelfStepAssigns(step.selfArgs, tco, ind, moveSet)}${ind}continue;\n`;
+          return `${pushCode}${rsEmitSelfStepAssigns(step.selfArgs, tco, ind, moveSet, rem)}${ind}continue;\n`;
         }
         const pat = spec.captured.length === 1 ? '__rf_0' : `(${spec.captured.map((_, i) => `__rf_${i}`).join(', ')})`;
         let foldExpr: string;
@@ -385,29 +549,53 @@ function rsStmt(
           foldExpr =
             spec.binKind === 'natbin' ? rsNatBin(spec.op, lhs, rhs) : `${rtId(`u32_${spec.op}`)}(${lhs}, ${rhs})`;
         }
-        return `${ind}let mut __res: ${tco.recordRetTy} = ${rsExpr(s.e, moveSet)};\n${ind}while let Some(${pat}) = __rf_acc.pop() { __res = ${foldExpr}; }\n${ind}return __res;\n`;
+        const rem = rsBuildRemMoves([s.e], 'exit', tco, scope);
+        return `${ind}let mut __res: ${tco.recordRetTy} = ${rsExpr(s.e, moveSet, rem)};\n${ind}while let Some(${pat}) = __rf_acc.pop() { __res = ${foldExpr}; }\n${ind}return __res;\n`;
       }
-      return `${ind}return ${rsExpr(s.e, rsExitReturnMoves(s.e, moveSet, ownedVars, borrowedVars))};\n`;
+      const rem = rsBuildRemMoves([s.e], 'exit', tco, scope);
+      return `${ind}return ${rsExpr(s.e, moveSet, rem)};\n`;
+    }
     case 'let': {
       if (s.ty.k === 'bool' && s.body.k === 'match' && s.body.ty.k === 'bool' && s.body.scrut === s.n) {
         const tArm = s.body.arms.find((a) => a.ctor === 'True')?.body ?? s.body.dflt;
         const fArm = s.body.arms.find((a) => a.ctor === 'False')?.body ?? s.body.dflt;
         if (tArm !== null && fArm !== null && !stmtReadsVar(tArm, s.n) && !stmtReadsVar(fArm, s.n)) {
-          const cond = rsExpr(s.e, moveSet);
+          const rem = rsBuildRemMoves([s.e], s.body, tco, scope, undefined, s.n);
+          const movedNow = [...rem.keys()];
+          const cond = rsExpr(s.e, moveSet, rem);
           const nextMove = new Set(moveSet);
-          if (rsCountVarUsesExpr(s.e, s.n) > 0) nextMove.delete(s.n);
-          return `${ind}if ${cond} {\n${rsStmt(tArm, `${ind}  `, tco, moveSet, ownedVars, borrowedVars)}${ind}} else {\n${rsStmt(fArm, `${ind}  `, tco, moveSet, ownedVars, borrowedVars)}${ind}}\n`;
+          const nextOwned = new Set(scope.ownedVars);
+          for (const mv of movedNow) {
+            nextMove.delete(mv);
+            nextOwned.delete(mv);
+          }
+          const nextScope: RsScope = { ...scope, ownedVars: nextOwned };
+          return `${ind}if ${cond} {\n${rsStmt(tArm, `${ind}  `, tco, nextMove, nextScope)}${ind}} else {\n${rsStmt(fArm, `${ind}  `, tco, nextMove, nextScope)}${ind}}\n`;
         }
       }
-      const rhs = rsExpr(s.e, moveSet);
+      const rem = rsBuildRemMoves([s.e], s.body, tco, scope, undefined, s.n);
+      const movedNow = [...rem.keys()];
+      const rhs = rsExpr(s.e, moveSet, rem);
       const nextMove = new Set(moveSet);
+      const nextOwned = new Set(scope.ownedVars);
+      for (const mv of movedNow) {
+        nextMove.delete(mv);
+        nextOwned.delete(mv);
+      }
       nextMove.delete(s.n);
       if (rsCountVarUsesStmt(s.body, s.n, tco) === 1) nextMove.add(s.n);
-      const nextOwned = new Set(ownedVars);
       nextOwned.add(s.n);
-      const nextBorrowed = new Set(borrowedVars);
-      nextBorrowed.delete(s.n);
-      return `${ind}let ${s.n}: ${rsTy(s.ty)} = ${rhs};\n${rsStmt(s.body, ind, tco, nextMove, nextOwned, nextBorrowed)}`;
+      const nextRefVars = new Set(scope.refVars);
+      nextRefVars.delete(s.n);
+      const nextRefRoots = new Map(scope.refRoots);
+      nextRefRoots.delete(s.n);
+      const nextScope: RsScope = {
+        ...scope,
+        ownedVars: nextOwned,
+        refVars: nextRefVars,
+        refRoots: nextRefRoots,
+      };
+      return `${ind}let ${s.n}: ${rsTy(s.ty)} = ${rhs};\n${rsStmt(s.body, ind, tco, nextMove, nextScope)}`;
     }
     case 'unreachable':
       return `${ind}unreachable!()\n`;
@@ -418,13 +606,12 @@ function rsStmt(
         a: Arm | undefined,
         ind2: string,
         armMoves: ReadonlySet<string> = moveSet,
-        armOwned: ReadonlySet<string> = ownedVars,
-        armBorrowed: ReadonlySet<string> = borrowedVars,
+        armScope: RsScope = scope,
       ): string =>
         a !== undefined
-          ? rsStmt(a.body, ind2, tco, armMoves, armOwned, armBorrowed)
+          ? rsStmt(a.body, ind2, tco, armMoves, armScope)
           : s.dflt !== null
-            ? rsStmt(s.dflt, ind2, tco, armMoves, armOwned, armBorrowed)
+            ? rsStmt(s.dflt, ind2, tco, armMoves, armScope)
             : `${ind2}unreachable!()\n`;
       if (t.k === 'nat') {
         const z = arm('Zero');
@@ -436,6 +623,7 @@ function rsStmt(
       if (t.k === 'bool')
         return `${ind}if ${s.scrut} {\n${body(arm('True'), `${ind}  `)}${ind}} else {\n${body(arm('False'), `${ind}  `)}${ind}}\n`;
       if (t.k === 'u32') return refuse('Rust target does not support pattern matching directly on U32');
+      const scrutRoot = scope.refRoots.get(s.scrut) ?? s.scrut;
       if (t.k === 'list') {
         const c = arm('Con');
         const [hb, tb] = c?.binds ?? [];
@@ -443,62 +631,122 @@ function rsStmt(
         const useH = hb !== undefined && stmtReadsVar(cBody, hb.n);
         const useT = tb !== undefined && stmtReadsVar(cBody, tb.n);
         const conMoves = new Set(moveSet);
-        const conOwned = new Set(ownedVars);
-        const conBorrowed = new Set(borrowedVars);
-        conBorrowed.add(s.scrut);
+        const conOwned = new Set(scope.ownedVars);
+        const conRefVars = new Set(scope.refVars);
+        const conRefRoots = new Map(scope.refRoots);
+        let hDecl = '';
+        let tDecl = '';
         if (hb !== undefined) {
           conMoves.delete(hb.n);
-          conOwned.add(hb.n);
-          conBorrowed.delete(hb.n);
-          if (useH && rsCountVarUsesStmt(cBody, hb.n, tco) === 1) conMoves.add(hb.n);
+          conOwned.delete(hb.n);
+          conRefVars.delete(hb.n);
+          conRefRoots.delete(hb.n);
+          if (useH) {
+            if (rsIsScalarTy(hb.ty)) {
+              conOwned.add(hb.n);
+              hDecl = `${ind}    let ${hb.n}: ${rsTy(hb.ty)} = *h__;\n`;
+            } else if (!scope.mutatedParams.has(hb.n) && rsVarOnlyScrutinized(cBody, hb.n)) {
+              conRefVars.add(hb.n);
+              conRefRoots.set(hb.n, scrutRoot);
+              hDecl = `${ind}    let ${hb.n}: &${rsTy(hb.ty)} = h__;\n`;
+            } else {
+              conOwned.add(hb.n);
+              if (rsCountVarUsesStmt(cBody, hb.n, tco) === 1) conMoves.add(hb.n);
+              hDecl = `${ind}    let ${hb.n}: ${rsTy(hb.ty)} = h__.clone();\n`;
+            }
+          }
         }
         if (tb !== undefined) {
           conMoves.delete(tb.n);
-          conOwned.add(tb.n);
-          conBorrowed.delete(tb.n);
-          if (useT && rsCountVarUsesStmt(cBody, tb.n, tco) === 1) conMoves.add(tb.n);
+          conOwned.delete(tb.n);
+          conRefVars.delete(tb.n);
+          conRefRoots.delete(tb.n);
+          if (useT) {
+            if (!scope.mutatedParams.has(tb.n) && rsVarOnlyScrutinized(cBody, tb.n)) {
+              conRefVars.add(tb.n);
+              conRefRoots.set(tb.n, scrutRoot);
+              tDecl = `${ind}    let ${tb.n}: &${rsTy(tb.ty)} = t__;\n`;
+            } else {
+              conOwned.add(tb.n);
+              if (rsCountVarUsesStmt(cBody, tb.n, tco) === 1) conMoves.add(tb.n);
+              tDecl = `${ind}    let ${tb.n}: ${rsTy(tb.ty)} = t__.clone();\n`;
+            }
+          }
         }
-        const nilBorrowed = new Set(borrowedVars);
-        nilBorrowed.add(s.scrut);
-        return `${ind}match &*${s.scrut} {\n${ind}  List::Nil => {\n${body(arm('Nil'), `${ind}    `, moveSet, ownedVars, nilBorrowed)}${ind}  }\n${ind}  List::Con(${useH ? 'h__' : '_h__'}, ${useT ? 't__' : '_t__'}) => {\n${useH && hb !== undefined ? `${ind}    let ${hb.n}: ${rsTy(hb.ty)} = ${hb.ty.k === 'nat' || hb.ty.k === 'u32' || hb.ty.k === 'bool' ? '*h__' : 'h__.clone()'};\n` : ''}${useT && tb !== undefined ? `${ind}    let ${tb.n}: ${rsTy(tb.ty)} = t__.clone();\n` : ''}${body(c, `${ind}    `, conMoves, conOwned, conBorrowed)}${ind}  }\n${ind}}\n`;
+        const conScope: RsScope = {
+          ...scope,
+          ownedVars: conOwned,
+          refVars: conRefVars,
+          refRoots: conRefRoots,
+        };
+        const listTarget = scope.refVars.has(s.scrut) ? `${s.scrut}.as_ref()` : `&*${s.scrut}`;
+        return `${ind}match ${listTarget} {\n${ind}  List::Nil => {\n${body(arm('Nil'), `${ind}    `, moveSet, scope)}${ind}  }\n${ind}  List::Con(${useH ? 'h__' : '_h__'}, ${useT ? 't__' : '_t__'}) => {\n${hDecl}${tDecl}${body(c, `${ind}    `, conMoves, conScope)}${ind}  }\n${ind}}\n`;
       }
       const an = tyName(t);
       const ctors = adtCtors(t);
       const isRec = compilerState.recursiveAdts.has(an);
-      const moveMatch = !isRec && moveSet.has(s.scrut);
-      const target = isRec ? `&*${s.scrut}` : moveMatch ? s.scrut : `&${s.scrut}`;
+      const isRefScrut = scope.refVars.has(s.scrut);
+      const includeUnchanged = tco !== null && scope.loopCarryParams.has(s.scrut);
+      const moveMatch =
+        !isRec &&
+        !isRefScrut &&
+        scope.ownedVars.has(s.scrut) &&
+        !rsHasLiveRefBorrow(s, s.scrut, scope.refRoots) &&
+        rsCountVarUsesStmt(s, s.scrut, tco, includeUnchanged) === 1;
+      const target = isRec
+        ? isRefScrut
+          ? `${s.scrut}.as_ref()`
+          : `&*${s.scrut}`
+        : isRefScrut || moveMatch
+          ? s.scrut
+          : `&${s.scrut}`;
       let out = `${ind}match ${target} {\n`;
       for (const c of ctors) {
         const a = arm(c.name);
         const aBody = a?.body ?? s.dflt ?? undefined;
         const usedIdx = new Set<number>();
         const armMoves = new Set(moveSet);
-        const armOwned = new Set(ownedVars);
-        const armBorrowed = new Set(borrowedVars);
-        if (moveMatch) armMoves.delete(s.scrut);
-        else armBorrowed.add(s.scrut);
+        const armOwned = new Set(scope.ownedVars);
+        const armRefVars = new Set(scope.refVars);
+        const armRefRoots = new Map(scope.refRoots);
+        if (moveMatch) {
+          armMoves.delete(s.scrut);
+          armOwned.delete(s.scrut);
+        }
+        let bindDecls = '';
         a?.binds.forEach((b, i) => {
           armMoves.delete(b.n);
-          armOwned.add(b.n);
-          armBorrowed.delete(b.n);
+          armOwned.delete(b.n);
+          armRefVars.delete(b.n);
+          armRefRoots.delete(b.n);
           if (stmtReadsVar(aBody, b.n)) {
             usedIdx.add(i);
-            if (rsCountVarUsesStmt(aBody, b.n, tco) === 1) armMoves.add(b.n);
+            if (moveMatch) {
+              armOwned.add(b.n);
+              if (rsCountVarUsesStmt(aBody, b.n, tco) === 1) armMoves.add(b.n);
+              bindDecls += `${ind}    let ${b.n}: ${rsTy(b.ty)} = f${i}__;\n`;
+            } else if (rsIsScalarTy(b.ty)) {
+              armOwned.add(b.n);
+              bindDecls += `${ind}    let ${b.n}: ${rsTy(b.ty)} = *f${i}__;\n`;
+            } else if (!scope.mutatedParams.has(b.n) && rsVarOnlyScrutinized(aBody, b.n)) {
+              armRefVars.add(b.n);
+              armRefRoots.set(b.n, scrutRoot);
+              bindDecls += `${ind}    let ${b.n}: &${rsTy(b.ty)} = f${i}__;\n`;
+            } else {
+              armOwned.add(b.n);
+              if (rsCountVarUsesStmt(aBody, b.n, tco) === 1) armMoves.add(b.n);
+              bindDecls += `${ind}    let ${b.n}: ${rsTy(b.ty)} = f${i}__.clone();\n`;
+            }
           }
         });
         const fs = c.fields.map((_, i) => (usedIdx.has(i) ? `f${i}__` : `_f${i}__`));
-        out += `${ind}  ${an}::${id(c.name)}${fs.length ? `(${fs.join(', ')})` : ''} => {\n`;
-        a?.binds.forEach((b, i) => {
-          if (usedIdx.has(i)) {
-            const bindRhs = moveMatch
-              ? `f${i}__`
-              : b.ty.k === 'nat' || b.ty.k === 'u32' || b.ty.k === 'bool'
-                ? `*f${i}__`
-                : `f${i}__.clone()`;
-            out += `${ind}    let ${b.n}: ${rsTy(b.ty)} = ${bindRhs};\n`;
-          }
-        });
-        out += `${body(a, `${ind}    `, armMoves, armOwned, armBorrowed)}${ind}  }\n`;
+        const armScope: RsScope = {
+          ...scope,
+          ownedVars: armOwned,
+          refVars: armRefVars,
+          refRoots: armRefRoots,
+        };
+        out += `${ind}  ${an}::${id(c.name)}${fs.length ? `(${fs.join(', ')})` : ''} => {\n${bindDecls}${body(a, `${ind}    `, armMoves, armScope)}${ind}  }\n`;
       }
       return `${out}${ind}}\n`;
     }
@@ -621,6 +869,20 @@ export function emitRust(p: Program, module: string | null = null): string {
   for (const f of p.fns) {
     const mutatedParams = collectMutatedLoopParams(f);
     const paramOwned = new Set(f.params.map((x) => x.name));
+    const loopScope: RsScope = {
+      ownedVars: paramOwned,
+      loopCarryParams: paramOwned,
+      mutatedParams,
+      refVars: new Set(),
+      refRoots: new Map(),
+    };
+    const nonLoopScope: RsScope = {
+      ownedVars: paramOwned,
+      loopCarryParams: new Set(),
+      mutatedParams: new Set(),
+      refVars: new Set(),
+      refRoots: new Map(),
+    };
     const calcLoopMoves = (tco: TcoCtx): Set<string> => {
       const m = new Set<string>();
       for (const x of f.params) {
@@ -638,12 +900,12 @@ export function emitRust(p: Program, module: string | null = null): string {
           ? `  let mut ${f.additiveAcc.name}: ${rsTy(f.additiveAcc.ty)} = ${f.additiveAcc.ty.k === 'u32' ? `${(f.additiveAcc.init ?? 0) >>> 0}u32` : `${f.additiveAcc.init ?? 0}u64`};\n`
           : '';
       const tco: TcoCtx = { name: f.name, params: tcoParams };
-      o += `\npub fn ${id(f.name)}(${params}) -> ${rsTy(f.ret)} {\n${accDecl}  loop {\n${rsStmt(f.body, '    ', tco, calcLoopMoves(tco), paramOwned)}  }\n}\n`;
+      o += `\npub fn ${id(f.name)}(${params}) -> ${rsTy(f.ret)} {\n${accDecl}  loop {\n${rsStmt(f.body, '    ', tco, calcLoopMoves(tco), loopScope)}  }\n}\n`;
     } else if (f.trmc === true && f.ret.k === 'list') {
       const params = fmtLoopParams();
       const elTy = rsTy(f.ret.el);
       const tco: TcoCtx = { name: f.name, params: f.params, trmcElTy: elTy };
-      o += `\npub fn ${id(f.name)}(${params}) -> ${rsTy(f.ret)} {\n  let mut __trmc_acc: Vec<${elTy}> = Vec::new();\n  loop {\n${rsStmt(f.body, '    ', tco, calcLoopMoves(tco), paramOwned)}  }\n}\n`;
+      o += `\npub fn ${id(f.name)}(${params}) -> ${rsTy(f.ret)} {\n  let mut __trmc_acc: Vec<${elTy}> = Vec::new();\n  loop {\n${rsStmt(f.body, '    ', tco, calcLoopMoves(tco), loopScope)}  }\n}\n`;
     } else if (f.recordTrmc !== undefined) {
       const params = fmtLoopParams();
       const decls = [
@@ -651,12 +913,12 @@ export function emitRust(p: Program, module: string | null = null): string {
         ...f.recordTrmc.addFields.map((af) => `  let mut __trmc_a_${af.idx}: ${rsTy(af.ty)} = 0;\n`),
       ].join('');
       const tco: TcoCtx = { name: f.name, params: f.params, recordTrmc: f.recordTrmc };
-      o += `\npub fn ${id(f.name)}(${params}) -> ${rsTy(f.ret)} {\n${decls}  loop {\n${rsStmt(f.body, '    ', tco, calcLoopMoves(tco), paramOwned)}  }\n}\n`;
+      o += `\npub fn ${id(f.name)}(${params}) -> ${rsTy(f.ret)} {\n${decls}  loop {\n${rsStmt(f.body, '    ', tco, calcLoopMoves(tco), loopScope)}  }\n}\n`;
     } else if (f.optionTrmc !== undefined) {
       const params = fmtLoopParams();
       const elTy = rsTy(f.optionTrmc.elTy);
       const tco: TcoCtx = { name: f.name, params: f.params, optionTrmc: f.optionTrmc };
-      o += `\npub fn ${id(f.name)}(${params}) -> ${rsTy(f.ret)} {\n  let mut __trmc_acc: Vec<${elTy}> = Vec::new();\n  loop {\n${rsStmt(f.body, '    ', tco, calcLoopMoves(tco), paramOwned)}  }\n}\n`;
+      o += `\npub fn ${id(f.name)}(${params}) -> ${rsTy(f.ret)} {\n  let mut __trmc_acc: Vec<${elTy}> = Vec::new();\n  loop {\n${rsStmt(f.body, '    ', tco, calcLoopMoves(tco), loopScope)}  }\n}\n`;
     } else if (f.rightFold !== undefined) {
       const params = fmtLoopParams();
       const frameTy =
@@ -665,13 +927,13 @@ export function emitRust(p: Program, module: string | null = null): string {
           : `(${f.rightFold.captured.map((c) => rsTy(c.ty)).join(', ')})`;
       const retRs = rsTy(f.ret);
       const tco: TcoCtx = { name: f.name, params: f.params, rightFold: f.rightFold, recordRetTy: retRs };
-      o += `\npub fn ${id(f.name)}(${params}) -> ${retRs} {\n  let mut __rf_acc: Vec<${frameTy}> = Vec::new();\n  loop {\n${rsStmt(f.body, '    ', tco, calcLoopMoves(tco), paramOwned)}  }\n}\n`;
+      o += `\npub fn ${id(f.name)}(${params}) -> ${retRs} {\n  let mut __rf_acc: Vec<${frameTy}> = Vec::new();\n  loop {\n${rsStmt(f.body, '    ', tco, calcLoopMoves(tco), loopScope)}  }\n}\n`;
     } else {
       const initMoves = new Set<string>();
       for (const x of f.params) {
         if (rsCountVarUsesStmt(f.body, x.name, null) === 1) initMoves.add(x.name);
       }
-      o += `\npub fn ${id(f.name)}(${f.params.map((x) => `${x.name}: ${rsTy(x.ty)}`).join(', ')}) -> ${rsTy(f.ret)} {\n${rsStmt(f.body, '  ', null, initMoves, paramOwned)}}\n`;
+      o += `\npub fn ${id(f.name)}(${f.params.map((x) => `${x.name}: ${rsTy(x.ty)}`).join(', ')}) -> ${rsTy(f.ret)} {\n${rsStmt(f.body, '  ', null, initMoves, nonLoopScope)}}\n`;
     }
   }
   for (const l of p.laws) {

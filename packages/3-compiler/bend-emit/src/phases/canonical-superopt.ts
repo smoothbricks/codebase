@@ -1571,7 +1571,7 @@ export function simplifyCanonicalFn(f: Fn, fns?: ReadonlyMap<string, Fn>): Fn {
   ): Expr => {
     if (fns === undefined) return root;
     const step = withChildren(root, (ch) => specializeExpr(ch, known, active));
-    if (step.k === 'call') {
+    if (step.k === 'call' && (!f.recursive || !step.args.some((a) => exprCalls(a, f.name)))) {
       const sp = trySpecializeKnownCtorCall(active, step, known, fns, uid);
       if (sp !== null && sp.k === 'ret') {
         const nextActive = new Set(active);
@@ -1592,7 +1592,7 @@ export function simplifyCanonicalFn(f: Fn, fns?: ReadonlyMap<string, Fn>): Fn {
         return s;
       case 'ret': {
         const pre = etaReduceExpr(s.e, eta);
-        if (pre.k === 'call') {
+        if (pre.k === 'call' && (!f.recursive || !pre.args.some((a) => exprCalls(a, f.name)))) {
           const sp = trySpecializeKnownCtorCall(active, pre, known, fns, uid);
           if (sp !== null) {
             const nextActive = new Set(active);
