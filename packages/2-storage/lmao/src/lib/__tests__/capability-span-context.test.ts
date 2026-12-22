@@ -266,6 +266,45 @@ describe('capability-specialized SpanContext shapes', () => {
     }
   });
 
+  it('propagates child-span overrides through ctx.span(name, overrides, op) without carrier rejection', async () => {
+    const seen: string[] = [];
+    const childOp = context.defineOp(
+      'override-child',
+      (ctx) => {
+        seen.push(`${ctx.requestId}:${ctx.tenant.region}`);
+        return ctx.ok(ctx.requestId);
+      },
+      undefined,
+      { runtimeHint: RUNTIME_HINT_ANALYZED_VALID | RUNTIME_HINT_RESULT | 2 },
+    );
+    // eslint-disable-next-line prefer-const -- assigned right after defineOp returns
+    let ParentCtor: SpanContextClass<Context> | undefined;
+    const parentOp = context.defineOp(
+      'override-parent',
+      async (ctx) => {
+        seen.push(`parent:${ctx.requestId}:${ctx.tenant.region}`);
+        if (!ParentCtor || !(ctx instanceof ParentCtor)) throw new Error('unexpected parent context');
+        const r1 = await ctx.span0(
+          12,
+          'c1',
+          ctx._newCtx1({ requestId: 'child-req-1' }),
+          childOp.callsitePlan,
+          childOp.fn,
+        );
+        const r2 = await ctx.span('c2', childOp);
+        if (!r1.success || !r2.success) throw new Error('expected child spans to succeed');
+        return ctx.ok([r1.value, r2.value]);
+      },
+      undefined,
+      { runtimeHint: RUNTIME_HINT_ANALYZED_VALID | RUNTIME_HINT_SPAN | RUNTIME_HINT_RESULT | 4 },
+    );
+    ParentCtor = parentOp.callsitePlan.SpanContextClass;
+    const tracer = new TestTracer(context, createTestTracerOptions());
+    const res = await tracer.trace('override-root', { requestId: 'root-req', tenant: { region: 'sfo' } }, parentOp);
+    expect(res.success).toBe(true);
+    expect(seen).toEqual(['parent:root-req:sfo', 'child-req-1:sfo', 'root-req:sfo']);
+  });
+
   it('preserves inferred overrides while reusing the Op CallsitePlan', async () => {
     const capturedRequests: string[] = [];
     const capturedRegions: string[] = [];

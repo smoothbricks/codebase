@@ -3,23 +3,14 @@
  *
  * Per specs/lmao/01c_context_flow_and_op_wrappers.md and specs/lmao/01l_op_context_pattern.md:
  * - SpanContext combines built-in properties with user-extensible Extra
- * - Uses prototype-based inheritance for V8 hidden class optimization
+ * - Uses capability-specialized classes and frozen CallsitePlan dispatch
  * - Child spans inherit scoped attributes from parents
  *
- * ## Class-Based Design
- *
- * SpanContext is implemented as a class factory pattern:
- * - `createSpanContextClass()` returns a class that closes over schema/logBinding
- * - Child contexts are constructed directly from the frozen CallsitePlan
- * - User properties are copied from the parent only when an override context is requested
- *
- * ## Method Binding for Destructuring
- *
- * Methods that users commonly destructure (span, ok, err, setScope) are defined
- * as arrow function properties. This means:
- * - They're own properties on each instance (slight memory overhead)
- * - But destructuring works without explicit .bind() calls
- * - const { span, ok, err } = ctx; // Just works!
+ * Arity-specialized execution helpers live in `./span-context/`:
+ * - `lifecycle.ts`: fixed-row span-start / span-retry / span-end writers
+ * - `retry.ts`: retry trigger classification and backoff calculation
+ * - `auto-execution.ts`: sync-first `spanAuto0..spanAuto8` execution
+ * - `async-execution.ts`: `spanSync0` and sync-first `span0..span8` Promise execution
  */
 
 import type { TagWriter, WriterState } from './codegen/fixedPositionWriterGenerator.js';
@@ -30,11 +21,11 @@ import {
   type SpanLoggerImpl,
 } from './codegen/spanLoggerGenerator.js';
 import { Blocked, type BlockedConfig } from './errors/Blocked.js';
-import type { Op } from './op.js';
-import type { OpContext, OpMetadata, SpanContext, SpanFn, SpanLogger, SpanSyncFn } from './opContext/types.js';
+import { Op } from './op.js';
+import type { OpContext, SpanContext, SpanFn, SpanLogger, SpanSyncFn } from './opContext/types.js';
 import type { CallsitePlan, PhysicalLayoutPlan } from './physicalLayoutPlan.js';
 import { resolveMessage } from './resolveMessage.js';
-import { Err, type ErrResult, Ok, type OkResult, type Result, SPAN_COMPLETION_OWNER_ERROR } from './result.js';
+import type { ErrResult, OkResult, Result } from './result.js';
 import {
   RUNTIME_HINT_DEPS,
   RUNTIME_HINT_FF,
@@ -49,43 +40,38 @@ import type { FeatureFlagEvaluator, FlagEvaluator, InferFeatureFlagsWithContext 
 import { ENTRY_TYPE_SPAN_EXCEPTION } from './schema/systemSchema.js';
 import type { InferSchema, LogSchema } from './schema/types.js';
 import {
-  type RetryTrigger,
-  writeRetryEntry,
-  writeSpanEndBuffer,
-  writeSpanEndEntry,
-  writeSpanStartBuffer,
-} from './span-context/lifecycle.js';
+  runSpan0,
+  runSpan1,
+  runSpan2,
+  runSpan3,
+  runSpan4,
+  runSpan5,
+  runSpan6,
+  runSpan7,
+  runSpan8,
+  runSpanSync0,
+} from './span-context/async-execution.js';
 import {
-  calculateDelay,
-  executeWithRetry0,
-  executeWithRetry1,
-  executeWithRetry2,
-  executeWithRetry3,
-  executeWithRetry4,
-  executeWithRetry5,
-  executeWithRetry6,
-  executeWithRetry7,
-  executeWithRetry8,
-  getRetryableError,
-  sleep,
-} from './span-context/retry.js';
+  runSpanAuto0,
+  runSpanAuto1,
+  runSpanAuto2,
+  runSpanAuto3,
+  runSpanAuto4,
+  runSpanAuto5,
+  runSpanAuto6,
+  runSpanAuto7,
+  runSpanAuto8,
+} from './span-context/auto-execution.js';
+import { writeSpanEndBuffer, writeSpanEndEntry, writeSpanStartBuffer } from './span-context/lifecycle.js';
 import { thrownEvidence, thrownMessage } from './thrownValue.js';
 import { extractSpanIdentity } from './traceId.js';
 import type { AnySpanBuffer, LogBinding, SpanBuffer } from './types.js';
 import { isThreadSpanView } from './wasm/threadSpanView.js';
 
-// Note: TraceRoot.writeSpanStart() is used instead of direct timestamp writes.
-// The platform-specific TraceRoot (traceRoot.es.ts or traceRoot.node.ts) handles
-// timestamp calculation and writes to buffer._system columns.
-
 // =============================================================================
 // SpanContext Symbol Marker
 // =============================================================================
 
-/**
- * Internal symbol to mark span contexts
- * Used for type guards and prototype chain detection
- */
 export const SPAN_CONTEXT_MARKER = Symbol.for('lmao.SpanContext');
 
 // =============================================================================
@@ -93,24 +79,8 @@ export const SPAN_CONTEXT_MARKER = Symbol.for('lmao.SpanContext');
 // =============================================================================
 
 //#region smoo/lmao!n/codegen-spanlogger.ff
-/**
- * Internal SpanLogger type with FF methods and internal methods exposed.
- * Used by FeatureFlagEvaluator and internal span management code.
- *
- * The 01g "SpanLoggerInternal Type Pattern": the public SpanLogger<T> hides
- * ffAccess/ffUsage; the evaluator casts to this internal type to reach them.
- * The methods themselves are generated in codegen/spanLoggerGenerator.ts.
- */
 export type SpanLoggerInternal<T extends LogSchema> = SpanLoggerImpl<T> & {
-  /**
-   * Write feature flag access entry (internal, not on public type).
-   * Called by FeatureFlagEvaluator to log flag access.
-   */
   ffAccess(flagName: string, value: unknown): void;
-  /**
-   * Write feature flag usage entry (internal, not on public type).
-   * Called by FeatureFlagEvaluator to log flag usage.
-   */
   ffUsage(flagName: string, context?: Record<string, unknown>): FluentLogEntry<T>;
 };
 //#endregion smoo/lmao!n/codegen-spanlogger.ff
@@ -120,89 +90,249 @@ type SpanDispatchFn<Ctx extends OpContext, Args extends unknown[] = unknown[], S
   ...args: Args
 ) => Result<S, E> | Promise<Result<S, E>>;
 
-type SpanDispatchTarget<Ctx extends OpContext, S = unknown, E = unknown> = {
-  readonly callsitePlan: CallsitePlan<Ctx['logSchema'], Ctx>;
-  readonly opMetadata: OpMetadata;
-  readonly fn: SpanDispatchFn<Ctx, unknown[], S, E>;
-};
-
 function isOpLike(value: unknown): value is Op<OpContext, unknown[], unknown, unknown> {
+  if (value instanceof Op) return true;
   return (
     typeof value === 'object' &&
     value !== null &&
-    typeof Reflect.get(value, 'fn') === 'function' &&
-    typeof Reflect.get(value, 'callsitePlan') === 'object' &&
-    typeof Reflect.get(value, 'metadata') === 'object'
+    'fn' in value &&
+    typeof value.fn === 'function' &&
+    'callsitePlan' in value &&
+    typeof value.callsitePlan === 'object' &&
+    value.callsitePlan !== null &&
+    'metadata' in value &&
+    typeof value.metadata === 'object' &&
+    value.metadata !== null
   );
 }
 
 function isOpInstance<Ctx extends OpContext, S = unknown, E = unknown>(
   value: unknown,
 ): value is Op<Ctx, unknown[], S, E> {
-  return isOpLike(value);
+  return value instanceof Op || isOpLike(value);
 }
 
-// WHY: resolveSpanTarget() accepts either an Op instance or a raw span
-// function. TypeScript needs an explicit predicate here to preserve the call
-// signature when the non-Op branch passes `value` through as `fn`.
 function isSpanDispatchFn<Ctx extends OpContext, S = unknown, E = unknown>(
   value: unknown,
 ): value is SpanDispatchFn<Ctx, unknown[], S, E> {
   return typeof value === 'function';
 }
 
-function isSpanContextInstance<Ctx extends OpContext>(value: unknown): value is SpanContextInstance<Ctx> {
-  return (
-    isSpanContext<Ctx>(value) &&
-    Reflect.has(value, '_spanBuffer') &&
-    Reflect.has(value, '_buffer') &&
-    Reflect.has(value, '_schema') &&
-    Reflect.has(value, '_logBinding') &&
-    Reflect.has(value, '_physicalLayoutPlan')
-  );
+function isContextRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null;
 }
 
-function asSpanContextInstance<Ctx extends OpContext>(value: object): SpanContextInstance<Ctx> {
-  if (!isSpanContextInstance<Ctx>(value)) {
+function ensureContextCarrier(value: unknown, self: object): object {
+  if (value === self) return self;
+  if (!isContextRecord(value)) {
     throw new TypeError('Callsite plan created an invalid child span context');
   }
   return value;
 }
 
-function readStringArgument(args: IArguments, index: number, label: string): string {
-  const value = args[index];
+function requireStringArg(value: unknown, label: string): string {
   if (typeof value !== 'string') {
     throw new TypeError(`${label} must be a string`);
   }
   return value;
 }
 
-function resolveSpanTarget<Ctx extends OpContext, S = unknown, E = unknown>(
-  value: unknown,
-  fallbackPlan: CallsitePlan<Ctx['logSchema'], Ctx>,
-  fallbackMetadata: OpMetadata,
-): SpanDispatchTarget<Ctx, S, E> {
-  if (isOpInstance<Ctx, S, E>(value)) {
-    return {
-      callsitePlan: value.callsitePlan,
-      opMetadata: value.metadata,
-      fn: value.fn,
-    };
-  }
+function createBoundSpanFn<Ctx extends OpContext>(host: SpanContextInstance<Ctx>): SpanFn<Ctx> {
+  const span: SpanFn<Ctx> = function span(
+    nameOrLine: string | number,
+    _arg1?: unknown,
+    _arg2?: unknown,
+    _arg3?: unknown,
+    _arg4?: unknown,
+    _arg5?: unknown,
+    _arg6?: unknown,
+    _arg7?: unknown,
+    _arg8?: unknown,
+    _arg9?: unknown,
+    _arg10?: unknown,
+    _arg11?: unknown,
+  ): Promise<Result<unknown, unknown>> {
+    const len = arguments.length;
+    // Fast register paths for the dominant 0..2-arg Op callsites (zero arguments[] indexing, zero escape)
+    if (typeof nameOrLine === 'string' && isOpInstance<Ctx>(_arg1)) {
+      const plan = _arg1.callsitePlan;
+      const rawCtx = plan.newCtx0(host);
+      const childCtx = rawCtx === host ? host : ensureContextCarrier(rawCtx, host);
+      if (len === 2) return runSpan0(host, 0, nameOrLine, childCtx, plan, _arg1.fn);
+      if (len === 3) return runSpan1(host, 0, nameOrLine, childCtx, plan, _arg1.fn, _arg2);
+      if (len === 4) return runSpan2(host, 0, nameOrLine, childCtx, plan, _arg1.fn, _arg2, _arg3);
+    }
+    if (typeof nameOrLine === 'number' && typeof _arg1 === 'string' && isOpInstance<Ctx>(_arg2)) {
+      const plan = _arg2.callsitePlan;
+      const rawCtx = plan.newCtx0(host);
+      const childCtx = rawCtx === host ? host : ensureContextCarrier(rawCtx, host);
+      if (len === 3) return runSpan0(host, nameOrLine, _arg1, childCtx, plan, _arg2.fn);
+      if (len === 4) return runSpan1(host, nameOrLine, _arg1, childCtx, plan, _arg2.fn, _arg3);
+      if (len === 5) return runSpan2(host, nameOrLine, _arg1, childCtx, plan, _arg2.fn, _arg3, _arg4);
+    }
+    const hasLine = typeof nameOrLine === 'number';
+    const spanLine = hasLine ? nameOrLine : 0;
+    const spanName = hasLine ? requireStringArg(_arg1, 'span name') : nameOrLine;
 
-  if (!isSpanDispatchFn<Ctx, S, E>(value)) {
-    throw new TypeError('span() expects an Op or function');
-  }
+    const checkIdx = hasLine ? 2 : 1;
+    const maybeOverrides = arguments[checkIdx];
+    const hasOverrides =
+      typeof maybeOverrides === 'object' &&
+      maybeOverrides !== null &&
+      !(maybeOverrides instanceof Op) &&
+      !isOpLike(maybeOverrides);
 
-  return {
-    callsitePlan: fallbackPlan,
-    opMetadata: fallbackMetadata,
-    fn: value,
+    const fnIdx = checkIdx + (hasOverrides ? 1 : 0);
+    const targetCandidate = arguments[fnIdx];
+    let targetPlan: CallsitePlan<Ctx['logSchema'], Ctx>;
+    let targetFn: SpanDispatchFn<Ctx>;
+    if (isOpInstance<Ctx>(targetCandidate)) {
+      targetPlan = targetCandidate.callsitePlan;
+      targetFn = targetCandidate.fn;
+    } else if (isSpanDispatchFn<Ctx>(targetCandidate)) {
+      targetPlan = host._physicalLayoutPlan;
+      targetFn = targetCandidate;
+    } else {
+      throw new TypeError('span() expects an Op or function');
+    }
+
+    const childCtx = ensureContextCarrier(
+      hasOverrides ? targetPlan.newCtx1(host, maybeOverrides) : targetPlan.newCtx0(host),
+      host,
+    );
+
+    const argCount = len - fnIdx - 1;
+    switch (argCount) {
+      case 0:
+        return runSpan0(host, spanLine, spanName, childCtx, targetPlan, targetFn);
+      case 1:
+        return runSpan1(host, spanLine, spanName, childCtx, targetPlan, targetFn, arguments[fnIdx + 1]);
+      case 2:
+        return runSpan2(
+          host,
+          spanLine,
+          spanName,
+          childCtx,
+          targetPlan,
+          targetFn,
+          arguments[fnIdx + 1],
+          arguments[fnIdx + 2],
+        );
+      case 3:
+        return runSpan3(
+          host,
+          spanLine,
+          spanName,
+          childCtx,
+          targetPlan,
+          targetFn,
+          arguments[fnIdx + 1],
+          arguments[fnIdx + 2],
+          arguments[fnIdx + 3],
+        );
+      case 4:
+        return runSpan4(
+          host,
+          spanLine,
+          spanName,
+          childCtx,
+          targetPlan,
+          targetFn,
+          arguments[fnIdx + 1],
+          arguments[fnIdx + 2],
+          arguments[fnIdx + 3],
+          arguments[fnIdx + 4],
+        );
+      case 5:
+        return runSpan5(
+          host,
+          spanLine,
+          spanName,
+          childCtx,
+          targetPlan,
+          targetFn,
+          arguments[fnIdx + 1],
+          arguments[fnIdx + 2],
+          arguments[fnIdx + 3],
+          arguments[fnIdx + 4],
+          arguments[fnIdx + 5],
+        );
+      case 6:
+        return runSpan6(
+          host,
+          spanLine,
+          spanName,
+          childCtx,
+          targetPlan,
+          targetFn,
+          arguments[fnIdx + 1],
+          arguments[fnIdx + 2],
+          arguments[fnIdx + 3],
+          arguments[fnIdx + 4],
+          arguments[fnIdx + 5],
+          arguments[fnIdx + 6],
+        );
+      case 7:
+        return runSpan7(
+          host,
+          spanLine,
+          spanName,
+          childCtx,
+          targetPlan,
+          targetFn,
+          arguments[fnIdx + 1],
+          arguments[fnIdx + 2],
+          arguments[fnIdx + 3],
+          arguments[fnIdx + 4],
+          arguments[fnIdx + 5],
+          arguments[fnIdx + 6],
+          arguments[fnIdx + 7],
+        );
+      case 8:
+        return runSpan8(
+          host,
+          spanLine,
+          spanName,
+          childCtx,
+          targetPlan,
+          targetFn,
+          arguments[fnIdx + 1],
+          arguments[fnIdx + 2],
+          arguments[fnIdx + 3],
+          arguments[fnIdx + 4],
+          arguments[fnIdx + 5],
+          arguments[fnIdx + 6],
+          arguments[fnIdx + 7],
+          arguments[fnIdx + 8],
+        );
+      default:
+        throw new Error(`span() supports up to 8 arguments, got ${argCount}`);
+    }
   };
+  return span;
 }
 
-function isSynchronousResult<S, E>(value: Result<S, E> | PromiseLike<Result<S, E>>): value is Result<S, E> {
-  return value instanceof Ok || value instanceof Err;
+function createBoundSpanSyncFn<Ctx extends OpContext>(host: SpanContextInstance<Ctx>): SpanSyncFn<Ctx> {
+  return function spanSync<S, E>(
+    name: string,
+    opOrFn: Op<Ctx, [], S, E> | ((ctx: SpanContext<Ctx>) => Result<S, E>),
+  ): Result<S, E> {
+    let targetPlan: CallsitePlan<Ctx['logSchema'], Ctx>;
+    let targetFn: (ctx: SpanContext<Ctx>) => Result<S, E> | Promise<Result<S, E>>;
+    const candidate: unknown = opOrFn;
+    if (isOpInstance<Ctx, S, E>(candidate)) {
+      targetPlan = candidate.callsitePlan;
+      targetFn = candidate.fn;
+    } else if (isSpanDispatchFn<Ctx, S, E>(candidate)) {
+      targetPlan = host._physicalLayoutPlan;
+      targetFn = candidate;
+    } else {
+      throw new TypeError('span() expects an Op or function');
+    }
+    const rawCtx = targetPlan.newCtx0(host);
+    const childCtx = rawCtx === host ? host : ensureContextCarrier(rawCtx, host);
+    return runSpanSync0(host, 0, name, childCtx, targetPlan, targetFn);
+  };
 }
 
 export function writeSpanStart<T extends LogSchema>(buffer: SpanBuffer<T>, spanName: string): void {
@@ -223,10 +353,6 @@ export function writeSpanEnd<T extends LogSchema, S, E>(buffer: SpanBuffer<T>, r
 // =============================================================================
 
 //#region smoo/lmao!n/spancontext-type
-/**
- * Constructor type for SpanContext classes created by createSpanContextClass.
- * The instance itself becomes the writer state after its core fields are assigned.
- */
 export type SpanContextClass<Ctx extends OpContext = OpContext> = new (
   buffer: SpanBuffer<Ctx['logSchema']>,
   schema: Ctx['logSchema'],
@@ -237,10 +363,6 @@ export type SpanContextClass<Ctx extends OpContext = OpContext> = new (
   ffSource?: FlagEvaluator<Ctx> | (FeatureFlagEvaluator<Ctx> & InferFeatureFlagsWithContext<Ctx>),
 ) => SpanContextInstance<Ctx>;
 
-/**
- * Instance type of SpanContext class - what ops actually receive.
- * This is a type alias that extends the public SpanContext with internal properties.
- */
 export type SpanContextInstance<Ctx extends OpContext> = SpanContext<Ctx> &
   WriterState & {
     _spanBuffer: SpanBuffer<Ctx['logSchema']>;
@@ -250,10 +372,10 @@ export type SpanContextInstance<Ctx extends OpContext> = SpanContext<Ctx> &
     _physicalLayoutPlan: CallsitePlan<Ctx['logSchema'], Ctx>;
 
     // Internal methods
-    _newCtx0(): SpanContextInstance<Ctx>;
-    _newCtx1(overrides: object): SpanContextInstance<Ctx>;
+    _newCtx0(): object;
+    _newCtx1(overrides: object): object;
     _spanPre(
-      childCtx: SpanContextInstance<Ctx>,
+      childCtx: object,
       line: number,
       name: string | number,
       callsitePlan: CallsitePlan<Ctx['logSchema'], Ctx>,
@@ -263,21 +385,21 @@ export type SpanContextInstance<Ctx extends OpContext> = SpanContext<Ctx> &
     spanSync0<S, E>(
       line: number,
       name: string | number,
-      childCtx: SpanContextInstance<Ctx>,
+      childCtx: object,
       callsitePlan: CallsitePlan<Ctx['logSchema'], Ctx>,
       fn: (ctx: SpanContext<Ctx>) => Result<S, E> | Promise<Result<S, E>>,
     ): Result<S, E>;
     span0<S, E>(
       line: number,
       name: string | number,
-      childCtx: SpanContextInstance<Ctx>,
+      childCtx: object,
       callsitePlan: CallsitePlan<Ctx['logSchema'], Ctx>,
       fn: (ctx: SpanContext<Ctx>) => Result<S, E> | Promise<Result<S, E>>,
     ): Promise<Result<S, E>>;
     span1<S, E, A1>(
       line: number,
       name: string | number,
-      childCtx: SpanContextInstance<Ctx>,
+      childCtx: object,
       callsitePlan: CallsitePlan<Ctx['logSchema'], Ctx>,
       fn: (ctx: SpanContext<Ctx>, a1: A1) => Result<S, E> | Promise<Result<S, E>>,
       a1: A1,
@@ -285,7 +407,7 @@ export type SpanContextInstance<Ctx extends OpContext> = SpanContext<Ctx> &
     span2<S, E, A1, A2>(
       line: number,
       name: string | number,
-      childCtx: SpanContextInstance<Ctx>,
+      childCtx: object,
       callsitePlan: CallsitePlan<Ctx['logSchema'], Ctx>,
       fn: (ctx: SpanContext<Ctx>, a1: A1, a2: A2) => Result<S, E> | Promise<Result<S, E>>,
       a1: A1,
@@ -294,7 +416,7 @@ export type SpanContextInstance<Ctx extends OpContext> = SpanContext<Ctx> &
     span3<S, E, A1, A2, A3>(
       line: number,
       name: string | number,
-      childCtx: SpanContextInstance<Ctx>,
+      childCtx: object,
       callsitePlan: CallsitePlan<Ctx['logSchema'], Ctx>,
       fn: (ctx: SpanContext<Ctx>, a1: A1, a2: A2, a3: A3) => Result<S, E> | Promise<Result<S, E>>,
       a1: A1,
@@ -304,7 +426,7 @@ export type SpanContextInstance<Ctx extends OpContext> = SpanContext<Ctx> &
     span4<S, E, A1, A2, A3, A4>(
       line: number,
       name: string | number,
-      childCtx: SpanContextInstance<Ctx>,
+      childCtx: object,
       callsitePlan: CallsitePlan<Ctx['logSchema'], Ctx>,
       fn: (ctx: SpanContext<Ctx>, a1: A1, a2: A2, a3: A3, a4: A4) => Result<S, E> | Promise<Result<S, E>>,
       a1: A1,
@@ -315,7 +437,7 @@ export type SpanContextInstance<Ctx extends OpContext> = SpanContext<Ctx> &
     span5<S, E, A1, A2, A3, A4, A5>(
       line: number,
       name: string | number,
-      childCtx: SpanContextInstance<Ctx>,
+      childCtx: object,
       callsitePlan: CallsitePlan<Ctx['logSchema'], Ctx>,
       fn: (ctx: SpanContext<Ctx>, a1: A1, a2: A2, a3: A3, a4: A4, a5: A5) => Result<S, E> | Promise<Result<S, E>>,
       a1: A1,
@@ -327,7 +449,7 @@ export type SpanContextInstance<Ctx extends OpContext> = SpanContext<Ctx> &
     span6<S, E, A1, A2, A3, A4, A5, A6>(
       line: number,
       name: string | number,
-      childCtx: SpanContextInstance<Ctx>,
+      childCtx: object,
       callsitePlan: CallsitePlan<Ctx['logSchema'], Ctx>,
       fn: (
         ctx: SpanContext<Ctx>,
@@ -348,7 +470,7 @@ export type SpanContextInstance<Ctx extends OpContext> = SpanContext<Ctx> &
     span7<S, E, A1, A2, A3, A4, A5, A6, A7>(
       line: number,
       name: string | number,
-      childCtx: SpanContextInstance<Ctx>,
+      childCtx: object,
       callsitePlan: CallsitePlan<Ctx['logSchema'], Ctx>,
       fn: (
         ctx: SpanContext<Ctx>,
@@ -371,7 +493,7 @@ export type SpanContextInstance<Ctx extends OpContext> = SpanContext<Ctx> &
     span8<S, E, A1, A2, A3, A4, A5, A6, A7, A8>(
       line: number,
       name: string | number,
-      childCtx: SpanContextInstance<Ctx>,
+      childCtx: object,
       callsitePlan: CallsitePlan<Ctx['logSchema'], Ctx>,
       fn: (
         ctx: SpanContext<Ctx>,
@@ -413,29 +535,17 @@ export function isPhysicalLayoutPlanForContext<Ctx extends OpContext>(
   return (
     typeof value === 'object' &&
     value !== null &&
-    Reflect.get(value, 'schema') === schema &&
-    isSpanContextClass<Ctx>(Reflect.get(value, 'SpanContextClass'))
+    'schema' in value &&
+    value.schema === schema &&
+    'SpanContextClass' in value &&
+    isSpanContextClass<Ctx>(value.SpanContextClass)
   );
 }
 
 function isFlagEvaluatorForContext<Ctx extends OpContext>(value: unknown): value is FlagEvaluator<Ctx> {
-  return typeof value === 'object' && value !== null && typeof Reflect.get(value, 'forContext') === 'function';
+  return typeof value === 'object' && value !== null && 'forContext' in value && typeof value.forContext === 'function';
 }
 
-/**
- * Create a SpanContext class for the given schema and logBinding.
- *
- * The returned class:
- * - Closes over schema/logBinding (available to all methods)
- * - Constructor takes buffer, spanLogger, tag directly (no temp object allocation)
- * - Uses prototype methods for internal methods (_spanPre, _spanException, span0-span8)
- * - Reuses the parent context as the zero-override source without allocating a carrier object
- * - Context overrides use the plan's schema-specific context factory
- *
- * @param schemaOnly - Tag attribute schema
- * @param logBinding - LogBinding with schema and stats
- * @returns Class constructor for SpanContext instances
- */
 export function createSpanContextClass<Ctx extends OpContext>(
   _schemaOnly: Ctx['logSchema'],
   logBinding: LogBinding,
@@ -443,6 +553,7 @@ export function createSpanContextClass<Ctx extends OpContext>(
   userContextKeys: readonly string[] = [],
 ): SpanContextClass<Ctx> {
   const canonicalUserContextKeys = [...userContextKeys].sort();
+  const userKeyCount = canonicalUserContextKeys.length;
   const layoutKey = canonicalUserContextKeys.join('\u0000');
   const cacheKey = `${capabilities}:${layoutKey}`;
   let cache = spanContextClassCaches.get(logBinding);
@@ -461,12 +572,6 @@ export function createSpanContextClass<Ctx extends OpContext>(
   const hasScope = (capabilities & RUNTIME_HINT_SCOPE) !== 0;
   const hasDeps = (capabilities & RUNTIME_HINT_DEPS) !== 0;
   const needsLogger = hasLog || hasFf || hasScope;
-  /**
-   * SpanContext implementation class.
-   *
-   * Constructor takes core values directly so arrow functions can close over them,
-   * avoiding both temp object allocation and property lookups in hot paths.
-   */
 
   class SpanContextImpl implements WriterState {
     declare readonly _spanBuffer: SpanBuffer<Ctx['logSchema']>;
@@ -500,57 +605,63 @@ export function createSpanContextClass<Ctx extends OpContext>(
       ffSource?: FlagEvaluator<Ctx> | (FeatureFlagEvaluator<Ctx> & InferFeatureFlagsWithContext<Ctx>),
     ) {
       //#region smoo/lmao!n/codegen-destructured-context
-      // Destructured-context assembly (01g): every property an op destructures —
-      // tag, log, scope (setScope), ok, err, span — is wired here as a closed-over
-      // field/closure so `op(({ tag, log, span, ok, err }) => ...)` needs no ctx drilling.
       this._spanBuffer = buffer;
       this._buffer = buffer;
       this._appendLogEntry = buffer._appendLogEntry;
       this._schema = schema;
       this._logBinding = logBinding;
       this._physicalLayoutPlan = callsitePlan;
-      const spanLogger = callsitePlan.newSpanLogger?.(this);
-      const tag = callsitePlan.newTagWriter?.(this);
+
+      const spanLogger = needsLogger ? callsitePlan.newSpanLogger?.(this) : undefined;
       if (needsLogger) {
         if (!spanLogger) throw new TypeError('SpanContext capability requires a logger');
         this._spanLogger = spanLogger;
       }
       if (hasTag) {
+        const tag = callsitePlan.newTagWriter?.(this);
         if (!tag) throw new TypeError('SpanContext tag capability requires a tag writer');
         this.tag = tag;
       }
       if (hasLog && spanLogger) this.log = spanLogger;
       if (hasDeps) this.deps = deps ?? {};
       if (hasFf && ffSource) this.ff = ffSource.forContext(this);
-      for (const key of canonicalUserContextKeys) {
-        let value = contextSource?.[key];
-        if (contextOverrides && Object.prototype.propertyIsEnumerable.call(contextOverrides, key)) {
-          const overrideValue = contextOverrides[key];
-          if (overrideValue !== undefined) value = overrideValue;
+
+      if (userKeyCount > 0) {
+        if (contextOverrides === undefined) {
+          for (let i = 0; i < userKeyCount; i++) {
+            const key = canonicalUserContextKeys[i];
+            if (key === undefined) continue;
+            this[key] = contextSource?.[key];
+          }
+        } else {
+          for (let i = 0; i < userKeyCount; i++) {
+            const key = canonicalUserContextKeys[i];
+            if (key === undefined) continue;
+            let value = contextSource?.[key];
+            if (Object.prototype.propertyIsEnumerable.call(contextOverrides, key)) {
+              const overrideValue = contextOverrides[key];
+              if (overrideValue !== undefined) value = overrideValue;
+            }
+            this[key] = value;
+          }
         }
-        this[key] = value;
       }
 
-      // Regular functions close over constructor args directly - no property lookups
-      // Using regular function (not arrow) allows destructuring while closing over args
       if (hasScope) {
         if (!spanLogger) throw new TypeError('SpanContext scope capability requires a logger');
         this.setScope = (attributes: ScopeUpdate<Ctx['logSchema']> | null): void => {
-          spanLogger._setScope(attributes ?? {});
+          const resolved = attributes ?? {};
+          spanLogger._setScope(resolved);
           if (isThreadSpanView(this._spanBuffer)) {
-            this._spanBuffer.syncScope(attributes ?? {});
+            this._spanBuffer.syncScope(resolved);
           }
         };
       }
 
       if (hasResult) {
-        // The selected schema-bound classes write directly to this context's row 1.
-        // State is required: it is both the writer target and completion owner.
         const { OkClass, ErrClass } = callsitePlan;
         this.ok = <V>(value: V): OkResult<V, Ctx['logSchema']> => new OkClass<V>(value, this);
         this.err = <E>(error: E): ErrResult<E, Ctx['logSchema']> => {
-          // 01r "Blocked origin": the first span to complete with a Blocked names it; a
-          // parent's rebind finds it bound and allocates no identity.
           if (error instanceof Blocked && error.origin === undefined) {
             error.bindOrigin(extractSpanIdentity(this._spanBuffer));
           }
@@ -560,187 +671,12 @@ export function createSpanContextClass<Ctx extends OpContext>(
       //#endregion smoo/lmao!n/codegen-destructured-context
 
       //#region smoo/lmao!n/context-flow-span-promise
-      // 01c "Why span() Is Promise-Based" + "Child Span Creation via span()" + "spanSync()".
-      // span() is the variadic, line-number-aware Promise-based dispatcher: it detects the
-      // (line?, name, overrides?, op|fn, ...args) pattern via arguments.length (no rest-spread
-      // allocation) and routes to the monomorphic span0-span8. spanSync() is the sync-only
-      // sibling (returns Result, no Promise, no async retry loop) for guaranteed-sync callbacks.
-      // span uses regular function to access `arguments` (no ...rest spread allocation)
-      // Closes over `self` for calling prototype methods
-      // Named function for better stack traces
       if (hasSpan) {
-        const self = this;
-        const span: SpanFn<Ctx> = function span(
-          nameOrLine: string | number,
-          _arg1?: unknown,
-          _arg2?: unknown,
-          _arg3?: unknown,
-          _arg4?: unknown,
-          _arg5?: unknown,
-          _arg6?: unknown,
-          _arg7?: unknown,
-          _arg8?: unknown,
-          _arg9?: unknown,
-          _arg10?: unknown,
-          _arg11?: unknown,
-        ): Promise<Result<unknown, unknown>> {
-          // Use arguments.length instead of ...rest to avoid array allocation
-          const len = arguments.length;
-
-          // Detect call pattern:
-          // - span(name, fn) - len=2, typeof arg0 === 'string'
-          // - span(line, name, fn) - len=3, typeof arg0 === 'number'
-          // - span(name, overrides, fn) - len=3, typeof arg0 === 'string', typeof arg1 === 'object'
-          // - span(line, name, overrides, fn) - len=4, typeof arg0 === 'number', typeof arg2 === 'object'
-          // Plus additional args for span arguments
-
-          const hasLine = typeof nameOrLine === 'number';
-          const spanLine = hasLine ? nameOrLine : 0;
-          const spanName = hasLine ? readStringArgument(arguments, 1, 'span name') : nameOrLine;
-
-          // Index where fn/op or overrides starts
-          const checkIdx = hasLine ? 2 : 1;
-          const maybeOverrides = arguments[checkIdx];
-
-          // Check if it's an overrides object (not Op, not function)
-          const hasOverrides =
-            maybeOverrides !== null &&
-            typeof maybeOverrides === 'object' &&
-            !isOpLike(maybeOverrides) &&
-            typeof maybeOverrides !== 'function';
-
-          const fnIdx = checkIdx + (hasOverrides ? 1 : 0);
-          const target = resolveSpanTarget<Ctx>(
-            arguments[fnIdx],
-            self._physicalLayoutPlan,
-            self._spanBuffer._opMetadata,
-          );
-          const childCtx = asSpanContextInstance<Ctx>(
-            hasOverrides ? target.callsitePlan.newCtx1(self, maybeOverrides) : target.callsitePlan.newCtx0(self),
-          );
-
-          // Dispatch to monomorphic methods with all Op properties extracted
-          const argCount = len - fnIdx - 1;
-          switch (argCount) {
-            case 0:
-              return self.span0(spanLine, spanName, childCtx, target.callsitePlan, target.fn);
-            case 1:
-              return self.span1(spanLine, spanName, childCtx, target.callsitePlan, target.fn, arguments[fnIdx + 1]);
-            case 2:
-              return self.span2(
-                spanLine,
-                spanName,
-                childCtx,
-                target.callsitePlan,
-                target.fn,
-                arguments[fnIdx + 1],
-                arguments[fnIdx + 2],
-              );
-            case 3:
-              return self.span3(
-                spanLine,
-                spanName,
-                childCtx,
-                target.callsitePlan,
-                target.fn,
-                arguments[fnIdx + 1],
-                arguments[fnIdx + 2],
-                arguments[fnIdx + 3],
-              );
-            case 4:
-              return self.span4(
-                spanLine,
-                spanName,
-                childCtx,
-                target.callsitePlan,
-                target.fn,
-                arguments[fnIdx + 1],
-                arguments[fnIdx + 2],
-                arguments[fnIdx + 3],
-                arguments[fnIdx + 4],
-              );
-            case 5:
-              return self.span5(
-                spanLine,
-                spanName,
-                childCtx,
-                target.callsitePlan,
-                target.fn,
-                arguments[fnIdx + 1],
-                arguments[fnIdx + 2],
-                arguments[fnIdx + 3],
-                arguments[fnIdx + 4],
-                arguments[fnIdx + 5],
-              );
-            case 6:
-              return self.span6(
-                spanLine,
-                spanName,
-                childCtx,
-                target.callsitePlan,
-                target.fn,
-                arguments[fnIdx + 1],
-                arguments[fnIdx + 2],
-                arguments[fnIdx + 3],
-                arguments[fnIdx + 4],
-                arguments[fnIdx + 5],
-                arguments[fnIdx + 6],
-              );
-            case 7:
-              return self.span7(
-                spanLine,
-                spanName,
-                childCtx,
-                target.callsitePlan,
-                target.fn,
-                arguments[fnIdx + 1],
-                arguments[fnIdx + 2],
-                arguments[fnIdx + 3],
-                arguments[fnIdx + 4],
-                arguments[fnIdx + 5],
-                arguments[fnIdx + 6],
-                arguments[fnIdx + 7],
-              );
-            case 8:
-              return self.span8(
-                spanLine,
-                spanName,
-                childCtx,
-                target.callsitePlan,
-                target.fn,
-                arguments[fnIdx + 1],
-                arguments[fnIdx + 2],
-                arguments[fnIdx + 3],
-                arguments[fnIdx + 4],
-                arguments[fnIdx + 5],
-                arguments[fnIdx + 6],
-                arguments[fnIdx + 7],
-                arguments[fnIdx + 8],
-              );
-            default:
-              throw new Error(`span() supports up to 8 arguments, got ${argCount}`);
-          }
-        };
-        this.span = span;
-
-        this.spanSync = function spanSync<S, E>(
-          name: string,
-          opOrFn: Op<Ctx, [], S, E> | ((ctx: SpanContext<Ctx>) => Result<S, E>),
-        ): Result<S, E> {
-          // WHY: spanSync mirrors span()'s dual dispatch. resolveSpanTarget yields the Op's own
-          // frozen callsite plan, or the enclosing span's plan when the target is an inline
-          // closure, so a sync callback that captures locals needs no module-level Op.
-          const target = resolveSpanTarget<Ctx, S, E>(opOrFn, self._physicalLayoutPlan, self._spanBuffer._opMetadata);
-          const childCtx = asSpanContextInstance<Ctx>(target.callsitePlan.newCtx0(self));
-          return self.spanSync0(0, name, childCtx, target.callsitePlan, target.fn);
-        };
+        this.span = createBoundSpanFn<Ctx>(this);
+        this.spanSync = createBoundSpanSyncFn<Ctx>(this);
       }
       //#endregion smoo/lmao!n/context-flow-span-promise
     }
-
-    // =========================================================================
-    // Getters (on prototype, inherited by children)
-    // =========================================================================
 
     get [SPAN_CONTEXT_MARKER](): true {
       return true;
@@ -759,8 +695,6 @@ export function createSpanContextClass<Ctx extends OpContext>(
     }
 
     get callee_line(): number {
-      // Access the line_values array directly to read line number at row 0
-      // line_values is a Float64Array per the system schema (LazyNumberSchema)
       return this._spanBuffer.line_values[0];
     }
 
@@ -773,12 +707,8 @@ export function createSpanContextClass<Ctx extends OpContext>(
     }
 
     //#region smoo/lmao!n/op-context-tagged-errors.ctx-blocked
-    // 01r "ctx.blocked()": the span's row-0 name is the Blocked service. Prototype getters,
-    // not constructor closures: a span that never blocks pays nothing, and destructuring
-    // ({ blocked, spanName }) still binds this context.
     get spanName(): string {
       const name = resolveMessage(this._spanBuffer, 0);
-      // Invariant: writeSpanStart names row 0 before any callback receives this context.
       if (name === undefined) throw new TypeError('Span context has no span-start name at row 0');
       return name;
     }
@@ -788,16 +718,10 @@ export function createSpanContextClass<Ctx extends OpContext>(
     }
     //#endregion smoo/lmao!n/op-context-tagged-errors.ctx-blocked
     //#region smoo/lmao!n/scope-attributes.read
-    // 01i read-only scope view: the immutable _scopeValues snapshot (setScope is wired in the
-    // destructured-context region; the immutable merge is _setScope in spanLoggerGenerator).
     get scope(): Readonly<Partial<InferSchema<Ctx['logSchema']>>> {
       return this._spanBuffer._scopeValues;
     }
     //#endregion smoo/lmao!n/scope-attributes.read
-
-    // =========================================================================
-    // Internal methods (on prototype)
-    // =========================================================================
 
     _appendWriterEntry(entryType: number): number {
       if (isThreadSpanView(this._buffer)) {
@@ -811,58 +735,32 @@ export function createSpanContextClass<Ctx extends OpContext>(
       return this._appendLogEntry(traceRoot, this._buffer, entryType);
     }
 
-    /**
-     * Create a new child context with prototype chain inheritance.
-     * Called by transformer for spans without overrides.
-     *
-     * Transformer emits: ctx.span0(line, name, ctx._newCtx0(), fn)
-     */
-    _newCtx0(): SpanContextInstance<Ctx> {
-      return asSpanContextInstance<Ctx>(this._physicalLayoutPlan.newCtx0(this));
+    _newCtx0(): object {
+      return ensureContextCarrier(this._physicalLayoutPlan.newCtx0(this), this);
     }
 
-    /**
-     * Create a new child context with prototype chain inheritance + user overrides.
-     * Called by transformer for spans with overrides.
-     *
-     * Transformer emits: ctx.span0(line, name, ctx._newCtx1({ requestId }), fn)
-     */
-    _newCtx1(overrides: object): SpanContextInstance<Ctx> {
-      return asSpanContextInstance<Ctx>(this._physicalLayoutPlan.newCtx1(this, overrides));
+    _newCtx1(overrides: object): object {
+      return ensureContextCarrier(this._physicalLayoutPlan.newCtx1(this, overrides), this);
     }
 
-    /**
-     * Complete child span context setup - creates buffer, registers with parent.
-     * Called by span0-span8 after _newCtx0/_newCtx1 has created the prototype chain.
-     *
-     * Properties are set in HOT→COLD order per specs/lmao/01b1_buffer_performance_optimizations.md
-     * to ensure frequently-accessed properties get V8 in-object slots.
-     *
-     * @param childCtx - Child context created by _newCtx0 or _newCtx1
-     * @param line - Source line number (0 if not provided by transformer)
-     * @param name - Child span name
-     * @param callsitePlan - The target's frozen callsite plan (Op's own, or the enclosing span's)
-     */
     //#region smoo/lmao!n/context-flow-child-span
-    // 01c "Child Span Creation via span()" / "How span() Works" and 01e "Op's Responsibility:
-    // _spanPre creates the child through the planned schema/capacity, attaches the immutable
-    // cold-path remap descriptor to the raw buffer, registers it, and writes row 0.
     _spanPre(
-      childCtx: SpanContextInstance<Ctx>,
+      childCtx: object,
       line: number,
       name: string | number,
       callsitePlan: CallsitePlan<Ctx['logSchema'], Ctx>,
     ): SpanContextInstance<Ctx> {
       const childSchema = callsitePlan.schema;
-      const createdBuffer = this._spanBuffer._traceRoot.tracer.bufferStrategy.createChildSpanBuffer(
-        this._spanBuffer,
-        this._spanBuffer._opMetadata,
+      const parentBuf = this._spanBuffer;
+      const tracer = parentBuf._traceRoot.tracer;
+      const childBuffer = tracer.bufferStrategy.createChildSpanBuffer(
+        parentBuf,
+        parentBuf._opMetadata,
         callsitePlan.metadata,
         callsitePlan.capacityTier,
         childSchema,
         callsitePlan.SpanBufferClass,
       );
-      const childBuffer = createdBuffer;
       if (isThreadSpanView(childBuffer)) {
         childBuffer.pendingLine = line;
       }
@@ -870,17 +768,20 @@ export function createSpanContextClass<Ctx extends OpContext>(
       childBuffer._appenders.writeSpanStart(childBuffer, name);
       childBuffer.line(0, line);
 
-      const childFfSource = Object.hasOwn(this, 'ff')
-        ? this.ff
-        : this._spanBuffer._traceRoot.tracer.getFlagEvaluatorForContext();
-      if (!isFlagEvaluatorForContext<Ctx>(childFfSource)) {
-        throw new TypeError('Span context requires a context evaluator');
+      let childFfSource:
+        FlagEvaluator<Ctx> | (FeatureFlagEvaluator<Ctx> & InferFeatureFlagsWithContext<Ctx>) | undefined;
+      if ((callsitePlan.capabilities & RUNTIME_HINT_FF) !== 0) {
+        const rawFf = Object.hasOwn(this, 'ff') ? this.ff : tracer.getFlagEvaluatorForContext();
+        if (!isFlagEvaluatorForContext<Ctx>(rawFf)) {
+          throw new TypeError('Span context requires a context evaluator');
+        }
+        childFfSource = rawFf;
       }
       return new callsitePlan.SpanContextClass(
         childBuffer,
         childSchema,
         callsitePlan,
-        childCtx,
+        isContextRecord(childCtx) ? childCtx : undefined,
         undefined,
         this.deps,
         childFfSource,
@@ -889,11 +790,6 @@ export function createSpanContextClass<Ctx extends OpContext>(
     //#endregion smoo/lmao!n/context-flow-child-span
 
     //#region smoo/lmao!n/lmao-entry-span-lifecycle-entry-types.exception
-    /**
-     * Handle span exception - writes the thrown value to row 1 (01h): the outer
-     * message and, in `exception_stack`, each link's name, message, code and stack along its cause chain.
-     * Called in catch blocks of span methods.
-     */
     _spanException(childBuffer: SpanBuffer<Ctx['logSchema']>, error: unknown): void {
       writeSpanEndEntry(childBuffer, ENTRY_TYPE_SPAN_EXCEPTION);
       childBuffer.message(1, thrownMessage(error));
@@ -901,69 +797,8 @@ export function createSpanContextClass<Ctx extends OpContext>(
     }
     //#endregion smoo/lmao!n/lmao-entry-span-lifecycle-entry-types.exception
 
-    private _spanAutoPre<Args extends unknown[], S, E>(
-      line: number,
-      name: string,
-      op: Op<Ctx, Args, S, E>,
-    ): SpanContextInstance<Ctx> {
-      const child = asSpanContextInstance<Ctx>(op.callsitePlan.newCtx0(this));
-      return this._spanPre(child, line, name, op.callsitePlan);
-    }
-
     spanAuto0<S, E>(line: number, name: string, op: Op<Ctx, [], S, E>): Result<S, E> | Promise<Result<S, E>> {
-      const ctx = this._spanAutoPre(line, name, op);
-      const buffer = ctx._spanBuffer;
-      buffer._traceRoot.tracer.onSpanStart(buffer);
-      let isAsync = false;
-      try {
-        const result = op.fn(ctx);
-        const isSync = isSynchronousResult(result);
-        const retryError = isSync ? getRetryableError(result, 1, ctx) : undefined;
-        if (!isSync || retryError !== undefined) {
-          isAsync = true;
-          return this._spanAutoAsync0(ctx, buffer, op, result, retryError);
-        }
-        writeSpanEnd(buffer, result);
-        return result;
-      } catch (error) {
-        this._spanException(buffer, error);
-        throw error;
-      } finally {
-        if (!isAsync) {
-          buffer._traceRoot.tracer.onSpanEnd(buffer);
-        }
-      }
-    }
-
-    private async _spanAutoAsync0<S, E>(
-      ctx: SpanContextInstance<Ctx>,
-      buffer: SpanBuffer<Ctx['logSchema']>,
-      op: Op<Ctx, [], S, E>,
-      first: Result<S, E> | PromiseLike<Result<S, E>>,
-      firstRetryError: RetryTrigger | undefined,
-    ): Promise<Result<S, E>> {
-      try {
-        let attempt = 1;
-        let result = await first;
-        // Reuse the first proof only if await did not assimilate a different result.
-        let retryError =
-          result === first && firstRetryError !== undefined ? firstRetryError : getRetryableError(result, attempt, ctx);
-        while (retryError !== undefined) {
-          const delay = calculateDelay(retryError.policy, attempt);
-          writeRetryEntry(buffer, attempt, retryError, delay);
-          await sleep(delay);
-          attempt++;
-          result = await op.fn(ctx);
-          retryError = getRetryableError(result, attempt, ctx);
-        }
-        writeSpanEnd(buffer, result);
-        return result;
-      } catch (error) {
-        this._spanException(buffer, error);
-        throw error;
-      } finally {
-        buffer._traceRoot.tracer.onSpanEnd(buffer);
-      }
+      return runSpanAuto0(this, line, name, op);
     }
 
     spanAuto1<S, E, A1>(
@@ -972,59 +807,7 @@ export function createSpanContextClass<Ctx extends OpContext>(
       op: Op<Ctx, [A1], S, E>,
       a1: A1,
     ): Result<S, E> | Promise<Result<S, E>> {
-      const ctx = this._spanAutoPre(line, name, op);
-      const buffer = ctx._spanBuffer;
-      buffer._traceRoot.tracer.onSpanStart(buffer);
-      let isAsync = false;
-      try {
-        const result = op.fn(ctx, a1);
-        const isSync = isSynchronousResult(result);
-        const retryError = isSync ? getRetryableError(result, 1, ctx) : undefined;
-        if (!isSync || retryError !== undefined) {
-          isAsync = true;
-          return this._spanAutoAsync1(ctx, buffer, op, result, retryError, a1);
-        }
-        writeSpanEnd(buffer, result);
-        return result;
-      } catch (error) {
-        this._spanException(buffer, error);
-        throw error;
-      } finally {
-        if (!isAsync) {
-          buffer._traceRoot.tracer.onSpanEnd(buffer);
-        }
-      }
-    }
-
-    private async _spanAutoAsync1<S, E, A1>(
-      ctx: SpanContextInstance<Ctx>,
-      buffer: SpanBuffer<Ctx['logSchema']>,
-      op: Op<Ctx, [A1], S, E>,
-      first: Result<S, E> | PromiseLike<Result<S, E>>,
-      firstRetryError: RetryTrigger | undefined,
-      a1: A1,
-    ): Promise<Result<S, E>> {
-      try {
-        let attempt = 1;
-        let result = await first;
-        let retryError =
-          result === first && firstRetryError !== undefined ? firstRetryError : getRetryableError(result, attempt, ctx);
-        while (retryError !== undefined) {
-          const delay = calculateDelay(retryError.policy, attempt);
-          writeRetryEntry(buffer, attempt, retryError, delay);
-          await sleep(delay);
-          attempt++;
-          result = await op.fn(ctx, a1);
-          retryError = getRetryableError(result, attempt, ctx);
-        }
-        writeSpanEnd(buffer, result);
-        return result;
-      } catch (error) {
-        this._spanException(buffer, error);
-        throw error;
-      } finally {
-        buffer._traceRoot.tracer.onSpanEnd(buffer);
-      }
+      return runSpanAuto1(this, line, name, op, a1);
     }
 
     spanAuto2<S, E, A1, A2>(
@@ -1034,60 +817,7 @@ export function createSpanContextClass<Ctx extends OpContext>(
       a1: A1,
       a2: A2,
     ): Result<S, E> | Promise<Result<S, E>> {
-      const ctx = this._spanAutoPre(line, name, op);
-      const buffer = ctx._spanBuffer;
-      buffer._traceRoot.tracer.onSpanStart(buffer);
-      let isAsync = false;
-      try {
-        const result = op.fn(ctx, a1, a2);
-        const isSync = isSynchronousResult(result);
-        const retryError = isSync ? getRetryableError(result, 1, ctx) : undefined;
-        if (!isSync || retryError !== undefined) {
-          isAsync = true;
-          return this._spanAutoAsync2(ctx, buffer, op, result, retryError, a1, a2);
-        }
-        writeSpanEnd(buffer, result);
-        return result;
-      } catch (error) {
-        this._spanException(buffer, error);
-        throw error;
-      } finally {
-        if (!isAsync) {
-          buffer._traceRoot.tracer.onSpanEnd(buffer);
-        }
-      }
-    }
-
-    private async _spanAutoAsync2<S, E, A1, A2>(
-      ctx: SpanContextInstance<Ctx>,
-      buffer: SpanBuffer<Ctx['logSchema']>,
-      op: Op<Ctx, [A1, A2], S, E>,
-      first: Result<S, E> | PromiseLike<Result<S, E>>,
-      firstRetryError: RetryTrigger | undefined,
-      a1: A1,
-      a2: A2,
-    ): Promise<Result<S, E>> {
-      try {
-        let attempt = 1;
-        let result = await first;
-        let retryError =
-          result === first && firstRetryError !== undefined ? firstRetryError : getRetryableError(result, attempt, ctx);
-        while (retryError !== undefined) {
-          const delay = calculateDelay(retryError.policy, attempt);
-          writeRetryEntry(buffer, attempt, retryError, delay);
-          await sleep(delay);
-          attempt++;
-          result = await op.fn(ctx, a1, a2);
-          retryError = getRetryableError(result, attempt, ctx);
-        }
-        writeSpanEnd(buffer, result);
-        return result;
-      } catch (error) {
-        this._spanException(buffer, error);
-        throw error;
-      } finally {
-        buffer._traceRoot.tracer.onSpanEnd(buffer);
-      }
+      return runSpanAuto2(this, line, name, op, a1, a2);
     }
 
     spanAuto3<S, E, A1, A2, A3>(
@@ -1098,61 +828,7 @@ export function createSpanContextClass<Ctx extends OpContext>(
       a2: A2,
       a3: A3,
     ): Result<S, E> | Promise<Result<S, E>> {
-      const ctx = this._spanAutoPre(line, name, op);
-      const buffer = ctx._spanBuffer;
-      buffer._traceRoot.tracer.onSpanStart(buffer);
-      let isAsync = false;
-      try {
-        const result = op.fn(ctx, a1, a2, a3);
-        const isSync = isSynchronousResult(result);
-        const retryError = isSync ? getRetryableError(result, 1, ctx) : undefined;
-        if (!isSync || retryError !== undefined) {
-          isAsync = true;
-          return this._spanAutoAsync3(ctx, buffer, op, result, retryError, a1, a2, a3);
-        }
-        writeSpanEnd(buffer, result);
-        return result;
-      } catch (error) {
-        this._spanException(buffer, error);
-        throw error;
-      } finally {
-        if (!isAsync) {
-          buffer._traceRoot.tracer.onSpanEnd(buffer);
-        }
-      }
-    }
-
-    private async _spanAutoAsync3<S, E, A1, A2, A3>(
-      ctx: SpanContextInstance<Ctx>,
-      buffer: SpanBuffer<Ctx['logSchema']>,
-      op: Op<Ctx, [A1, A2, A3], S, E>,
-      first: Result<S, E> | PromiseLike<Result<S, E>>,
-      firstRetryError: RetryTrigger | undefined,
-      a1: A1,
-      a2: A2,
-      a3: A3,
-    ): Promise<Result<S, E>> {
-      try {
-        let attempt = 1;
-        let result = await first;
-        let retryError =
-          result === first && firstRetryError !== undefined ? firstRetryError : getRetryableError(result, attempt, ctx);
-        while (retryError !== undefined) {
-          const delay = calculateDelay(retryError.policy, attempt);
-          writeRetryEntry(buffer, attempt, retryError, delay);
-          await sleep(delay);
-          attempt++;
-          result = await op.fn(ctx, a1, a2, a3);
-          retryError = getRetryableError(result, attempt, ctx);
-        }
-        writeSpanEnd(buffer, result);
-        return result;
-      } catch (error) {
-        this._spanException(buffer, error);
-        throw error;
-      } finally {
-        buffer._traceRoot.tracer.onSpanEnd(buffer);
-      }
+      return runSpanAuto3(this, line, name, op, a1, a2, a3);
     }
 
     spanAuto4<S, E, A1, A2, A3, A4>(
@@ -1164,62 +840,7 @@ export function createSpanContextClass<Ctx extends OpContext>(
       a3: A3,
       a4: A4,
     ): Result<S, E> | Promise<Result<S, E>> {
-      const ctx = this._spanAutoPre(line, name, op);
-      const buffer = ctx._spanBuffer;
-      buffer._traceRoot.tracer.onSpanStart(buffer);
-      let isAsync = false;
-      try {
-        const result = op.fn(ctx, a1, a2, a3, a4);
-        const isSync = isSynchronousResult(result);
-        const retryError = isSync ? getRetryableError(result, 1, ctx) : undefined;
-        if (!isSync || retryError !== undefined) {
-          isAsync = true;
-          return this._spanAutoAsync4(ctx, buffer, op, result, retryError, a1, a2, a3, a4);
-        }
-        writeSpanEnd(buffer, result);
-        return result;
-      } catch (error) {
-        this._spanException(buffer, error);
-        throw error;
-      } finally {
-        if (!isAsync) {
-          buffer._traceRoot.tracer.onSpanEnd(buffer);
-        }
-      }
-    }
-
-    private async _spanAutoAsync4<S, E, A1, A2, A3, A4>(
-      ctx: SpanContextInstance<Ctx>,
-      buffer: SpanBuffer<Ctx['logSchema']>,
-      op: Op<Ctx, [A1, A2, A3, A4], S, E>,
-      first: Result<S, E> | PromiseLike<Result<S, E>>,
-      firstRetryError: RetryTrigger | undefined,
-      a1: A1,
-      a2: A2,
-      a3: A3,
-      a4: A4,
-    ): Promise<Result<S, E>> {
-      try {
-        let attempt = 1;
-        let result = await first;
-        let retryError =
-          result === first && firstRetryError !== undefined ? firstRetryError : getRetryableError(result, attempt, ctx);
-        while (retryError !== undefined) {
-          const delay = calculateDelay(retryError.policy, attempt);
-          writeRetryEntry(buffer, attempt, retryError, delay);
-          await sleep(delay);
-          attempt++;
-          result = await op.fn(ctx, a1, a2, a3, a4);
-          retryError = getRetryableError(result, attempt, ctx);
-        }
-        writeSpanEnd(buffer, result);
-        return result;
-      } catch (error) {
-        this._spanException(buffer, error);
-        throw error;
-      } finally {
-        buffer._traceRoot.tracer.onSpanEnd(buffer);
-      }
+      return runSpanAuto4(this, line, name, op, a1, a2, a3, a4);
     }
 
     spanAuto5<S, E, A1, A2, A3, A4, A5>(
@@ -1232,63 +853,7 @@ export function createSpanContextClass<Ctx extends OpContext>(
       a4: A4,
       a5: A5,
     ): Result<S, E> | Promise<Result<S, E>> {
-      const ctx = this._spanAutoPre(line, name, op);
-      const buffer = ctx._spanBuffer;
-      buffer._traceRoot.tracer.onSpanStart(buffer);
-      let isAsync = false;
-      try {
-        const result = op.fn(ctx, a1, a2, a3, a4, a5);
-        const isSync = isSynchronousResult(result);
-        const retryError = isSync ? getRetryableError(result, 1, ctx) : undefined;
-        if (!isSync || retryError !== undefined) {
-          isAsync = true;
-          return this._spanAutoAsync5(ctx, buffer, op, result, retryError, a1, a2, a3, a4, a5);
-        }
-        writeSpanEnd(buffer, result);
-        return result;
-      } catch (error) {
-        this._spanException(buffer, error);
-        throw error;
-      } finally {
-        if (!isAsync) {
-          buffer._traceRoot.tracer.onSpanEnd(buffer);
-        }
-      }
-    }
-
-    private async _spanAutoAsync5<S, E, A1, A2, A3, A4, A5>(
-      ctx: SpanContextInstance<Ctx>,
-      buffer: SpanBuffer<Ctx['logSchema']>,
-      op: Op<Ctx, [A1, A2, A3, A4, A5], S, E>,
-      first: Result<S, E> | PromiseLike<Result<S, E>>,
-      firstRetryError: RetryTrigger | undefined,
-      a1: A1,
-      a2: A2,
-      a3: A3,
-      a4: A4,
-      a5: A5,
-    ): Promise<Result<S, E>> {
-      try {
-        let attempt = 1;
-        let result = await first;
-        let retryError =
-          result === first && firstRetryError !== undefined ? firstRetryError : getRetryableError(result, attempt, ctx);
-        while (retryError !== undefined) {
-          const delay = calculateDelay(retryError.policy, attempt);
-          writeRetryEntry(buffer, attempt, retryError, delay);
-          await sleep(delay);
-          attempt++;
-          result = await op.fn(ctx, a1, a2, a3, a4, a5);
-          retryError = getRetryableError(result, attempt, ctx);
-        }
-        writeSpanEnd(buffer, result);
-        return result;
-      } catch (error) {
-        this._spanException(buffer, error);
-        throw error;
-      } finally {
-        buffer._traceRoot.tracer.onSpanEnd(buffer);
-      }
+      return runSpanAuto5(this, line, name, op, a1, a2, a3, a4, a5);
     }
 
     spanAuto6<S, E, A1, A2, A3, A4, A5, A6>(
@@ -1302,64 +867,7 @@ export function createSpanContextClass<Ctx extends OpContext>(
       a5: A5,
       a6: A6,
     ): Result<S, E> | Promise<Result<S, E>> {
-      const ctx = this._spanAutoPre(line, name, op);
-      const buffer = ctx._spanBuffer;
-      buffer._traceRoot.tracer.onSpanStart(buffer);
-      let isAsync = false;
-      try {
-        const result = op.fn(ctx, a1, a2, a3, a4, a5, a6);
-        const isSync = isSynchronousResult(result);
-        const retryError = isSync ? getRetryableError(result, 1, ctx) : undefined;
-        if (!isSync || retryError !== undefined) {
-          isAsync = true;
-          return this._spanAutoAsync6(ctx, buffer, op, result, retryError, a1, a2, a3, a4, a5, a6);
-        }
-        writeSpanEnd(buffer, result);
-        return result;
-      } catch (error) {
-        this._spanException(buffer, error);
-        throw error;
-      } finally {
-        if (!isAsync) {
-          buffer._traceRoot.tracer.onSpanEnd(buffer);
-        }
-      }
-    }
-
-    private async _spanAutoAsync6<S, E, A1, A2, A3, A4, A5, A6>(
-      ctx: SpanContextInstance<Ctx>,
-      buffer: SpanBuffer<Ctx['logSchema']>,
-      op: Op<Ctx, [A1, A2, A3, A4, A5, A6], S, E>,
-      first: Result<S, E> | PromiseLike<Result<S, E>>,
-      firstRetryError: RetryTrigger | undefined,
-      a1: A1,
-      a2: A2,
-      a3: A3,
-      a4: A4,
-      a5: A5,
-      a6: A6,
-    ): Promise<Result<S, E>> {
-      try {
-        let attempt = 1;
-        let result = await first;
-        let retryError =
-          result === first && firstRetryError !== undefined ? firstRetryError : getRetryableError(result, attempt, ctx);
-        while (retryError !== undefined) {
-          const delay = calculateDelay(retryError.policy, attempt);
-          writeRetryEntry(buffer, attempt, retryError, delay);
-          await sleep(delay);
-          attempt++;
-          result = await op.fn(ctx, a1, a2, a3, a4, a5, a6);
-          retryError = getRetryableError(result, attempt, ctx);
-        }
-        writeSpanEnd(buffer, result);
-        return result;
-      } catch (error) {
-        this._spanException(buffer, error);
-        throw error;
-      } finally {
-        buffer._traceRoot.tracer.onSpanEnd(buffer);
-      }
+      return runSpanAuto6(this, line, name, op, a1, a2, a3, a4, a5, a6);
     }
 
     spanAuto7<S, E, A1, A2, A3, A4, A5, A6, A7>(
@@ -1374,65 +882,7 @@ export function createSpanContextClass<Ctx extends OpContext>(
       a6: A6,
       a7: A7,
     ): Result<S, E> | Promise<Result<S, E>> {
-      const ctx = this._spanAutoPre(line, name, op);
-      const buffer = ctx._spanBuffer;
-      buffer._traceRoot.tracer.onSpanStart(buffer);
-      let isAsync = false;
-      try {
-        const result = op.fn(ctx, a1, a2, a3, a4, a5, a6, a7);
-        const isSync = isSynchronousResult(result);
-        const retryError = isSync ? getRetryableError(result, 1, ctx) : undefined;
-        if (!isSync || retryError !== undefined) {
-          isAsync = true;
-          return this._spanAutoAsync7(ctx, buffer, op, result, retryError, a1, a2, a3, a4, a5, a6, a7);
-        }
-        writeSpanEnd(buffer, result);
-        return result;
-      } catch (error) {
-        this._spanException(buffer, error);
-        throw error;
-      } finally {
-        if (!isAsync) {
-          buffer._traceRoot.tracer.onSpanEnd(buffer);
-        }
-      }
-    }
-
-    private async _spanAutoAsync7<S, E, A1, A2, A3, A4, A5, A6, A7>(
-      ctx: SpanContextInstance<Ctx>,
-      buffer: SpanBuffer<Ctx['logSchema']>,
-      op: Op<Ctx, [A1, A2, A3, A4, A5, A6, A7], S, E>,
-      first: Result<S, E> | PromiseLike<Result<S, E>>,
-      firstRetryError: RetryTrigger | undefined,
-      a1: A1,
-      a2: A2,
-      a3: A3,
-      a4: A4,
-      a5: A5,
-      a6: A6,
-      a7: A7,
-    ): Promise<Result<S, E>> {
-      try {
-        let attempt = 1;
-        let result = await first;
-        let retryError =
-          result === first && firstRetryError !== undefined ? firstRetryError : getRetryableError(result, attempt, ctx);
-        while (retryError !== undefined) {
-          const delay = calculateDelay(retryError.policy, attempt);
-          writeRetryEntry(buffer, attempt, retryError, delay);
-          await sleep(delay);
-          attempt++;
-          result = await op.fn(ctx, a1, a2, a3, a4, a5, a6, a7);
-          retryError = getRetryableError(result, attempt, ctx);
-        }
-        writeSpanEnd(buffer, result);
-        return result;
-      } catch (error) {
-        this._spanException(buffer, error);
-        throw error;
-      } finally {
-        buffer._traceRoot.tracer.onSpanEnd(buffer);
-      }
+      return runSpanAuto7(this, line, name, op, a1, a2, a3, a4, a5, a6, a7);
     }
 
     spanAuto8<S, E, A1, A2, A3, A4, A5, A6, A7, A8>(
@@ -1448,203 +898,69 @@ export function createSpanContextClass<Ctx extends OpContext>(
       a7: A7,
       a8: A8,
     ): Result<S, E> | Promise<Result<S, E>> {
-      const ctx = this._spanAutoPre(line, name, op);
-      const buffer = ctx._spanBuffer;
-      buffer._traceRoot.tracer.onSpanStart(buffer);
-      let isAsync = false;
-      try {
-        const result = op.fn(ctx, a1, a2, a3, a4, a5, a6, a7, a8);
-        const isSync = isSynchronousResult(result);
-        const retryError = isSync ? getRetryableError(result, 1, ctx) : undefined;
-        if (!isSync || retryError !== undefined) {
-          isAsync = true;
-          return this._spanAutoAsync8(ctx, buffer, op, result, retryError, a1, a2, a3, a4, a5, a6, a7, a8);
-        }
-        writeSpanEnd(buffer, result);
-        return result;
-      } catch (error) {
-        this._spanException(buffer, error);
-        throw error;
-      } finally {
-        if (!isAsync) {
-          buffer._traceRoot.tracer.onSpanEnd(buffer);
-        }
-      }
+      return runSpanAuto8(this, line, name, op, a1, a2, a3, a4, a5, a6, a7, a8);
     }
-
-    private async _spanAutoAsync8<S, E, A1, A2, A3, A4, A5, A6, A7, A8>(
-      ctx: SpanContextInstance<Ctx>,
-      buffer: SpanBuffer<Ctx['logSchema']>,
-      op: Op<Ctx, [A1, A2, A3, A4, A5, A6, A7, A8], S, E>,
-      first: Result<S, E> | PromiseLike<Result<S, E>>,
-      firstRetryError: RetryTrigger | undefined,
-      a1: A1,
-      a2: A2,
-      a3: A3,
-      a4: A4,
-      a5: A5,
-      a6: A6,
-      a7: A7,
-      a8: A8,
-    ): Promise<Result<S, E>> {
-      try {
-        let attempt = 1;
-        let result = await first;
-        let retryError =
-          result === first && firstRetryError !== undefined ? firstRetryError : getRetryableError(result, attempt, ctx);
-        while (retryError !== undefined) {
-          const delay = calculateDelay(retryError.policy, attempt);
-          writeRetryEntry(buffer, attempt, retryError, delay);
-          await sleep(delay);
-          attempt++;
-          result = await op.fn(ctx, a1, a2, a3, a4, a5, a6, a7, a8);
-          retryError = getRetryableError(result, attempt, ctx);
-        }
-        writeSpanEnd(buffer, result);
-        return result;
-      } catch (error) {
-        this._spanException(buffer, error);
-        throw error;
-      } finally {
-        buffer._traceRoot.tracer.onSpanEnd(buffer);
-      }
-    }
-
-    // =========================================================================
-    // Monomorphic span methods (for transformer output)
-    // Transformer emits: ctx.span0(line, name, plan.newCtx0(ctx), plan, fn)
-    // The frozen plan supplies the exact context source factory for each callsite.
-    // User overrides are materialized by plan.newCtx1 without prototype allocation.
-    // =========================================================================
 
     spanSync0<S, E>(
       line: number,
       name: string | number,
-      childCtx: SpanContextInstance<Ctx>,
+      childCtx: object,
       callsitePlan: CallsitePlan<Ctx['logSchema'], Ctx>,
       fn: (ctx: SpanContext<Ctx>) => Result<S, E> | Promise<Result<S, E>>,
     ): Result<S, E> {
-      const ctx = this._spanPre(childCtx, line, name, callsitePlan);
-      const buffer = ctx._spanBuffer;
-      buffer._traceRoot.tracer.onSpanStart(buffer);
-      try {
-        const result = fn(ctx);
-        if (!isSynchronousResult(result)) {
-          throw new TypeError(SPAN_COMPLETION_OWNER_ERROR);
-        }
-        result._assertOwner(ctx);
-        writeSpanEnd(buffer, result);
-        return result;
-      } catch (error) {
-        this._spanException(buffer, error);
-        throw error;
-      } finally {
-        buffer._traceRoot.tracer.onSpanEnd(buffer);
-      }
+      return runSpanSync0(this, line, name, childCtx, callsitePlan, fn);
     }
 
-    async span0<S, E>(
+    span0<S, E>(
       line: number,
       name: string | number,
-      childCtx: SpanContextInstance<Ctx>,
+      childCtx: object,
       callsitePlan: CallsitePlan<Ctx['logSchema'], Ctx>,
       fn: (ctx: SpanContext<Ctx>) => Result<S, E> | Promise<Result<S, E>>,
     ): Promise<Result<S, E>> {
-      const ctx = this._spanPre(childCtx, line, name, callsitePlan);
-      const buffer = ctx._spanBuffer;
-      buffer._traceRoot.tracer.onSpanStart(buffer);
-      try {
-        // Execute with retry loop - TransientError triggers retry, BlockedError returns immediately
-        const result = await executeWithRetry0(buffer, fn, ctx);
-        writeSpanEnd(buffer, result);
-        return result;
-      } catch (error) {
-        this._spanException(buffer, error);
-        throw error;
-      } finally {
-        buffer._traceRoot.tracer.onSpanEnd(buffer);
-      }
+      return runSpan0(this, line, name, childCtx, callsitePlan, fn);
     }
 
-    async span1<S, E, A1>(
+    span1<S, E, A1>(
       line: number,
       name: string | number,
-      childCtx: SpanContextInstance<Ctx>,
+      childCtx: object,
       callsitePlan: CallsitePlan<Ctx['logSchema'], Ctx>,
       fn: (ctx: SpanContext<Ctx>, a1: A1) => Result<S, E> | Promise<Result<S, E>>,
       a1: A1,
     ): Promise<Result<S, E>> {
-      const ctx = this._spanPre(childCtx, line, name, callsitePlan);
-      const buffer = ctx._spanBuffer;
-      buffer._traceRoot.tracer.onSpanStart(buffer);
-      try {
-        // Execute with retry loop - TransientError triggers retry, BlockedError returns immediately
-        const result = await executeWithRetry1(buffer, fn, ctx, a1);
-        writeSpanEnd(buffer, result);
-        return result;
-      } catch (error) {
-        this._spanException(buffer, error);
-        throw error;
-      } finally {
-        buffer._traceRoot.tracer.onSpanEnd(buffer);
-      }
+      return runSpan1(this, line, name, childCtx, callsitePlan, fn, a1);
     }
 
-    async span2<S, E, A1, A2>(
+    span2<S, E, A1, A2>(
       line: number,
       name: string | number,
-      childCtx: SpanContextInstance<Ctx>,
+      childCtx: object,
       callsitePlan: CallsitePlan<Ctx['logSchema'], Ctx>,
       fn: (ctx: SpanContext<Ctx>, a1: A1, a2: A2) => Result<S, E> | Promise<Result<S, E>>,
       a1: A1,
       a2: A2,
     ): Promise<Result<S, E>> {
-      const ctx = this._spanPre(childCtx, line, name, callsitePlan);
-      const buffer = ctx._spanBuffer;
-      buffer._traceRoot.tracer.onSpanStart(buffer);
-      try {
-        // Execute with retry loop - TransientError triggers retry, BlockedError returns immediately
-        const result = await executeWithRetry2(buffer, fn, ctx, a1, a2);
-        writeSpanEnd(buffer, result);
-        return result;
-      } catch (error) {
-        this._spanException(buffer, error);
-        throw error;
-      } finally {
-        buffer._traceRoot.tracer.onSpanEnd(buffer);
-      }
+      return runSpan2(this, line, name, childCtx, callsitePlan, fn, a1, a2);
     }
 
-    async span3<S, E, A1, A2, A3>(
+    span3<S, E, A1, A2, A3>(
       line: number,
       name: string | number,
-      childCtx: SpanContextInstance<Ctx>,
+      childCtx: object,
       callsitePlan: CallsitePlan<Ctx['logSchema'], Ctx>,
       fn: (ctx: SpanContext<Ctx>, a1: A1, a2: A2, a3: A3) => Result<S, E> | Promise<Result<S, E>>,
       a1: A1,
       a2: A2,
       a3: A3,
     ): Promise<Result<S, E>> {
-      const ctx = this._spanPre(childCtx, line, name, callsitePlan);
-      const buffer = ctx._spanBuffer;
-      buffer._traceRoot.tracer.onSpanStart(buffer);
-      try {
-        // Execute with retry loop - TransientError triggers retry, BlockedError returns immediately
-        const result = await executeWithRetry3(buffer, fn, ctx, a1, a2, a3);
-        writeSpanEnd(buffer, result);
-        return result;
-      } catch (error) {
-        this._spanException(buffer, error);
-        throw error;
-      } finally {
-        buffer._traceRoot.tracer.onSpanEnd(buffer);
-      }
+      return runSpan3(this, line, name, childCtx, callsitePlan, fn, a1, a2, a3);
     }
 
-    async span4<S, E, A1, A2, A3, A4>(
+    span4<S, E, A1, A2, A3, A4>(
       line: number,
       name: string | number,
-      childCtx: SpanContextInstance<Ctx>,
+      childCtx: object,
       callsitePlan: CallsitePlan<Ctx['logSchema'], Ctx>,
       fn: (ctx: SpanContext<Ctx>, a1: A1, a2: A2, a3: A3, a4: A4) => Result<S, E> | Promise<Result<S, E>>,
       a1: A1,
@@ -1652,26 +968,13 @@ export function createSpanContextClass<Ctx extends OpContext>(
       a3: A3,
       a4: A4,
     ): Promise<Result<S, E>> {
-      const ctx = this._spanPre(childCtx, line, name, callsitePlan);
-      const buffer = ctx._spanBuffer;
-      buffer._traceRoot.tracer.onSpanStart(buffer);
-      try {
-        // Execute with retry loop - TransientError triggers retry, BlockedError returns immediately
-        const result = await executeWithRetry4(buffer, fn, ctx, a1, a2, a3, a4);
-        writeSpanEnd(buffer, result);
-        return result;
-      } catch (error) {
-        this._spanException(buffer, error);
-        throw error;
-      } finally {
-        buffer._traceRoot.tracer.onSpanEnd(buffer);
-      }
+      return runSpan4(this, line, name, childCtx, callsitePlan, fn, a1, a2, a3, a4);
     }
 
-    async span5<S, E, A1, A2, A3, A4, A5>(
+    span5<S, E, A1, A2, A3, A4, A5>(
       line: number,
       name: string | number,
-      childCtx: SpanContextInstance<Ctx>,
+      childCtx: object,
       callsitePlan: CallsitePlan<Ctx['logSchema'], Ctx>,
       fn: (ctx: SpanContext<Ctx>, a1: A1, a2: A2, a3: A3, a4: A4, a5: A5) => Result<S, E> | Promise<Result<S, E>>,
       a1: A1,
@@ -1680,26 +983,13 @@ export function createSpanContextClass<Ctx extends OpContext>(
       a4: A4,
       a5: A5,
     ): Promise<Result<S, E>> {
-      const ctx = this._spanPre(childCtx, line, name, callsitePlan);
-      const buffer = ctx._spanBuffer;
-      buffer._traceRoot.tracer.onSpanStart(buffer);
-      try {
-        // Execute with retry loop - TransientError triggers retry, BlockedError returns immediately
-        const result = await executeWithRetry5(buffer, fn, ctx, a1, a2, a3, a4, a5);
-        writeSpanEnd(buffer, result);
-        return result;
-      } catch (error) {
-        this._spanException(buffer, error);
-        throw error;
-      } finally {
-        buffer._traceRoot.tracer.onSpanEnd(buffer);
-      }
+      return runSpan5(this, line, name, childCtx, callsitePlan, fn, a1, a2, a3, a4, a5);
     }
 
-    async span6<S, E, A1, A2, A3, A4, A5, A6>(
+    span6<S, E, A1, A2, A3, A4, A5, A6>(
       line: number,
       name: string | number,
-      childCtx: SpanContextInstance<Ctx>,
+      childCtx: object,
       callsitePlan: CallsitePlan<Ctx['logSchema'], Ctx>,
       fn: (
         ctx: SpanContext<Ctx>,
@@ -1717,26 +1007,13 @@ export function createSpanContextClass<Ctx extends OpContext>(
       a5: A5,
       a6: A6,
     ): Promise<Result<S, E>> {
-      const ctx = this._spanPre(childCtx, line, name, callsitePlan);
-      const buffer = ctx._spanBuffer;
-      buffer._traceRoot.tracer.onSpanStart(buffer);
-      try {
-        // Execute with retry loop - TransientError triggers retry, BlockedError returns immediately
-        const result = await executeWithRetry6(buffer, fn, ctx, a1, a2, a3, a4, a5, a6);
-        writeSpanEnd(buffer, result);
-        return result;
-      } catch (error) {
-        this._spanException(buffer, error);
-        throw error;
-      } finally {
-        buffer._traceRoot.tracer.onSpanEnd(buffer);
-      }
+      return runSpan6(this, line, name, childCtx, callsitePlan, fn, a1, a2, a3, a4, a5, a6);
     }
 
-    async span7<S, E, A1, A2, A3, A4, A5, A6, A7>(
+    span7<S, E, A1, A2, A3, A4, A5, A6, A7>(
       line: number,
       name: string | number,
-      childCtx: SpanContextInstance<Ctx>,
+      childCtx: object,
       callsitePlan: CallsitePlan<Ctx['logSchema'], Ctx>,
       fn: (
         ctx: SpanContext<Ctx>,
@@ -1756,26 +1033,13 @@ export function createSpanContextClass<Ctx extends OpContext>(
       a6: A6,
       a7: A7,
     ): Promise<Result<S, E>> {
-      const ctx = this._spanPre(childCtx, line, name, callsitePlan);
-      const buffer = ctx._spanBuffer;
-      buffer._traceRoot.tracer.onSpanStart(buffer);
-      try {
-        // Execute with retry loop - TransientError triggers retry, BlockedError returns immediately
-        const result = await executeWithRetry7(buffer, fn, ctx, a1, a2, a3, a4, a5, a6, a7);
-        writeSpanEnd(buffer, result);
-        return result;
-      } catch (error) {
-        this._spanException(buffer, error);
-        throw error;
-      } finally {
-        buffer._traceRoot.tracer.onSpanEnd(buffer);
-      }
+      return runSpan7(this, line, name, childCtx, callsitePlan, fn, a1, a2, a3, a4, a5, a6, a7);
     }
 
-    async span8<S, E, A1, A2, A3, A4, A5, A6, A7, A8>(
+    span8<S, E, A1, A2, A3, A4, A5, A6, A7, A8>(
       line: number,
       name: string | number,
-      childCtx: SpanContextInstance<Ctx>,
+      childCtx: object,
       callsitePlan: CallsitePlan<Ctx['logSchema'], Ctx>,
       fn: (
         ctx: SpanContext<Ctx>,
@@ -1797,20 +1061,7 @@ export function createSpanContextClass<Ctx extends OpContext>(
       a7: A7,
       a8: A8,
     ): Promise<Result<S, E, Ctx['logSchema']>> {
-      const ctx = this._spanPre(childCtx, line, name, callsitePlan);
-      const buffer = ctx._spanBuffer;
-      buffer._traceRoot.tracer.onSpanStart(buffer);
-      try {
-        // Execute with retry loop - TransientError triggers retry, BlockedError returns immediately
-        const result = await executeWithRetry8(buffer, fn, ctx, a1, a2, a3, a4, a5, a6, a7, a8);
-        writeSpanEnd(buffer, result);
-        return result;
-      } catch (error) {
-        this._spanException(buffer, error);
-        throw error;
-      } finally {
-        buffer._traceRoot.tracer.onSpanEnd(buffer);
-      }
+      return runSpan8(this, line, name, childCtx, callsitePlan, fn, a1, a2, a3, a4, a5, a6, a7, a8);
     }
   }
 
@@ -1819,13 +1070,6 @@ export function createSpanContextClass<Ctx extends OpContext>(
   return SpanContextCtor;
 }
 
-// =============================================================================
-// Type Guard
-// =============================================================================
-
-/**
- * Type guard to check if a value is a SpanContext
- */
 export function isSpanContext<Ctx extends OpContext>(value: unknown): value is SpanContext<Ctx> {
   return (
     typeof value === 'object' &&
@@ -1834,9 +1078,5 @@ export function isSpanContext<Ctx extends OpContext>(value: unknown): value is S
     Reflect.get(value, SPAN_CONTEXT_MARKER) === true
   );
 }
-
-// =============================================================================
-// Re-export public types from opContext/types
-// =============================================================================
 
 export type { FluentLogEntry, SpanContext, SpanFn, SpanLogger } from './opContext/types.js';
