@@ -248,6 +248,11 @@ export function buildMessageView(
 
 export function buildFooterView(
   schema: ArrowSchema,
+  cachedSchemaSlab: Uint8Array | undefined,
+  cachedSchemaStart: number,
+  cachedSchemaLen: number,
+  cachedSchemaOff: number,
+  cachedSchemaMinAlign: number,
   dictCount: number,
   dictOffsets: Float64Array,
   dictMetaLens: Int32Array,
@@ -258,8 +263,14 @@ export function buildFooterView(
   rbBodyLens: Float64Array,
   fb: FlatBufferBuilder,
 ): Uint8Array {
-  fb.reset();
-  const schemaOff = buildSchemaTable(fb, schema);
+  let schemaOff: number;
+  if (cachedSchemaSlab !== undefined && cachedSchemaLen > 0) {
+    fb.restoreTail(cachedSchemaSlab, cachedSchemaStart, cachedSchemaLen, cachedSchemaMinAlign);
+    schemaOff = cachedSchemaOff;
+  } else {
+    fb.reset();
+    schemaOff = buildSchemaTable(fb, schema);
+  }
 
   fb.startVector(24, dictCount, 8);
   for (let i = dictCount - 1; i >= 0; i -= 1) {

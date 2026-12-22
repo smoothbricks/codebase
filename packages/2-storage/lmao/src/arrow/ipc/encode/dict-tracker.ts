@@ -1,4 +1,4 @@
-// Dense small-ID dictionary state tracker, delta builder, and monomorphic index remapper for Arrow IPC v5.
+// Dense small-ID dictionary state tracker, O(1)-amortized delta builder, and monomorphic index remapper for Arrow IPC v5.
 // Zero external runtime dependencies, zero `node:*` imports.
 
 import { bytesEqualSliceKernel } from '../../kernels.js';
@@ -6,9 +6,11 @@ import { type ArrowColumnData, type ArrowIntIndexKind, decodeUtf8Range } from '.
 import { frameTotalLengthAt, planDictionaryBatchFrame, recordDictFileBlock } from './message-planner.js';
 
 export interface EmittedDictState {
-  readonly length: number;
-  readonly offsets: Int32Array;
-  readonly dataBytes: Uint8Array;
+  length: number;
+  offsets: Int32Array;
+  dataBytes: Uint8Array;
+  offsetsBacking: Int32Array | null;
+  dataBacking: Uint8Array | null;
   valueToIndex: Map<string, number> | null;
 }
 
@@ -17,6 +19,10 @@ const smallDictStates: Array<EmittedDictState | undefined> = Array.from({ length
 const touchedSmallIds = new Int32Array(SMALL_DICT_SLOTS);
 let touchedSmallCount = 0;
 let overflowDictStates: Map<number, EmittedDictState> | null = null;
+
+let remapScratch: Int32Array = new Int32Array(256);
+let addedStartsScratch: Int32Array = new Int32Array(256);
+let addedEndsScratch: Int32Array = new Int32Array(256);
 
 export function resetDictTracker(): void {
   for (let i = 0; i < touchedSmallCount; i += 1) {
@@ -57,6 +63,8 @@ export function borrowDictState(dict: {
     length: n,
     offsets: dict.offsets.length === n + 1 ? dict.offsets : dict.offsets.subarray(0, n + 1),
     dataBytes: dict.dataBytes.byteLength === endByte ? dict.dataBytes : dict.dataBytes.subarray(0, endByte),
+    offsetsBacking: null,
+    dataBacking: null,
     valueToIndex: null,
   };
 }
@@ -83,12 +91,15 @@ export function dictPrefixEquals(
   prev: EmittedDictState,
   cur: { readonly length: number; readonly offsets: Int32Array; readonly dataBytes: Uint8Array },
 ): boolean {
-  if (cur.length < prev.length) return false;
+  const prevLen = prev.length;
+  if (cur.length < prevLen) return false;
   if (prev.offsets === cur.offsets && prev.dataBytes === cur.dataBytes) return true;
-  for (let i = 0; i <= prev.length; i += 1) {
-    if (prev.offsets[i] !== cur.offsets[i]) return false;
+  const prevOffs = prev.offsets;
+  const curOffs = cur.offsets;
+  for (let i = 0; i <= prevLen; i += 1) {
+    if (prevOffs[i] !== curOffs[i]) return false;
   }
-  const endByte = prev.offsets[prev.length] ?? 0;
+  const endByte = prevOffs[prevLen] ?? 0;
   return bytesEqualSliceKernel(prev.dataBytes, 0, cur.dataBytes, 0, endByte) !== 0;
 }
 
@@ -125,93 +136,138 @@ export function assertDictionaryFitsIndexType(dictId: number, indexType: ArrowIn
   }
 }
 
-type IndexTypedArray = Int8Array | Int16Array | Int32Array | Uint8Array | Uint16Array | Uint32Array;
-
-function allocateRemappedArray(indexType: ArrowIntIndexKind, n: number): IndexTypedArray {
-  switch (indexType) {
-    case 'int8':
-      return new Int8Array(n);
-    case 'int16':
-      return new Int16Array(n);
-    case 'int32':
-      return new Int32Array(n);
-    case 'uint8':
-      return new Uint8Array(n);
-    case 'uint16':
-      return new Uint16Array(n);
-    case 'uint32':
-      return new Uint32Array(n);
+function remapU32ToU32(
+  src: Uint32Array,
+  n: number,
+  remap: Int32Array,
+  remapLen: number,
+  validity: Uint8Array | null,
+): Uint32Array {
+  const dst = new Uint32Array(n);
+  if (validity === null) {
+    for (let i = 0; i < n; i += 1) {
+      const oldIdx = src[i] >>> 0;
+      const newIdx = oldIdx < remapLen ? remap[oldIdx] | 0 : oldIdx;
+      if (newIdx < 0) {
+        throw new RangeError(`Arrow IPC remapped dictionary index ${newIdx} exceeds uint32 range`);
+      }
+      dst[i] = newIdx >>> 0;
+    }
+  } else {
+    for (let i = 0; i < n; i += 1) {
+      if ((((validity[i >>> 3] | 0) >>> (i & 7)) & 1) !== 0) {
+        const oldIdx = src[i] >>> 0;
+        const newIdx = oldIdx < remapLen ? remap[oldIdx] | 0 : oldIdx;
+        if (newIdx < 0) {
+          throw new RangeError(`Arrow IPC remapped dictionary index ${newIdx} exceeds uint32 range`);
+        }
+        dst[i] = newIdx >>> 0;
+      }
+    }
   }
+  return dst;
+}
+
+function remapU8ToU8(
+  src: Uint8Array,
+  n: number,
+  remap: Int32Array,
+  remapLen: number,
+  validity: Uint8Array | null,
+): Uint8Array {
+  const dst = new Uint8Array(n);
+  if (validity === null) {
+    for (let i = 0; i < n; i += 1) {
+      const oldIdx = src[i] | 0;
+      const newIdx = oldIdx < remapLen ? remap[oldIdx] | 0 | 0 : oldIdx;
+      if (newIdx < 0 || newIdx >= 256) {
+        throw new RangeError(`Arrow IPC remapped dictionary index ${newIdx} exceeds uint8 range [0, 255]`);
+      }
+      dst[i] = newIdx;
+    }
+  } else {
+    for (let i = 0; i < n; i += 1) {
+      if ((((validity[i >>> 3] | 0) >>> (i & 7)) & 1) !== 0) {
+        const oldIdx = src[i] | 0;
+        const newIdx = oldIdx < remapLen ? remap[oldIdx] | 0 | 0 : oldIdx;
+        if (newIdx < 0 || newIdx >= 256) {
+          throw new RangeError(`Arrow IPC remapped dictionary index ${newIdx} exceeds uint8 range [0, 255]`);
+        }
+        dst[i] = newIdx;
+      }
+    }
+  }
+  return dst;
 }
 
 function remapDictionaryIndices(
   col: ArrowColumnData,
   indexType: ArrowIntIndexKind,
   remap: Int32Array,
+  remapLen: number,
 ): ArrowColumnData {
   const values = col.values;
   if (values === undefined) return col;
-  const maxLen = maxDictionaryLengthForIndex(indexType);
   const n = col.length;
-  const remapped = allocateRemappedArray(indexType, n);
-  const remapLen = remap.length;
   const validity = col.nullCount > 0 ? col.validity : null;
 
-  if (
-    values instanceof Uint8Array ||
-    values instanceof Uint16Array ||
-    values instanceof Uint32Array ||
-    values instanceof Int8Array ||
-    values instanceof Int16Array ||
-    values instanceof Int32Array
-  ) {
-    if (validity === null) {
-      for (let i = 0; i < n; i += 1) {
-        const oldIdx = values[i] ?? 0;
-        const newIdx = oldIdx >= 0 && oldIdx < remapLen ? (remap[oldIdx] ?? oldIdx) : oldIdx;
-        if (newIdx < 0 || newIdx >= maxLen) {
-          throw new RangeError(
-            `Arrow IPC remapped dictionary index ${newIdx} exceeds ${indexType} range [0, ${maxLen - 1}]`,
-          );
-        }
-        remapped[i] = newIdx;
-      }
+  if (indexType === 'uint32' && values instanceof Uint32Array) {
+    return { ...col, values: remapU32ToU32(values, n, remap, remapLen, validity) };
+  }
+  if (indexType === 'uint8' && values instanceof Uint8Array) {
+    return { ...col, values: remapU8ToU8(values, n, remap, remapLen, validity) };
+  }
+
+  const maxLen = maxDictionaryLengthForIndex(indexType);
+  let remapped: Int8Array | Int16Array | Int32Array | Uint8Array | Uint16Array | Uint32Array;
+  switch (indexType) {
+    case 'int8':
+      remapped = new Int8Array(n);
+      break;
+    case 'int16':
+      remapped = new Int16Array(n);
+      break;
+    case 'int32':
+      remapped = new Int32Array(n);
+      break;
+    case 'uint8':
+      remapped = new Uint8Array(n);
+      break;
+    case 'uint16':
+      remapped = new Uint16Array(n);
+      break;
+    case 'uint32':
+      remapped = new Uint32Array(n);
+      break;
+  }
+  for (let i = 0; i < n; i += 1) {
+    if (validity !== null && (((validity[i >>> 3] ?? 0) >>> (i & 7)) & 1) === 0) {
+      remapped[i] = 0;
     } else {
-      for (let i = 0; i < n; i += 1) {
-        if ((((validity[i >>> 3] ?? 0) >>> (i & 7)) & 1) === 0) {
-          remapped[i] = 0;
-        } else {
-          const oldIdx = values[i] ?? 0;
-          const newIdx = oldIdx >= 0 && oldIdx < remapLen ? (remap[oldIdx] ?? oldIdx) : oldIdx;
-          if (newIdx < 0 || newIdx >= maxLen) {
-            throw new RangeError(
-              `Arrow IPC remapped dictionary index ${newIdx} exceeds ${indexType} range [0, ${maxLen - 1}]`,
-            );
-          }
-          remapped[i] = newIdx;
-        }
+      const oldIdx = Number(values[i]);
+      const newIdx = oldIdx >= 0 && oldIdx < remapLen ? (remap[oldIdx] ?? oldIdx) : oldIdx;
+      if (newIdx < 0 || newIdx >= maxLen) {
+        throw new RangeError(
+          `Arrow IPC remapped dictionary index ${newIdx} exceeds ${indexType} range [0, ${maxLen - 1}]`,
+        );
       }
-    }
-  } else {
-    for (let i = 0; i < n; i += 1) {
-      if (validity !== null && (((validity[i >>> 3] ?? 0) >>> (i & 7)) & 1) === 0) {
-        remapped[i] = 0;
-      } else {
-        const oldIdx = Number(values[i]);
-        const newIdx = oldIdx >= 0 && oldIdx < remapLen ? (remap[oldIdx] ?? oldIdx) : oldIdx;
-        if (newIdx < 0 || newIdx >= maxLen) {
-          throw new RangeError(
-            `Arrow IPC remapped dictionary index ${newIdx} exceeds ${indexType} range [0, ${maxLen - 1}]`,
-          );
-        }
-        remapped[i] = newIdx;
-      }
+      remapped[i] = newIdx;
     }
   }
   return {
     ...col,
     values: remapped,
   };
+}
+
+function ensureDeltaScratch(dictLen: number): void {
+  if (remapScratch.length < dictLen) {
+    let cap = remapScratch.length * 2;
+    while (cap < dictLen) cap *= 2;
+    remapScratch = new Int32Array(cap);
+    addedStartsScratch = new Int32Array(cap);
+    addedEndsScratch = new Int32Array(cap);
+  }
 }
 
 export function reconcileFileDictionaryDelta(
@@ -222,21 +278,29 @@ export function reconcileFileDictionaryDelta(
   dict: { readonly length: number; readonly offsets: Int32Array; readonly dataBytes: Uint8Array },
   fileOffset: number,
 ): { readonly nextOffset: number; readonly remappedCol: ArrowColumnData } {
-  const maxLen = maxDictionaryLengthForIndex(indexType);
-  const remap = new Int32Array(dict.length);
-  const addedSlices: Uint8Array[] = [];
-  const nextValueToIndex = new Map<string, number>(ensureDictValueMap(prev));
-  let nextIdx = prev.length;
-  let addedBytesLen = 0;
+  const dictLen = dict.length;
+  ensureDeltaScratch(dictLen);
+  const remap = remapScratch;
+  const addedStarts = addedStartsScratch;
+  const addedEnds = addedEndsScratch;
 
-  for (let i = 0; i < dict.length; i += 1) {
-    const sStart = dict.offsets[i] ?? 0;
-    const sEnd = dict.offsets[i + 1] ?? sStart;
-    const slice = dict.dataBytes.subarray(sStart, sEnd);
-    const s = decodeUtf8Range(slice, 0, slice.byteLength);
-    const existing = nextValueToIndex.get(s);
+  const maxLen = maxDictionaryLengthForIndex(indexType);
+  const valueToIndex = ensureDictValueMap(prev);
+  const dictOffsets = dict.offsets;
+  const dictData = dict.dataBytes;
+  let nextIdx = prev.length;
+  let addedCount = 0;
+  let addedBytesLen = 0;
+  let isIdentityRemap = true;
+
+  for (let i = 0; i < dictLen; i += 1) {
+    const sStart = dictOffsets[i] ?? 0;
+    const sEnd = dictOffsets[i + 1] ?? sStart;
+    const s = decodeUtf8Range(dictData, sStart, sEnd);
+    const existing = valueToIndex.get(s);
     if (existing !== undefined) {
       remap[i] = existing;
+      if (existing !== i) isIdentityRemap = false;
     } else {
       if (nextIdx >= maxLen) {
         throw new RangeError(
@@ -244,50 +308,71 @@ export function reconcileFileDictionaryDelta(
         );
       }
       remap[i] = nextIdx;
-      nextValueToIndex.set(s, nextIdx);
+      if (nextIdx !== i) isIdentityRemap = false;
+      valueToIndex.set(s, nextIdx);
       nextIdx += 1;
-      addedSlices.push(slice);
-      addedBytesLen += slice.byteLength;
+      addedStarts[addedCount] = sStart;
+      addedEnds[addedCount] = sEnd;
+      addedCount += 1;
+      addedBytesLen += sEnd - sStart;
     }
   }
 
   let nextOffset = fileOffset;
-  if (addedSlices.length > 0) {
-    const deltaOffsets = new Int32Array(addedSlices.length + 1);
+  if (addedCount > 0) {
+    const deltaOffsets = new Int32Array(addedCount + 1);
     const deltaBytes = new Uint8Array(addedBytesLen);
     let p = 0;
-    for (let k = 0; k < addedSlices.length; k += 1) {
-      const sl = addedSlices[k];
+    for (let k = 0; k < addedCount; k += 1) {
+      const sStart = addedStarts[k] ?? 0;
+      const sEnd = addedEnds[k] ?? sStart;
+      const slLen = sEnd - sStart;
       deltaOffsets[k] = p;
-      if (sl !== undefined) {
-        deltaBytes.set(sl, p);
-        p += sl.byteLength;
+      if (slLen > 0) {
+        deltaBytes.set(dictData.subarray(sStart, sEnd), p);
+        p += slLen;
       }
     }
-    deltaOffsets[addedSlices.length] = p;
-    const frameIdx = planDictionaryBatchFrame(dictId, addedSlices.length, deltaOffsets, deltaBytes, true);
+    deltaOffsets[addedCount] = p;
+    const frameIdx = planDictionaryBatchFrame(dictId, addedCount, deltaOffsets, deltaBytes, true);
     recordDictFileBlock(nextOffset, frameIdx);
     nextOffset += frameTotalLengthAt(frameIdx);
 
-    const mergedOffsets = new Int32Array(nextIdx + 1);
-    mergedOffsets.set(prev.offsets, 0);
-    const prevEndByte = prev.offsets[prev.length] ?? 0;
-    for (let k = 1; k <= addedSlices.length; k += 1) {
-      mergedOffsets[prev.length + k] = prevEndByte + (deltaOffsets[k] ?? 0);
+    const prevLen = prev.length;
+    const prevEndByte = prev.offsets[prevLen] ?? 0;
+    const newTotalBytes = prevEndByte + addedBytesLen;
+
+    let offsBack = prev.offsetsBacking;
+    if (offsBack === null || offsBack.length < nextIdx + 1) {
+      let cap = offsBack !== null ? offsBack.length * 2 : Math.max(64, (nextIdx + 1) * 2);
+      while (cap < nextIdx + 1) cap *= 2;
+      const grown = new Int32Array(cap);
+      grown.set(prev.offsets.subarray(0, prevLen + 1), 0);
+      offsBack = grown;
+      prev.offsetsBacking = offsBack;
     }
-    const mergedData = new Uint8Array(prevEndByte + addedBytesLen);
-    mergedData.set(prev.dataBytes.subarray(0, prevEndByte), 0);
-    mergedData.set(deltaBytes, prevEndByte);
-    setEmittedDictState(dictId, {
-      length: nextIdx,
-      offsets: mergedOffsets,
-      dataBytes: mergedData,
-      valueToIndex: nextValueToIndex,
-    });
+    for (let k = 1; k <= addedCount; k += 1) {
+      offsBack[prevLen + k] = prevEndByte + (deltaOffsets[k] ?? 0);
+    }
+
+    let dataBack = prev.dataBacking;
+    if (dataBack === null || dataBack.byteLength < newTotalBytes) {
+      let cap = dataBack !== null ? dataBack.byteLength * 2 : Math.max(512, newTotalBytes * 2);
+      while (cap < newTotalBytes) cap *= 2;
+      const grown = new Uint8Array(cap);
+      grown.set(prev.dataBytes.subarray(0, prevEndByte), 0);
+      dataBack = grown;
+      prev.dataBacking = dataBack;
+    }
+    dataBack.set(deltaBytes, prevEndByte);
+
+    prev.length = nextIdx;
+    prev.offsets = offsBack.subarray(0, nextIdx + 1);
+    prev.dataBytes = dataBack.subarray(0, newTotalBytes);
   }
 
   return {
     nextOffset,
-    remappedCol: remapDictionaryIndices(col, indexType, remap),
+    remappedCol: isIdentityRemap ? col : remapDictionaryIndices(col, indexType, remap, dictLen),
   };
 }

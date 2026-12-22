@@ -22,6 +22,10 @@ const SHARED_FB = new FlatBufferBuilder(4096);
 
 let metaSlab = new Uint8Array(65536);
 let metaCursor = 0;
+let lastSchemaTailStart = 0;
+let lastSchemaTailLen = 0;
+let lastSchemaRootOff = 0;
+let lastSchemaMinAlign = 1;
 
 let frameCap = 64;
 let frameMetaStarts: Int32Array = new Int32Array(frameCap);
@@ -114,6 +118,10 @@ function recordPlannedFrame(metaView: Uint8Array, partStart: number, partCount: 
 
 export function resetEncodePlanArena(): void {
   metaCursor = 0;
+  lastSchemaTailStart = 0;
+  lastSchemaTailLen = 0;
+  lastSchemaRootOff = 0;
+  lastSchemaMinAlign = 1;
   frameCount = 0;
   dictBlockCount = 0;
   rbBlockCount = 0;
@@ -180,9 +188,16 @@ export function encodeSchemaIpcMessage(schema: ArrowSchema): Uint8Array {
   return out;
 }
 
-export function planSchemaFrame(schema: ArrowSchema): number {
+export function planSchemaFrame(schema: ArrowSchema, saveForFooter = false): number {
   SHARED_FB.reset();
   const schemaOff = buildSchemaTable(SHARED_FB, schema);
+  if (saveForFooter) {
+    const tail = SHARED_FB.tailView();
+    lastSchemaTailLen = tail.byteLength;
+    lastSchemaTailStart = appendMetaView(tail);
+    lastSchemaRootOff = schemaOff;
+    lastSchemaMinAlign = SHARED_FB.currentMinAlign();
+  }
   const metaView = buildMessageView(MSG_HEADER_SCHEMA, schemaOff, SHARED_FB, 0);
   return recordPlannedFrame(metaView, sharedBodyParts.length, 0, 0);
 }
@@ -393,6 +408,11 @@ export function planRecordBatchFrame(batch: ArrowRecordBatch): number {
 export function buildPlannedFileFooterView(schema: ArrowSchema): Uint8Array {
   return buildFooterView(
     schema,
+    lastSchemaTailLen > 0 ? metaSlab : undefined,
+    lastSchemaTailStart,
+    lastSchemaTailLen,
+    lastSchemaRootOff,
+    lastSchemaMinAlign,
     dictBlockCount,
     dictBlockOffsets,
     dictBlockMetaLens,

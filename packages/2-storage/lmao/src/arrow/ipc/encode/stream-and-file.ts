@@ -101,7 +101,7 @@ export function encodeRecordBatchesToIpcFile(
   resetDictTracker();
   try {
     let offset = 8; // 6B "ARROW1" + 2B zero pad
-    const schemaFrame = planSchemaFrame(schema);
+    const schemaFrame = planSchemaFrame(schema, true);
     offset += frameTotalLengthAt(schemaFrame);
 
     for (let b = 0; b < batches.length; b += 1) {

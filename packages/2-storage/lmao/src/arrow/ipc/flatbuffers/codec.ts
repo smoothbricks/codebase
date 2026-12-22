@@ -113,10 +113,13 @@ export class FlatBufferBuilder {
   /** Write a non-negative safe IEEE-754 integer as little-endian int64 without allocating a `BigInt`. */
   writeSafeUint64(v: number): void {
     this.space -= 8;
-    const lo = v >>> 0;
-    const hi = Math.floor(v / TWO_POW_32) | 0;
-    this.dv.setUint32(this.space, lo, true);
-    this.dv.setInt32(this.space + 4, hi, true);
+    if (v <= 0xffff_ffff) {
+      this.dv.setUint32(this.space, v >>> 0, true);
+      this.dv.setInt32(this.space + 4, 0, true);
+      return;
+    }
+    this.dv.setUint32(this.space, v >>> 0, true);
+    this.dv.setInt32(this.space + 4, Math.floor(v / TWO_POW_32) | 0, true);
   }
 
   addInt8(v: number): void {
@@ -275,6 +278,27 @@ export class FlatBufferBuilder {
     const tableBytePos = this.buf.length - vtableLoc;
     this.dv.setInt32(tableBytePos, vtableOff - vtableLoc, true);
     return vtableLoc;
+  }
+
+  currentMinAlign(): number {
+    return this.minAlign;
+  }
+
+  tailView(): Uint8Array {
+    return this.buf.subarray(this.space);
+  }
+
+  restoreTail(bytes: Uint8Array, start: number, len: number, savedMinAlign: number): number {
+    this.reset();
+    while (this.buf.length < len) {
+      this.grow();
+    }
+    this.space = this.buf.length - len;
+    for (let i = 0; i < len; i += 1) {
+      this.buf[this.space + i] = bytes[start + i] ?? 0;
+    }
+    this.minAlign = savedMinAlign;
+    return len;
   }
 
   finishView(rootTable: number): Uint8Array {
