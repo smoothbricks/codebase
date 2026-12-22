@@ -14,7 +14,11 @@ async function runFixture(name: string) {
     const config = join(directory, 'vitest.config.mjs');
     const settings = {
       cacheDir: join(directory, '.vite'),
-      test: { include: [fixture], maxWorkers: 1 },
+      test: {
+        include: [fixture],
+        maxWorkers: 1,
+        fsModuleCachePath: join(directory, '.vitest-cache'),
+      },
     } satisfies ViteUserConfig;
     await writeFile(config, `export default ${JSON.stringify(settings)};`);
     const command = Bun.spawn(
