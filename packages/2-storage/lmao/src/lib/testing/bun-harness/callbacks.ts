@@ -16,6 +16,11 @@ export interface TraceableRootSpanContext<TSchema extends LogSchema, TTestCtx> {
   span(name: string, fn: (ctx: TTestCtx) => Promise<Result<undefined, never, TSchema>>): unknown;
 }
 
+interface DescribeTagTarget {
+  readonly describe?: unknown;
+  readonly with?: unknown;
+}
+
 /** bun:test expect() errors start with 'expect(received).' — distinguishes assertion failures from other throws */
 export function isExpectError<TErr>(error: TErr): boolean {
   return error instanceof Error && error.message.startsWith('expect(');
@@ -25,14 +30,13 @@ export function writeDescribeTag<TTag>(tag: TTag, describePath: string | null): 
   if (!describePath || tag === null || (typeof tag !== 'object' && typeof tag !== 'function')) {
     return;
   }
-
-  const describeWriter = Reflect.get(tag, 'describe');
+  const target: DescribeTagTarget = tag;
+  const describeWriter = target.describe;
   if (typeof describeWriter === 'function') {
     describeWriter.call(tag, describePath);
     return;
   }
-
-  const batchWriter = Reflect.get(tag, 'with');
+  const batchWriter = target.with;
   if (typeof batchWriter === 'function') {
     batchWriter.call(tag, { describe: describePath });
   }
@@ -52,7 +56,7 @@ export function formatTestName(ctx: { readonly buffer: AnySpanBuffer; readonly s
 }
 
 /**
- * Settles a test callback as plain Bun settles it (Bun 1.4.3 and 1.4.4, measured).
+ * Settles a test callback as plain Bun settles it.
  */
 export function settleTestCallback(values: unknown[], arity: number, call: (args: unknown[]) => unknown): unknown {
   if (arity <= values.length) return call(values);
@@ -147,7 +151,11 @@ export function traceTests<
       rootCtx().span(label, async (ctx) => {
         writeDescribeTag(ctx.tag, describePath);
         try {
-          await als.run(ctx, () => settleTestCallback(values, arity, call));
+          if (arity <= values.length) {
+            await als.run(ctx, call, values);
+          } else {
+            await als.run(ctx, settleTestCallback, values, arity, call);
+          }
           return ctx.ok(undefined);
         } catch (error) {
           if (isExpectError(error)) ctx.err(error);
@@ -157,11 +165,34 @@ export function traceTests<
   };
 }
 
-/** Runs each describe callback with its registered ancestry on the describe stack, so its tests record the full path. */
+function stackMatchesPrefix(stack: readonly string[], prefix: readonly string[]): boolean {
+  if (stack.length !== prefix.length) return false;
+  for (let i = 0; i < prefix.length; i += 1) {
+    if (stack[i] !== prefix[i]) return false;
+  }
+  return true;
+}
+
+/**
+ * Runs each describe callback with its registered ancestry on the describe stack.
+ * Fast-paths synchronous in-order `describe` nesting with in-place `push`/`pop` (zero `splice` allocations).
+ */
 export function trackDescribes(describeStack: string[]): (label: string) => CallbackRun {
   return (label) => {
-    const registeredPath = [...describeStack, label];
+    const prefix = describeStack.length === 0 ? null : describeStack.slice();
     return (values, _arity, call) => {
+      if (
+        (prefix === null && describeStack.length === 0) ||
+        (prefix !== null && stackMatchesPrefix(describeStack, prefix))
+      ) {
+        describeStack.push(label);
+        try {
+          return call(values);
+        } finally {
+          describeStack.pop();
+        }
+      }
+      const registeredPath = prefix === null ? [label] : [...prefix, label];
       const previous = describeStack.splice(0, describeStack.length, ...registeredPath);
       try {
         return call(values);
