@@ -1,4 +1,4 @@
-import { lstatSync, readdirSync, readFileSync } from 'node:fs';
+import { type Dirent, lstatSync, readdirSync, readFileSync } from 'node:fs';
 import { readdir, readFile } from 'node:fs/promises';
 import { dirname, join, normalize, relative, sep } from 'node:path';
 import type { Result } from '../errors.js';
@@ -9,7 +9,6 @@ import {
   type FingerprintReader,
   type KeepReason,
   LEGACY_MARKERS,
-  LEGACY_SCRIPT_NAME,
   RECENT_USE_MS,
   type Retained,
   type RetentionError,
@@ -31,6 +30,7 @@ export interface Unit {
   /** When Cargo last started compiling the unit (`invoked.timestamp`), and last wrote its hash file. */
   readonly invoked: number;
   readonly hashed: number;
+  slot: number;
 }
 
 export interface Meta {
@@ -79,6 +79,41 @@ const KEEP_PRIORITY: readonly KeepReason[] = [
 ];
 
 const EMPTY_UNITS: readonly Unit[] = [];
+
+function hasLegacyScriptSuffix(pkg: string): boolean {
+  const len = pkg.length;
+  return len >= 17 && pkg.charCodeAt(len - 17) === 0x2d && isHex16(pkg.slice(len - 16));
+}
+
+function normalizeUnderscore(s: string): string {
+  return s.includes('-') ? s.replaceAll('-', '_') : s;
+}
+
+/**
+ * Look up whether `target` exists as a regular file in lexicographically sorted `files`.
+ * Uses direct linear scan with a 31-bit regular-file mask for small directories (`<= 31` entries)
+ * and binary search for larger directories, avoiding per-directory `Set` allocations.
+ */
+function hasRegularEntry(files: readonly Dirent[], regularMask: number, target: string): boolean {
+  const len = files.length;
+  if (len <= 31) {
+    for (let i = 0; i < len; i += 1) {
+      if ((regularMask & (1 << i)) !== 0 && files[i]?.name === target) return true;
+    }
+    return false;
+  }
+  let lo = 0;
+  let hi = len - 1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >>> 1;
+    const entry = files[mid];
+    if (entry === undefined) break;
+    if (entry.name === target) return entry.isFile();
+    if (entry.name < target) lo = mid + 1;
+    else hi = mid - 1;
+  }
+  return false;
+}
 
 /**
  * @param {string} path
@@ -149,7 +184,7 @@ function mtimeMs(path: string): number | undefined {
  *
  * @param {string} path
  */
-function directoryEntries(path: string) {
+function directoryEntries(path: string): Dirent[] {
   return readdirSync(path, { withFileTypes: true }).sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
 }
 
@@ -211,19 +246,19 @@ export function scanProfile(
   const nestedRoot = dirname(profile);
   const nestedPrefix = relative(nestedRoot, join(profile, 'build')) + sep;
   const profileEntries = directoryEntries(profile);
-  const profileEntryNames = new Set<string>();
   let hasBuildDir = false;
+  let hasLegacyFingerprint = false;
+  let hasLegacyDeps = false;
   for (let i = 0; i < profileEntries.length; i += 1) {
     const pe = profileEntries[i];
     if (pe === undefined) continue;
-    profileEntryNames.add(pe.name);
     if (pe.name === 'build' && pe.isDirectory()) hasBuildDir = true;
+    else if (pe.name === '.fingerprint') hasLegacyFingerprint = true;
+    else if (pe.name === 'deps') hasLegacyDeps = true;
   }
   const legacy: string[] = [];
-  for (let i = 0; i < LEGACY_MARKERS.length; i += 1) {
-    const marker = LEGACY_MARKERS[i];
-    if (marker !== undefined && profileEntryNames.has(marker)) legacy.push(marker);
-  }
+  if (hasLegacyFingerprint) legacy.push(LEGACY_MARKERS[0]);
+  if (hasLegacyDeps) legacy.push(LEGACY_MARKERS[1]);
   const build = join(profile, 'build');
   if (!hasBuildDir) {
     return { ok: false, error: legacy.length > 0 ? legacyOnly(legacy) : 'no build directory' };
@@ -242,7 +277,7 @@ export function scanProfile(
       continue;
     }
     const children = directoryEntries(pkgPath);
-    if (LEGACY_SCRIPT_NAME.test(pkg)) {
+    if (hasLegacyScriptSuffix(pkg)) {
       let hasMetaChild = false;
       for (let cIdx = 0; cIdx < children.length; cIdx += 1) {
         const ch = children[cIdx];
@@ -292,41 +327,30 @@ export function scanProfile(
       }
       const fingerprintDir = join(path, 'fingerprint');
       const files = directoryEntries(fingerprintDir);
-      const regularFiles = new Set<string>();
-      const jsonFileNames: string[] = [];
-      const nonRegularJson = new Set<string>();
+      let regularMask = 0;
+      const jsonIndices: number[] = [];
       for (let fIdx = 0; fIdx < files.length; fIdx += 1) {
         const f = files[fIdx];
         if (f === undefined) continue;
-        if (f.isFile()) regularFiles.add(f.name);
-        if (f.name.endsWith('.json')) {
-          jsonFileNames.push(f.name);
-          if (!f.isFile()) nonRegularJson.add(f.name);
-        }
+        if (f.isFile() && fIdx < 31) regularMask |= 1 << fIdx;
+        if (f.name.endsWith('.json')) jsonIndices.push(fIdx);
       }
-      if (jsonFileNames.length === 0) {
+      if (jsonIndices.length === 0) {
         anomalies.push({ path, reason: 'no-fingerprint' });
         continue;
       }
       let legacyInvokedCached = -1;
-      const getLegacyInvoked = (): number => {
-        if (legacyInvokedCached < 0) {
-          const fpTs = regularFiles.has('invoked.timestamp')
-            ? (mtimeMs(join(fingerprintDir, 'invoked.timestamp')) ?? 0)
-            : 0;
-          const runTs = hasRunDir ? (mtimeMs(join(path, 'run', 'invoked.timestamp')) ?? 0) : 0;
-          legacyInvokedCached = Math.max(fpTs, runTs);
-        }
-        return legacyInvokedCached;
-      };
       const meta: Meta = { profile, pkg, path, units: [] };
-      for (let jIdx = 0; jIdx < jsonFileNames.length; jIdx += 1) {
-        const jsonName = jsonFileNames[jIdx];
-        if (jsonName === undefined) continue;
+      for (let jIdx = 0; jIdx < jsonIndices.length; jIdx += 1) {
+        const fileIdx = jsonIndices[jIdx];
+        if (fileIdx === undefined) continue;
+        const jsonDirent = files[fileIdx];
+        if (jsonDirent === undefined) continue;
+        const jsonName = jsonDirent.name;
         const kind = jsonName.slice(0, -5);
         const jsonPath = join(fingerprintDir, jsonName);
         const hashPath = join(fingerprintDir, kind);
-        if (nonRegularJson.has(jsonName) || !regularFiles.has(kind)) {
+        if (!jsonDirent.isFile() || !hasRegularEntry(files, regularMask, kind)) {
           return { ok: false, error: `unreadable fingerprint ${jsonPath}: it or its hash file is not a regular file` };
         }
         const hash = readFileSync(hashPath, 'utf8');
@@ -357,21 +381,32 @@ export function scanProfile(
           }
         }
         const timestampName = `${kind}.timestamp`;
-        const invoked = regularFiles.has(timestampName)
-          ? (mtimeMs(join(fingerprintDir, timestampName)) ?? 0)
-          : getLegacyInvoked();
+        let invoked: number;
+        if (hasRegularEntry(files, regularMask, timestampName)) {
+          invoked = mtimeMs(join(fingerprintDir, timestampName)) ?? 0;
+        } else {
+          if (legacyInvokedCached < 0) {
+            const fpTs = hasRegularEntry(files, regularMask, 'invoked.timestamp')
+              ? (mtimeMs(join(fingerprintDir, 'invoked.timestamp')) ?? 0)
+              : 0;
+            const runTs = hasRunDir ? (mtimeMs(join(path, 'run', 'invoked.timestamp')) ?? 0) : 0;
+            legacyInvokedCached = Math.max(fpTs, runTs);
+          }
+          invoked = legacyInvokedCached;
+        }
         const hashTime = mtimeMs(hashPath) ?? 0;
         if (invoked > 0 && hashTime - invoked > RECENT_USE_MS) stamped += 1;
         meta.units.push({
           meta,
           kind,
-          kindNorm: kind.replaceAll('-', '_'),
+          kindNorm: normalizeUnderscore(kind),
           hash: hash === '' ? undefined : hash,
           identity: parsedFp.value.identity,
           deps: parsedFp.value.deps,
           lastUse: Math.max(hashTime, invoked),
           invoked,
           hashed: hashTime,
+          slot: 0,
         });
       }
       metas.push(meta);
@@ -462,7 +497,7 @@ export function selectIncremental(
         byProfileSuffix.set(prof, indexUnitsByKindSuffix(profUnits));
       }
     }
-    const suffix = `_${dir.crate.replaceAll('-', '_')}`;
+    const suffix = `_${normalizeUnderscore(dir.crate)}`;
     const candidates = byProfileSuffix.get(dir.profile)?.get(suffix);
     let owned = false;
     if (candidates !== undefined) {
@@ -492,7 +527,10 @@ export function select(metas: readonly Meta[], members: ReadonlySet<string>, now
     if (meta === undefined) continue;
     for (let uIdx = 0; uIdx < meta.units.length; uIdx += 1) {
       const u = meta.units[uIdx];
-      if (u !== undefined) units.push(u);
+      if (u !== undefined) {
+        u.slot = units.length;
+        units.push(u);
+      }
     }
   }
   const byHash = new Map<string, Unit[]>();
@@ -510,13 +548,15 @@ export function select(metas: readonly Meta[], members: ReadonlySet<string>, now
     if (generations === undefined) byIdentity.set(unit.identity, [unit]);
     else generations.push(unit);
   }
-  // Priority rank: 0 = newest-of-identity, 1 = recently-used, 2 = dependency-of-kept, 3 = dangling-dependency
-  const keptRank = new Map<Unit, number>();
+  // Priority rank: 0 = newest-of-identity, 1 = recently-used, 2 = dependency-of-kept, 3 = dangling-dependency, 255 = unkept
+  const keptRank = new Uint8Array(units.length);
+  keptRank.fill(255);
   const pending: Unit[] = [];
   const keep = (unit: Unit, rank: number): void => {
-    const prior = keptRank.get(unit);
-    if (prior === undefined) pending.push(unit);
-    if (prior === undefined || rank < prior) keptRank.set(unit, rank);
+    const slot = unit.slot;
+    const prior = keptRank[slot] ?? 255;
+    if (prior === 255) pending.push(unit);
+    if (rank < prior) keptRank[slot] = rank;
   };
   for (const generations of byIdentity.values()) {
     let newest = Number.NEGATIVE_INFINITY;
@@ -536,7 +576,7 @@ export function select(metas: readonly Meta[], members: ReadonlySet<string>, now
   let suffixIndex: Map<string, Unit[]> | null = null;
   const carriersOf = (name: string): readonly Unit[] => {
     if (suffixIndex === null) suffixIndex = indexUnitsByKindSuffix(units);
-    const suffix = `_${name.replaceAll('-', '_')}`;
+    const suffix = `_${normalizeUnderscore(name)}`;
     return suffixIndex.get(suffix) ?? EMPTY_UNITS;
   };
   for (let unit = pending.pop(); unit !== undefined; unit = pending.pop()) {
@@ -569,8 +609,8 @@ export function select(metas: readonly Meta[], members: ReadonlySet<string>, now
     for (let uIdx = 0; uIdx < meta.units.length; uIdx += 1) {
       const unit = meta.units[uIdx];
       if (unit === undefined) continue;
-      const r = keptRank.get(unit);
-      if (r !== undefined && r < bestRank) bestRank = r;
+      const r = keptRank[unit.slot] ?? 255;
+      if (r < bestRank) bestRank = r;
       if (unit.hash === undefined) hasIncomplete = true;
     }
     const reason: KeepReason | undefined =

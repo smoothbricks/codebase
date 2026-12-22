@@ -11,7 +11,7 @@ interface JsonReader {
   at: number;
 }
 
-const MAX_JSON_DEPTH = 64;
+export const MAX_JSON_DEPTH = 64;
 const INTEGER = /^-?(?:0|[1-9]\d*)$/;
 const NOT_IDENTITY: ReadonlySet<string> = new Set(['deps', 'local', 'rustc']);
 
@@ -20,6 +20,21 @@ const HEX_LUT: readonly string[] = Array.from(
   { length: 256 },
   (_, b) => (HEX_DIGITS[b >>> 4] ?? '0') + (HEX_DIGITS[b & 15] ?? '0'),
 );
+
+/**
+ * ECMA-262 exact `JSON.stringify` fast path for strings: printable ASCII (`0x20..0x7e`) without `"` or `\`
+ * wraps directly in quotes without runtime `JSON.stringify` dispatch; all other strings delegate to `JSON.stringify`.
+ */
+export function quoteJsonString(s: string): string {
+  const len = s.length;
+  for (let i = 0; i < len; i += 1) {
+    const code = s.charCodeAt(i);
+    if (code < 0x20 || code > 0x7e || code === 0x22 || code === 0x5c) {
+      return JSON.stringify(s);
+    }
+  }
+  return `"${s}"`;
+}
 
 /** Fast 16-char lowercase ASCII hex check matching `/^[0-9a-f]{16}$/` without RegExp dispatch. */
 export function isHex16(s: string): boolean {
@@ -211,7 +226,7 @@ function appendCanonical(parts: string[], value: unknown): void {
       parts.push(`n${value}`);
       return;
     case 'string':
-      parts.push(`s${JSON.stringify(value)}`);
+      parts.push(`s${quoteJsonString(value)}`);
       return;
     case 'boolean':
       parts.push(`b${value}`);
@@ -236,7 +251,7 @@ function appendCanonical(parts: string[], value: unknown): void {
         const key = keys[i];
         if (key === undefined) continue;
         if (i > 0) parts.push(',');
-        parts.push(`${JSON.stringify(key)}:`);
+        parts.push(`${quoteJsonString(key)}:`);
         appendCanonical(parts, Reflect.get(value, key));
       }
       parts.push('}');
@@ -282,22 +297,20 @@ export function computeFingerprintIdentity(pkg: string, kind: string, fingerprin
     if (k !== undefined && !NOT_IDENTITY.has(k)) fields.push(k);
   }
   fields.sort();
-  const parts: string[] = [JSON.stringify(pkg), '\u0000', JSON.stringify(kind)];
+  const parts: string[] = [quoteJsonString(pkg), '\u0000', quoteJsonString(kind)];
   for (let i = 0; i < fields.length; i += 1) {
     const field = fields[i];
     if (field === undefined) continue;
     const value: unknown = Reflect.get(fingerprint, field);
     const normalized = field === 'rustflags' && Array.isArray(value) ? withoutSysroot(value) : value;
-    parts.push('\u0000', JSON.stringify(field), '=');
+    parts.push('\u0000', quoteJsonString(field), '=');
     appendCanonical(parts, normalized);
   }
   return parts.join('');
 }
 
-/** The hash file's spelling of a fingerprint hash: its little-endian bytes in hex (Cargo's `util::to_hex`). */
-export function hashText(hash: bigint): string {
-  const lo = Number(hash & 0xffff_ffffn) >>> 0;
-  const hi = Number((hash >> 32n) & 0xffff_ffffn) >>> 0;
+/** Encode two unsigned 32-bit limbs `(lo32, hi32)` of a 64-bit integer into Cargo's 16-char LE hex. */
+export function hashTextLimbs(lo: number, hi: number): string {
   return (
     (HEX_LUT[lo & 0xff] ?? '00') +
     (HEX_LUT[(lo >>> 8) & 0xff] ?? '00') +
@@ -308,4 +321,11 @@ export function hashText(hash: bigint): string {
     (HEX_LUT[(hi >>> 16) & 0xff] ?? '00') +
     (HEX_LUT[(hi >>> 24) & 0xff] ?? '00')
   );
+}
+
+/** The hash file's spelling of a fingerprint hash: its little-endian bytes in hex (Cargo's `util::to_hex`). */
+export function hashText(hash: bigint): string {
+  const lo = Number(hash & 0xffff_ffffn) >>> 0;
+  const hi = Number((hash >> 32n) & 0xffff_ffffn) >>> 0;
+  return hashTextLimbs(lo, hi);
 }

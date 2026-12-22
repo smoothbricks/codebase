@@ -162,8 +162,6 @@ export const REQUIRED_LOCKS = ['.cargo-lock', '.cargo-build-lock'] as const;
 /** Created only by builds that take it (a `cargo check` without `--timings` never does). */
 export const OPTIONAL_LOCKS = ['.cargo-artifact-lock'] as const;
 export const LEGACY_MARKERS = ['.fingerprint', 'deps'] as const;
-/** The old layout's build script directory: `build/<crate>-<hash>`. */
-export const LEGACY_SCRIPT_NAME = /-[0-9a-f]{16}$/;
 export const MANIFEST_NAME = /^([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.json$/;
 export const SECTOR = 512;
 export const PRESSURE_PERCENT = 15;

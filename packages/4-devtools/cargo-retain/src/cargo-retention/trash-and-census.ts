@@ -62,19 +62,36 @@ export function ioError(operation: string, path: string, error: unknown): Retent
 }
 
 /**
- * Iterative filesystem census without following symlinks, recursing on the JS call stack,
- * or issuing redundant `lstat` syscalls on intermediate directories whose `d_type` is already `DT_DIR`.
- *
+ * Pre-unlink snapshot that folds `nlink === 1` files directly into `unsharedBytes` with zero
+ * `${dev}:${ino}` string, `{ seen, nlink, blocks }` object, or `Map` allocations unless `linked` holds prior shared inodes.
+ */
+interface FastTreeCensus {
+  readonly unsharedBytes: number;
+  readonly sharedInodes: Map<string, CountedInode>;
+  readonly unsharedKeysToClear: readonly string[];
+}
+
+/**
  * @param {string} path
  */
-export function censusTree(path: string): Map<string, CountedInode> {
-  const inodes = new Map<string, CountedInode>();
+export function censusTreeFast(path: string, linked?: ReadonlyMap<string, number>): FastTreeCensus {
+  const sharedInodes = new Map<string, CountedInode>();
+  const unsharedKeysToClear: string[] = [];
+  const checkLinked = linked !== undefined && linked.size > 0;
   const rootStats = lstatSync(path);
   if (!rootStats.isDirectory()) {
+    if (rootStats.nlink === 1) {
+      if (checkLinked) {
+        const key = `${rootStats.dev}:${rootStats.ino}`;
+        if (linked.has(key)) unsharedKeysToClear.push(key);
+      }
+      return { unsharedBytes: rootStats.blocks * SECTOR, sharedInodes, unsharedKeysToClear };
+    }
     const key = `${rootStats.dev}:${rootStats.ino}`;
-    inodes.set(key, { seen: 1, nlink: rootStats.nlink, blocks: rootStats.blocks });
-    return inodes;
+    sharedInodes.set(key, { seen: 1, nlink: rootStats.nlink, blocks: rootStats.blocks });
+    return { unsharedBytes: 0, sharedInodes, unsharedKeysToClear };
   }
+  let unsharedBytes = 0;
   const dirStack: string[] = [path];
   while (dirStack.length > 0) {
     const current = dirStack.pop();
@@ -93,13 +110,42 @@ export function censusTree(path: string): Map<string, CountedInode> {
         dirStack.push(childPath);
         continue;
       }
+      if (stats.nlink === 1) {
+        unsharedBytes += stats.blocks * SECTOR;
+        if (checkLinked) {
+          const key = `${stats.dev}:${stats.ino}`;
+          if (linked.has(key)) unsharedKeysToClear.push(key);
+        }
+        continue;
+      }
       const key = `${stats.dev}:${stats.ino}`;
-      const known = inodes.get(key);
-      if (known === undefined) inodes.set(key, { seen: 1, nlink: stats.nlink, blocks: stats.blocks });
+      const known = sharedInodes.get(key);
+      if (known === undefined) sharedInodes.set(key, { seen: 1, nlink: stats.nlink, blocks: stats.blocks });
       else known.seen += 1;
     }
   }
-  return inodes;
+  return { unsharedBytes, sharedInodes, unsharedKeysToClear };
+}
+
+export function commitFastCensus(census: FastTreeCensus, linked?: Map<string, number>): Bytes {
+  if (linked !== undefined) {
+    for (let i = 0; i < census.unsharedKeysToClear.length; i += 1) {
+      const key = census.unsharedKeysToClear[i];
+      if (key !== undefined) linked.delete(key);
+    }
+  }
+  if (census.sharedInodes.size === 0) {
+    return { bytes: census.unsharedBytes, linkedBytes: 0 };
+  }
+  const shared = accountInodes(census.sharedInodes, linked);
+  return { bytes: census.unsharedBytes + shared.bytes, linkedBytes: shared.linkedBytes };
+}
+
+/**
+ * @param {string} path
+ */
+export function measureTreeBytes(path: string): Bytes {
+  return commitFastCensus(censusTreeFast(path));
 }
 
 /**
@@ -143,14 +189,14 @@ export function exactIdentity(dev: number, ino: number): { readonly dev: string;
  * @param {string} path
  */
 function removeTree(path: string, expected: Moved, linked: Map<string, number>): Result<Bytes, 'unproven-trash-entry'> {
-  const inodes = censusTree(path);
   const stats = lstatSync(path);
   const identity = exactIdentity(stats.dev, stats.ino);
   if (!stats.isDirectory() || identity?.dev !== expected.dev || identity?.ino !== expected.ino) {
     return { ok: false, error: 'unproven-trash-entry' };
   }
+  const census = censusTreeFast(path, linked);
   rmSync(path, { recursive: true });
-  return { ok: true, value: accountInodes(inodes, linked) };
+  return { ok: true, value: commitFastCensus(census, linked) };
 }
 
 /**

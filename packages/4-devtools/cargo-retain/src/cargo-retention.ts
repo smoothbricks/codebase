@@ -6,12 +6,15 @@
  * Modularized into `./cargo-retention/`:
  * - `types.ts`: public contracts, constants, and closed `typia` validators
  * - `exact-json.ts`: zero-tuple bigint-exact JSON reader, streaming canonicalizer, and LE hex encoder
- * - `scan-and-select.ts`: O(1) `_`-suffix-indexed unit & incremental graph selection
- * - `trash-and-census.ts`: iterative directory-type-aware inode census and manifest-verified trash purge
- * - `pass-and-report.ts`: flock-gated root/nested pass driver, receipt publication, and reporting
+ * - `fast-fingerprint.ts`: single-pass zero-DOM / zero-`BigInt` Cargo fingerprint scanner
+ * - `scan-and-select.ts`: zero-`Set` directory scan and `Uint8Array`-ranked `_`-suffix unit selection
+ * - `trash-and-census.ts`: `nlink === 1`-specialized inode census and manifest-verified trash purge
+ * - `workspace-schedule.ts`: Cargo metadata resolution, configuration digest, receipt admission, and locks
+ * - `pass-and-report.ts`: flock-gated root/nested pass driver, victim grouping, and reporting
  */
 import typia, { type tags } from 'typia';
 import { computeFingerprintIdentity, hashText, parseExactJson } from './cargo-retention/exact-json.js';
+import { scanCargoFingerprintFast } from './cargo-retention/fast-fingerprint.js';
 import { retainCargoWorkspaceWithReader } from './cargo-retention/pass-and-report.js';
 import type {
   FingerprintLocalEntry,
@@ -88,6 +91,8 @@ export function fingerprintIdentity(pkg: string, kind: string, fingerprint: Carg
 }
 
 function parseFingerprintForScan(pkg: string, kind: string, text: string): Result<ParsedFingerprintRecord, string> {
+  const fast = scanCargoFingerprintFast(pkg, kind, text);
+  if (fast !== null) return { ok: true, value: fast };
   const fp = readCargoFingerprint(text);
   if (!fp.ok) return fp;
   const rawDeps = fp.value.deps;
