@@ -176,20 +176,27 @@ jobs:
           runner.temp }}/repair-build-outputs" --repair-linux-targets "*-linux" --github-output "$GITHUB_OUTPUT"
 
       # Step 16
+      - name: 🧱 Build macOS verification workspace outputs
+        if: steps.version.outputs.mode != 'none'
+        run:
+          smoo github-ci nx-run-many --targets build --configuration production --collect-outputs "${{ runner.temp
+          }}/macos-platform-outputs/verify-build"
+
+      # Step 17
       - name: 🎯 Build macOS cross-target Rust test archives
         if: steps.version.outputs.mode != 'none'
         run:
           smoo github-ci nx-run-many --targets "cargo-cross-test-archive-aarch64-apple-darwin" --collect-outputs "${{
           runner.temp }}/macos-platform-outputs/cross-tests"
 
-      # Step 17
+      # Step 18
       - name: 🐹 Build macOS cross-target Go test binaries
         if: steps.version.outputs.mode != 'none'
         run:
           smoo github-ci nx-run-many --targets "go-cross-test-build-aarch64-apple-darwin" --collect-outputs "${{
           runner.temp }}/macos-platform-outputs/go-tests"
 
-      # Step 18
+      # Step 19
       - name: 📋 Plan macOS platform test manifest
         id: macos-verify-plan
         if: steps.version.outputs.mode != 'none'
@@ -204,7 +211,7 @@ jobs:
           --output "${{ runner.temp }}/macos-platform-outputs/platform-test-manifest.json" --stage-runner "${{
           runner.temp }}/macos-platform-outputs/platform-test-runner.mjs"
 
-      # Step 19
+      # Step 20
       - name: 📎 Upload trace DBs
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -216,21 +223,21 @@ jobs:
           retention-days: 14
           include-hidden-files: true
 
-      # Step 20
+      # Step 21
       - name: ✅ Validate monorepo config (${{ steps.version.outputs.mode }})
         if: steps.version.outputs.mode != 'none'
         run: smoo monorepo validate --projects "${{ steps.version.outputs.projects }}" --repairs-pending
 
       # --- Candidate transfer --------------------------------------------------
 
-      # Step 21
+      # Step 22
       - name: 📦 Bundle validated release state
         run:
           mkdir -p "${{ runner.temp }}/publish-release-state" && git bundle create "${{ runner.temp
           }}/publish-release-state/release-state.bundle" HEAD --tags && git rev-parse HEAD > "${{ runner.temp
           }}/publish-release-state/release-head"
 
-      # Step 22
+      # Step 23
       - name: 📤 Upload validated release state
         if: success()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -240,7 +247,7 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
-      # Step 23
+      # Step 24
       - name: 📤 Upload validated build outputs
         if: steps.version.outputs.mode != 'none'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -251,7 +258,7 @@ jobs:
           retention-days: 1
           include-hidden-files: true
 
-      # Step 24
+      # Step 25
       - name: 📤 Upload supplemental Linux outputs
         if: steps.version.outputs.mode != 'none'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -262,7 +269,7 @@ jobs:
           retention-days: 1
           include-hidden-files: true
 
-      # Step 25
+      # Step 26
       - name: 📤 Upload macOS platform outputs
         if: success()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -273,7 +280,7 @@ jobs:
           retention-days: 1
           include-hidden-files: true
 
-      # Step 26
+      # Step 27
       - name: 📤 Upload repair build outputs
         if: success()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -286,7 +293,7 @@ jobs:
 
       # --- Cleanup ------------------------------------------------------------
 
-      # Step 27
+      # Step 28
       - name: 🧹 Cleanup and cache Nix/devenv
         # success() is default; always() still saves GH Nix cache after a red job.
         if: always()
@@ -351,7 +358,8 @@ jobs:
           runner.temp }}/verify-artifacts/publish-macos-outputs-${{ github.run_id }}/platform-test-manifest.json"
           --source-sha "${{ needs.linux-release-candidate.outputs.release-sha }}" --optional-source-sha "${{ github.sha
           }}" --optional-dir "${{ runner.temp }}/verify-artifacts/publish-macos-outputs-${{ github.run_id }}/current"
-          "${{ runner.temp }}/verify-artifacts/publish-release-outputs-${{ github.run_id }}" "${{ runner.temp
+          "${{ runner.temp }}/verify-artifacts/publish-macos-outputs-${{ github.run_id }}/verify-build" "${{ runner.temp
+          }}/verify-artifacts/publish-release-outputs-${{ github.run_id }}" "${{ runner.temp
           }}/verify-artifacts/publish-macos-outputs-${{ github.run_id }}/cross-tests" "${{ runner.temp
           }}/verify-artifacts/publish-macos-outputs-${{ github.run_id }}/go-tests"
 

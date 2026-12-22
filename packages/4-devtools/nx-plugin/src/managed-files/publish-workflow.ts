@@ -1103,6 +1103,14 @@ function renderLinuxReleaseCandidateSteps(
         `          "${githubExpression('runner.temp')}/macos-platform-outputs" --repair-outputs "${githubExpression('runner.temp')}/repair-build-outputs"${repairLinuxArg} --github-output "$GITHUB_OUTPUT"`,
       );
       if (hasLinuxCrossMacosVerify(options)) {
+        lines.push(
+          '',
+          `      # Step ${stepNumber++}`,
+          '      - name: 🧱 Build macOS verification workspace outputs',
+          "        if: steps.version.outputs.mode != 'none'",
+          '        run:',
+          `          smoo github-ci nx-run-many --targets build ${RELEASE_BUILD_ARGUMENT} --collect-outputs "${githubExpression('runner.temp')}/macos-platform-outputs/verify-build"`,
+        );
         const darwinArchives = (options.crossTestArchives ?? []).filter((a) => a.triple.endsWith('-apple-darwin'));
         const darwinGoManifests = (options.goCrossTestManifests ?? []).filter((m) =>
           m.triple.endsWith('-apple-darwin'),
@@ -1684,7 +1692,7 @@ ${artifactStepLines(options.actionsProvider, '📥 Download Linux-built release 
       - name: 📦 Apply verified build and macOS outputs
         if: ${mode} != 'none'
         working-directory: .
-        run: ./tooling/direnv/github-actions-bootstrap.sh verify-macos-apply --runner "${primaryRunner}" --manifest "${primaryManifest}" --source-sha "${releaseSha}" --optional-source-sha "${githubExpression('github.sha')}" ${macosCurrentArgs} "${temp}/verify-artifacts/publish-release-outputs-${runId}"${
+        run: ./tooling/direnv/github-actions-bootstrap.sh verify-macos-apply --runner "${primaryRunner}" --manifest "${primaryManifest}" --source-sha "${releaseSha}" --optional-source-sha "${githubExpression('github.sha')}" ${macosCurrentArgs} "${primaryArtifact}/verify-build" "${temp}/verify-artifacts/publish-release-outputs-${runId}"${
           (options.crossTestArchives ?? []).some((a) => a.triple.endsWith('-apple-darwin'))
             ? ` "${primaryArtifact}/cross-tests"`
             : ''
