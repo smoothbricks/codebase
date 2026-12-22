@@ -38,6 +38,10 @@ func TestGenerateSpanBufferClassSourceOwnsHotStorageWithoutRuntimeCompilation(t 
 		"enabled(pos,val)",
 		"this._total_values=new BigUint64Array",
 		"this.outcome_enumValues=[\"failure\",\"success\"]",
+		"get _hasParent(){return this._parent!==undefined||this._traceRoot.remoteParent!==undefined;}",
+		"get parent_span_id(){return this._parent?.span_id??this._traceRoot.remoteParent?.span_id??0;}",
+		"get parent_thread_id(){return this._parent?.thread_id??this._traceRoot.remoteParent?.thread_id??0n;}",
+		"copyParentThreadIdTo(dest,offset){if(this._parent){this._parent.copyThreadIdTo(dest,offset);return;}const remote=this._traceRoot.remoteParent;if(remote)new DataView(dest.buffer,dest.byteOffset,dest.byteLength).setBigUint64(offset,remote.thread_id,true);else dest.fill(0,offset,offset+8);}",
 		"getOrCreateOverflow()",
 	} {
 		if !strings.Contains(source, required) {
