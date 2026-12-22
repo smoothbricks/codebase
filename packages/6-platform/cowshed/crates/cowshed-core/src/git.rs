@@ -3421,7 +3421,11 @@ impl GitRepository {
             "identity",
             self.inherit_identity_from(origin.source),
         );
-        tokio::try_join!(prepare, identity)?;
+        // Drain both concurrent git tasks before propagating any refusal so no
+        // spawned git child stays alive writing into the mountpoint during rollback.
+        let (prepare_res, identity_res) = tokio::join!(prepare, identity);
+        prepare_res?;
+        identity_res?;
         Ok(())
     }
 
@@ -3531,12 +3535,15 @@ impl GitRepository {
                 // The full ref, not `--short`: once `<remote>/HEAD` exists, git shortens
                 // `refs/heads/main` to `heads/main`, which names no tracking ref.
                 let read_refs = async {
-                    tokio::try_join!(
+                    let (heads_res, head_res) = tokio::join!(
                         self.ref_tips(&["refs/heads"]),
                         self.run(["symbolic-ref", "--quiet", "HEAD"]),
-                    )
+                    );
+                    Ok::<_, CowshedError>((heads_res?, head_res?))
                 };
-                let (main_remote, (heads, head)) = tokio::try_join!(setup_main_remote, read_refs)?;
+                let (main_remote_res, refs_res) = tokio::join!(setup_main_remote, read_refs);
+                let main_remote = main_remote_res?;
+                let (heads, head) = refs_res?;
                 let branch_exists = heads.contains_key(branch_ref.as_bytes());
                 if !resuming && branch_exists {
                     return Err(CowshedError::conflict(
@@ -3560,7 +3567,7 @@ impl GitRepository {
                 .await?;
                 Ok::<_, CowshedError>((branch, branch_ready, main_remote, Some(carried_heads)))
             } else {
-                let ((branch, branch_ready), main_remote) = tokio::try_join!(
+                let (branch_res, main_remote_res) = tokio::join!(
                     self.workspace_branch_for_initialization(
                         name,
                         "the cloned workspace",
@@ -3568,12 +3575,15 @@ impl GitRepository {
                         resuming,
                     ),
                     setup_main_remote,
-                )?;
+                );
+                let (branch, branch_ready) = branch_res?;
+                let main_remote = main_remote_res?;
                 Ok::<_, CowshedError>((branch, branch_ready, main_remote, None))
             }
         };
-        let (_, (branch, branch_ready, main_remote, carried_heads)) =
-            tokio::try_join!(links, git_prep)?;
+        let (links_res, git_prep_res) = tokio::join!(links, git_prep);
+        links_res?;
+        let (branch, branch_ready, main_remote, carried_heads) = git_prep_res?;
 
         timed_async("fork", "branch", async {
             if branch_ready {
@@ -3674,7 +3684,9 @@ impl GitRepository {
             }
             Ok::<_, CowshedError>(())
         };
-        tokio::try_join!(write_refs, write_head)?;
+        let (refs_res, head_res) = tokio::join!(write_refs, write_head);
+        refs_res?;
+        head_res?;
         Ok(heads)
     }
 
