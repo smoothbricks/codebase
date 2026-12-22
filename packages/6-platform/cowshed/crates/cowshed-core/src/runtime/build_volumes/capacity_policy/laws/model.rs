@@ -165,8 +165,8 @@ pub fn resize_plan(current_46: u64, requested_47: u64, busy_48: bool) -> ResizeD
 }
 
 pub fn law_capacity_policy_check(landing_0: u64, target_1: u64) -> (bool, String) {
-    let a = (ge(adopted_capacity(landing_0, target_1), landing_0)
-        && ge(adopted_capacity(landing_0, target_1), target_1));
+    let __law_cse_0: u64 = adopted_capacity(landing_0, target_1);
+    let a = (ge(__law_cse_0, landing_0) && ge(__law_cse_0, target_1));
     let b = true;
     let sa = show_Bool(&a);
     (sa == show_Bool(&b), sa)

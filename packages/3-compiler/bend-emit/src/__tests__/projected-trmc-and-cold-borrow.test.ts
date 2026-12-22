@@ -175,3 +175,79 @@ int main(void) {
     }
   });
 });
+
+test('Wave 37: DAG-indexed zero-clone Rust & TS corpus tables preserve bit-for-bit enumerated rows', async () => {
+  await withTempDir(async (dir) => {
+    const bendPath = join(dir, 'wave37_corpus.bend');
+    writeFileSync(
+      bendPath,
+      `import Base
+
+type Step is Data:
+  SIdle{}
+  SPush{+v: Nat}
+
+def count_steps(xs: +List<Step>) -> Nat:
+  match xs:
+    case []:
+      0n
+    case _<>t:
+      1n+count_steps(t)
+
+law count_self:
+  for xs: +List<Step>
+  for ys: +List<Step>
+  {Nat.add(count_steps(xs), count_steps(ys)) == Nat.add(count_steps(xs), count_steps(ys)) : Nat}
+
+def count_self(xs, ys):
+  {==}
+`,
+      'utf8',
+    );
+    const book = await checkBendFile(bendPath);
+    const rsMod = book.emit({
+      target: { kind: 'rust-module', modelName: 'wave37_corpus.bend', flags: ['--rust-module'] },
+      functions: ['count_steps'],
+      laws: ['count_self'],
+      cap: 80,
+    });
+    const tsMod = book.emit({
+      target: { kind: 'ts-module', modelName: 'wave37_corpus.bend', flags: ['--ts-module'] },
+      functions: ['count_steps'],
+      laws: ['count_self'],
+      cap: 80,
+    });
+    if (rsMod.kind !== 'module' || tsMod.kind !== 'module') throw new Error('expected modules');
+    expect(rsMod.source).toContain('ROWS.chunks_exact(2)');
+    expect(rsMod.source).toContain('fn __cval_ListStep');
+    expect((rsMod.source.match(/\.clone\(\)/g) ?? []).length).toBe(0);
+    expect(tsMod.source).toContain('__CP_ListStep');
+
+    const tsFile = join(dir, 'wave37_mod.ts');
+    writeFileSync(tsFile, tsMod.source, 'utf8');
+    const loaded = await import(tsFile);
+    expect(loaded.corpus_count_self().length).toBe(80);
+    expect(loaded.check_count_self_definedness().passed).toBe(true);
+
+    const rustc = findTool('rustc');
+    if (rustc !== null) {
+      const rsFile = join(dir, 'wave37.rs');
+      writeFileSync(
+        rsFile,
+        `${rsMod.source}
+fn main() {
+  assert_eq!(corpus_count_self().len(), 80);
+  assert!(check_count_self_definedness().passed());
+}
+`,
+        'utf8',
+      );
+      const binFile = join(dir, 'wave37_bin');
+      const rc = spawnSync(rustc, ['--edition', '2024', '-D', 'warnings', rsFile, '-o', binFile], {
+        encoding: 'utf8',
+      });
+      if (rc.status !== 0) throw new Error(`rustc -D warnings failed:\n${rc.stderr}`);
+      expect(spawnSync(binFile, [], { encoding: 'utf8' }).status).toBe(0);
+    }
+  });
+});

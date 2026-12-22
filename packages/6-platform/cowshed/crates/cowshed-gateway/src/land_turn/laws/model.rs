@@ -2015,536 +2015,124 @@ impl LawStats {
     }
 }
 
+fn __clist_idx<T>(xs: &[u16], mk: fn(usize) -> T) -> Rc<List<T>> {
+    let mut l = Rc::new(List::Nil);
+    for &i in xs.iter().rev() {
+        l = Rc::new(List::Con(mk(i as usize), l));
+    }
+    l
+}
+
+fn __cval_ListOp(i: usize) -> Rc<List<Op>> {
+    match i {
+        0 => Rc::new(List::Nil),
+        1 => __clist_idx(&[0], __cval_Op),
+        2 => __clist_idx(&[1], __cval_Op),
+        3 => __clist_idx(&[2], __cval_Op),
+        4 => __clist_idx(&[3], __cval_Op),
+        5 => __clist_idx(&[0, 0], __cval_Op),
+        6 => __clist_idx(&[0, 1], __cval_Op),
+        7 => __clist_idx(&[0, 2], __cval_Op),
+        8 => __clist_idx(&[0, 3], __cval_Op),
+        9 => __clist_idx(&[1, 0], __cval_Op),
+        10 => __clist_idx(&[1, 1], __cval_Op),
+        11 => __clist_idx(&[1, 2], __cval_Op),
+        12 => __clist_idx(&[1, 3], __cval_Op),
+        13 => __clist_idx(&[2, 0], __cval_Op),
+        14 => __clist_idx(&[2, 1], __cval_Op),
+        15 => __clist_idx(&[2, 2], __cval_Op),
+        16 => __clist_idx(&[2, 3], __cval_Op),
+        17 => __clist_idx(&[3, 0], __cval_Op),
+        18 => __clist_idx(&[3, 1], __cval_Op),
+        19 => __clist_idx(&[3, 2], __cval_Op),
+        20 => __clist_idx(&[3, 3], __cval_Op),
+        21 => __clist_idx(&[0, 0, 0], __cval_Op),
+        22 => __clist_idx(&[0, 0, 1], __cval_Op),
+        23 => __clist_idx(&[0, 0, 2], __cval_Op),
+        24 => __clist_idx(&[0, 0, 3], __cval_Op),
+        25 => __clist_idx(&[0, 1, 0], __cval_Op),
+        26 => __clist_idx(&[0, 1, 1], __cval_Op),
+        27 => __clist_idx(&[0, 1, 2], __cval_Op),
+        28 => __clist_idx(&[0, 1, 3], __cval_Op),
+        29 => __clist_idx(&[0, 2, 0], __cval_Op),
+        30 => __clist_idx(&[0, 2, 1], __cval_Op),
+        31 => __clist_idx(&[0, 2, 2], __cval_Op),
+        32 => __clist_idx(&[0, 2, 3], __cval_Op),
+        33 => __clist_idx(&[0, 3, 0], __cval_Op),
+        34 => __clist_idx(&[0, 3, 1], __cval_Op),
+        35 => __clist_idx(&[0, 3, 2], __cval_Op),
+        36 => __clist_idx(&[0, 3, 3], __cval_Op),
+        37 => __clist_idx(&[1, 0, 0], __cval_Op),
+        38 => __clist_idx(&[1, 0, 1], __cval_Op),
+        39 => __clist_idx(&[1, 0, 2], __cval_Op),
+        40 => __clist_idx(&[1, 0, 3], __cval_Op),
+        41 => __clist_idx(&[1, 1, 0], __cval_Op),
+        42 => __clist_idx(&[1, 1, 1], __cval_Op),
+        43 => __clist_idx(&[1, 1, 2], __cval_Op),
+        44 => __clist_idx(&[1, 1, 3], __cval_Op),
+        45 => __clist_idx(&[1, 2, 0], __cval_Op),
+        46 => __clist_idx(&[1, 2, 1], __cval_Op),
+        47 => __clist_idx(&[1, 2, 2], __cval_Op),
+        48 => __clist_idx(&[1, 2, 3], __cval_Op),
+        49 => __clist_idx(&[1, 3, 0], __cval_Op),
+        50 => __clist_idx(&[1, 3, 1], __cval_Op),
+        51 => __clist_idx(&[1, 3, 2], __cval_Op),
+        52 => __clist_idx(&[1, 3, 3], __cval_Op),
+        53 => __clist_idx(&[2, 0, 0], __cval_Op),
+        54 => __clist_idx(&[2, 0, 1], __cval_Op),
+        55 => __clist_idx(&[2, 0, 2], __cval_Op),
+        56 => __clist_idx(&[2, 0, 3], __cval_Op),
+        57 => __clist_idx(&[2, 1, 0], __cval_Op),
+        58 => __clist_idx(&[2, 1, 1], __cval_Op),
+        59 => __clist_idx(&[2, 1, 2], __cval_Op),
+        60 => __clist_idx(&[2, 1, 3], __cval_Op),
+        61 => __clist_idx(&[2, 2, 0], __cval_Op),
+        62 => __clist_idx(&[2, 2, 1], __cval_Op),
+        63 => __clist_idx(&[2, 2, 2], __cval_Op),
+        64 => __clist_idx(&[2, 2, 3], __cval_Op),
+        65 => __clist_idx(&[2, 3, 0], __cval_Op),
+        66 => __clist_idx(&[2, 3, 1], __cval_Op),
+        67 => __clist_idx(&[2, 3, 2], __cval_Op),
+        68 => __clist_idx(&[2, 3, 3], __cval_Op),
+        69 => __clist_idx(&[3, 0, 0], __cval_Op),
+        70 => __clist_idx(&[3, 0, 1], __cval_Op),
+        71 => __clist_idx(&[3, 0, 2], __cval_Op),
+        72 => __clist_idx(&[3, 0, 3], __cval_Op),
+        73 => __clist_idx(&[3, 1, 0], __cval_Op),
+        74 => __clist_idx(&[3, 1, 1], __cval_Op),
+        75 => __clist_idx(&[3, 1, 2], __cval_Op),
+        76 => __clist_idx(&[3, 1, 3], __cval_Op),
+        77 => __clist_idx(&[3, 2, 0], __cval_Op),
+        78 => __clist_idx(&[3, 2, 1], __cval_Op),
+        79 => __clist_idx(&[3, 2, 2], __cval_Op),
+        80 => __clist_idx(&[3, 2, 3], __cval_Op),
+        81 => __clist_idx(&[3, 3, 0], __cval_Op),
+        82 => __clist_idx(&[3, 3, 1], __cval_Op),
+        83 => __clist_idx(&[3, 3, 2], __cval_Op),
+        _ => __clist_idx(&[3, 3, 3], __cval_Op),
+    }
+}
+
+fn __cval_Op(i: usize) -> Op {
+    match i {
+        0 => Op::TAsk(0u64, false),
+        1 => Op::TBind(0u64, 0u64),
+        2 => Op::TExit(0u64, 0u64),
+        _ => Op::TLeave(0u64),
+    }
+}
+
 /// one_holder_check (proven): 85 enumerated cases.
 pub fn corpus_one_holder_check() -> Vec<(Rc<List<Op>>,)> {
-    vec![
-        (Rc::new(List::Nil),),
-        (Rc::new(List::Con(
-            Op::TAsk(0u64, false),
-            Rc::new(List::Nil),
-        )),),
-        (Rc::new(List::Con(
-            Op::TBind(0u64, 0u64),
-            Rc::new(List::Nil),
-        )),),
-        (Rc::new(List::Con(
-            Op::TExit(0u64, 0u64),
-            Rc::new(List::Nil),
-        )),),
-        (Rc::new(List::Con(Op::TLeave(0u64), Rc::new(List::Nil))),),
-        (Rc::new(List::Con(
-            Op::TAsk(0u64, false),
-            Rc::new(List::Con(Op::TAsk(0u64, false), Rc::new(List::Nil))),
-        )),),
-        (Rc::new(List::Con(
-            Op::TAsk(0u64, false),
-            Rc::new(List::Con(Op::TBind(0u64, 0u64), Rc::new(List::Nil))),
-        )),),
-        (Rc::new(List::Con(
-            Op::TAsk(0u64, false),
-            Rc::new(List::Con(Op::TExit(0u64, 0u64), Rc::new(List::Nil))),
-        )),),
-        (Rc::new(List::Con(
-            Op::TAsk(0u64, false),
-            Rc::new(List::Con(Op::TLeave(0u64), Rc::new(List::Nil))),
-        )),),
-        (Rc::new(List::Con(
-            Op::TBind(0u64, 0u64),
-            Rc::new(List::Con(Op::TAsk(0u64, false), Rc::new(List::Nil))),
-        )),),
-        (Rc::new(List::Con(
-            Op::TBind(0u64, 0u64),
-            Rc::new(List::Con(Op::TBind(0u64, 0u64), Rc::new(List::Nil))),
-        )),),
-        (Rc::new(List::Con(
-            Op::TBind(0u64, 0u64),
-            Rc::new(List::Con(Op::TExit(0u64, 0u64), Rc::new(List::Nil))),
-        )),),
-        (Rc::new(List::Con(
-            Op::TBind(0u64, 0u64),
-            Rc::new(List::Con(Op::TLeave(0u64), Rc::new(List::Nil))),
-        )),),
-        (Rc::new(List::Con(
-            Op::TExit(0u64, 0u64),
-            Rc::new(List::Con(Op::TAsk(0u64, false), Rc::new(List::Nil))),
-        )),),
-        (Rc::new(List::Con(
-            Op::TExit(0u64, 0u64),
-            Rc::new(List::Con(Op::TBind(0u64, 0u64), Rc::new(List::Nil))),
-        )),),
-        (Rc::new(List::Con(
-            Op::TExit(0u64, 0u64),
-            Rc::new(List::Con(Op::TExit(0u64, 0u64), Rc::new(List::Nil))),
-        )),),
-        (Rc::new(List::Con(
-            Op::TExit(0u64, 0u64),
-            Rc::new(List::Con(Op::TLeave(0u64), Rc::new(List::Nil))),
-        )),),
-        (Rc::new(List::Con(
-            Op::TLeave(0u64),
-            Rc::new(List::Con(Op::TAsk(0u64, false), Rc::new(List::Nil))),
-        )),),
-        (Rc::new(List::Con(
-            Op::TLeave(0u64),
-            Rc::new(List::Con(Op::TBind(0u64, 0u64), Rc::new(List::Nil))),
-        )),),
-        (Rc::new(List::Con(
-            Op::TLeave(0u64),
-            Rc::new(List::Con(Op::TExit(0u64, 0u64), Rc::new(List::Nil))),
-        )),),
-        (Rc::new(List::Con(
-            Op::TLeave(0u64),
-            Rc::new(List::Con(Op::TLeave(0u64), Rc::new(List::Nil))),
-        )),),
-        (Rc::new(List::Con(
-            Op::TAsk(0u64, false),
-            Rc::new(List::Con(
-                Op::TAsk(0u64, false),
-                Rc::new(List::Con(Op::TAsk(0u64, false), Rc::new(List::Nil))),
-            )),
-        )),),
-        (Rc::new(List::Con(
-            Op::TAsk(0u64, false),
-            Rc::new(List::Con(
-                Op::TAsk(0u64, false),
-                Rc::new(List::Con(Op::TBind(0u64, 0u64), Rc::new(List::Nil))),
-            )),
-        )),),
-        (Rc::new(List::Con(
-            Op::TAsk(0u64, false),
-            Rc::new(List::Con(
-                Op::TAsk(0u64, false),
-                Rc::new(List::Con(Op::TExit(0u64, 0u64), Rc::new(List::Nil))),
-            )),
-        )),),
-        (Rc::new(List::Con(
-            Op::TAsk(0u64, false),
-            Rc::new(List::Con(
-                Op::TAsk(0u64, false),
-                Rc::new(List::Con(Op::TLeave(0u64), Rc::new(List::Nil))),
-            )),
-        )),),
-        (Rc::new(List::Con(
-            Op::TAsk(0u64, false),
-            Rc::new(List::Con(
-                Op::TBind(0u64, 0u64),
-                Rc::new(List::Con(Op::TAsk(0u64, false), Rc::new(List::Nil))),
-            )),
-        )),),
-        (Rc::new(List::Con(
-            Op::TAsk(0u64, false),
-            Rc::new(List::Con(
-                Op::TBind(0u64, 0u64),
-                Rc::new(List::Con(Op::TBind(0u64, 0u64), Rc::new(List::Nil))),
-            )),
-        )),),
-        (Rc::new(List::Con(
-            Op::TAsk(0u64, false),
-            Rc::new(List::Con(
-                Op::TBind(0u64, 0u64),
-                Rc::new(List::Con(Op::TExit(0u64, 0u64), Rc::new(List::Nil))),
-            )),
-        )),),
-        (Rc::new(List::Con(
-            Op::TAsk(0u64, false),
-            Rc::new(List::Con(
-                Op::TBind(0u64, 0u64),
-                Rc::new(List::Con(Op::TLeave(0u64), Rc::new(List::Nil))),
-            )),
-        )),),
-        (Rc::new(List::Con(
-            Op::TAsk(0u64, false),
-            Rc::new(List::Con(
-                Op::TExit(0u64, 0u64),
-                Rc::new(List::Con(Op::TAsk(0u64, false), Rc::new(List::Nil))),
-            )),
-        )),),
-        (Rc::new(List::Con(
-            Op::TAsk(0u64, false),
-            Rc::new(List::Con(
-                Op::TExit(0u64, 0u64),
-                Rc::new(List::Con(Op::TBind(0u64, 0u64), Rc::new(List::Nil))),
-            )),
-        )),),
-        (Rc::new(List::Con(
-            Op::TAsk(0u64, false),
-            Rc::new(List::Con(
-                Op::TExit(0u64, 0u64),
-                Rc::new(List::Con(Op::TExit(0u64, 0u64), Rc::new(List::Nil))),
-            )),
-        )),),
-        (Rc::new(List::Con(
-            Op::TAsk(0u64, false),
-            Rc::new(List::Con(
-                Op::TExit(0u64, 0u64),
-                Rc::new(List::Con(Op::TLeave(0u64), Rc::new(List::Nil))),
-            )),
-        )),),
-        (Rc::new(List::Con(
-            Op::TAsk(0u64, false),
-            Rc::new(List::Con(
-                Op::TLeave(0u64),
-                Rc::new(List::Con(Op::TAsk(0u64, false), Rc::new(List::Nil))),
-            )),
-        )),),
-        (Rc::new(List::Con(
-            Op::TAsk(0u64, false),
-            Rc::new(List::Con(
-                Op::TLeave(0u64),
-                Rc::new(List::Con(Op::TBind(0u64, 0u64), Rc::new(List::Nil))),
-            )),
-        )),),
-        (Rc::new(List::Con(
-            Op::TAsk(0u64, false),
-            Rc::new(List::Con(
-                Op::TLeave(0u64),
-                Rc::new(List::Con(Op::TExit(0u64, 0u64), Rc::new(List::Nil))),
-            )),
-        )),),
-        (Rc::new(List::Con(
-            Op::TAsk(0u64, false),
-            Rc::new(List::Con(
-                Op::TLeave(0u64),
-                Rc::new(List::Con(Op::TLeave(0u64), Rc::new(List::Nil))),
-            )),
-        )),),
-        (Rc::new(List::Con(
-            Op::TBind(0u64, 0u64),
-            Rc::new(List::Con(
-                Op::TAsk(0u64, false),
-                Rc::new(List::Con(Op::TAsk(0u64, false), Rc::new(List::Nil))),
-            )),
-        )),),
-        (Rc::new(List::Con(
-            Op::TBind(0u64, 0u64),
-            Rc::new(List::Con(
-                Op::TAsk(0u64, false),
-                Rc::new(List::Con(Op::TBind(0u64, 0u64), Rc::new(List::Nil))),
-            )),
-        )),),
-        (Rc::new(List::Con(
-            Op::TBind(0u64, 0u64),
-            Rc::new(List::Con(
-                Op::TAsk(0u64, false),
-                Rc::new(List::Con(Op::TExit(0u64, 0u64), Rc::new(List::Nil))),
-            )),
-        )),),
-        (Rc::new(List::Con(
-            Op::TBind(0u64, 0u64),
-            Rc::new(List::Con(
-                Op::TAsk(0u64, false),
-                Rc::new(List::Con(Op::TLeave(0u64), Rc::new(List::Nil))),
-            )),
-        )),),
-        (Rc::new(List::Con(
-            Op::TBind(0u64, 0u64),
-            Rc::new(List::Con(
-                Op::TBind(0u64, 0u64),
-                Rc::new(List::Con(Op::TAsk(0u64, false), Rc::new(List::Nil))),
-            )),
-        )),),
-        (Rc::new(List::Con(
-            Op::TBind(0u64, 0u64),
-            Rc::new(List::Con(
-                Op::TBind(0u64, 0u64),
-                Rc::new(List::Con(Op::TBind(0u64, 0u64), Rc::new(List::Nil))),
-            )),
-        )),),
-        (Rc::new(List::Con(
-            Op::TBind(0u64, 0u64),
-            Rc::new(List::Con(
-                Op::TBind(0u64, 0u64),
-                Rc::new(List::Con(Op::TExit(0u64, 0u64), Rc::new(List::Nil))),
-            )),
-        )),),
-        (Rc::new(List::Con(
-            Op::TBind(0u64, 0u64),
-            Rc::new(List::Con(
-                Op::TBind(0u64, 0u64),
-                Rc::new(List::Con(Op::TLeave(0u64), Rc::new(List::Nil))),
-            )),
-        )),),
-        (Rc::new(List::Con(
-            Op::TBind(0u64, 0u64),
-            Rc::new(List::Con(
-                Op::TExit(0u64, 0u64),
-                Rc::new(List::Con(Op::TAsk(0u64, false), Rc::new(List::Nil))),
-            )),
-        )),),
-        (Rc::new(List::Con(
-            Op::TBind(0u64, 0u64),
-            Rc::new(List::Con(
-                Op::TExit(0u64, 0u64),
-                Rc::new(List::Con(Op::TBind(0u64, 0u64), Rc::new(List::Nil))),
-            )),
-        )),),
-        (Rc::new(List::Con(
-            Op::TBind(0u64, 0u64),
-            Rc::new(List::Con(
-                Op::TExit(0u64, 0u64),
-                Rc::new(List::Con(Op::TExit(0u64, 0u64), Rc::new(List::Nil))),
-            )),
-        )),),
-        (Rc::new(List::Con(
-            Op::TBind(0u64, 0u64),
-            Rc::new(List::Con(
-                Op::TExit(0u64, 0u64),
-                Rc::new(List::Con(Op::TLeave(0u64), Rc::new(List::Nil))),
-            )),
-        )),),
-        (Rc::new(List::Con(
-            Op::TBind(0u64, 0u64),
-            Rc::new(List::Con(
-                Op::TLeave(0u64),
-                Rc::new(List::Con(Op::TAsk(0u64, false), Rc::new(List::Nil))),
-            )),
-        )),),
-        (Rc::new(List::Con(
-            Op::TBind(0u64, 0u64),
-            Rc::new(List::Con(
-                Op::TLeave(0u64),
-                Rc::new(List::Con(Op::TBind(0u64, 0u64), Rc::new(List::Nil))),
-            )),
-        )),),
-        (Rc::new(List::Con(
-            Op::TBind(0u64, 0u64),
-            Rc::new(List::Con(
-                Op::TLeave(0u64),
-                Rc::new(List::Con(Op::TExit(0u64, 0u64), Rc::new(List::Nil))),
-            )),
-        )),),
-        (Rc::new(List::Con(
-            Op::TBind(0u64, 0u64),
-            Rc::new(List::Con(
-                Op::TLeave(0u64),
-                Rc::new(List::Con(Op::TLeave(0u64), Rc::new(List::Nil))),
-            )),
-        )),),
-        (Rc::new(List::Con(
-            Op::TExit(0u64, 0u64),
-            Rc::new(List::Con(
-                Op::TAsk(0u64, false),
-                Rc::new(List::Con(Op::TAsk(0u64, false), Rc::new(List::Nil))),
-            )),
-        )),),
-        (Rc::new(List::Con(
-            Op::TExit(0u64, 0u64),
-            Rc::new(List::Con(
-                Op::TAsk(0u64, false),
-                Rc::new(List::Con(Op::TBind(0u64, 0u64), Rc::new(List::Nil))),
-            )),
-        )),),
-        (Rc::new(List::Con(
-            Op::TExit(0u64, 0u64),
-            Rc::new(List::Con(
-                Op::TAsk(0u64, false),
-                Rc::new(List::Con(Op::TExit(0u64, 0u64), Rc::new(List::Nil))),
-            )),
-        )),),
-        (Rc::new(List::Con(
-            Op::TExit(0u64, 0u64),
-            Rc::new(List::Con(
-                Op::TAsk(0u64, false),
-                Rc::new(List::Con(Op::TLeave(0u64), Rc::new(List::Nil))),
-            )),
-        )),),
-        (Rc::new(List::Con(
-            Op::TExit(0u64, 0u64),
-            Rc::new(List::Con(
-                Op::TBind(0u64, 0u64),
-                Rc::new(List::Con(Op::TAsk(0u64, false), Rc::new(List::Nil))),
-            )),
-        )),),
-        (Rc::new(List::Con(
-            Op::TExit(0u64, 0u64),
-            Rc::new(List::Con(
-                Op::TBind(0u64, 0u64),
-                Rc::new(List::Con(Op::TBind(0u64, 0u64), Rc::new(List::Nil))),
-            )),
-        )),),
-        (Rc::new(List::Con(
-            Op::TExit(0u64, 0u64),
-            Rc::new(List::Con(
-                Op::TBind(0u64, 0u64),
-                Rc::new(List::Con(Op::TExit(0u64, 0u64), Rc::new(List::Nil))),
-            )),
-        )),),
-        (Rc::new(List::Con(
-            Op::TExit(0u64, 0u64),
-            Rc::new(List::Con(
-                Op::TBind(0u64, 0u64),
-                Rc::new(List::Con(Op::TLeave(0u64), Rc::new(List::Nil))),
-            )),
-        )),),
-        (Rc::new(List::Con(
-            Op::TExit(0u64, 0u64),
-            Rc::new(List::Con(
-                Op::TExit(0u64, 0u64),
-                Rc::new(List::Con(Op::TAsk(0u64, false), Rc::new(List::Nil))),
-            )),
-        )),),
-        (Rc::new(List::Con(
-            Op::TExit(0u64, 0u64),
-            Rc::new(List::Con(
-                Op::TExit(0u64, 0u64),
-                Rc::new(List::Con(Op::TBind(0u64, 0u64), Rc::new(List::Nil))),
-            )),
-        )),),
-        (Rc::new(List::Con(
-            Op::TExit(0u64, 0u64),
-            Rc::new(List::Con(
-                Op::TExit(0u64, 0u64),
-                Rc::new(List::Con(Op::TExit(0u64, 0u64), Rc::new(List::Nil))),
-            )),
-        )),),
-        (Rc::new(List::Con(
-            Op::TExit(0u64, 0u64),
-            Rc::new(List::Con(
-                Op::TExit(0u64, 0u64),
-                Rc::new(List::Con(Op::TLeave(0u64), Rc::new(List::Nil))),
-            )),
-        )),),
-        (Rc::new(List::Con(
-            Op::TExit(0u64, 0u64),
-            Rc::new(List::Con(
-                Op::TLeave(0u64),
-                Rc::new(List::Con(Op::TAsk(0u64, false), Rc::new(List::Nil))),
-            )),
-        )),),
-        (Rc::new(List::Con(
-            Op::TExit(0u64, 0u64),
-            Rc::new(List::Con(
-                Op::TLeave(0u64),
-                Rc::new(List::Con(Op::TBind(0u64, 0u64), Rc::new(List::Nil))),
-            )),
-        )),),
-        (Rc::new(List::Con(
-            Op::TExit(0u64, 0u64),
-            Rc::new(List::Con(
-                Op::TLeave(0u64),
-                Rc::new(List::Con(Op::TExit(0u64, 0u64), Rc::new(List::Nil))),
-            )),
-        )),),
-        (Rc::new(List::Con(
-            Op::TExit(0u64, 0u64),
-            Rc::new(List::Con(
-                Op::TLeave(0u64),
-                Rc::new(List::Con(Op::TLeave(0u64), Rc::new(List::Nil))),
-            )),
-        )),),
-        (Rc::new(List::Con(
-            Op::TLeave(0u64),
-            Rc::new(List::Con(
-                Op::TAsk(0u64, false),
-                Rc::new(List::Con(Op::TAsk(0u64, false), Rc::new(List::Nil))),
-            )),
-        )),),
-        (Rc::new(List::Con(
-            Op::TLeave(0u64),
-            Rc::new(List::Con(
-                Op::TAsk(0u64, false),
-                Rc::new(List::Con(Op::TBind(0u64, 0u64), Rc::new(List::Nil))),
-            )),
-        )),),
-        (Rc::new(List::Con(
-            Op::TLeave(0u64),
-            Rc::new(List::Con(
-                Op::TAsk(0u64, false),
-                Rc::new(List::Con(Op::TExit(0u64, 0u64), Rc::new(List::Nil))),
-            )),
-        )),),
-        (Rc::new(List::Con(
-            Op::TLeave(0u64),
-            Rc::new(List::Con(
-                Op::TAsk(0u64, false),
-                Rc::new(List::Con(Op::TLeave(0u64), Rc::new(List::Nil))),
-            )),
-        )),),
-        (Rc::new(List::Con(
-            Op::TLeave(0u64),
-            Rc::new(List::Con(
-                Op::TBind(0u64, 0u64),
-                Rc::new(List::Con(Op::TAsk(0u64, false), Rc::new(List::Nil))),
-            )),
-        )),),
-        (Rc::new(List::Con(
-            Op::TLeave(0u64),
-            Rc::new(List::Con(
-                Op::TBind(0u64, 0u64),
-                Rc::new(List::Con(Op::TBind(0u64, 0u64), Rc::new(List::Nil))),
-            )),
-        )),),
-        (Rc::new(List::Con(
-            Op::TLeave(0u64),
-            Rc::new(List::Con(
-                Op::TBind(0u64, 0u64),
-                Rc::new(List::Con(Op::TExit(0u64, 0u64), Rc::new(List::Nil))),
-            )),
-        )),),
-        (Rc::new(List::Con(
-            Op::TLeave(0u64),
-            Rc::new(List::Con(
-                Op::TBind(0u64, 0u64),
-                Rc::new(List::Con(Op::TLeave(0u64), Rc::new(List::Nil))),
-            )),
-        )),),
-        (Rc::new(List::Con(
-            Op::TLeave(0u64),
-            Rc::new(List::Con(
-                Op::TExit(0u64, 0u64),
-                Rc::new(List::Con(Op::TAsk(0u64, false), Rc::new(List::Nil))),
-            )),
-        )),),
-        (Rc::new(List::Con(
-            Op::TLeave(0u64),
-            Rc::new(List::Con(
-                Op::TExit(0u64, 0u64),
-                Rc::new(List::Con(Op::TBind(0u64, 0u64), Rc::new(List::Nil))),
-            )),
-        )),),
-        (Rc::new(List::Con(
-            Op::TLeave(0u64),
-            Rc::new(List::Con(
-                Op::TExit(0u64, 0u64),
-                Rc::new(List::Con(Op::TExit(0u64, 0u64), Rc::new(List::Nil))),
-            )),
-        )),),
-        (Rc::new(List::Con(
-            Op::TLeave(0u64),
-            Rc::new(List::Con(
-                Op::TExit(0u64, 0u64),
-                Rc::new(List::Con(Op::TLeave(0u64), Rc::new(List::Nil))),
-            )),
-        )),),
-        (Rc::new(List::Con(
-            Op::TLeave(0u64),
-            Rc::new(List::Con(
-                Op::TLeave(0u64),
-                Rc::new(List::Con(Op::TAsk(0u64, false), Rc::new(List::Nil))),
-            )),
-        )),),
-        (Rc::new(List::Con(
-            Op::TLeave(0u64),
-            Rc::new(List::Con(
-                Op::TLeave(0u64),
-                Rc::new(List::Con(Op::TBind(0u64, 0u64), Rc::new(List::Nil))),
-            )),
-        )),),
-        (Rc::new(List::Con(
-            Op::TLeave(0u64),
-            Rc::new(List::Con(
-                Op::TLeave(0u64),
-                Rc::new(List::Con(Op::TExit(0u64, 0u64), Rc::new(List::Nil))),
-            )),
-        )),),
-        (Rc::new(List::Con(
-            Op::TLeave(0u64),
-            Rc::new(List::Con(
-                Op::TLeave(0u64),
-                Rc::new(List::Con(Op::TLeave(0u64), Rc::new(List::Nil))),
-            )),
-        )),),
-    ]
+    const ROWS: &[u16] = &[
+        0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24,
+        25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47,
+        48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70,
+        71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84,
+    ];
+    ROWS.chunks_exact(1)
+        .map(|r| (__cval_ListOp(r[0] as usize),))
+        .collect()
 }
 /// one_holder_check's seed and draw size: the same stream every target draws.
 pub const SEED_ONE_HOLDER_CHECK: u64 = 1000003;
@@ -2588,534 +2176,15 @@ pub fn check_one_holder_check_definedness() -> LawStats {
 
 /// fifo_check (proven): 85 enumerated cases.
 pub fn corpus_fifo_check() -> Vec<(Rc<List<Op>>,)> {
-    vec![
-        (Rc::new(List::Nil),),
-        (Rc::new(List::Con(
-            Op::TAsk(0u64, false),
-            Rc::new(List::Nil),
-        )),),
-        (Rc::new(List::Con(
-            Op::TBind(0u64, 0u64),
-            Rc::new(List::Nil),
-        )),),
-        (Rc::new(List::Con(
-            Op::TExit(0u64, 0u64),
-            Rc::new(List::Nil),
-        )),),
-        (Rc::new(List::Con(Op::TLeave(0u64), Rc::new(List::Nil))),),
-        (Rc::new(List::Con(
-            Op::TAsk(0u64, false),
-            Rc::new(List::Con(Op::TAsk(0u64, false), Rc::new(List::Nil))),
-        )),),
-        (Rc::new(List::Con(
-            Op::TAsk(0u64, false),
-            Rc::new(List::Con(Op::TBind(0u64, 0u64), Rc::new(List::Nil))),
-        )),),
-        (Rc::new(List::Con(
-            Op::TAsk(0u64, false),
-            Rc::new(List::Con(Op::TExit(0u64, 0u64), Rc::new(List::Nil))),
-        )),),
-        (Rc::new(List::Con(
-            Op::TAsk(0u64, false),
-            Rc::new(List::Con(Op::TLeave(0u64), Rc::new(List::Nil))),
-        )),),
-        (Rc::new(List::Con(
-            Op::TBind(0u64, 0u64),
-            Rc::new(List::Con(Op::TAsk(0u64, false), Rc::new(List::Nil))),
-        )),),
-        (Rc::new(List::Con(
-            Op::TBind(0u64, 0u64),
-            Rc::new(List::Con(Op::TBind(0u64, 0u64), Rc::new(List::Nil))),
-        )),),
-        (Rc::new(List::Con(
-            Op::TBind(0u64, 0u64),
-            Rc::new(List::Con(Op::TExit(0u64, 0u64), Rc::new(List::Nil))),
-        )),),
-        (Rc::new(List::Con(
-            Op::TBind(0u64, 0u64),
-            Rc::new(List::Con(Op::TLeave(0u64), Rc::new(List::Nil))),
-        )),),
-        (Rc::new(List::Con(
-            Op::TExit(0u64, 0u64),
-            Rc::new(List::Con(Op::TAsk(0u64, false), Rc::new(List::Nil))),
-        )),),
-        (Rc::new(List::Con(
-            Op::TExit(0u64, 0u64),
-            Rc::new(List::Con(Op::TBind(0u64, 0u64), Rc::new(List::Nil))),
-        )),),
-        (Rc::new(List::Con(
-            Op::TExit(0u64, 0u64),
-            Rc::new(List::Con(Op::TExit(0u64, 0u64), Rc::new(List::Nil))),
-        )),),
-        (Rc::new(List::Con(
-            Op::TExit(0u64, 0u64),
-            Rc::new(List::Con(Op::TLeave(0u64), Rc::new(List::Nil))),
-        )),),
-        (Rc::new(List::Con(
-            Op::TLeave(0u64),
-            Rc::new(List::Con(Op::TAsk(0u64, false), Rc::new(List::Nil))),
-        )),),
-        (Rc::new(List::Con(
-            Op::TLeave(0u64),
-            Rc::new(List::Con(Op::TBind(0u64, 0u64), Rc::new(List::Nil))),
-        )),),
-        (Rc::new(List::Con(
-            Op::TLeave(0u64),
-            Rc::new(List::Con(Op::TExit(0u64, 0u64), Rc::new(List::Nil))),
-        )),),
-        (Rc::new(List::Con(
-            Op::TLeave(0u64),
-            Rc::new(List::Con(Op::TLeave(0u64), Rc::new(List::Nil))),
-        )),),
-        (Rc::new(List::Con(
-            Op::TAsk(0u64, false),
-            Rc::new(List::Con(
-                Op::TAsk(0u64, false),
-                Rc::new(List::Con(Op::TAsk(0u64, false), Rc::new(List::Nil))),
-            )),
-        )),),
-        (Rc::new(List::Con(
-            Op::TAsk(0u64, false),
-            Rc::new(List::Con(
-                Op::TAsk(0u64, false),
-                Rc::new(List::Con(Op::TBind(0u64, 0u64), Rc::new(List::Nil))),
-            )),
-        )),),
-        (Rc::new(List::Con(
-            Op::TAsk(0u64, false),
-            Rc::new(List::Con(
-                Op::TAsk(0u64, false),
-                Rc::new(List::Con(Op::TExit(0u64, 0u64), Rc::new(List::Nil))),
-            )),
-        )),),
-        (Rc::new(List::Con(
-            Op::TAsk(0u64, false),
-            Rc::new(List::Con(
-                Op::TAsk(0u64, false),
-                Rc::new(List::Con(Op::TLeave(0u64), Rc::new(List::Nil))),
-            )),
-        )),),
-        (Rc::new(List::Con(
-            Op::TAsk(0u64, false),
-            Rc::new(List::Con(
-                Op::TBind(0u64, 0u64),
-                Rc::new(List::Con(Op::TAsk(0u64, false), Rc::new(List::Nil))),
-            )),
-        )),),
-        (Rc::new(List::Con(
-            Op::TAsk(0u64, false),
-            Rc::new(List::Con(
-                Op::TBind(0u64, 0u64),
-                Rc::new(List::Con(Op::TBind(0u64, 0u64), Rc::new(List::Nil))),
-            )),
-        )),),
-        (Rc::new(List::Con(
-            Op::TAsk(0u64, false),
-            Rc::new(List::Con(
-                Op::TBind(0u64, 0u64),
-                Rc::new(List::Con(Op::TExit(0u64, 0u64), Rc::new(List::Nil))),
-            )),
-        )),),
-        (Rc::new(List::Con(
-            Op::TAsk(0u64, false),
-            Rc::new(List::Con(
-                Op::TBind(0u64, 0u64),
-                Rc::new(List::Con(Op::TLeave(0u64), Rc::new(List::Nil))),
-            )),
-        )),),
-        (Rc::new(List::Con(
-            Op::TAsk(0u64, false),
-            Rc::new(List::Con(
-                Op::TExit(0u64, 0u64),
-                Rc::new(List::Con(Op::TAsk(0u64, false), Rc::new(List::Nil))),
-            )),
-        )),),
-        (Rc::new(List::Con(
-            Op::TAsk(0u64, false),
-            Rc::new(List::Con(
-                Op::TExit(0u64, 0u64),
-                Rc::new(List::Con(Op::TBind(0u64, 0u64), Rc::new(List::Nil))),
-            )),
-        )),),
-        (Rc::new(List::Con(
-            Op::TAsk(0u64, false),
-            Rc::new(List::Con(
-                Op::TExit(0u64, 0u64),
-                Rc::new(List::Con(Op::TExit(0u64, 0u64), Rc::new(List::Nil))),
-            )),
-        )),),
-        (Rc::new(List::Con(
-            Op::TAsk(0u64, false),
-            Rc::new(List::Con(
-                Op::TExit(0u64, 0u64),
-                Rc::new(List::Con(Op::TLeave(0u64), Rc::new(List::Nil))),
-            )),
-        )),),
-        (Rc::new(List::Con(
-            Op::TAsk(0u64, false),
-            Rc::new(List::Con(
-                Op::TLeave(0u64),
-                Rc::new(List::Con(Op::TAsk(0u64, false), Rc::new(List::Nil))),
-            )),
-        )),),
-        (Rc::new(List::Con(
-            Op::TAsk(0u64, false),
-            Rc::new(List::Con(
-                Op::TLeave(0u64),
-                Rc::new(List::Con(Op::TBind(0u64, 0u64), Rc::new(List::Nil))),
-            )),
-        )),),
-        (Rc::new(List::Con(
-            Op::TAsk(0u64, false),
-            Rc::new(List::Con(
-                Op::TLeave(0u64),
-                Rc::new(List::Con(Op::TExit(0u64, 0u64), Rc::new(List::Nil))),
-            )),
-        )),),
-        (Rc::new(List::Con(
-            Op::TAsk(0u64, false),
-            Rc::new(List::Con(
-                Op::TLeave(0u64),
-                Rc::new(List::Con(Op::TLeave(0u64), Rc::new(List::Nil))),
-            )),
-        )),),
-        (Rc::new(List::Con(
-            Op::TBind(0u64, 0u64),
-            Rc::new(List::Con(
-                Op::TAsk(0u64, false),
-                Rc::new(List::Con(Op::TAsk(0u64, false), Rc::new(List::Nil))),
-            )),
-        )),),
-        (Rc::new(List::Con(
-            Op::TBind(0u64, 0u64),
-            Rc::new(List::Con(
-                Op::TAsk(0u64, false),
-                Rc::new(List::Con(Op::TBind(0u64, 0u64), Rc::new(List::Nil))),
-            )),
-        )),),
-        (Rc::new(List::Con(
-            Op::TBind(0u64, 0u64),
-            Rc::new(List::Con(
-                Op::TAsk(0u64, false),
-                Rc::new(List::Con(Op::TExit(0u64, 0u64), Rc::new(List::Nil))),
-            )),
-        )),),
-        (Rc::new(List::Con(
-            Op::TBind(0u64, 0u64),
-            Rc::new(List::Con(
-                Op::TAsk(0u64, false),
-                Rc::new(List::Con(Op::TLeave(0u64), Rc::new(List::Nil))),
-            )),
-        )),),
-        (Rc::new(List::Con(
-            Op::TBind(0u64, 0u64),
-            Rc::new(List::Con(
-                Op::TBind(0u64, 0u64),
-                Rc::new(List::Con(Op::TAsk(0u64, false), Rc::new(List::Nil))),
-            )),
-        )),),
-        (Rc::new(List::Con(
-            Op::TBind(0u64, 0u64),
-            Rc::new(List::Con(
-                Op::TBind(0u64, 0u64),
-                Rc::new(List::Con(Op::TBind(0u64, 0u64), Rc::new(List::Nil))),
-            )),
-        )),),
-        (Rc::new(List::Con(
-            Op::TBind(0u64, 0u64),
-            Rc::new(List::Con(
-                Op::TBind(0u64, 0u64),
-                Rc::new(List::Con(Op::TExit(0u64, 0u64), Rc::new(List::Nil))),
-            )),
-        )),),
-        (Rc::new(List::Con(
-            Op::TBind(0u64, 0u64),
-            Rc::new(List::Con(
-                Op::TBind(0u64, 0u64),
-                Rc::new(List::Con(Op::TLeave(0u64), Rc::new(List::Nil))),
-            )),
-        )),),
-        (Rc::new(List::Con(
-            Op::TBind(0u64, 0u64),
-            Rc::new(List::Con(
-                Op::TExit(0u64, 0u64),
-                Rc::new(List::Con(Op::TAsk(0u64, false), Rc::new(List::Nil))),
-            )),
-        )),),
-        (Rc::new(List::Con(
-            Op::TBind(0u64, 0u64),
-            Rc::new(List::Con(
-                Op::TExit(0u64, 0u64),
-                Rc::new(List::Con(Op::TBind(0u64, 0u64), Rc::new(List::Nil))),
-            )),
-        )),),
-        (Rc::new(List::Con(
-            Op::TBind(0u64, 0u64),
-            Rc::new(List::Con(
-                Op::TExit(0u64, 0u64),
-                Rc::new(List::Con(Op::TExit(0u64, 0u64), Rc::new(List::Nil))),
-            )),
-        )),),
-        (Rc::new(List::Con(
-            Op::TBind(0u64, 0u64),
-            Rc::new(List::Con(
-                Op::TExit(0u64, 0u64),
-                Rc::new(List::Con(Op::TLeave(0u64), Rc::new(List::Nil))),
-            )),
-        )),),
-        (Rc::new(List::Con(
-            Op::TBind(0u64, 0u64),
-            Rc::new(List::Con(
-                Op::TLeave(0u64),
-                Rc::new(List::Con(Op::TAsk(0u64, false), Rc::new(List::Nil))),
-            )),
-        )),),
-        (Rc::new(List::Con(
-            Op::TBind(0u64, 0u64),
-            Rc::new(List::Con(
-                Op::TLeave(0u64),
-                Rc::new(List::Con(Op::TBind(0u64, 0u64), Rc::new(List::Nil))),
-            )),
-        )),),
-        (Rc::new(List::Con(
-            Op::TBind(0u64, 0u64),
-            Rc::new(List::Con(
-                Op::TLeave(0u64),
-                Rc::new(List::Con(Op::TExit(0u64, 0u64), Rc::new(List::Nil))),
-            )),
-        )),),
-        (Rc::new(List::Con(
-            Op::TBind(0u64, 0u64),
-            Rc::new(List::Con(
-                Op::TLeave(0u64),
-                Rc::new(List::Con(Op::TLeave(0u64), Rc::new(List::Nil))),
-            )),
-        )),),
-        (Rc::new(List::Con(
-            Op::TExit(0u64, 0u64),
-            Rc::new(List::Con(
-                Op::TAsk(0u64, false),
-                Rc::new(List::Con(Op::TAsk(0u64, false), Rc::new(List::Nil))),
-            )),
-        )),),
-        (Rc::new(List::Con(
-            Op::TExit(0u64, 0u64),
-            Rc::new(List::Con(
-                Op::TAsk(0u64, false),
-                Rc::new(List::Con(Op::TBind(0u64, 0u64), Rc::new(List::Nil))),
-            )),
-        )),),
-        (Rc::new(List::Con(
-            Op::TExit(0u64, 0u64),
-            Rc::new(List::Con(
-                Op::TAsk(0u64, false),
-                Rc::new(List::Con(Op::TExit(0u64, 0u64), Rc::new(List::Nil))),
-            )),
-        )),),
-        (Rc::new(List::Con(
-            Op::TExit(0u64, 0u64),
-            Rc::new(List::Con(
-                Op::TAsk(0u64, false),
-                Rc::new(List::Con(Op::TLeave(0u64), Rc::new(List::Nil))),
-            )),
-        )),),
-        (Rc::new(List::Con(
-            Op::TExit(0u64, 0u64),
-            Rc::new(List::Con(
-                Op::TBind(0u64, 0u64),
-                Rc::new(List::Con(Op::TAsk(0u64, false), Rc::new(List::Nil))),
-            )),
-        )),),
-        (Rc::new(List::Con(
-            Op::TExit(0u64, 0u64),
-            Rc::new(List::Con(
-                Op::TBind(0u64, 0u64),
-                Rc::new(List::Con(Op::TBind(0u64, 0u64), Rc::new(List::Nil))),
-            )),
-        )),),
-        (Rc::new(List::Con(
-            Op::TExit(0u64, 0u64),
-            Rc::new(List::Con(
-                Op::TBind(0u64, 0u64),
-                Rc::new(List::Con(Op::TExit(0u64, 0u64), Rc::new(List::Nil))),
-            )),
-        )),),
-        (Rc::new(List::Con(
-            Op::TExit(0u64, 0u64),
-            Rc::new(List::Con(
-                Op::TBind(0u64, 0u64),
-                Rc::new(List::Con(Op::TLeave(0u64), Rc::new(List::Nil))),
-            )),
-        )),),
-        (Rc::new(List::Con(
-            Op::TExit(0u64, 0u64),
-            Rc::new(List::Con(
-                Op::TExit(0u64, 0u64),
-                Rc::new(List::Con(Op::TAsk(0u64, false), Rc::new(List::Nil))),
-            )),
-        )),),
-        (Rc::new(List::Con(
-            Op::TExit(0u64, 0u64),
-            Rc::new(List::Con(
-                Op::TExit(0u64, 0u64),
-                Rc::new(List::Con(Op::TBind(0u64, 0u64), Rc::new(List::Nil))),
-            )),
-        )),),
-        (Rc::new(List::Con(
-            Op::TExit(0u64, 0u64),
-            Rc::new(List::Con(
-                Op::TExit(0u64, 0u64),
-                Rc::new(List::Con(Op::TExit(0u64, 0u64), Rc::new(List::Nil))),
-            )),
-        )),),
-        (Rc::new(List::Con(
-            Op::TExit(0u64, 0u64),
-            Rc::new(List::Con(
-                Op::TExit(0u64, 0u64),
-                Rc::new(List::Con(Op::TLeave(0u64), Rc::new(List::Nil))),
-            )),
-        )),),
-        (Rc::new(List::Con(
-            Op::TExit(0u64, 0u64),
-            Rc::new(List::Con(
-                Op::TLeave(0u64),
-                Rc::new(List::Con(Op::TAsk(0u64, false), Rc::new(List::Nil))),
-            )),
-        )),),
-        (Rc::new(List::Con(
-            Op::TExit(0u64, 0u64),
-            Rc::new(List::Con(
-                Op::TLeave(0u64),
-                Rc::new(List::Con(Op::TBind(0u64, 0u64), Rc::new(List::Nil))),
-            )),
-        )),),
-        (Rc::new(List::Con(
-            Op::TExit(0u64, 0u64),
-            Rc::new(List::Con(
-                Op::TLeave(0u64),
-                Rc::new(List::Con(Op::TExit(0u64, 0u64), Rc::new(List::Nil))),
-            )),
-        )),),
-        (Rc::new(List::Con(
-            Op::TExit(0u64, 0u64),
-            Rc::new(List::Con(
-                Op::TLeave(0u64),
-                Rc::new(List::Con(Op::TLeave(0u64), Rc::new(List::Nil))),
-            )),
-        )),),
-        (Rc::new(List::Con(
-            Op::TLeave(0u64),
-            Rc::new(List::Con(
-                Op::TAsk(0u64, false),
-                Rc::new(List::Con(Op::TAsk(0u64, false), Rc::new(List::Nil))),
-            )),
-        )),),
-        (Rc::new(List::Con(
-            Op::TLeave(0u64),
-            Rc::new(List::Con(
-                Op::TAsk(0u64, false),
-                Rc::new(List::Con(Op::TBind(0u64, 0u64), Rc::new(List::Nil))),
-            )),
-        )),),
-        (Rc::new(List::Con(
-            Op::TLeave(0u64),
-            Rc::new(List::Con(
-                Op::TAsk(0u64, false),
-                Rc::new(List::Con(Op::TExit(0u64, 0u64), Rc::new(List::Nil))),
-            )),
-        )),),
-        (Rc::new(List::Con(
-            Op::TLeave(0u64),
-            Rc::new(List::Con(
-                Op::TAsk(0u64, false),
-                Rc::new(List::Con(Op::TLeave(0u64), Rc::new(List::Nil))),
-            )),
-        )),),
-        (Rc::new(List::Con(
-            Op::TLeave(0u64),
-            Rc::new(List::Con(
-                Op::TBind(0u64, 0u64),
-                Rc::new(List::Con(Op::TAsk(0u64, false), Rc::new(List::Nil))),
-            )),
-        )),),
-        (Rc::new(List::Con(
-            Op::TLeave(0u64),
-            Rc::new(List::Con(
-                Op::TBind(0u64, 0u64),
-                Rc::new(List::Con(Op::TBind(0u64, 0u64), Rc::new(List::Nil))),
-            )),
-        )),),
-        (Rc::new(List::Con(
-            Op::TLeave(0u64),
-            Rc::new(List::Con(
-                Op::TBind(0u64, 0u64),
-                Rc::new(List::Con(Op::TExit(0u64, 0u64), Rc::new(List::Nil))),
-            )),
-        )),),
-        (Rc::new(List::Con(
-            Op::TLeave(0u64),
-            Rc::new(List::Con(
-                Op::TBind(0u64, 0u64),
-                Rc::new(List::Con(Op::TLeave(0u64), Rc::new(List::Nil))),
-            )),
-        )),),
-        (Rc::new(List::Con(
-            Op::TLeave(0u64),
-            Rc::new(List::Con(
-                Op::TExit(0u64, 0u64),
-                Rc::new(List::Con(Op::TAsk(0u64, false), Rc::new(List::Nil))),
-            )),
-        )),),
-        (Rc::new(List::Con(
-            Op::TLeave(0u64),
-            Rc::new(List::Con(
-                Op::TExit(0u64, 0u64),
-                Rc::new(List::Con(Op::TBind(0u64, 0u64), Rc::new(List::Nil))),
-            )),
-        )),),
-        (Rc::new(List::Con(
-            Op::TLeave(0u64),
-            Rc::new(List::Con(
-                Op::TExit(0u64, 0u64),
-                Rc::new(List::Con(Op::TExit(0u64, 0u64), Rc::new(List::Nil))),
-            )),
-        )),),
-        (Rc::new(List::Con(
-            Op::TLeave(0u64),
-            Rc::new(List::Con(
-                Op::TExit(0u64, 0u64),
-                Rc::new(List::Con(Op::TLeave(0u64), Rc::new(List::Nil))),
-            )),
-        )),),
-        (Rc::new(List::Con(
-            Op::TLeave(0u64),
-            Rc::new(List::Con(
-                Op::TLeave(0u64),
-                Rc::new(List::Con(Op::TAsk(0u64, false), Rc::new(List::Nil))),
-            )),
-        )),),
-        (Rc::new(List::Con(
-            Op::TLeave(0u64),
-            Rc::new(List::Con(
-                Op::TLeave(0u64),
-                Rc::new(List::Con(Op::TBind(0u64, 0u64), Rc::new(List::Nil))),
-            )),
-        )),),
-        (Rc::new(List::Con(
-            Op::TLeave(0u64),
-            Rc::new(List::Con(
-                Op::TLeave(0u64),
-                Rc::new(List::Con(Op::TExit(0u64, 0u64), Rc::new(List::Nil))),
-            )),
-        )),),
-        (Rc::new(List::Con(
-            Op::TLeave(0u64),
-            Rc::new(List::Con(
-                Op::TLeave(0u64),
-                Rc::new(List::Con(Op::TLeave(0u64), Rc::new(List::Nil))),
-            )),
-        )),),
-    ]
+    const ROWS: &[u16] = &[
+        0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24,
+        25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47,
+        48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70,
+        71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84,
+    ];
+    ROWS.chunks_exact(1)
+        .map(|r| (__cval_ListOp(r[0] as usize),))
+        .collect()
 }
 /// fifo_check's seed and draw size: the same stream every target draws.
 pub const SEED_FIFO_CHECK: u64 = 2000006;
