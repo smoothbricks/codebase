@@ -30,6 +30,7 @@ import {
   laneProxy,
   NULL_SINK_DESCRIPTOR,
   ThreadSpanCells,
+  type ThreadSpanViewBinding as ThreadSpanBufferBinding,
   UINT64_SINK,
 } from './thread-span-view/cells.js';
 import {
@@ -45,10 +46,12 @@ import {
   type ThreadAttributeField,
   type ThreadAttributeWriterHost,
 } from './thread-span-view/fields.js';
-import { NO_ROW, THREAD_SPAN_BUFFER_OK, type ThreadSpanBufferBinding } from './threadSpanBuffer.js';
+import { NO_ROW, THREAD_SPAN_BUFFER_OK } from './threadSpanBuffer.js';
 
 export { ThreadSpanCells } from './thread-span-view/cells.js';
 export type { ThreadAttributeField } from './thread-span-view/fields.js';
+export type { ThreadSpanBufferBinding };
+export type ThreadSpanViewStats = Pick<SpanBufferStats, 'spansCreated'>;
 
 // Registered, not unique: a process can hold two copies of this module (src
 // and dist through a package boundary), and a view minted by one copy must
@@ -69,19 +72,19 @@ export type ThreadSpanState = typeof SPAN_UNOPENED | typeof SPAN_OPEN | typeof S
 
 export interface ThreadSpanViewArgs<T extends LogSchema = LogSchema> {
   provider: ThreadSpanBufferProvider;
-  cells: ThreadSpanCells;
+  cells: ThreadSpanCells<ThreadSpanBufferBinding>;
   schema: T;
   traceRoot: ITraceRoot;
   opMetadata: OpMetadata;
   callsiteMetadata: OpMetadata;
   parent?: AnySpanBuffer;
-  stats: SpanBufferStats;
+  stats: SpanBufferStats | ThreadSpanViewStats;
 }
 
 export class ThreadSpanView implements ThreadAttributeWriterHost {
   declare readonly [THREAD_SPAN_VIEW]: true;
   readonly provider: ThreadSpanBufferProvider;
-  readonly cells: ThreadSpanCells;
+  readonly cells: ThreadSpanCells<ThreadSpanBufferBinding>;
   readonly binding: ThreadSpanBufferBinding;
   readonly layout: ThreadSpanLayout;
   readonly ordinals: ReadonlyMap<string, number>;
@@ -158,9 +161,9 @@ export class ThreadSpanView implements ThreadAttributeWriterHost {
 
   constructor(
     provider: ThreadSpanBufferProvider,
-    cells: ThreadSpanCells,
+    cells: ThreadSpanCells<ThreadSpanBufferBinding>,
     layout: ThreadSpanLayout,
-    stats: SpanBufferStats,
+    stats: SpanBufferStats | ThreadSpanViewStats,
     schema: LogSchema,
     traceRoot: ITraceRoot,
     opMetadata: OpMetadata,
@@ -179,7 +182,7 @@ export class ThreadSpanView implements ThreadAttributeWriterHost {
     this._opMetadata = opMetadata;
     this._callsiteMetadata = callsiteMetadata;
     this._parent = parentArg;
-    this._stats = stats;
+    this._stats = 'capacity' in stats ? stats : Object.assign(stats, { capacity: 0, totalWrites: 0 });
     const tid = getThreadId();
     this.thread_id = tid;
     this._threadId = tid;
@@ -728,9 +731,9 @@ export interface ThreadSpanLayout {
   readonly fields: ReadonlyMap<string, ThreadAttributeField>;
   readonly ViewClass: new (
     provider: ThreadSpanBufferProvider,
-    cells: ThreadSpanCells,
+    cells: ThreadSpanCells<ThreadSpanBufferBinding>,
     layout: ThreadSpanLayout,
-    stats: SpanBufferStats,
+    stats: SpanBufferStats | ThreadSpanViewStats,
     schema: LogSchema,
     traceRoot: ITraceRoot,
     opMetadata: OpMetadata,
@@ -771,15 +774,15 @@ export function threadSpanLayoutFor(schema: LogSchema): ThreadSpanLayout {
 
 export function createThreadSpanViewWithLayout<T extends LogSchema>(
   provider: ThreadSpanBufferProvider,
-  cells: ThreadSpanCells,
+  cells: ThreadSpanCells<ThreadSpanBufferBinding>,
   layout: ThreadSpanLayout,
-  stats: SpanBufferStats,
+  stats: SpanBufferStats | ThreadSpanViewStats,
   schema: T,
   traceRoot: ITraceRoot,
   opMetadata: OpMetadata,
   callsiteMetadata: OpMetadata,
   parent: AnySpanBuffer | undefined,
-): SpanBuffer<T> & ThreadSpanView {
+): ThreadSpanView & SpanBuffer<T> {
   // eslint-disable-next-line @typescript-eslint/no-unsafe-type-assertion -- schema-bound ViewClass carries its generated lanes; the static type cannot name them per schema.
   return new layout.ViewClass(
     provider,
@@ -791,10 +794,10 @@ export function createThreadSpanViewWithLayout<T extends LogSchema>(
     opMetadata,
     callsiteMetadata,
     parent,
-  ) as SpanBuffer<T> & ThreadSpanView;
+  ) as ThreadSpanView & SpanBuffer<T>;
 }
 
-export function createThreadSpanView<T extends LogSchema>(args: ThreadSpanViewArgs<T>): SpanBuffer<T> {
+export function createThreadSpanView<T extends LogSchema>(args: ThreadSpanViewArgs<T>): ThreadSpanView & SpanBuffer<T> {
   return createThreadSpanViewWithLayout(
     args.provider,
     args.cells,

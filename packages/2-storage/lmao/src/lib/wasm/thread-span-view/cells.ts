@@ -6,7 +6,25 @@
  * `ThreadBufferStrategy` bundles cleanly across every runtime provider.
  */
 
-import { attributeCellStride, type ThreadSpanBufferBinding } from '../threadSpanBuffer.js';
+import {
+  attributeCellStride,
+  type ThreadSpanBufferBinding as FullThreadSpanBufferBinding,
+} from '../threadSpanBuffer.js';
+
+export type ThreadSpanViewBinding = Pick<
+  FullThreadSpanBufferBinding,
+  | 'capacity'
+  | 'rowGeneration'
+  | 'intern'
+  | 'openSpan'
+  | 'end'
+  | 'setCompletionMessage'
+  | 'appendLog'
+  | 'appendLogStatic'
+  | 'setScope'
+  | 'spanStartRow'
+  | 'attributeCells'
+>;
 
 /** Null-lane sink size: covers any row index a single span can reach. */
 export const NULL_LANE_BYTES = 8192;
@@ -55,8 +73,8 @@ export interface CellViews {
  * dedicated `_block0` fast slot instead of repeated floating-point division and
  * modulo per attribute store.
  */
-export class ThreadSpanCells {
-  readonly binding: ThreadSpanBufferBinding;
+export class ThreadSpanCells<B extends ThreadSpanViewBinding = FullThreadSpanBufferBinding> {
+  readonly binding: B;
   refusedSpans = 0;
   private readonly capacity: number;
   private readonly capMask: number;
@@ -65,7 +83,7 @@ export class ThreadSpanCells {
   private _block0: CellViews | undefined;
   private readonly blocks: (CellViews | undefined)[] = [];
 
-  constructor(binding: ThreadSpanBufferBinding) {
+  constructor(binding: B) {
     this.binding = binding;
     const capacity = binding.capacity;
     this.capacity = capacity;

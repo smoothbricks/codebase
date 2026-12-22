@@ -1,3 +1,4 @@
+import { isRecord } from '@smoothbricks/validation';
 /**
  * The Wasm provider of the thread lane: instantiates allocator.wasm and binds
  * its shared per-thread span buffer slots.
@@ -10,17 +11,15 @@
  * strategy over another provider must not evaluate, or even name, the loader's
  * `node:` imports.
  */
-
-import { isRecord } from '@smoothbricks/validation';
 import type { Table } from '@uwdata/flechette';
 import type { LogSchema } from '../schema/LogSchema.js';
 import { ThreadBufferStrategy, type ThreadSpanBufferProvider } from '../ThreadBufferStrategy.js';
 import { convertThreadViewToArrowTable } from './convertThreadBuffer.js';
 import { encodeSchemaBlob, schemaAttributeOrdinals } from './schemaBlob.js';
+import type { ThreadSpanViewBinding } from './thread-span-view/cells.js';
 import {
   bindThreadSpanBuffer,
   isThreadSpanBufferWasmExports,
-  type ThreadSpanBufferBinding,
   type ThreadSpanBufferWasmExports,
   type WasmThreadSpanBufferBinding,
 } from './threadSpanBuffer.js';
@@ -50,17 +49,17 @@ export type ThreadSpanBufferModuleExports = ThreadSpanBufferWasmExports & Thread
 
 /** Reads a Wasm slot back into JavaScript, for the JS-side Arrow conversion. */
 export interface ThreadSpanBufferReader {
-  rowCount(binding: ThreadSpanBufferBinding): number;
-  readTimestamp(binding: ThreadSpanBufferBinding, row: number): bigint;
-  readSpanId(binding: ThreadSpanBufferBinding, row: number): number;
-  readHeader(binding: ThreadSpanBufferBinding, row: number): number;
-  readParentSpanId(binding: ThreadSpanBufferBinding, row: number): number;
-  readLine(binding: ThreadSpanBufferBinding, row: number): number;
-  readTraceId(binding: ThreadSpanBufferBinding, row: number): string;
-  readMessage(binding: ThreadSpanBufferBinding, row: number): string;
-  materializeScope(binding: ThreadSpanBufferBinding, startRow: number, rowCount: number): void;
-  readAttr(binding: ThreadSpanBufferBinding, row: number, ordinal: number): { kind: number; value: bigint } | undefined;
-  readInterned(binding: ThreadSpanBufferBinding, ordinal: number): string;
+  rowCount(binding: ThreadSpanViewBinding): number;
+  readTimestamp(binding: ThreadSpanViewBinding, row: number): bigint;
+  readSpanId(binding: ThreadSpanViewBinding, row: number): number;
+  readHeader(binding: ThreadSpanViewBinding, row: number): number;
+  readParentSpanId(binding: ThreadSpanViewBinding, row: number): number;
+  readLine(binding: ThreadSpanViewBinding, row: number): number;
+  readTraceId(binding: ThreadSpanViewBinding, row: number): string;
+  readMessage(binding: ThreadSpanViewBinding, row: number): string;
+  materializeScope(binding: ThreadSpanViewBinding, startRow: number, rowCount: number): void;
+  readAttr(binding: ThreadSpanViewBinding, row: number, ordinal: number): { kind: number; value: bigint } | undefined;
+  readInterned(binding: ThreadSpanViewBinding, ordinal: number): string;
 }
 
 export interface ThreadSpanBufferRuntime extends ThreadSpanBufferProvider, ThreadSpanBufferReader {
@@ -171,10 +170,10 @@ export async function createThreadSpanBufferRuntime(options?: {
     len === 0 ? '' : utf8Decoder.decode(new Uint8Array(memory.buffer, ptr, len));
 
   /** Every slot this runtime bound, so a reader can name the slot behind a binding. */
-  const handles = new WeakMap<ThreadSpanBufferBinding, number>();
-  let lastHandleBinding: ThreadSpanBufferBinding | undefined;
+  const handles = new WeakMap<ThreadSpanViewBinding, number>();
+  let lastHandleBinding: ThreadSpanViewBinding | undefined;
   let lastHandleValue = 0;
-  const handleOf = (binding: ThreadSpanBufferBinding): number => {
+  const handleOf = (binding: ThreadSpanViewBinding): number => {
     if (binding === lastHandleBinding) return lastHandleValue;
     const handle = handles.get(binding);
     // invariant throw: a binding from another provider reached this reader.
@@ -204,7 +203,7 @@ export async function createThreadSpanBufferRuntime(options?: {
 
   const copyString = (
     reader: (handle: number, row: number, ptr: number, len: number) => number,
-    binding: ThreadSpanBufferBinding,
+    binding: ThreadSpanViewBinding,
     row: number,
   ): string => {
     lastUtf8Text = undefined;

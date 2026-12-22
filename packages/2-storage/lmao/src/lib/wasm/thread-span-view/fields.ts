@@ -8,8 +8,14 @@
  * (`values[idx >>> 3] |= 1 << (idx & 7)`) directly into `ThreadSpanCells`.
  */
 
-import { NO_ROW, type ThreadAttributeKind, type ThreadSpanBufferBinding } from '../threadSpanBuffer.js';
-import { laneProxy, NULL_SINK_DESCRIPTOR, type ThreadLaneScalar, type ThreadSpanCells } from './cells.js';
+import { NO_ROW, type ThreadAttributeKind } from '../threadSpanBuffer.js';
+import {
+  laneProxy,
+  NULL_SINK_DESCRIPTOR,
+  type ThreadLaneScalar,
+  type ThreadSpanCells,
+  type ThreadSpanViewBinding,
+} from './cells.js';
 
 export const KIND_NUMBER = 1 as const;
 export const KIND_UINT64 = 2 as const;
@@ -35,8 +41,8 @@ export interface ThreadAttributeField {
 
 /** Structural interface implemented by {@link ThreadSpanView} for specialized prototype writers. */
 export interface ThreadAttributeWriterHost {
-  readonly cells: ThreadSpanCells;
-  readonly binding: ThreadSpanBufferBinding;
+  readonly cells: ThreadSpanCells<ThreadSpanViewBinding>;
+  readonly binding: ThreadSpanViewBinding;
   readonly _writeIndex: number;
   writable(): boolean;
   _resolvedPhysicalRow(index: number): number;
