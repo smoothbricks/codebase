@@ -1205,6 +1205,7 @@ export async function createCpuPool(
   let scratch = Buffer.allocUnsafe(capacity);
   let slotLent = false;
   let heldMemory = 0;
+  let baselineMemory = 0;
   let holders = 0;
   let aloneHolder = false;
   let oversizedHolder = false;
@@ -1474,10 +1475,33 @@ export async function createCpuPool(
         return;
       }
     }
+    let liveReading: LiveUsageReading | null = null;
+    let memoryLedger: { readonly capacity: number; readonly held: number } | null = null;
+    if (memory !== null) {
+      // Whole-host `/proc/meminfo MemTotal` omits kernel slab, page tables, and active file pages
+      // from `anon + shmem`, so reserve 10% headroom alongside live anon+shmem overhead.
+      const hostReserve = memory.source === '/proc/meminfo MemTotal' ? Math.floor(memory.bytes / 10) : 0;
+      let overhead = baselineMemory;
+      if (queue.length > 0) {
+        liveReading = liveUsage(memory.source);
+        if (liveReading.ok) {
+          const liveBytes = liveReading.usage.anon + liveReading.usage.shmem;
+          if (holders === 0) {
+            baselineMemory = liveBytes;
+          }
+          const unchargedLive = Math.max(0, liveBytes - heldMemory);
+          overhead = Math.max(baselineMemory, unchargedLive);
+        }
+      }
+      memoryLedger = {
+        capacity: Math.max(0, memory.bytes - hostReserve - overhead),
+        held: heldMemory,
+      };
+    }
     const admission = admit(
       queue,
       inHand + (slotLent ? 0 : 1),
-      memory === null ? null : { capacity: memory.bytes, held: heldMemory },
+      memoryLedger,
       { holders, alone: aloneHolder || oversizedHolder, locks: heldLocks },
       settle === undefined,
     );
@@ -1566,7 +1590,7 @@ export async function createCpuPool(
       );
 
       if (memory !== null && request.lend !== true) {
-        const live = liveUsage(memory.source);
+        const live = liveReading ?? liveUsage(memory.source);
         const held = live.ok
           ? `${live.usage.anon + live.usage.shmem} bytes (anon ${live.usage.anon}, shmem ${live.usage.shmem}, ${live.usage.source})`
           : `unread (${live.reason})`;

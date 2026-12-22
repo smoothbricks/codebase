@@ -431,9 +431,25 @@ async function runCommand(
   const cwd = resolveCwd(options.cwd, context.root);
   const directory = context.record?.directory ?? null;
   const { lastPeak, lastWalls } = attempt;
+  const preservedPeakHistory: readonly PeakObservation[] = lastPeak?.ok === true ? lastPeak.history : [];
   // A previous run's verdict and report go first, so neither can be read as this run's.
+  // When credible peakHistory already exists, replace verdict.json with an unmatched in-flight
+  // sentinel (empty hash) so a mid-run SIGKILL / kernel OOM never resets learned memory charges
+  // to 0 bytes on the next attempt while verdict verification still fails closed.
   if (directory !== null) {
     await clearTaskDirectory(directory);
+    if (context.record !== undefined && preservedPeakHistory.length > 0) {
+      await writeRecord(directory, {
+        task: context.record.task.id,
+        hash: '',
+        verdict: judgeOperationalFailure(1, null, {
+          kind: 'executor',
+          message: 'bounded-exec: run did not finish before writing verdict',
+        }),
+        peakBytes: null,
+        peakHistory: preservedPeakHistory,
+      });
+    }
   }
   const requested = interpolateCommandArgs(boundedCommand(options), options);
   const timeoutMs = options.timeoutMs;
@@ -481,7 +497,6 @@ async function runCommand(
       // Nobody is left to tell.
     }
   };
-  const preservedPeakHistory: readonly PeakObservation[] = lastPeak?.ok === true ? lastPeak.history : [];
   // A run refused before its command exists says why and records an operational failure, and no peak: nothing ran.
   const refuseUnstarted = async (message: string): Promise<BoundedExecResult> => {
     appendStderr(message);

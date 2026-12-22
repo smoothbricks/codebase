@@ -2470,4 +2470,56 @@ describe('protocol v2, lock-set exclusivity, exclusive oversize, and socket sing
       rmSync(unrelatedSibling, { recursive: true, force: true });
     }
   });
+
+  it('accounts for live baseline anon+shmem, uncharged live growth, and whole-host meminfo reserve without deadlocking oversized tasks', async () => {
+    let liveAnon = 300;
+    const made = await createCpuPool(4, NEVER, { bytes: 1000, source: '/proc/meminfo MemTotal' }, () => ({
+      ok: true,
+      usage: { anon: liveAnon, shmem: 0, source: '/proc/meminfo' },
+    }));
+    if (!made.ok) throw new Error(made.error);
+    pools.push(made.pool);
+    const parent = readInheritedCpuPool(made.pool.environment);
+    if (parent === null) throw new Error('expected inherited pool');
+
+    // Capacity 1000 - 10% hostReserve (100) - baseline (300) = 600 available.
+    const first = await takeParentCpuTokens(parent, 1, flatMemory(400), { task: 'shard:1' });
+    expect(first.granted).toBe(true);
+    if (!first.granted) return;
+
+    // A second 300-byte shard (400 + 300 = 700 > 600) must queue until first releases.
+    const second = childOf(
+      parent.socket,
+      JSON.stringify({ op: 'cpu-pool', version: 2, want: 1, memory: { kind: 'flat', bytes: 300 }, task: 'shard:2' }),
+    );
+    expect(await second.next()).toEqual(QUEUED);
+
+    first.release();
+    await first.closed;
+    expect(await second.next()).toMatchObject({ ok: true, lease: 'granted', tokens: 1, charged: 300 });
+
+    // Uncharged live growth (e.g., 0-byte tasks pushing liveAnon to 800 while held=300 -> unchargedLive=500 -> cap=400)
+    // queues a 200-byte peer (300 + 200 = 500 > 400) until second releases.
+    liveAnon = 800;
+    const third = childOf(
+      parent.socket,
+      JSON.stringify({ op: 'cpu-pool', version: 2, want: 1, memory: { kind: 'flat', bytes: 200 }, task: 'shard:3' }),
+    );
+    expect(await third.next()).toEqual(QUEUED);
+
+    second.socket.destroy();
+    await second.closed;
+    expect(await third.next()).toMatchObject({ ok: true, lease: 'granted', tokens: 1, charged: 200 });
+    third.socket.destroy();
+    await third.closed;
+
+    // Even when a single task exceeds remaining effective capacity (700 > 1000 - 100 - 800 = 100),
+    // it is admitted exclusively when holders === 0 rather than deadlocking.
+    const big = await takeParentCpuTokens(parent, 1, flatMemory(700), { task: 'shard:big' });
+    expect(big.granted).toBe(true);
+    if (big.granted) {
+      big.release();
+      await big.closed;
+    }
+  });
 });
