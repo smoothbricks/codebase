@@ -1,5 +1,5 @@
 // Flat deduplicating UTF-8 string interning slab with startup-allocated direct-mapped JS memo,
-// single-pass ASCII FNV-1a fast path, and zero-allocation in-place live-ID compaction.
+// single-pass ASCII FNV-1a fast path, cached hashes, and O(deadTail) prefix-preserving compaction.
 // Zero `node:*` imports.
 
 import type { Ascii, Aspect, Int32, Utf8 } from '@smoothbricks/aspects';
@@ -47,15 +47,6 @@ function jsMemoSlot(text: string, len: Int32): Int32 {
   return (mix ^ (mix >>> 8)) & JS_MEMO_MASK;
 }
 
-/**
- * Deduplicating UTF-8 string interning slab backed by flat typed arrays:
- *   - **startup**: allocates `bytes`, `offsets`, open-addressing `buckets`, 4096-byte `scratch`,
- *     and a fixed 256-slot direct-mapped JS memo + compaction remap workspace
- *   - **warmed entry write**: pure-ASCII strings `<= 4096` bytes encode and hash in a single pass
- *     directly into `scratch` with zero `TextEncoder.encodeInto` object allocations; non-ASCII strings
- *     `<= 4096` UTF-8 bytes encode into `scratch` via `TextEncoder.encodeInto`
- *   - **overflow/slow path**: strings `> 4096` UTF-8 bytes fall back to `TextEncoder.encode()`
- */
 export class Utf8StringSlab {
   readonly bytes: Uint8Array;
   readonly offsets: Int32Array;
@@ -63,12 +54,18 @@ export class Utf8StringSlab {
   readonly maxStrings: Int32;
   readonly bucketMask: Int32;
   readonly scratch: Uint8Array;
+  private readonly usedBucketSlots: Int32Array;
+  private readonly idHashes: Int32Array;
   private readonly memoKeys: (string | undefined)[];
   private readonly memoIds: Int32Array;
+  private readonly usedMemoList: Int32Array;
+  private readonly usedMemoSeen: Uint8Array;
+  private usedMemoLen: Int32 = 0;
   private readonly remapTable: Int32Array;
   private readonly hashOut: Int32Array;
   count: Int32 = 0;
   byteLen: Int32 = 0;
+  generation: Int32 = 0;
 
   constructor(maxBytes = 262_144, maxStrings = 8192) {
     const validBytes = assertPositiveBoundedInt('stringBytes', maxBytes, MAX_STRING_BYTES);
@@ -85,10 +82,71 @@ export class Utf8StringSlab {
     this.maxStrings = validStrings;
     this.bucketMask = (bucketCap - 1) | 0;
     this.scratch = new Uint8Array(4096);
+    this.usedBucketSlots = new Int32Array(validStrings);
+    this.idHashes = new Int32Array(validStrings);
     this.memoKeys = Array.from<string | undefined>({ length: JS_MEMO_SIZE });
     this.memoIds = new Int32Array(JS_MEMO_SIZE);
+    this.usedMemoList = new Int32Array(JS_MEMO_SIZE);
+    this.usedMemoSeen = new Uint8Array(JS_MEMO_SIZE);
     this.remapTable = new Int32Array(validStrings);
     this.hashOut = new Int32Array(1);
+  }
+
+  private recordMemo<S extends string>(mSlot: Int32, text: S, id: Int32): void {
+    this.memoKeys[mSlot] = text;
+    this.memoIds[mSlot] = id;
+    if (this.usedMemoSeen[mSlot] === 0) {
+      this.usedMemoSeen[mSlot] = 1;
+      const n = this.usedMemoLen | 0;
+      this.usedMemoList[n] = mSlot;
+      this.usedMemoLen = (n + 1) | 0;
+    }
+  }
+
+  private clearHashAndMemo(prevCount: Int32): void {
+    const buckets = this.buckets;
+    if (prevCount <= buckets.length >>> 2) {
+      const used = this.usedBucketSlots;
+      for (let i = 0; i < prevCount; i = (i + 1) | 0) {
+        buckets[used[i] | 0] = -1;
+      }
+    } else {
+      buckets.fill(-1);
+    }
+    const mLen = this.usedMemoLen | 0;
+    if (mLen > 0) {
+      const mList = this.usedMemoList;
+      const mSeen = this.usedMemoSeen;
+      const mKeys = this.memoKeys;
+      for (let i = 0; i < mLen; i = (i + 1) | 0) {
+        const s = mList[i] | 0;
+        mKeys[s] = undefined;
+        mSeen[s] = 0;
+      }
+      this.usedMemoLen = 0;
+    }
+    this.generation = ((this.generation | 0) + 1) | 0;
+  }
+
+  private removeBucketSlot(slotToRemove: Int32): void {
+    const mask = this.bucketMask;
+    const buckets = this.buckets;
+    const usedBuckets = this.usedBucketSlots;
+    const hashes = this.idHashes;
+    let hole = slotToRemove | 0;
+    let j = (hole + 1) & mask;
+    while ((buckets[j] | 0) !== -1) {
+      const movedId = buckets[j] | 0;
+      const k = (hashes[movedId] | 0) & mask;
+      const keepAtJ = hole < j ? k > hole && k <= j : k > hole || k <= j;
+      if (!keepAtJ) {
+        buckets[hole] = movedId;
+        usedBuckets[movedId] = hole;
+        hole = j;
+      }
+      j = (j + 1) & mask;
+    }
+    buckets[hole] = -1;
   }
 
   private insertHashedBytes(src: Uint8Array, off: Int32, len: Int32, h: Int32): Int32 {
@@ -125,11 +183,12 @@ export class Utf8StringSlab {
     this.byteLen = nextByteLen;
     offsets[(id + 1) | 0] = nextByteLen;
     buckets[slot] = id;
+    this.usedBucketSlots[id] = slot;
+    this.idHashes[id] = h;
     this.count = (id + 1) | 0;
     return id;
   }
 
-  /** Intern UTF-8 bytes from `src[srcOff .. srcOff + srcLen)`. Returns string ID (`>= 0`) or `-1` on OOM. */
   internBytes(src: Uint8Array, srcOff: Int32, srcLen: Int32): Int32 {
     const off = srcOff | 0;
     const len = srcLen | 0;
@@ -137,7 +196,6 @@ export class Utf8StringSlab {
     return this.insertHashedBytes(src, off, len, h);
   }
 
-  /** Intern a JS string into the UTF-8 slab, encoding through `scratch` whenever its UTF-8 form fits there. */
   intern(text: string): Int32 {
     const tLen = text.length | 0;
     if (tLen === 0) {
@@ -155,8 +213,7 @@ export class Utf8StringSlab {
       if (tryPackAsciiToScratch(text, tLen, scratch, this.hashOut)) {
         const id = this.insertHashedBytes(scratch, 0, tLen, this.hashOut[0] | 0);
         if (mSlot >= 0 && id >= 0) {
-          this.memoKeys[mSlot] = text;
-          this.memoIds[mSlot] = id;
+          this.recordMemo(mSlot, text, id);
         }
         return id;
       }
@@ -165,8 +222,7 @@ export class Utf8StringSlab {
         const written = encoded.written | 0;
         const id = this.internBytes(scratch, 0, written);
         if (mSlot >= 0 && id >= 0) {
-          this.memoKeys[mSlot] = text;
-          this.memoIds[mSlot] = id;
+          this.recordMemo(mSlot, text, id);
         }
         return id;
       }
@@ -175,47 +231,96 @@ export class Utf8StringSlab {
     return this.internBytes(buf, 0, buf.length | 0);
   }
 
-  /** Borrow the UTF-8 byte view for interned string `id`. */
   bytesOf(id: Int32): Uint8Array {
     const i = id | 0;
     return this.bytes.subarray(this.offsets[i] | 0, this.offsets[(i + 1) | 0] | 0);
   }
 
-  /** Decode interned string `id` to JS string (cold/test path). */
   decode(id: Int32): string {
     return UTF8_DECODER.decode(this.bytesOf(id));
   }
 
   reset(): void {
+    this.clearHashAndMemo(this.count | 0);
     this.count = 0;
     this.byteLen = 0;
     this.offsets[0] = 0;
-    this.buckets.fill(-1);
-    this.memoKeys.fill(undefined);
   }
 
-  /**
-   * Compact marked live string IDs in place inside `bytes` + `offsets` and rebuild `buckets`
-   * without allocating temporary `Uint8Array` copies, `Set`, or `Map`.
-   * Caller marks `remap[id] = 1` for each live `0 <= id < prevCount` (having initialized `remap[0..prevCount)` to `-1`).
-   * Returns `remap` populated with `oldId -> newId` for every live ID.
-   */
   beginLiveMark(): Int32Array {
     const n = this.count | 0;
     this.remapTable.fill(-1, 0, n);
     return this.remapTable;
   }
 
+  /**
+   * Compact marked live string IDs in place; returns `remapTable` (`oldId -> newId`).
+   * Fast path: when surviving live IDs form an unbroken prefix `[0 .. prefixLen)`, drops only the
+   * dead tail `[prefixLen .. prevCount)` in `O(deadTail)` via backward-shift deletion without moving
+   * prefix bytes or rehashing prefix strings, while still populating `remap[0..prefixLen) = identity`.
+   */
   compactMarkedInPlace(): Int32Array {
     const prevCount = this.count | 0;
     const remap = this.remapTable;
+    let prefixLen: Int32 = 0;
+    while (prefixLen < prevCount && (remap[prefixLen] | 0) >= 0) {
+      remap[prefixLen] = prefixLen;
+      prefixLen = (prefixLen + 1) | 0;
+    }
+    let hasLiveAfterGap = false;
+    for (let id = prefixLen; id < prevCount; id = (id + 1) | 0) {
+      if ((remap[id] | 0) >= 0) {
+        hasLiveAfterGap = true;
+        break;
+      }
+    }
+
+    if (!hasLiveAfterGap) {
+      if (prefixLen === prevCount) {
+        return remap;
+      }
+      if (prefixLen === 0) {
+        this.reset();
+        return remap;
+      }
+      const deadTail = (prevCount - prefixLen) | 0;
+      if (deadTail <= prefixLen * 2) {
+        const usedBuckets = this.usedBucketSlots;
+        for (let d = prefixLen; d < prevCount; d = (d + 1) | 0) {
+          this.removeBucketSlot(usedBuckets[d] | 0);
+        }
+        // Evict only JS memo slots pointing to dropped tail IDs >= prefixLen
+        const mList = this.usedMemoList;
+        const mSeen = this.usedMemoSeen;
+        const mKeys = this.memoKeys;
+        const mIds = this.memoIds;
+        let writeMemo: Int32 = 0;
+        const mLen = this.usedMemoLen | 0;
+        for (let i = 0; i < mLen; i = (i + 1) | 0) {
+          const s = mList[i] | 0;
+          if ((mIds[s] | 0) >= prefixLen) {
+            mKeys[s] = undefined;
+            mSeen[s] = 0;
+          } else {
+            mList[writeMemo] = s;
+            writeMemo = (writeMemo + 1) | 0;
+          }
+        }
+        this.usedMemoLen = writeMemo;
+        this.count = prefixLen;
+        this.byteLen = this.offsets[prefixLen] | 0;
+        return remap;
+      }
+    }
+
     const offsets = this.offsets;
     const bytes = this.bytes;
     const buckets = this.buckets;
+    const usedBuckets = this.usedBucketSlots;
+    const hashes = this.idHashes;
     const mask = this.bucketMask;
 
-    buckets.fill(-1);
-    this.memoKeys.fill(undefined);
+    this.clearHashAndMemo(prevCount);
 
     let newCount: Int32 = 0;
     let writePos: Int32 = 0;
@@ -230,12 +335,14 @@ export class Utf8StringSlab {
         bytes.copyWithin(writePos, oldStart, oldEnd);
       }
       offsets[newCount] = writePos;
-      const h = hashUtf8SliceKernel(bytes, writePos, len);
+      const h = hashes[oldId] | 0;
+      hashes[newCount] = h;
       let bSlot = h & mask;
       while ((buckets[bSlot] | 0) !== -1) {
         bSlot = (bSlot + 1) & mask;
       }
       buckets[bSlot] = newCount;
+      usedBuckets[newCount] = bSlot;
       remap[oldId] = newCount;
       writePos = (writePos + len) | 0;
       newCount = (newCount + 1) | 0;

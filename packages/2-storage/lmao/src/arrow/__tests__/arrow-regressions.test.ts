@@ -726,7 +726,7 @@ assert t_f["name"].to_pylist() == ["alpha", "bravo", "delta", "gamma"], t_f["nam
     const enc = new TextEncoder();
     const buildDict = (prefix: string, count: number) => {
       const offsets = new Int32Array(count + 1);
-      const chunks: Uint8Array[] = new Array(count);
+      const chunks: Uint8Array[] = [];
       let pos = 0;
       for (let i = 0; i < count; i += 1) {
         const b = enc.encode(`${prefix}${i}`);
@@ -1273,5 +1273,102 @@ describe('SpanArena O(1) OpenSpanIndex churn, setAttrAt, and post-compaction bit
     expect(pkgCol?.nullCount).toBe(1);
     expect(routeOut?.nullCount).toBe(1);
     expect(costOut?.nullCount).toBe(1);
+  });
+});
+
+describe('Wave 38: prefix-identity tail-drop compaction, generation cache coherence, and deferred dict-bounds validity', () => {
+  test('prefix-identity tail-drop preserves prefix IDs and generation while evicting dead tail strings cleanly', () => {
+    const arena = new SpanArena({ capacity: 128, maxOpenSpans: 32, attributes: [{ name: 'tag', kind: 'dict_u32' }] });
+    const root = arena.openSpan({
+      traceId: 'trace-prefix',
+      name: 'long-lived-root',
+      timestampNs: 100n,
+      packageName: '@smoothbricks/lmao',
+      packageFile: 'src/root.ts',
+      gitSha: 'abc1234',
+    });
+    if (!root.ok) throw new Error(root.error.message);
+    const gen0 = arena.strings.generation;
+    const rootCount = arena.strings.count;
+
+    // Open & close transient child spans that append tail strings, then flush + compact
+    for (let k = 0; k < 5; k += 1) {
+      const ch = arena.openSpan({
+        traceId: 'trace-prefix',
+        name: `transient-child-${k}`,
+        timestampNs: BigInt(200 + k),
+        parentSpanId: root.value.spanId,
+        packageName: '@smoothbricks/lmao',
+      });
+      if (!ch.ok) throw new Error(ch.error.message);
+      expect(arena.setAttr(ch.value.row, 'tag', `ephemeral-tag-${k}`).ok).toBe(true);
+      expect(arena.finishSpan({ spanId: ch.value.spanId, outcome: 'span-ok', timestampNs: BigInt(300 + k) }).ok).toBe(
+        true,
+      );
+    }
+    expect(arena.strings.count).toBeGreaterThan(rootCount);
+    expect(arena.flushBatch(false).ok).toBe(true);
+    const cmp = arena.compactAfterFlush();
+    expect(cmp).toEqual({ ok: true, value: 1 });
+    // Prefix-identity tail-drop keeps exact root string count and generation without full rehash
+    expect(arena.strings.count).toBe(rootCount);
+    expect(arena.strings.generation).toBe(gen0);
+
+    // Re-interning a previously evicted tail string allocates cleanly and decodes intact
+    const ch2 = arena.openSpan({
+      traceId: 'trace-prefix',
+      name: 'transient-child-0',
+      timestampNs: 400n,
+      packageName: '@smoothbricks/lmao',
+    });
+    if (!ch2.ok) throw new Error(ch2.error.message);
+    const open = arena.listOpenSpans();
+    expect(open.map((s) => s.name)).toEqual(['long-lived-root', 'transient-child-0']);
+  });
+
+  test('monomorphic dict-bounds validator skips out-of-range garbage in null rows and catches valid OOB rows', () => {
+    const schema = {
+      fields: [
+        { name: 'k', nullable: true, type: { kind: 'dictionary', id: 0, indexType: 'uint32', valueType: 'utf8' } },
+      ],
+    } as const;
+    const dict = {
+      offsets: new Int32Array([0, 2, 4]),
+      dataBytes: new TextEncoder().encode('abxy'),
+      length: 2,
+    };
+    // Row 0 valid (idx=1), Row 1 null with garbage idx=99999, Row 2 valid (idx=0)
+    const validity = new Uint8Array([0b0000_0101]);
+    const values = new Uint32Array([1, 99999, 0]);
+    const batch = {
+      schema,
+      numRows: 3,
+      columns: [{ field: schema.fields[0], length: 3, nullCount: 1, validity, values, dictionary: dict }],
+    };
+    const streamBytes = encodeRecordBatchesToIpcStream(schema, [batch]);
+    const okDec = decodeArrowIpcStream(streamBytes);
+    expect(okDec.ok).toBe(true);
+
+    // Flipping row 1 to valid (validity = 0b111) makes idx=99999 fail closed with DICTIONARY_INDEX_OOB at row 1
+    const badBatch = {
+      schema,
+      numRows: 3,
+      columns: [
+        {
+          field: schema.fields[0],
+          length: 3,
+          nullCount: 0,
+          validity: new Uint8Array([0b0000_0111]),
+          values,
+          dictionary: dict,
+        },
+      ],
+    };
+    const badDec = decodeArrowIpcStream(encodeRecordBatchesToIpcStream(schema, [badBatch]));
+    expect(badDec.ok).toBe(false);
+    if (!badDec.ok) {
+      expect(badDec.error.code).toBe('DICTIONARY_INDEX_OOB');
+      expect(badDec.error.message).toContain('row 1');
+    }
   });
 });

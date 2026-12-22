@@ -1,26 +1,32 @@
-// O(1) startup-allocated open-span slot allocator and spanId -> slot open-addressing hash index
-// with Knuth Algorithm R backward-shift deletion (zero tombstones) and 1-slot MRU cache.
+// O(1) startup-allocated open-span slot allocator, dense active-slot set, and spanId -> slot
+// open-addressing hash index with Knuth Algorithm R backward-shift deletion (zero tombstones).
 // Zero `node:*` imports.
 
 import type { Int32 } from '@smoothbricks/aspects';
 
 /**
- * Startup-allocated O(1) slot manager and `spanId -> slot` hash index for `SpanArena`.
- * Eliminates O(maxOpenSpans) linear scans on `openSpan`, `appendRow`, and `finishSpan`.
+ * Startup-allocated O(1) slot manager, dense active-slot tracker, and `spanId -> slot` hash index.
+ * Eliminates O(maxOpenSpans) and O(highWater) linear scans across `openSpan`, `appendRow`,
+ * `finishSpan`, `restateOpenSpans`, `compactAfterFlush`, and `listOpenSpans`.
  */
 export class OpenSpanIndex {
   readonly maxOpenSpans: Int32;
+  readonly activeSlots: Int32Array;
+  private readonly slotToActivePos: Int32Array;
   private readonly freeStack: Int32Array;
   private readonly hashKeys: Int32Array;
   private readonly hashSlots: Int32Array;
   private readonly hashMask: Int32;
   private freeTop: Int32 = 0;
   highWater: Int32 = 0;
+  activeCount: Int32 = 0;
   private mruSpanId: Int32 = -1;
   private mruSlot: Int32 = -1;
 
   constructor(maxOpenSpans: Int32) {
     this.maxOpenSpans = maxOpenSpans;
+    this.activeSlots = new Int32Array(maxOpenSpans);
+    this.slotToActivePos = new Int32Array(maxOpenSpans);
     this.freeStack = new Int32Array(maxOpenSpans);
     let cap = 16;
     const minCap = maxOpenSpans * 2;
@@ -60,7 +66,7 @@ export class OpenSpanIndex {
     }
   }
 
-  /** Bind `spanId -> slot` in O(1) and prime the 1-slot MRU cache. */
+  /** Bind `spanId -> slot` in O(1), append to `activeSlots`, and prime the 1-slot MRU cache. */
   insert(spanId: Int32, slot: Int32): void {
     const id = spanId | 0;
     const sl = slot | 0;
@@ -72,6 +78,10 @@ export class OpenSpanIndex {
     }
     this.hashKeys[pos] = id;
     slots[pos] = sl;
+    const ac = this.activeCount | 0;
+    this.activeSlots[ac] = sl;
+    this.slotToActivePos[sl] = ac;
+    this.activeCount = (ac + 1) | 0;
     this.mruSpanId = id;
     this.mruSlot = sl;
   }
@@ -100,7 +110,7 @@ export class OpenSpanIndex {
     }
   }
 
-  /** Remove `spanId` via tombstone-free backward-shift deletion and recycle its `slot` in O(1). */
+  /** Remove `spanId` via tombstone-free backward-shift deletion, O(1) swap-remove from `activeSlots`, and recycle `slot`. */
   removeAndFreeSlot(spanId: Int32, remainingOpenCount: Int32): void {
     const id = spanId | 0;
     if (this.mruSpanId === id) {
@@ -131,9 +141,18 @@ export class OpenSpanIndex {
         }
         slots[hole] = -1;
         if ((remainingOpenCount | 0) === 0) {
+          this.activeCount = 0;
           this.freeTop = 0;
           this.highWater = 0;
         } else {
+          const lastIdx = (this.activeCount - 1) | 0;
+          const activePos = this.slotToActivePos[sl] | 0;
+          if (activePos !== lastIdx) {
+            const movedSlot = this.activeSlots[lastIdx] | 0;
+            this.activeSlots[activePos] = movedSlot;
+            this.slotToActivePos[movedSlot] = activePos;
+          }
+          this.activeCount = lastIdx;
           const top = this.freeTop | 0;
           this.freeStack[top] = sl;
           this.freeTop = (top + 1) | 0;
