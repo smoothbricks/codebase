@@ -69,18 +69,30 @@ export interface InternCache {
 export function internCache(internText: (text: string) => number, textEpoch: () => number): InternCache {
   const ordinals = new Map<string, number>();
   let epoch = textEpoch();
+  let lastText = '';
+  let lastOrdinal = 0;
   return {
     intern(text) {
+      if (lastOrdinal !== 0 && text === lastText) return lastOrdinal;
       const cached = ordinals.get(text);
-      if (cached !== undefined) return cached;
+      if (cached !== undefined) {
+        lastText = text;
+        lastOrdinal = cached;
+        return cached;
+      }
       const ordinal = internText(text);
-      if (ordinal !== 0) ordinals.set(text, ordinal);
+      if (ordinal !== 0) {
+        ordinals.set(text, ordinal);
+        lastText = text;
+        lastOrdinal = ordinal;
+      }
       return ordinal;
     },
     revalidate() {
       const next = textEpoch();
       if (next === epoch) return;
       ordinals.clear();
+      lastOrdinal = 0;
       epoch = next;
     },
   };

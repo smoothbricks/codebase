@@ -119,9 +119,13 @@ export async function createThreadSpanBufferRuntime(options?: {
   // `memory.grow` detaches every view onto `memory.buffer`, so `ensureScratch`
   // is the single place allowed to replace it.
   let scratchView = new Uint8Array(memory.buffer, scratchPtr, scratchLen);
+  let lastUtf8Text: string | undefined;
+  let lastUtf8Len = 0;
+  const utf8Slice = { ptr: scratchPtr, len: 0 };
 
   const ensureScratch = (len: number): void => {
     if (len <= scratchLen && scratchView.byteLength !== 0) return;
+    lastUtf8Text = undefined;
     if (len > scratchLen) {
       const pages = Math.ceil(len / WASM_PAGE);
       const next = memory.grow(pages);
@@ -135,12 +139,31 @@ export async function createThreadSpanBufferRuntime(options?: {
   const scratch = {
     memory,
     writeUtf8: (text: string): { ptr: number; len: number } => {
-      // Worst case for UTF-8 is 3 bytes per UTF-16 code unit; surrogate pairs
-      // are 2 units producing 4 bytes, so the bound holds. Encoding straight
-      // into linear memory avoids the intermediate array `encode()` returns.
-      ensureScratch(text.length * 3);
-      const written = utf8.encodeInto(text, scratchView).written;
-      return { ptr: scratchPtr, len: written };
+      if (text === lastUtf8Text && scratchView.byteLength !== 0) {
+        utf8Slice.ptr = scratchPtr;
+        utf8Slice.len = lastUtf8Len;
+        return utf8Slice;
+      }
+      const n = text.length;
+      ensureScratch(n * 3);
+      let written = n;
+      if (n <= 128) {
+        for (let i = 0; i < n; i++) {
+          const code = text.charCodeAt(i);
+          if (code >= 0x80) {
+            written = utf8.encodeInto(text, scratchView).written;
+            break;
+          }
+          scratchView[i] = code;
+        }
+      } else {
+        written = utf8.encodeInto(text, scratchView).written;
+      }
+      lastUtf8Text = text;
+      lastUtf8Len = written;
+      utf8Slice.ptr = scratchPtr;
+      utf8Slice.len = written;
+      return utf8Slice;
     },
   };
 
@@ -149,10 +172,15 @@ export async function createThreadSpanBufferRuntime(options?: {
 
   /** Every slot this runtime bound, so a reader can name the slot behind a binding. */
   const handles = new WeakMap<ThreadSpanBufferBinding, number>();
+  let lastHandleBinding: ThreadSpanBufferBinding | undefined;
+  let lastHandleValue = 0;
   const handleOf = (binding: ThreadSpanBufferBinding): number => {
+    if (binding === lastHandleBinding) return lastHandleValue;
     const handle = handles.get(binding);
     // invariant throw: a binding from another provider reached this reader.
     if (handle === undefined) throw new Error('binding was not created by this thread span buffer runtime');
+    lastHandleBinding = binding;
+    lastHandleValue = handle;
     return handle;
   };
 
@@ -163,7 +191,8 @@ export async function createThreadSpanBufferRuntime(options?: {
       handle = exports.thread_span_buffer_new(threadId, capacity);
     } else {
       ensureScratch(blob.length);
-      new Uint8Array(memory.buffer, scratchPtr, blob.length).set(blob);
+      lastUtf8Text = undefined;
+      scratchView.set(blob, 0);
       handle = exports.thread_span_buffer_new_with_schema(threadId, capacity, scratchPtr, blob.length);
     }
     if (handle === 0) throw new Error('thread_span_buffer_new rejected capacity or schema');
@@ -178,6 +207,7 @@ export async function createThreadSpanBufferRuntime(options?: {
     binding: ThreadSpanBufferBinding,
     row: number,
   ): string => {
+    lastUtf8Text = undefined;
     const handle = handleOf(binding);
     const needed = reader(handle, row, scratchPtr, scratchLen);
     if (needed === 0) return '';
@@ -208,6 +238,7 @@ export async function createThreadSpanBufferRuntime(options?: {
     },
     readAttr: (binding, row, ordinal) => {
       ensureScratch(16);
+      lastUtf8Text = undefined;
       const kindPtr = scratchPtr;
       const valuePtr = (scratchPtr + 8) & ~7;
       const status = exports.thread_span_buffer_read_attr(handleOf(binding), row, ordinal, kindPtr, valuePtr);
@@ -216,6 +247,7 @@ export async function createThreadSpanBufferRuntime(options?: {
       return { kind: view.getUint8(kindPtr), value: view.getBigUint64(valuePtr, true) };
     },
     readInterned: (binding, ordinal) => {
+      lastUtf8Text = undefined;
       const handle = handleOf(binding);
       const needed = exports.thread_span_buffer_read_interned(handle, ordinal, scratchPtr, scratchLen);
       if (needed === 0) return '';

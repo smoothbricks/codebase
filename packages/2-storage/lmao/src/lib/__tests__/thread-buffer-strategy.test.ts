@@ -262,6 +262,30 @@ describe('ThreadBufferStrategy', () => {
     expect(table.getChild('user')?.at(logRow)).toBe('ada');
   });
 
+  it('stores bit-packed boolean attributes written through SpanLogger and converts them to Arrow booleans', async () => {
+    const boolSchema = defineLogSchema({
+      count: S.number(),
+      active: S.boolean(),
+    });
+    const boolCtx = defineOpContext({ logSchema: boolSchema });
+    const boolStrategy = await createThreadBufferStrategy<typeof boolSchema>({ capacity: 8 });
+    const tracer = new TestTracer(boolCtx, { bufferStrategy: boolStrategy, createTraceRoot });
+    tracer.trace_fn(0, 'bool-rows', {}, (ctx) => {
+      ctx.tag.active(true);
+      ctx.log.info('first').count(1).active(true);
+      ctx.log.info('second').count(2).active(false);
+      return ctx.ok(1);
+    });
+    const root = tracer.rootBuffers[0];
+    if (!isThreadSpanView(root)) throw new Error('expected a thread-lane span');
+    const logRows = [...root.fakeToReal.values()];
+    expect(logRows).toHaveLength(2);
+    const table = boolStrategy.toArrowTable(root);
+    expect(table.getChild('active')?.at(root.startRow)).toBe(true);
+    expect(table.getChild('active')?.at(logRows[0] ?? 0)).toBe(true);
+    expect(table.getChild('active')?.at(logRows[1] ?? 0)).toBe(false);
+  });
+
   it('re-interns a name after a reset reclaims the arena, so it never writes a stale ordinal', async () => {
     const reclaiming: ThreadBufferStrategy<typeof schema, ThreadSpanBufferRuntime> = await createThreadBufferStrategy({
       capacity: 8,

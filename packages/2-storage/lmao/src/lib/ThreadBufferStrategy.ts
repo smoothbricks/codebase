@@ -20,10 +20,11 @@ import type { ITraceRoot } from './traceRoot.js';
 import type { AnySpanBuffer, SpanBuffer } from './types.js';
 import { THREAD_SPAN_BUFFER_OK, type ThreadSpanBufferBinding } from './wasm/threadSpanBuffer.js';
 import {
-  createThreadSpanView,
-  isThreadSpanView,
+  createThreadSpanViewWithLayout,
   requireThreadSpanView,
   ThreadSpanCells,
+  type ThreadSpanLayout,
+  threadSpanLayoutFor,
   type ThreadSpanView,
 } from './wasm/threadSpanView.js';
 
@@ -48,6 +49,12 @@ function statsFor(schema: LogSchema, capacity: number): SpanBufferStats {
   return created;
 }
 
+interface ThreadSchemaSlot {
+  readonly cells: ThreadSpanCells;
+  readonly layout: ThreadSpanLayout;
+  readonly stats: SpanBufferStats;
+}
+
 export class ThreadBufferStrategy<
   T extends LogSchema = LogSchema,
   P extends ThreadSpanBufferProvider = ThreadSpanBufferProvider,
@@ -55,7 +62,9 @@ export class ThreadBufferStrategy<
   readonly provider: P;
   readonly capacity: number;
   readonly threadId: bigint;
-  private readonly cells = new WeakMap<LogSchema, ThreadSpanCells>();
+  private readonly slots = new WeakMap<LogSchema, ThreadSchemaSlot>();
+  private _lastSchema: LogSchema | undefined;
+  private _lastSlot: ThreadSchemaSlot | undefined;
   /**
    * Stores reachable for `reset` and `refusedSpans`. The WeakMap above is the
    * lookup; this is the iteration order, and it is what makes the row store
@@ -82,15 +91,28 @@ export class ThreadBufferStrategy<
     );
   }
 
+  private slotFor(schema: LogSchema): ThreadSchemaSlot {
+    if (schema === this._lastSchema && this._lastSlot !== undefined) return this._lastSlot;
+    let slot = this.slots.get(schema);
+    if (slot === undefined) {
+      const binding = this.provider.createBinding(this.threadId, this.capacity, schema);
+      const cells = new ThreadSpanCells(binding);
+      this.stores.push(cells);
+      slot = {
+        cells,
+        layout: threadSpanLayoutFor(schema),
+        stats: statsFor(schema, this.capacity),
+      };
+      this.slots.set(schema, slot);
+    }
+    this._lastSchema = schema;
+    this._lastSlot = slot;
+    return slot;
+  }
+
   /** The cell writer of `schema`'s row store, creating the store on first use. */
   cellsFor(schema: LogSchema): ThreadSpanCells {
-    const existing = this.cells.get(schema);
-    if (existing) return existing;
-    const binding = this.provider.createBinding(this.threadId, this.capacity, schema);
-    const created = new ThreadSpanCells(binding);
-    this.cells.set(schema, created);
-    this.stores.push(created);
-    return created;
+    return this.slotFor(schema).cells;
   }
 
   /**
@@ -111,15 +133,18 @@ export class ThreadBufferStrategy<
     _capacity?: number,
     _plannedClass?: SpanBufferConstructor<T>,
   ): SpanBuffer<T> {
-    const buffer = createThreadSpanView({
-      provider: this.provider,
-      cells: this.cellsFor(schema),
+    const slot = this.slotFor(schema);
+    const buffer = createThreadSpanViewWithLayout(
+      this.provider,
+      slot.cells,
+      slot.layout,
+      slot.stats,
       schema,
       traceRoot,
       opMetadata,
-      callsiteMetadata: opMetadata,
-      stats: statsFor(schema, this.capacity),
-    });
+      opMetadata,
+      undefined,
+    );
     traceRoot._topology.registerRoot(buffer);
     return buffer;
   }
@@ -132,22 +157,22 @@ export class ThreadBufferStrategy<
     schema?: T,
     _plannedClass?: SpanBufferConstructor<T>,
   ): SpanBuffer<T> {
+    const parent = requireThreadSpanView(parentBuffer);
     const childSchema = schema ?? parentBuffer._logSchema;
-    const child = createThreadSpanView({
-      provider: this.provider,
-      cells: this.cellsFor(childSchema),
-      schema: childSchema,
-      traceRoot: parentBuffer._traceRoot,
+    const slot = this.slotFor(childSchema);
+    const child = createThreadSpanViewWithLayout(
+      this.provider,
+      slot.cells,
+      slot.layout,
+      slot.stats,
+      childSchema,
+      parentBuffer._traceRoot,
       opMetadata,
       callsiteMetadata,
-      parent: parentBuffer,
-      stats: statsFor(childSchema, this.capacity),
-    });
+      parentBuffer,
+    );
     parentBuffer._traceRoot._topology.registerChild(parentBuffer, child);
-    const parent = requireThreadSpanView(parentBuffer);
-    if (isThreadSpanView(parent) && Object.keys(parent._scopeValues).length > 0) {
-      requireThreadSpanView(child)._scopeValues = parent._scopeValues;
-    }
+    child.inheritScopeFrom(parent);
     return child;
   }
 
