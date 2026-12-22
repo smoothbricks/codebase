@@ -11,7 +11,7 @@ import type { BinaryEncoder, EnumField, EnumUtf8Precomputed, StorageLane } from 
  * The lane the buffer layer stores a field in, or `undefined` when it has none: a kind whose column the buffer
  * layer cannot hold yet. The caller that builds buffers refuses such a field by name.
  */
-export function storageLaneOf(value: unknown): StorageLane | undefined {
+export function storageLaneOf<T>(value: T): StorageLane | undefined {
   if (!isField(value)) return undefined;
   switch (value.kind) {
     case 'enum':
@@ -35,12 +35,12 @@ function isEnumParams(params: unknown): params is EnumParams {
 }
 
 /** Whether a value is an enum field. */
-export function isEnumField(value: unknown): value is EnumField {
+export function isEnumField<T>(value: T): value is T & EnumField {
   return isField(value) && value.kind === 'enum' && isEnumParams(value.params);
 }
 
 /** An enum field's variants in ordinal order; `undefined` for anything else. */
-export function getEnumValues(value: unknown): readonly string[] | undefined {
+export function getEnumValues<T>(value: T): readonly string[] | undefined {
   return isEnumField(value) ? value.params.variants : undefined;
 }
 

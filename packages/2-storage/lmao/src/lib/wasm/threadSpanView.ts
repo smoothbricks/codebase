@@ -635,14 +635,14 @@ export class ThreadSpanView {
     this.entry_type[1] = entryType;
   }
 
-  writeNamed(name: string, row: number, value: unknown): this {
+  writeNamed<T>(name: string, row: number, value: T): this {
     const field = this.fields.get(name);
     if (field === undefined || value === null || value === undefined) return this;
     this.storeCell(field, row, value);
     return this;
   }
 
-  writeTagNamed(name: string, value: unknown): this {
+  writeTagNamed<T>(name: string, value: T): this {
     const field = this.fields.get(name);
     if (field === undefined || value === null || value === undefined) return this;
     // A tag can be the span's first write (ctx.tag before any log). The row
@@ -658,7 +658,7 @@ export class ThreadSpanView {
    * store and a validity bit, nothing crossing the binding except a warm-miss
    * intern of a text value. A span that holds no rows stores nothing.
    */
-  storeCell(field: ThreadAttributeField, row: number, value: unknown): void {
+  storeCell<T>(field: ThreadAttributeField, row: number, value: T): void {
     if (row === NO_ROW) return;
     switch (field.kind) {
       case KIND_NUMBER:
@@ -887,7 +887,7 @@ export class ThreadSpanView {
   }
 
   /** The `u32` a text or enum cell holds: an intern ordinal or a variant index. */
-  private smallCell(field: ThreadAttributeField, value: unknown): number {
+  private smallCell<T>(field: ThreadAttributeField, value: T): number {
     if (field.kind === KIND_TEXT) {
       if (typeof value !== 'string') throw new TypeError(`${field.name} expects string`);
       const ordinal = this.binding.intern(value);
@@ -902,7 +902,7 @@ export class ThreadSpanView {
   }
 }
 
-export function isThreadSpanView(value: unknown): value is ThreadSpanView {
+export function isThreadSpanView<T>(value: T): value is T & ThreadSpanView {
   return typeof value === 'object' && value !== null && THREAD_SPAN_VIEW in value;
 }
 
@@ -1011,6 +1011,50 @@ function buildLayout(schema: LogSchema): ThreadSpanLayout {
         const existing = this._laneStore[valuesSlot];
         // eslint-disable-next-line @typescript-eslint/no-unsafe-type-assertion -- heterogeneous lane store; this slot is only ever written by this getter.
         if (existing !== undefined) return existing as unknown[];
+        if (field.kind === KIND_BOOLEAN) {
+          const backing: number[] = [];
+          const lane = laneProxy<unknown[]>(backing, (index, value) => {
+            if (value === null || value === undefined) return;
+            if (typeof value === 'boolean') {
+              const r = this.physicalRow(index);
+              if (r !== NO_ROW) this.cells.storeUint32(field.index, r, value ? 1 : 0);
+              return;
+            }
+            if (typeof value === 'number') {
+              const prev = backing[index] ?? 0;
+              const next = value & 0xff;
+              backing[index] = next;
+              const diff = prev ^ next;
+              if (diff !== 0) {
+                for (let bit = 0; bit < 8; bit++) {
+                  if ((diff & (1 << bit)) !== 0) {
+                    const r = this.physicalRow((index << 3) | bit);
+                    if (r !== NO_ROW) this.cells.storeUint32(field.index, r, (next >>> bit) & 1);
+                  }
+                }
+              } else {
+                const activeRow =
+                  this._writeIndex <= 2
+                    ? index === 0
+                      ? 0
+                      : -1
+                    : (this._writeIndex - 1) >>> 3 === index
+                      ? this._writeIndex - 1
+                      : index === 0
+                        ? 0
+                        : -1;
+                if (activeRow >= 0) {
+                  const r = this.physicalRow(activeRow);
+                  if (r !== NO_ROW) this.cells.storeUint32(field.index, r, (next >>> (activeRow & 7)) & 1);
+                }
+              }
+              return;
+            }
+            this.storeCell(field, this.physicalRow(index), value);
+          });
+          this._laneStore[valuesSlot] = lane;
+          return lane;
+        }
         const lane = laneProxy<unknown[]>([], (rowIndex, value) => {
           if (value !== null && value !== undefined) this.storeCell(field, this.physicalRow(rowIndex), value);
         });

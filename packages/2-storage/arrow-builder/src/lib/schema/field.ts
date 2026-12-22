@@ -101,7 +101,7 @@ function assertNode<T, K extends string, P, M extends Methods>(
 }
 
 /** Whether a value is a field node. */
-export function isField(value: unknown): value is Field {
+export function isField<T>(value: T): value is T & Field {
   if (typeof value !== 'object' || value === null) return false;
   const codec: unknown = Reflect.get(value, 'codec');
   return (
