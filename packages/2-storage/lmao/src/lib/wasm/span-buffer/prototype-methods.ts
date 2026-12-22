@@ -4,20 +4,56 @@
  */
 
 import type { ColumnValueType } from '@smoothbricks/arrow-builder';
-import { checkCapacityTuning } from '../../capacityTuning.js';
 import { installLifecycleAppenders } from '../../lifecycleAppenders.js';
 import type { MessageLayoutFamily, MessagePhysicalLayout } from '../../runtimeHint.js';
 import type { LogSchema } from '../../schema/LogSchema.js';
 import type { SpanBufferStats } from '../../spanBufferStats.js';
-import {
-  getWasmSpanBufferConstructor,
-  isWasmSpanBufferInstance,
-  type WasmSpanBufferConstructor,
-  type WasmSpanBufferInstance,
-} from '../wasmSpanBuffer.js';
+import type { WasmAllocator } from '../wasmAllocator.js';
 
-type WasmRawMessageBuffer = WasmSpanBufferInstance & { readonly _message: string[] };
-type WasmViewCarrier = WasmSpanBufferInstance & {
+export interface WasmProtoCtorMeta {
+  readonly schema: LogSchema;
+  readonly stats: SpanBufferStats;
+  readonly messageLayoutFamily: MessageLayoutFamily;
+  readonly messagePhysicalLayout: MessagePhysicalLayout;
+}
+
+export interface WasmProtoHost {
+  readonly _allocator: WasmAllocator;
+  readonly _allocationPtr: number;
+  readonly _allocationByteLength: number;
+  readonly _systemPtr: number;
+  readonly _identityPtr: number;
+  readonly _identityOwner: boolean;
+  readonly _capacity: number;
+  readonly _logSchema: LogSchema;
+  readonly _columnPtrs: Int32Array;
+  readonly _descriptor: { state: 'live' | 'freed'; readonly generation: number };
+  readonly _threadId: bigint;
+  readonly _spanId: number;
+  readonly _traceRoot: {
+    readonly trace_id: string;
+    readonly remoteParent?: { readonly thread_id: bigint; readonly span_id: number };
+  };
+  readonly _parent: { readonly thread_id: bigint; readonly span_id: number } | null;
+  readonly _overflow: WasmProtoHost | null;
+  _viewVersion: number;
+  _overflowWriteIndex: number;
+  _statsSealed: boolean;
+  readonly _statsReservedRows: number;
+  _writeIndex: number;
+  readonly timestamp: BigInt64Array;
+  readonly trace_id: string;
+  _timestampView: BigInt64Array;
+  _spanName?: string | number;
+  _terminalMessage?: string;
+  _refreshViews(version: number): void;
+  _getWasmColumnValue(columnIndex: number): ColumnValueType | undefined;
+  _getWasmColumnNulls(columnIndex: number): Uint8Array | undefined;
+  _sealStats(): void;
+}
+
+type WasmRawMessageBuffer = WasmProtoHost & { readonly _message: string[] };
+type WasmViewCarrier = WasmProtoHost & {
   readonly _entryTypeView: Uint8Array;
   readonly __rowHeadersView?: Uint32Array;
   readonly __messageIdsView?: Uint16Array;
@@ -26,7 +62,7 @@ type WasmViewCarrier = WasmSpanBufferInstance & {
   readonly __identityData: DataView;
 };
 
-function assertWasmBufferLive(buffer: WasmSpanBufferInstance): void {
+function assertWasmBufferLive(buffer: WasmProtoHost): void {
   if (buffer._descriptor.state !== 'live') {
     const generation = buffer._descriptor.generation;
     throw new Error(
@@ -35,13 +71,13 @@ function assertWasmBufferLive(buffer: WasmSpanBufferInstance): void {
   }
 }
 
-function wasmEnsureViews(this: WasmSpanBufferInstance): void {
+function wasmEnsureViews(this: WasmProtoHost): void {
   assertWasmBufferLive(this);
   const memoryVersion = this._allocator.refreshViews();
   if (memoryVersion !== this._viewVersion) this._refreshViews(memoryVersion);
 }
 
-function wasmGetTimestamp(this: WasmSpanBufferInstance): BigInt64Array {
+function wasmGetTimestamp(this: WasmProtoHost): BigInt64Array {
   wasmEnsureViews.call(this);
   return this._timestampView;
 }
@@ -76,16 +112,16 @@ function wasmGetIdentityData(this: WasmViewCarrier): DataView {
   return this.__identityData;
 }
 
-function readRawWriteIndex(buffer: WasmSpanBufferInstance): number {
+function readRawWriteIndex(buffer: WasmProtoHost): number {
   return buffer._identityOwner ? (buffer._allocator.u32[buffer._identityPtr >>> 2] ?? 0) : buffer._overflowWriteIndex;
 }
 
-function wasmGetWriteIndex(this: WasmSpanBufferInstance): number {
+function wasmGetWriteIndex(this: WasmProtoHost): number {
   assertWasmBufferLive(this);
   return readRawWriteIndex(this);
 }
 
-function wasmSetWriteIndex(this: WasmSpanBufferInstance, value: number): void {
+function wasmSetWriteIndex(this: WasmProtoHost, value: number): void {
   assertWasmBufferLive(this);
   if (this._identityOwner) {
     this._allocator.u32[this._identityPtr >>> 2] = value >>> 0;
@@ -94,16 +130,16 @@ function wasmSetWriteIndex(this: WasmSpanBufferInstance, value: number): void {
   }
 }
 
-function wasmGetTraceId(this: WasmSpanBufferInstance): string {
+function wasmGetTraceId(this: WasmProtoHost): string {
   assertWasmBufferLive(this);
   return this._traceRoot.trace_id;
 }
 
-function wasmGetSpanStartTime(this: WasmSpanBufferInstance): bigint {
+function wasmGetSpanStartTime(this: WasmProtoHost): bigint {
   return this.timestamp[0] ?? 0n;
 }
 
-function wasmGetLastLoggedTime(this: WasmSpanBufferInstance): bigint | null {
+function wasmGetLastLoggedTime(this: WasmProtoHost): bigint | null {
   if (!this._overflow) {
     const timestamps = this.timestamp;
     for (let row = this._writeIndex - 1; row >= 0; row--) {
@@ -112,8 +148,8 @@ function wasmGetLastLoggedTime(this: WasmSpanBufferInstance): bigint | null {
     }
     return null;
   }
-  const chain: WasmSpanBufferInstance[] = [this];
-  let current: WasmSpanBufferInstance | undefined = this._overflow;
+  const chain: WasmProtoHost[] = [this];
+  let current: WasmProtoHost | null = this._overflow;
   while (current) {
     chain.push(current);
     current = current._overflow;
@@ -132,25 +168,25 @@ function wasmGetLastLoggedTime(this: WasmSpanBufferInstance): bigint | null {
   return null;
 }
 
-function wasmGetThreadId(this: WasmSpanBufferInstance): bigint {
+function wasmGetThreadId(this: WasmProtoHost): bigint {
   assertWasmBufferLive(this);
   return this._threadId;
 }
 
-function wasmGetSpanId(this: WasmSpanBufferInstance): number {
+function wasmGetSpanId(this: WasmProtoHost): number {
   assertWasmBufferLive(this);
   return this._spanId;
 }
 
-function wasmGetParentThreadId(this: WasmSpanBufferInstance): bigint {
+function wasmGetParentThreadId(this: WasmProtoHost): bigint {
   return this._parent ? this._parent.thread_id : (this._traceRoot.remoteParent?.thread_id ?? 0n);
 }
 
-function wasmGetParentSpanId(this: WasmSpanBufferInstance): number {
+function wasmGetParentSpanId(this: WasmProtoHost): number {
   return this._parent ? this._parent.span_id : (this._traceRoot.remoteParent?.span_id ?? 0);
 }
 
-function wasmGetHasParent(this: WasmSpanBufferInstance): boolean {
+function wasmGetHasParent(this: WasmProtoHost): boolean {
   return this._parent !== null || this._traceRoot.remoteParent !== undefined;
 }
 
@@ -160,7 +196,7 @@ function wasmRawMessage(this: WasmRawMessageBuffer, idx: number, value: string):
   return this;
 }
 
-function wasmStaticMessage(this: WasmSpanBufferInstance, idx: number, value: string): WasmSpanBufferInstance {
+function wasmStaticMessage(this: WasmProtoHost, idx: number, value: string): WasmProtoHost {
   assertWasmBufferLive(this);
   if (idx === 0) this._spanName = value;
   else if (idx === 1) this._terminalMessage = value;
@@ -173,28 +209,20 @@ function wasmGetMessageValues(this: WasmRawMessageBuffer): string[] {
   return this._message;
 }
 
-function wasmGetMessageLayoutFamily(this: WasmSpanBufferInstance): MessageLayoutFamily {
-  return getWasmSpanBufferConstructor(this).messageLayoutFamily;
-}
-
-function wasmGetMessagePhysicalLayout(this: WasmSpanBufferInstance): MessagePhysicalLayout {
-  return getWasmSpanBufferConstructor(this).messagePhysicalLayout;
-}
-
-function wasmFree(this: WasmSpanBufferInstance): void {
+function wasmFree(this: WasmProtoHost): void {
   if (this._descriptor.state === 'freed') return;
   this._sealStats();
   this._allocator.freeSpanSuperblock(this._allocationPtr, this._allocationByteLength);
   this._descriptor.state = 'freed';
 }
 
-function wasmIsColumnAllocated(this: WasmSpanBufferInstance, columnIndex: number): boolean {
+function wasmIsColumnAllocated(this: WasmProtoHost, columnIndex: number): boolean {
   assertWasmBufferLive(this);
   wasmEnsureViews.call(this);
   return (this._columnPtrs[columnIndex] ?? -1) >= 0 || this._getWasmColumnValue(columnIndex) !== undefined;
 }
 
-function wasmGetColumnIfAllocated(this: WasmSpanBufferInstance, columnName: string): ColumnValueType | undefined {
+function wasmGetColumnIfAllocated(this: WasmProtoHost, columnName: string): ColumnValueType | undefined {
   assertWasmBufferLive(this);
   const idx = this._logSchema._columnNames.indexOf(columnName);
   if (idx === -1) return undefined;
@@ -202,7 +230,7 @@ function wasmGetColumnIfAllocated(this: WasmSpanBufferInstance, columnName: stri
   return this._getWasmColumnValue(idx);
 }
 
-function wasmGetNullsIfAllocated(this: WasmSpanBufferInstance, columnName: string): Uint8Array | undefined {
+function wasmGetNullsIfAllocated(this: WasmProtoHost, columnName: string): Uint8Array | undefined {
   assertWasmBufferLive(this);
   const idx = this._logSchema._columnNames.indexOf(columnName);
   if (idx === -1) return undefined;
@@ -210,63 +238,52 @@ function wasmGetNullsIfAllocated(this: WasmSpanBufferInstance, columnName: strin
   return this._getWasmColumnNulls(idx);
 }
 
-function wasmGetSystem(this: WasmSpanBufferInstance): ArrayBuffer {
+function wasmGetSystem(this: WasmProtoHost): ArrayBuffer {
   wasmEnsureViews.call(this);
   return this._allocator.memory.buffer;
 }
 
-function wasmSealStats(this: WasmSpanBufferInstance): void {
-  if (this._statsSealed) return;
-  const completedRows = readRawWriteIndex(this) - this._statsReservedRows;
-  if (completedRows > 0) getWasmSpanBufferConstructor(this).stats.totalWrites += completedRows;
-  this._statsSealed = true;
-}
-
-function wasmSealStatsChain(this: WasmSpanBufferInstance): void {
-  if (!this._statsSealed) {
-    const completedRows = readRawWriteIndex(this) - this._statsReservedRows;
-    if (completedRows > 0) getWasmSpanBufferConstructor(this).stats.totalWrites += completedRows;
-    this._statsSealed = true;
-  }
-  let current: WasmSpanBufferInstance | undefined = this._overflow ?? undefined;
-  while (current) {
-    current._sealStats();
-    current = current._overflow ?? undefined;
-  }
-}
-
-function wasmGetOrCreateOverflow(this: WasmSpanBufferInstance): WasmSpanBufferInstance {
-  assertWasmBufferLive(this);
-  if (this._overflow) return this._overflow;
-  this._sealStats();
-  const tracer = this._traceRoot.tracer;
-  tracer.onStatsWillResetFor(this);
-  checkCapacityTuning(getWasmSpanBufferConstructor(this).stats);
-  const overflow = tracer.bufferStrategy.createOverflowBuffer(this);
-  if (!isWasmSpanBufferInstance(overflow)) {
-    throw new Error('Expected overflow buffer to be WASM-backed');
-  }
-  return overflow;
-}
-
-function wasmGetStats(this: WasmSpanBufferInstance): SpanBufferStats {
-  return getWasmSpanBufferConstructor(this).stats;
-}
-
-function wasmGetColumns(this: WasmSpanBufferInstance): LogSchema['_columns'] {
-  return getWasmSpanBufferConstructor(this).schema._columns;
-}
-
-function wasmInspect(this: WasmSpanBufferInstance): string {
+function wasmInspect(this: WasmProtoHost): string {
   return `WasmSpanBuffer { _writeIndex: ${this._writeIndex}, _capacity: ${this._capacity}, trace_id: ${this.trace_id ?? 'N/A'}, _systemPtr: ${this._systemPtr} }`;
 }
 
-export function installWasmSpanBufferPrototype<T extends LogSchema>(
-  WasmSpanBufferClass: WasmSpanBufferConstructor<T>,
+export function installWasmSpanBufferPrototype(
+  proto: object,
   messageLayoutFamily: MessageLayoutFamily,
   messagePhysicalLayout: MessagePhysicalLayout,
+  ctorMeta: WasmProtoCtorMeta,
+  createOverflow: (self: WasmProtoHost) => WasmProtoHost,
 ): void {
-  const proto: WasmSpanBufferConstructor<T>['prototype'] = WasmSpanBufferClass.prototype;
+  function sealStats(this: WasmProtoHost): void {
+    if (this._statsSealed) return;
+    const completedRows = readRawWriteIndex(this) - this._statsReservedRows;
+    if (completedRows > 0) ctorMeta.stats.totalWrites += completedRows;
+    this._statsSealed = true;
+  }
+
+  function sealStatsChain(this: WasmProtoHost): void {
+    if (!this._statsSealed) {
+      const completedRows = readRawWriteIndex(this) - this._statsReservedRows;
+      if (completedRows > 0) ctorMeta.stats.totalWrites += completedRows;
+      this._statsSealed = true;
+    }
+    let current: WasmProtoHost | null = this._overflow;
+    while (current) {
+      current._sealStats();
+      current = current._overflow;
+    }
+  }
+
+  function getOrCreateOverflow(this: WasmProtoHost): WasmProtoHost {
+    assertWasmBufferLive(this);
+    if (this._overflow) return this._overflow;
+    this._sealStats();
+    return createOverflow(this);
+  }
+
+  const defineMethod = <F>(name: PropertyKey, value: F): void => {
+    Object.defineProperty(proto, name, { value, writable: true, configurable: true, enumerable: false });
+  };
 
   Object.defineProperty(proto, 'timestamp', { get: wasmGetTimestamp, enumerable: true, configurable: true });
   if (messagePhysicalLayout === 'packed') {
@@ -301,17 +318,33 @@ export function installWasmSpanBufferPrototype<T extends LogSchema>(
     Object.defineProperty(proto, 'message_values', { get: wasmGetMessageValues, enumerable: true, configurable: true });
   }
   Object.defineProperty(proto, '_messageLayoutFamily', {
-    get: wasmGetMessageLayoutFamily,
+    get(this: WasmProtoHost) {
+      return ctorMeta.messageLayoutFamily;
+    },
     enumerable: true,
     configurable: true,
   });
   Object.defineProperty(proto, '_messagePhysicalLayout', {
-    get: wasmGetMessagePhysicalLayout,
+    get(this: WasmProtoHost) {
+      return ctorMeta.messagePhysicalLayout;
+    },
     enumerable: true,
     configurable: true,
   });
-  Object.defineProperty(proto, '_stats', { get: wasmGetStats, enumerable: true, configurable: true });
-  Object.defineProperty(proto, '_columns', { get: wasmGetColumns, enumerable: true, configurable: true });
+  Object.defineProperty(proto, '_stats', {
+    get(this: WasmProtoHost) {
+      return ctorMeta.stats;
+    },
+    enumerable: true,
+    configurable: true,
+  });
+  Object.defineProperty(proto, '_columns', {
+    get(this: WasmProtoHost) {
+      return ctorMeta.schema._columns;
+    },
+    enumerable: true,
+    configurable: true,
+  });
   Object.defineProperty(proto, '_spanStartTime', { get: wasmGetSpanStartTime, enumerable: true, configurable: true });
   Object.defineProperty(proto, '_lastLoggedTime', {
     get: wasmGetLastLoggedTime,
@@ -323,16 +356,16 @@ export function installWasmSpanBufferPrototype<T extends LogSchema>(
   Object.defineProperty(proto, '_identityView', { get: wasmGetIdentityView, enumerable: false, configurable: true });
   Object.defineProperty(proto, '_identityData', { get: wasmGetIdentityData, enumerable: false, configurable: true });
 
-  proto._isWasmSpanBuffer = true;
-  proto._ensureWasmViews = wasmEnsureViews;
-  proto.message = messageLayoutFamily === 'static-only' ? wasmStaticMessage : wasmRawMessage;
-  proto.free = wasmFree;
-  proto.isColumnAllocated = wasmIsColumnAllocated;
-  proto.getColumnIfAllocated = wasmGetColumnIfAllocated;
-  proto.getNullsIfAllocated = wasmGetNullsIfAllocated;
-  proto.getOrCreateOverflow = wasmGetOrCreateOverflow;
-  proto._sealStats = wasmSealStats;
-  proto._sealStatsChain = wasmSealStatsChain;
-  proto[Symbol.for('nodejs.util.inspect.custom')] = wasmInspect;
+  defineMethod('_isWasmSpanBuffer', true);
+  defineMethod('_ensureWasmViews', wasmEnsureViews);
+  defineMethod('message', messageLayoutFamily === 'static-only' ? wasmStaticMessage : wasmRawMessage);
+  defineMethod('free', wasmFree);
+  defineMethod('isColumnAllocated', wasmIsColumnAllocated);
+  defineMethod('getColumnIfAllocated', wasmGetColumnIfAllocated);
+  defineMethod('getNullsIfAllocated', wasmGetNullsIfAllocated);
+  defineMethod('getOrCreateOverflow', getOrCreateOverflow);
+  defineMethod('_sealStats', sealStats);
+  defineMethod('_sealStatsChain', sealStatsChain);
+  defineMethod(Symbol.for('nodejs.util.inspect.custom'), wasmInspect);
   installLifecycleAppenders(proto, messageLayoutFamily, messagePhysicalLayout);
 }

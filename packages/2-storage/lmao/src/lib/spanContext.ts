@@ -381,6 +381,8 @@ export type SpanContextInstance<Ctx extends OpContext> = SpanContext<Ctx> &
       callsitePlan: CallsitePlan<Ctx['logSchema'], Ctx>,
     ): SpanContextInstance<Ctx>;
     _spanException(buffer: SpanBuffer<Ctx['logSchema']>, error: unknown): void;
+    _onSpanStart(buffer: SpanBuffer<Ctx['logSchema']>): void;
+    _onSpanEnd(buffer: SpanBuffer<Ctx['logSchema']>): void;
 
     spanSync0<S, E>(
       line: number,
@@ -733,6 +735,14 @@ export function createSpanContextClass<Ctx extends OpContext>(
       }
       const traceRoot = this._buffer._traceRoot;
       return this._appendLogEntry(traceRoot, this._buffer, entryType);
+    }
+
+    _onSpanStart(buffer: SpanBuffer<Ctx['logSchema']>): void {
+      buffer._traceRoot.tracer.onSpanStart(buffer);
+    }
+
+    _onSpanEnd(buffer: SpanBuffer<Ctx['logSchema']>): void {
+      buffer._traceRoot.tracer.onSpanEnd(buffer);
     }
 
     _newCtx0(): object {

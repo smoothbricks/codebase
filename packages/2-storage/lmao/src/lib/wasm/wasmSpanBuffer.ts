@@ -15,6 +15,7 @@ import {
   isField,
   storageLaneOf,
 } from '@smoothbricks/arrow-builder';
+import { checkCapacityTuning } from '../capacityTuning.js';
 import type { OpMetadata } from '../opContext/opTypes.js';
 import type { EagerColumnDescriptor } from '../physicalLayoutPlan.js';
 import type { MessageLayoutFamily, MessagePhysicalLayout } from '../runtimeHint.js';
@@ -110,7 +111,6 @@ export type WasmSpanBufferInstance<T extends LogSchema = LogSchema> = SpanBuffer
   _parent: WasmSpanBufferInstance<T> | null;
   _overflow: WasmSpanBufferInstance<T> | null;
   _traceRoot: ITraceRoot<T>;
-  _scopeValues: Readonly<Record<string, unknown>>;
   _opMetadata: OpMetadata;
   _callsiteMetadata: OpMetadata;
   _vocabularyGeneration: VocabularyGeneration;
@@ -204,12 +204,11 @@ function getFieldEnumValues(value: unknown): readonly string[] | undefined {
 }
 
 function isWasmSpanBufferConstructor<T extends LogSchema = LogSchema>(
-  value: unknown,
+  value: Function,
   schema?: T,
   messageLayoutFamily?: MessageLayoutFamily,
   messagePhysicalLayout?: MessagePhysicalLayout,
 ): value is WasmSpanBufferConstructor<T> {
-  if (typeof value !== 'function') return false;
   const known = knownWasmConstructors.get(value);
   if (known !== undefined) {
     return (
@@ -334,8 +333,6 @@ export function getWasmSpanBufferClass<T extends LogSchema>(
   }
   const WasmSpanBufferClass = generatedClass;
 
-  installWasmSpanBufferPrototype(WasmSpanBufferClass, messageLayoutFamily, messagePhysicalLayout);
-
   Object.defineProperty(WasmSpanBufferClass, 'schema', {
     value: schema,
     writable: false,
@@ -366,6 +363,26 @@ export function getWasmSpanBufferClass<T extends LogSchema>(
     enumerable: true,
     configurable: true,
   });
+
+  installWasmSpanBufferPrototype(
+    WasmSpanBufferClass.prototype,
+    messageLayoutFamily,
+    messagePhysicalLayout,
+    WasmSpanBufferClass,
+    (buf) => {
+      if (!isWasmSpanBufferInstance<T>(buf)) {
+        throw new Error('Expected WASM-backed span buffer');
+      }
+      const tracer = buf._traceRoot.tracer;
+      tracer.onStatsWillResetFor(buf);
+      checkCapacityTuning(WasmSpanBufferClass.stats);
+      const overflow = tracer.bufferStrategy.createOverflowBuffer(buf);
+      if (!isWasmSpanBufferInstance<T>(overflow)) {
+        throw new Error('Expected overflow buffer to be WASM-backed');
+      }
+      return overflow;
+    },
+  );
 
   knownWasmConstructors.set(WasmSpanBufferClass, {
     schema,

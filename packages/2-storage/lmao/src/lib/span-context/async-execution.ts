@@ -5,27 +5,29 @@
  * generator frames and return Promise.resolve(result) directly.
  */
 
-import type { OpContext, SpanContext } from '../opContext/types.js';
-import type { CallsitePlan } from '../physicalLayoutPlan.js';
 import { Err, Ok, type Result, SPAN_COMPLETION_OWNER_ERROR } from '../result.js';
-import type { SpanContextInstance } from '../spanContext.js';
-import type { SpanBuffer } from '../types.js';
-import type { SpanExecutionHost } from './auto-execution.js';
-import { type RetryTrigger, writeRetryEntry, writeSpanEndBuffer } from './lifecycle.js';
+import type { SpanExecBuffer, SpanExecContext, SpanExecutionHost } from './auto-execution.js';
+import { type RetryTrigger, type SpanEndTargetBuffer, writeRetryEntry, writeSpanEndBuffer } from './lifecycle.js';
 import { calculateDelay, getRetryableError, sleep } from './retry.js';
 
-export function runSpanSync0<Ctx extends OpContext, S, E>(
-  host: SpanExecutionHost<Ctx>,
+export function runSpanSync0<
+  TBuf extends SpanEndTargetBuffer,
+  TFnCtx,
+  TCtx extends TFnCtx & SpanExecContext<TBuf>,
+  TPlan,
+  S,
+  E,
+>(
+  host: SpanExecutionHost<TPlan, TCtx, TBuf>,
   line: number,
   name: string | number,
   childCtx: object,
-  callsitePlan: CallsitePlan<Ctx['logSchema'], Ctx>,
-  fn: (ctx: SpanContext<Ctx>) => Result<S, E> | Promise<Result<S, E>>,
+  callsitePlan: TPlan,
+  fn: (ctx: TFnCtx) => Result<S, E> | Promise<Result<S, E>>,
 ): Result<S, E> {
   const ctx = host._spanPre(childCtx, line, name, callsitePlan);
   const buffer = ctx._spanBuffer;
-  const tracer = buffer._traceRoot.tracer;
-  tracer.onSpanStart(buffer);
+  host._onSpanStart(buffer);
   try {
     const result = fn(ctx);
     if (!(result instanceof Ok) && !(result instanceof Err)) {
@@ -38,27 +40,34 @@ export function runSpanSync0<Ctx extends OpContext, S, E>(
     host._spanException(buffer, error);
     throw error;
   } finally {
-    tracer.onSpanEnd(buffer);
+    host._onSpanEnd(buffer);
   }
 }
 
-export function runSpan0<Ctx extends OpContext, S, E>(
-  host: SpanExecutionHost<Ctx>,
+export function runSpan0<
+  TRoot,
+  TBuf extends SpanExecBuffer<TRoot>,
+  TFnCtx,
+  TCtx extends TFnCtx & SpanExecContext<TBuf>,
+  TPlan,
+  S,
+  E,
+>(
+  host: SpanExecutionHost<TPlan, TCtx, TBuf>,
   line: number,
   name: string | number,
   childCtx: object,
-  callsitePlan: CallsitePlan<Ctx['logSchema'], Ctx>,
-  fn: (ctx: SpanContext<Ctx>) => Result<S, E> | Promise<Result<S, E>>,
+  callsitePlan: TPlan,
+  fn: (ctx: TFnCtx) => Result<S, E> | Promise<Result<S, E>>,
 ): Promise<Result<S, E>> {
-  let ctx: SpanContextInstance<Ctx>;
+  let ctx: TCtx;
   try {
     ctx = host._spanPre(childCtx, line, name, callsitePlan);
-    ctx._spanBuffer._traceRoot.tracer.onSpanStart(ctx._spanBuffer);
+    host._onSpanStart(ctx._spanBuffer);
   } catch (error) {
     return Promise.reject(error);
   }
   const buffer = ctx._spanBuffer;
-  const tracer = buffer._traceRoot.tracer;
   let syncResult: Result<S, E>;
   try {
     const raw = fn(ctx);
@@ -74,25 +83,33 @@ export function runSpan0<Ctx extends OpContext, S, E>(
   } catch (error) {
     try {
       host._spanException(buffer, error);
-      tracer.onSpanEnd(buffer);
+      host._onSpanEnd(buffer);
     } catch (hookError) {
       return Promise.reject(hookError);
     }
     return Promise.reject(error);
   }
   try {
-    tracer.onSpanEnd(buffer);
+    host._onSpanEnd(buffer);
   } catch (hookError) {
     return Promise.reject(hookError);
   }
   return Promise.resolve(syncResult);
 }
 
-async function runSpanAsync0<Ctx extends OpContext, S, E>(
-  host: SpanExecutionHost<Ctx>,
-  ctx: SpanContextInstance<Ctx>,
-  buffer: SpanBuffer<Ctx['logSchema']>,
-  fn: (ctx: SpanContext<Ctx>) => Result<S, E> | Promise<Result<S, E>>,
+async function runSpanAsync0<
+  TRoot,
+  TBuf extends SpanExecBuffer<TRoot>,
+  TFnCtx,
+  TCtx extends TFnCtx & SpanExecContext<TBuf>,
+  TPlan,
+  S,
+  E,
+>(
+  host: SpanExecutionHost<TPlan, TCtx, TBuf>,
+  ctx: TCtx,
+  buffer: TBuf,
+  fn: (ctx: TFnCtx) => Result<S, E> | Promise<Result<S, E>>,
   first: Result<S, E> | PromiseLike<Result<S, E>>,
   firstRetryError: RetryTrigger | undefined,
 ): Promise<Result<S, E>> {
@@ -115,28 +132,36 @@ async function runSpanAsync0<Ctx extends OpContext, S, E>(
     host._spanException(buffer, error);
     throw error;
   } finally {
-    buffer._traceRoot.tracer.onSpanEnd(buffer);
+    host._onSpanEnd(buffer);
   }
 }
 
-export function runSpan1<Ctx extends OpContext, S, E, A1>(
-  host: SpanExecutionHost<Ctx>,
+export function runSpan1<
+  TRoot,
+  TBuf extends SpanExecBuffer<TRoot>,
+  TFnCtx,
+  TCtx extends TFnCtx & SpanExecContext<TBuf>,
+  TPlan,
+  S,
+  E,
+  A1,
+>(
+  host: SpanExecutionHost<TPlan, TCtx, TBuf>,
   line: number,
   name: string | number,
   childCtx: object,
-  callsitePlan: CallsitePlan<Ctx['logSchema'], Ctx>,
-  fn: (ctx: SpanContext<Ctx>, a1: A1) => Result<S, E> | Promise<Result<S, E>>,
+  callsitePlan: TPlan,
+  fn: (ctx: TFnCtx, a1: A1) => Result<S, E> | Promise<Result<S, E>>,
   a1: A1,
 ): Promise<Result<S, E>> {
-  let ctx: SpanContextInstance<Ctx>;
+  let ctx: TCtx;
   try {
     ctx = host._spanPre(childCtx, line, name, callsitePlan);
-    ctx._spanBuffer._traceRoot.tracer.onSpanStart(ctx._spanBuffer);
+    host._onSpanStart(ctx._spanBuffer);
   } catch (error) {
     return Promise.reject(error);
   }
   const buffer = ctx._spanBuffer;
-  const tracer = buffer._traceRoot.tracer;
   let syncResult: Result<S, E>;
   try {
     const raw = fn(ctx, a1);
@@ -152,25 +177,34 @@ export function runSpan1<Ctx extends OpContext, S, E, A1>(
   } catch (error) {
     try {
       host._spanException(buffer, error);
-      tracer.onSpanEnd(buffer);
+      host._onSpanEnd(buffer);
     } catch (hookError) {
       return Promise.reject(hookError);
     }
     return Promise.reject(error);
   }
   try {
-    tracer.onSpanEnd(buffer);
+    host._onSpanEnd(buffer);
   } catch (hookError) {
     return Promise.reject(hookError);
   }
   return Promise.resolve(syncResult);
 }
 
-async function runSpanAsync1<Ctx extends OpContext, S, E, A1>(
-  host: SpanExecutionHost<Ctx>,
-  ctx: SpanContextInstance<Ctx>,
-  buffer: SpanBuffer<Ctx['logSchema']>,
-  fn: (ctx: SpanContext<Ctx>, a1: A1) => Result<S, E> | Promise<Result<S, E>>,
+async function runSpanAsync1<
+  TRoot,
+  TBuf extends SpanExecBuffer<TRoot>,
+  TFnCtx,
+  TCtx extends TFnCtx & SpanExecContext<TBuf>,
+  TPlan,
+  S,
+  E,
+  A1,
+>(
+  host: SpanExecutionHost<TPlan, TCtx, TBuf>,
+  ctx: TCtx,
+  buffer: TBuf,
+  fn: (ctx: TFnCtx, a1: A1) => Result<S, E> | Promise<Result<S, E>>,
   first: Result<S, E> | PromiseLike<Result<S, E>>,
   firstRetryError: RetryTrigger | undefined,
   a1: A1,
@@ -194,29 +228,38 @@ async function runSpanAsync1<Ctx extends OpContext, S, E, A1>(
     host._spanException(buffer, error);
     throw error;
   } finally {
-    buffer._traceRoot.tracer.onSpanEnd(buffer);
+    host._onSpanEnd(buffer);
   }
 }
 
-export function runSpan2<Ctx extends OpContext, S, E, A1, A2>(
-  host: SpanExecutionHost<Ctx>,
+export function runSpan2<
+  TRoot,
+  TBuf extends SpanExecBuffer<TRoot>,
+  TFnCtx,
+  TCtx extends TFnCtx & SpanExecContext<TBuf>,
+  TPlan,
+  S,
+  E,
+  A1,
+  A2,
+>(
+  host: SpanExecutionHost<TPlan, TCtx, TBuf>,
   line: number,
   name: string | number,
   childCtx: object,
-  callsitePlan: CallsitePlan<Ctx['logSchema'], Ctx>,
-  fn: (ctx: SpanContext<Ctx>, a1: A1, a2: A2) => Result<S, E> | Promise<Result<S, E>>,
+  callsitePlan: TPlan,
+  fn: (ctx: TFnCtx, a1: A1, a2: A2) => Result<S, E> | Promise<Result<S, E>>,
   a1: A1,
   a2: A2,
 ): Promise<Result<S, E>> {
-  let ctx: SpanContextInstance<Ctx>;
+  let ctx: TCtx;
   try {
     ctx = host._spanPre(childCtx, line, name, callsitePlan);
-    ctx._spanBuffer._traceRoot.tracer.onSpanStart(ctx._spanBuffer);
+    host._onSpanStart(ctx._spanBuffer);
   } catch (error) {
     return Promise.reject(error);
   }
   const buffer = ctx._spanBuffer;
-  const tracer = buffer._traceRoot.tracer;
   let syncResult: Result<S, E>;
   try {
     const raw = fn(ctx, a1, a2);
@@ -232,25 +275,35 @@ export function runSpan2<Ctx extends OpContext, S, E, A1, A2>(
   } catch (error) {
     try {
       host._spanException(buffer, error);
-      tracer.onSpanEnd(buffer);
+      host._onSpanEnd(buffer);
     } catch (hookError) {
       return Promise.reject(hookError);
     }
     return Promise.reject(error);
   }
   try {
-    tracer.onSpanEnd(buffer);
+    host._onSpanEnd(buffer);
   } catch (hookError) {
     return Promise.reject(hookError);
   }
   return Promise.resolve(syncResult);
 }
 
-async function runSpanAsync2<Ctx extends OpContext, S, E, A1, A2>(
-  host: SpanExecutionHost<Ctx>,
-  ctx: SpanContextInstance<Ctx>,
-  buffer: SpanBuffer<Ctx['logSchema']>,
-  fn: (ctx: SpanContext<Ctx>, a1: A1, a2: A2) => Result<S, E> | Promise<Result<S, E>>,
+async function runSpanAsync2<
+  TRoot,
+  TBuf extends SpanExecBuffer<TRoot>,
+  TFnCtx,
+  TCtx extends TFnCtx & SpanExecContext<TBuf>,
+  TPlan,
+  S,
+  E,
+  A1,
+  A2,
+>(
+  host: SpanExecutionHost<TPlan, TCtx, TBuf>,
+  ctx: TCtx,
+  buffer: TBuf,
+  fn: (ctx: TFnCtx, a1: A1, a2: A2) => Result<S, E> | Promise<Result<S, E>>,
   first: Result<S, E> | PromiseLike<Result<S, E>>,
   firstRetryError: RetryTrigger | undefined,
   a1: A1,
@@ -275,30 +328,40 @@ async function runSpanAsync2<Ctx extends OpContext, S, E, A1, A2>(
     host._spanException(buffer, error);
     throw error;
   } finally {
-    buffer._traceRoot.tracer.onSpanEnd(buffer);
+    host._onSpanEnd(buffer);
   }
 }
 
-export function runSpan3<Ctx extends OpContext, S, E, A1, A2, A3>(
-  host: SpanExecutionHost<Ctx>,
+export function runSpan3<
+  TRoot,
+  TBuf extends SpanExecBuffer<TRoot>,
+  TFnCtx,
+  TCtx extends TFnCtx & SpanExecContext<TBuf>,
+  TPlan,
+  S,
+  E,
+  A1,
+  A2,
+  A3,
+>(
+  host: SpanExecutionHost<TPlan, TCtx, TBuf>,
   line: number,
   name: string | number,
   childCtx: object,
-  callsitePlan: CallsitePlan<Ctx['logSchema'], Ctx>,
-  fn: (ctx: SpanContext<Ctx>, a1: A1, a2: A2, a3: A3) => Result<S, E> | Promise<Result<S, E>>,
+  callsitePlan: TPlan,
+  fn: (ctx: TFnCtx, a1: A1, a2: A2, a3: A3) => Result<S, E> | Promise<Result<S, E>>,
   a1: A1,
   a2: A2,
   a3: A3,
 ): Promise<Result<S, E>> {
-  let ctx: SpanContextInstance<Ctx>;
+  let ctx: TCtx;
   try {
     ctx = host._spanPre(childCtx, line, name, callsitePlan);
-    ctx._spanBuffer._traceRoot.tracer.onSpanStart(ctx._spanBuffer);
+    host._onSpanStart(ctx._spanBuffer);
   } catch (error) {
     return Promise.reject(error);
   }
   const buffer = ctx._spanBuffer;
-  const tracer = buffer._traceRoot.tracer;
   let syncResult: Result<S, E>;
   try {
     const raw = fn(ctx, a1, a2, a3);
@@ -314,25 +377,36 @@ export function runSpan3<Ctx extends OpContext, S, E, A1, A2, A3>(
   } catch (error) {
     try {
       host._spanException(buffer, error);
-      tracer.onSpanEnd(buffer);
+      host._onSpanEnd(buffer);
     } catch (hookError) {
       return Promise.reject(hookError);
     }
     return Promise.reject(error);
   }
   try {
-    tracer.onSpanEnd(buffer);
+    host._onSpanEnd(buffer);
   } catch (hookError) {
     return Promise.reject(hookError);
   }
   return Promise.resolve(syncResult);
 }
 
-async function runSpanAsync3<Ctx extends OpContext, S, E, A1, A2, A3>(
-  host: SpanExecutionHost<Ctx>,
-  ctx: SpanContextInstance<Ctx>,
-  buffer: SpanBuffer<Ctx['logSchema']>,
-  fn: (ctx: SpanContext<Ctx>, a1: A1, a2: A2, a3: A3) => Result<S, E> | Promise<Result<S, E>>,
+async function runSpanAsync3<
+  TRoot,
+  TBuf extends SpanExecBuffer<TRoot>,
+  TFnCtx,
+  TCtx extends TFnCtx & SpanExecContext<TBuf>,
+  TPlan,
+  S,
+  E,
+  A1,
+  A2,
+  A3,
+>(
+  host: SpanExecutionHost<TPlan, TCtx, TBuf>,
+  ctx: TCtx,
+  buffer: TBuf,
+  fn: (ctx: TFnCtx, a1: A1, a2: A2, a3: A3) => Result<S, E> | Promise<Result<S, E>>,
   first: Result<S, E> | PromiseLike<Result<S, E>>,
   firstRetryError: RetryTrigger | undefined,
   a1: A1,
@@ -358,31 +432,42 @@ async function runSpanAsync3<Ctx extends OpContext, S, E, A1, A2, A3>(
     host._spanException(buffer, error);
     throw error;
   } finally {
-    buffer._traceRoot.tracer.onSpanEnd(buffer);
+    host._onSpanEnd(buffer);
   }
 }
 
-export function runSpan4<Ctx extends OpContext, S, E, A1, A2, A3, A4>(
-  host: SpanExecutionHost<Ctx>,
+export function runSpan4<
+  TRoot,
+  TBuf extends SpanExecBuffer<TRoot>,
+  TFnCtx,
+  TCtx extends TFnCtx & SpanExecContext<TBuf>,
+  TPlan,
+  S,
+  E,
+  A1,
+  A2,
+  A3,
+  A4,
+>(
+  host: SpanExecutionHost<TPlan, TCtx, TBuf>,
   line: number,
   name: string | number,
   childCtx: object,
-  callsitePlan: CallsitePlan<Ctx['logSchema'], Ctx>,
-  fn: (ctx: SpanContext<Ctx>, a1: A1, a2: A2, a3: A3, a4: A4) => Result<S, E> | Promise<Result<S, E>>,
+  callsitePlan: TPlan,
+  fn: (ctx: TFnCtx, a1: A1, a2: A2, a3: A3, a4: A4) => Result<S, E> | Promise<Result<S, E>>,
   a1: A1,
   a2: A2,
   a3: A3,
   a4: A4,
 ): Promise<Result<S, E>> {
-  let ctx: SpanContextInstance<Ctx>;
+  let ctx: TCtx;
   try {
     ctx = host._spanPre(childCtx, line, name, callsitePlan);
-    ctx._spanBuffer._traceRoot.tracer.onSpanStart(ctx._spanBuffer);
+    host._onSpanStart(ctx._spanBuffer);
   } catch (error) {
     return Promise.reject(error);
   }
   const buffer = ctx._spanBuffer;
-  const tracer = buffer._traceRoot.tracer;
   let syncResult: Result<S, E>;
   try {
     const raw = fn(ctx, a1, a2, a3, a4);
@@ -398,25 +483,37 @@ export function runSpan4<Ctx extends OpContext, S, E, A1, A2, A3, A4>(
   } catch (error) {
     try {
       host._spanException(buffer, error);
-      tracer.onSpanEnd(buffer);
+      host._onSpanEnd(buffer);
     } catch (hookError) {
       return Promise.reject(hookError);
     }
     return Promise.reject(error);
   }
   try {
-    tracer.onSpanEnd(buffer);
+    host._onSpanEnd(buffer);
   } catch (hookError) {
     return Promise.reject(hookError);
   }
   return Promise.resolve(syncResult);
 }
 
-async function runSpanAsync4<Ctx extends OpContext, S, E, A1, A2, A3, A4>(
-  host: SpanExecutionHost<Ctx>,
-  ctx: SpanContextInstance<Ctx>,
-  buffer: SpanBuffer<Ctx['logSchema']>,
-  fn: (ctx: SpanContext<Ctx>, a1: A1, a2: A2, a3: A3, a4: A4) => Result<S, E> | Promise<Result<S, E>>,
+async function runSpanAsync4<
+  TRoot,
+  TBuf extends SpanExecBuffer<TRoot>,
+  TFnCtx,
+  TCtx extends TFnCtx & SpanExecContext<TBuf>,
+  TPlan,
+  S,
+  E,
+  A1,
+  A2,
+  A3,
+  A4,
+>(
+  host: SpanExecutionHost<TPlan, TCtx, TBuf>,
+  ctx: TCtx,
+  buffer: TBuf,
+  fn: (ctx: TFnCtx, a1: A1, a2: A2, a3: A3, a4: A4) => Result<S, E> | Promise<Result<S, E>>,
   first: Result<S, E> | PromiseLike<Result<S, E>>,
   firstRetryError: RetryTrigger | undefined,
   a1: A1,
@@ -443,32 +540,44 @@ async function runSpanAsync4<Ctx extends OpContext, S, E, A1, A2, A3, A4>(
     host._spanException(buffer, error);
     throw error;
   } finally {
-    buffer._traceRoot.tracer.onSpanEnd(buffer);
+    host._onSpanEnd(buffer);
   }
 }
 
-export function runSpan5<Ctx extends OpContext, S, E, A1, A2, A3, A4, A5>(
-  host: SpanExecutionHost<Ctx>,
+export function runSpan5<
+  TRoot,
+  TBuf extends SpanExecBuffer<TRoot>,
+  TFnCtx,
+  TCtx extends TFnCtx & SpanExecContext<TBuf>,
+  TPlan,
+  S,
+  E,
+  A1,
+  A2,
+  A3,
+  A4,
+  A5,
+>(
+  host: SpanExecutionHost<TPlan, TCtx, TBuf>,
   line: number,
   name: string | number,
   childCtx: object,
-  callsitePlan: CallsitePlan<Ctx['logSchema'], Ctx>,
-  fn: (ctx: SpanContext<Ctx>, a1: A1, a2: A2, a3: A3, a4: A4, a5: A5) => Result<S, E> | Promise<Result<S, E>>,
+  callsitePlan: TPlan,
+  fn: (ctx: TFnCtx, a1: A1, a2: A2, a3: A3, a4: A4, a5: A5) => Result<S, E> | Promise<Result<S, E>>,
   a1: A1,
   a2: A2,
   a3: A3,
   a4: A4,
   a5: A5,
 ): Promise<Result<S, E>> {
-  let ctx: SpanContextInstance<Ctx>;
+  let ctx: TCtx;
   try {
     ctx = host._spanPre(childCtx, line, name, callsitePlan);
-    ctx._spanBuffer._traceRoot.tracer.onSpanStart(ctx._spanBuffer);
+    host._onSpanStart(ctx._spanBuffer);
   } catch (error) {
     return Promise.reject(error);
   }
   const buffer = ctx._spanBuffer;
-  const tracer = buffer._traceRoot.tracer;
   let syncResult: Result<S, E>;
   try {
     const raw = fn(ctx, a1, a2, a3, a4, a5);
@@ -484,25 +593,38 @@ export function runSpan5<Ctx extends OpContext, S, E, A1, A2, A3, A4, A5>(
   } catch (error) {
     try {
       host._spanException(buffer, error);
-      tracer.onSpanEnd(buffer);
+      host._onSpanEnd(buffer);
     } catch (hookError) {
       return Promise.reject(hookError);
     }
     return Promise.reject(error);
   }
   try {
-    tracer.onSpanEnd(buffer);
+    host._onSpanEnd(buffer);
   } catch (hookError) {
     return Promise.reject(hookError);
   }
   return Promise.resolve(syncResult);
 }
 
-async function runSpanAsync5<Ctx extends OpContext, S, E, A1, A2, A3, A4, A5>(
-  host: SpanExecutionHost<Ctx>,
-  ctx: SpanContextInstance<Ctx>,
-  buffer: SpanBuffer<Ctx['logSchema']>,
-  fn: (ctx: SpanContext<Ctx>, a1: A1, a2: A2, a3: A3, a4: A4, a5: A5) => Result<S, E> | Promise<Result<S, E>>,
+async function runSpanAsync5<
+  TRoot,
+  TBuf extends SpanExecBuffer<TRoot>,
+  TFnCtx,
+  TCtx extends TFnCtx & SpanExecContext<TBuf>,
+  TPlan,
+  S,
+  E,
+  A1,
+  A2,
+  A3,
+  A4,
+  A5,
+>(
+  host: SpanExecutionHost<TPlan, TCtx, TBuf>,
+  ctx: TCtx,
+  buffer: TBuf,
+  fn: (ctx: TFnCtx, a1: A1, a2: A2, a3: A3, a4: A4, a5: A5) => Result<S, E> | Promise<Result<S, E>>,
   first: Result<S, E> | PromiseLike<Result<S, E>>,
   firstRetryError: RetryTrigger | undefined,
   a1: A1,
@@ -530,17 +652,31 @@ async function runSpanAsync5<Ctx extends OpContext, S, E, A1, A2, A3, A4, A5>(
     host._spanException(buffer, error);
     throw error;
   } finally {
-    buffer._traceRoot.tracer.onSpanEnd(buffer);
+    host._onSpanEnd(buffer);
   }
 }
 
-export function runSpan6<Ctx extends OpContext, S, E, A1, A2, A3, A4, A5, A6>(
-  host: SpanExecutionHost<Ctx>,
+export function runSpan6<
+  TRoot,
+  TBuf extends SpanExecBuffer<TRoot>,
+  TFnCtx,
+  TCtx extends TFnCtx & SpanExecContext<TBuf>,
+  TPlan,
+  S,
+  E,
+  A1,
+  A2,
+  A3,
+  A4,
+  A5,
+  A6,
+>(
+  host: SpanExecutionHost<TPlan, TCtx, TBuf>,
   line: number,
   name: string | number,
   childCtx: object,
-  callsitePlan: CallsitePlan<Ctx['logSchema'], Ctx>,
-  fn: (ctx: SpanContext<Ctx>, a1: A1, a2: A2, a3: A3, a4: A4, a5: A5, a6: A6) => Result<S, E> | Promise<Result<S, E>>,
+  callsitePlan: TPlan,
+  fn: (ctx: TFnCtx, a1: A1, a2: A2, a3: A3, a4: A4, a5: A5, a6: A6) => Result<S, E> | Promise<Result<S, E>>,
   a1: A1,
   a2: A2,
   a3: A3,
@@ -548,15 +684,14 @@ export function runSpan6<Ctx extends OpContext, S, E, A1, A2, A3, A4, A5, A6>(
   a5: A5,
   a6: A6,
 ): Promise<Result<S, E>> {
-  let ctx: SpanContextInstance<Ctx>;
+  let ctx: TCtx;
   try {
     ctx = host._spanPre(childCtx, line, name, callsitePlan);
-    ctx._spanBuffer._traceRoot.tracer.onSpanStart(ctx._spanBuffer);
+    host._onSpanStart(ctx._spanBuffer);
   } catch (error) {
     return Promise.reject(error);
   }
   const buffer = ctx._spanBuffer;
-  const tracer = buffer._traceRoot.tracer;
   let syncResult: Result<S, E>;
   try {
     const raw = fn(ctx, a1, a2, a3, a4, a5, a6);
@@ -572,25 +707,39 @@ export function runSpan6<Ctx extends OpContext, S, E, A1, A2, A3, A4, A5, A6>(
   } catch (error) {
     try {
       host._spanException(buffer, error);
-      tracer.onSpanEnd(buffer);
+      host._onSpanEnd(buffer);
     } catch (hookError) {
       return Promise.reject(hookError);
     }
     return Promise.reject(error);
   }
   try {
-    tracer.onSpanEnd(buffer);
+    host._onSpanEnd(buffer);
   } catch (hookError) {
     return Promise.reject(hookError);
   }
   return Promise.resolve(syncResult);
 }
 
-async function runSpanAsync6<Ctx extends OpContext, S, E, A1, A2, A3, A4, A5, A6>(
-  host: SpanExecutionHost<Ctx>,
-  ctx: SpanContextInstance<Ctx>,
-  buffer: SpanBuffer<Ctx['logSchema']>,
-  fn: (ctx: SpanContext<Ctx>, a1: A1, a2: A2, a3: A3, a4: A4, a5: A5, a6: A6) => Result<S, E> | Promise<Result<S, E>>,
+async function runSpanAsync6<
+  TRoot,
+  TBuf extends SpanExecBuffer<TRoot>,
+  TFnCtx,
+  TCtx extends TFnCtx & SpanExecContext<TBuf>,
+  TPlan,
+  S,
+  E,
+  A1,
+  A2,
+  A3,
+  A4,
+  A5,
+  A6,
+>(
+  host: SpanExecutionHost<TPlan, TCtx, TBuf>,
+  ctx: TCtx,
+  buffer: TBuf,
+  fn: (ctx: TFnCtx, a1: A1, a2: A2, a3: A3, a4: A4, a5: A5, a6: A6) => Result<S, E> | Promise<Result<S, E>>,
   first: Result<S, E> | PromiseLike<Result<S, E>>,
   firstRetryError: RetryTrigger | undefined,
   a1: A1,
@@ -619,26 +768,32 @@ async function runSpanAsync6<Ctx extends OpContext, S, E, A1, A2, A3, A4, A5, A6
     host._spanException(buffer, error);
     throw error;
   } finally {
-    buffer._traceRoot.tracer.onSpanEnd(buffer);
+    host._onSpanEnd(buffer);
   }
 }
 
-export function runSpan7<Ctx extends OpContext, S, E, A1, A2, A3, A4, A5, A6, A7>(
-  host: SpanExecutionHost<Ctx>,
+export function runSpan7<
+  TRoot,
+  TBuf extends SpanExecBuffer<TRoot>,
+  TFnCtx,
+  TCtx extends TFnCtx & SpanExecContext<TBuf>,
+  TPlan,
+  S,
+  E,
+  A1,
+  A2,
+  A3,
+  A4,
+  A5,
+  A6,
+  A7,
+>(
+  host: SpanExecutionHost<TPlan, TCtx, TBuf>,
   line: number,
   name: string | number,
   childCtx: object,
-  callsitePlan: CallsitePlan<Ctx['logSchema'], Ctx>,
-  fn: (
-    ctx: SpanContext<Ctx>,
-    a1: A1,
-    a2: A2,
-    a3: A3,
-    a4: A4,
-    a5: A5,
-    a6: A6,
-    a7: A7,
-  ) => Result<S, E> | Promise<Result<S, E>>,
+  callsitePlan: TPlan,
+  fn: (ctx: TFnCtx, a1: A1, a2: A2, a3: A3, a4: A4, a5: A5, a6: A6, a7: A7) => Result<S, E> | Promise<Result<S, E>>,
   a1: A1,
   a2: A2,
   a3: A3,
@@ -647,15 +802,14 @@ export function runSpan7<Ctx extends OpContext, S, E, A1, A2, A3, A4, A5, A6, A7
   a6: A6,
   a7: A7,
 ): Promise<Result<S, E>> {
-  let ctx: SpanContextInstance<Ctx>;
+  let ctx: TCtx;
   try {
     ctx = host._spanPre(childCtx, line, name, callsitePlan);
-    ctx._spanBuffer._traceRoot.tracer.onSpanStart(ctx._spanBuffer);
+    host._onSpanStart(ctx._spanBuffer);
   } catch (error) {
     return Promise.reject(error);
   }
   const buffer = ctx._spanBuffer;
-  const tracer = buffer._traceRoot.tracer;
   let syncResult: Result<S, E>;
   try {
     const raw = fn(ctx, a1, a2, a3, a4, a5, a6, a7);
@@ -671,34 +825,40 @@ export function runSpan7<Ctx extends OpContext, S, E, A1, A2, A3, A4, A5, A6, A7
   } catch (error) {
     try {
       host._spanException(buffer, error);
-      tracer.onSpanEnd(buffer);
+      host._onSpanEnd(buffer);
     } catch (hookError) {
       return Promise.reject(hookError);
     }
     return Promise.reject(error);
   }
   try {
-    tracer.onSpanEnd(buffer);
+    host._onSpanEnd(buffer);
   } catch (hookError) {
     return Promise.reject(hookError);
   }
   return Promise.resolve(syncResult);
 }
 
-async function runSpanAsync7<Ctx extends OpContext, S, E, A1, A2, A3, A4, A5, A6, A7>(
-  host: SpanExecutionHost<Ctx>,
-  ctx: SpanContextInstance<Ctx>,
-  buffer: SpanBuffer<Ctx['logSchema']>,
-  fn: (
-    ctx: SpanContext<Ctx>,
-    a1: A1,
-    a2: A2,
-    a3: A3,
-    a4: A4,
-    a5: A5,
-    a6: A6,
-    a7: A7,
-  ) => Result<S, E> | Promise<Result<S, E>>,
+async function runSpanAsync7<
+  TRoot,
+  TBuf extends SpanExecBuffer<TRoot>,
+  TFnCtx,
+  TCtx extends TFnCtx & SpanExecContext<TBuf>,
+  TPlan,
+  S,
+  E,
+  A1,
+  A2,
+  A3,
+  A4,
+  A5,
+  A6,
+  A7,
+>(
+  host: SpanExecutionHost<TPlan, TCtx, TBuf>,
+  ctx: TCtx,
+  buffer: TBuf,
+  fn: (ctx: TFnCtx, a1: A1, a2: A2, a3: A3, a4: A4, a5: A5, a6: A6, a7: A7) => Result<S, E> | Promise<Result<S, E>>,
   first: Result<S, E> | PromiseLike<Result<S, E>>,
   firstRetryError: RetryTrigger | undefined,
   a1: A1,
@@ -728,18 +888,34 @@ async function runSpanAsync7<Ctx extends OpContext, S, E, A1, A2, A3, A4, A5, A6
     host._spanException(buffer, error);
     throw error;
   } finally {
-    buffer._traceRoot.tracer.onSpanEnd(buffer);
+    host._onSpanEnd(buffer);
   }
 }
 
-export function runSpan8<Ctx extends OpContext, S, E, A1, A2, A3, A4, A5, A6, A7, A8>(
-  host: SpanExecutionHost<Ctx>,
+export function runSpan8<
+  TRoot,
+  TBuf extends SpanExecBuffer<TRoot>,
+  TFnCtx,
+  TCtx extends TFnCtx & SpanExecContext<TBuf>,
+  TPlan,
+  S,
+  E,
+  A1,
+  A2,
+  A3,
+  A4,
+  A5,
+  A6,
+  A7,
+  A8,
+>(
+  host: SpanExecutionHost<TPlan, TCtx, TBuf>,
   line: number,
   name: string | number,
   childCtx: object,
-  callsitePlan: CallsitePlan<Ctx['logSchema'], Ctx>,
+  callsitePlan: TPlan,
   fn: (
-    ctx: SpanContext<Ctx>,
+    ctx: TFnCtx,
     a1: A1,
     a2: A2,
     a3: A3,
@@ -748,7 +924,7 @@ export function runSpan8<Ctx extends OpContext, S, E, A1, A2, A3, A4, A5, A6, A7
     a6: A6,
     a7: A7,
     a8: A8,
-  ) => Result<S, E, Ctx['logSchema']> | Promise<Result<S, E, Ctx['logSchema']>>,
+  ) => Result<S, E> | Promise<Result<S, E>>,
   a1: A1,
   a2: A2,
   a3: A3,
@@ -757,17 +933,16 @@ export function runSpan8<Ctx extends OpContext, S, E, A1, A2, A3, A4, A5, A6, A7
   a6: A6,
   a7: A7,
   a8: A8,
-): Promise<Result<S, E, Ctx['logSchema']>> {
-  let ctx: SpanContextInstance<Ctx>;
+): Promise<Result<S, E>> {
+  let ctx: TCtx;
   try {
     ctx = host._spanPre(childCtx, line, name, callsitePlan);
-    ctx._spanBuffer._traceRoot.tracer.onSpanStart(ctx._spanBuffer);
+    host._onSpanStart(ctx._spanBuffer);
   } catch (error) {
     return Promise.reject(error);
   }
   const buffer = ctx._spanBuffer;
-  const tracer = buffer._traceRoot.tracer;
-  let syncResult: Result<S, E, Ctx['logSchema']>;
+  let syncResult: Result<S, E>;
   try {
     const raw = fn(ctx, a1, a2, a3, a4, a5, a6, a7, a8);
     if (!(raw instanceof Ok) && !(raw instanceof Err)) {
@@ -782,26 +957,42 @@ export function runSpan8<Ctx extends OpContext, S, E, A1, A2, A3, A4, A5, A6, A7
   } catch (error) {
     try {
       host._spanException(buffer, error);
-      tracer.onSpanEnd(buffer);
+      host._onSpanEnd(buffer);
     } catch (hookError) {
       return Promise.reject(hookError);
     }
     return Promise.reject(error);
   }
   try {
-    tracer.onSpanEnd(buffer);
+    host._onSpanEnd(buffer);
   } catch (hookError) {
     return Promise.reject(hookError);
   }
   return Promise.resolve(syncResult);
 }
 
-async function runSpanAsync8<Ctx extends OpContext, S, E, A1, A2, A3, A4, A5, A6, A7, A8>(
-  host: SpanExecutionHost<Ctx>,
-  ctx: SpanContextInstance<Ctx>,
-  buffer: SpanBuffer<Ctx['logSchema']>,
+async function runSpanAsync8<
+  TRoot,
+  TBuf extends SpanExecBuffer<TRoot>,
+  TFnCtx,
+  TCtx extends TFnCtx & SpanExecContext<TBuf>,
+  TPlan,
+  S,
+  E,
+  A1,
+  A2,
+  A3,
+  A4,
+  A5,
+  A6,
+  A7,
+  A8,
+>(
+  host: SpanExecutionHost<TPlan, TCtx, TBuf>,
+  ctx: TCtx,
+  buffer: TBuf,
   fn: (
-    ctx: SpanContext<Ctx>,
+    ctx: TFnCtx,
     a1: A1,
     a2: A2,
     a3: A3,
@@ -810,8 +1001,8 @@ async function runSpanAsync8<Ctx extends OpContext, S, E, A1, A2, A3, A4, A5, A6
     a6: A6,
     a7: A7,
     a8: A8,
-  ) => Result<S, E, Ctx['logSchema']> | Promise<Result<S, E, Ctx['logSchema']>>,
-  first: Result<S, E, Ctx['logSchema']> | PromiseLike<Result<S, E, Ctx['logSchema']>>,
+  ) => Result<S, E> | Promise<Result<S, E>>,
+  first: Result<S, E> | PromiseLike<Result<S, E>>,
   firstRetryError: RetryTrigger | undefined,
   a1: A1,
   a2: A2,
@@ -821,7 +1012,7 @@ async function runSpanAsync8<Ctx extends OpContext, S, E, A1, A2, A3, A4, A5, A6
   a6: A6,
   a7: A7,
   a8: A8,
-): Promise<Result<S, E, Ctx['logSchema']>> {
+): Promise<Result<S, E>> {
   try {
     let attempt = 1;
     let result = await first;
@@ -841,6 +1032,6 @@ async function runSpanAsync8<Ctx extends OpContext, S, E, A1, A2, A3, A4, A5, A6
     host._spanException(buffer, error);
     throw error;
   } finally {
-    buffer._traceRoot.tracer.onSpanEnd(buffer);
+    host._onSpanEnd(buffer);
   }
 }

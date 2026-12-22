@@ -122,16 +122,20 @@ function isGeneratedSpanBufferClass<T extends LogSchema>(
   );
 }
 
-function isSpanBufferConstructorForSchema<T extends LogSchema>(
-  ctor: unknown,
-  schema: T,
+function isSpanBufferConstructorForSchema<T extends LogSchema = LogSchema>(
+  ctor: Function,
+  schema?: T,
 ): ctor is SpanBufferConstructor<T> {
-  if (typeof ctor !== 'function') return false;
   const knownSchema = knownSpanBufferSchemas.get(ctor);
   if (knownSchema !== undefined) {
-    return knownSchema === schema;
+    return schema === undefined || knownSchema === schema;
   }
-  return Reflect.get(ctor, 'schema') === schema && typeof Reflect.get(ctor, 'stats') === 'object';
+  const ctorSchema = Reflect.get(ctor, 'schema');
+  return (
+    Boolean(ctorSchema) &&
+    (schema === undefined || ctorSchema === schema) &&
+    typeof Reflect.get(ctor, 'stats') === 'object'
+  );
 }
 
 /** @internal */
@@ -248,10 +252,6 @@ function getStorageSchema(
   return storageSchema;
 }
 
-function isSpanBufferConstructorValue(value: unknown): value is SpanBufferConstructor {
-  return typeof value === 'function';
-}
-
 function isSpanBufferValue(value: unknown): value is AnySpanBuffer {
   return typeof value === 'object' && value !== null;
 }
@@ -279,8 +279,14 @@ const CLOSURE_HELPERS: ClosureMaterializerHelpers = {
   },
   staticsOf(self: AnySpanBuffer): SpanBufferConstructor {
     const ctor = self.constructor;
-    if (!isSpanBufferConstructorValue(ctor)) throw new TypeError('SpanBuffer constructor is not initialized');
+    if (!isSpanBufferConstructorForSchema(ctor)) throw new TypeError('SpanBuffer constructor is not initialized');
     return ctor;
+  },
+  createOverflow(self: AnySpanBuffer): AnySpanBuffer {
+    const tracer = self._traceRoot.tracer;
+    tracer.onStatsWillResetFor(self);
+    checkCapacityTuning(this.staticsOf(self).stats);
+    return tracer.bufferStrategy.createOverflowBuffer(this.requireTypedBuffer(self));
   },
 };
 

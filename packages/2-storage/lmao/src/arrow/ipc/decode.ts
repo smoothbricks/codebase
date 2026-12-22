@@ -743,8 +743,8 @@ export function decodeArrowIpcStream(
 /**
  * Decode an Apache Arrow IPC File (`ARROW1` header + Footer + trailing `ARROW1`).
  */
-export function decodeArrowIpcFile(
-  bytes: Uint8Array,
+export function decodeArrowIpcFile<B extends Uint8Array>(
+  bytes: B,
   options: ArrowDecodeOptions = {},
 ): ArrowResult<ArrowDecodeResult> {
   const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);

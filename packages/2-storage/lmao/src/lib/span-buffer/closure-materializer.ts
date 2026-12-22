@@ -6,7 +6,6 @@
  */
 
 import type { ColumnBufferExtension } from '@smoothbricks/arrow-builder';
-import { checkCapacityTuning } from '../capacityTuning.js';
 import type { MessageLayoutFamily, MessagePhysicalLayout } from '../runtimeHint.js';
 import type { LogSchema } from '../schema/LogSchema.js';
 import type { SpanBufferConstructor } from '../spanBuffer.js';
@@ -21,11 +20,12 @@ export type StatsBearingBuffer = AnySpanBuffer & {
 };
 
 export interface ClosureMaterializerHelpers {
-  readonly emptyScope: AnySpanBuffer['_scopeValues'];
+  readonly emptyScope: object;
   asParentBuffer(value: unknown): StatsBearingBuffer | undefined;
   requireTraceRoot(value: unknown): ITraceRoot;
   requireTypedBuffer(value: AnySpanBuffer): SpanBuffer<LogSchema>;
   staticsOf(self: AnySpanBuffer): SpanBufferConstructor;
+  createOverflow(self: AnySpanBuffer): AnySpanBuffer;
 }
 
 function requireParent(parent: StatsBearingBuffer | undefined): StatsBearingBuffer {
@@ -154,7 +154,7 @@ export function createSpanBufferClosureMethods(
   helpers: ClosureMaterializerHelpers,
 ): NonNullable<ColumnBufferExtension['closureMethods']> {
   return (prototype) => {
-    const defineMethod = (name: string, value: unknown): void => {
+    const defineMethod = <F>(name: string, value: F): void => {
       Object.defineProperty(prototype, name, { value, writable: true, configurable: true, enumerable: false });
     };
     const defineGetter = (name: string, get: (this: StatsBearingBuffer) => unknown): void => {
@@ -269,11 +269,7 @@ export function createSpanBufferClosureMethods(
     defineMethod('getOrCreateOverflow', function (this: StatsBearingBuffer) {
       if (this._overflow) return this._overflow;
       sealStatsFor(this, helpers);
-      const tracer = this._traceRoot.tracer;
-      tracer.onStatsWillResetFor(this);
-      checkCapacityTuning(statsOf(this, helpers));
-      const typed = helpers.requireTypedBuffer(this);
-      return tracer.bufferStrategy.createOverflowBuffer(typed);
+      return helpers.createOverflow(this);
     });
     if (messageLayoutFamily === 'static-only') {
       defineMethod('message', function (this: StatsBearingBuffer, pos: number, val: string) {
