@@ -5,6 +5,7 @@ import {
   canEvalModU32,
   expandStsInlineCall,
   isStsCheapAtom,
+  refineStsBoundsForCond,
   type StsEmitCtx,
   stsNatMaxBound,
   stsNatSubtreeMayOverflow,
@@ -194,15 +195,49 @@ export function stsExpr(e: Expr, ctx: StsEmitCtx): string {
           }
           ctx.used.natOps.add('mod');
           return `${rtId('nat_mod')}(${stsExpr(e.a, ctx)}, ${stsExpr(e.b, ctx)})`;
-        case 'bit_and':
-          if (e.b.k === 'nat' && e.b.v >= 0 && e.b.v <= 0xffffffff) {
-            return e.b.v === 0 ? '0' : `((${stsU32OperandWith(e.a, ctx)} & ${e.b.v >>> 0}) >>> 0)`;
+        case 'shl':
+          if (e.b.k === 'nat') {
+            if (e.b.v === 0) return stsExpr(e.a, ctx);
+            if (maxB <= 0xffffffff && e.b.v < 32) {
+              return `((${stsU32OperandWith(e.a, ctx)} << ${e.b.v}) >>> 0)`;
+            }
+            if (maxB <= MAX_SAFE_NAT && e.b.v < 48) {
+              return `(${stsExpr(e.a, ctx)} * ${2 ** e.b.v})`;
+            }
           }
-          if (e.a.k === 'nat' && e.a.v >= 0 && e.a.v <= 0xffffffff) {
-            return e.a.v === 0 ? '0' : `((${stsU32OperandWith(e.b, ctx)} & ${e.a.v >>> 0}) >>> 0)`;
+          ctx.used.natOps.add('shl');
+          return `${rtId('nat_shl')}(${stsExpr(e.a, ctx)}, ${stsExpr(e.b, ctx)})`;
+        case 'bit_and':
+          if (e.b.k === 'nat' && e.b.v === 0 && !stsNatSubtreeMayOverflow(e.a, ctx.varMaxBounds, ctx.condRules))
+            return '0';
+          if (e.a.k === 'nat' && e.a.v === 0 && !stsNatSubtreeMayOverflow(e.b, ctx.varMaxBounds, ctx.condRules))
+            return '0';
+          if (
+            stsNatMaxBound(e.a, ctx.varMaxBounds, ctx.condRules) <= 0xffffffff ||
+            stsNatMaxBound(e.b, ctx.varMaxBounds, ctx.condRules) <= 0xffffffff
+          ) {
+            return `((${stsU32OperandWith(e.a, ctx)} & ${stsU32OperandWith(e.b, ctx)}) >>> 0)`;
           }
           ctx.used.natOps.add('bit_and');
           return `${rtId('nat_bit_and')}(${stsExpr(e.a, ctx)}, ${stsExpr(e.b, ctx)})`;
+        case 'bit_or':
+          if (
+            stsNatMaxBound(e.a, ctx.varMaxBounds, ctx.condRules) <= 0xffffffff &&
+            stsNatMaxBound(e.b, ctx.varMaxBounds, ctx.condRules) <= 0xffffffff
+          ) {
+            return `((${stsU32OperandWith(e.a, ctx)} | ${stsU32OperandWith(e.b, ctx)}) >>> 0)`;
+          }
+          ctx.used.natOps.add('bit_or');
+          return `${rtId('nat_bit_or')}(${stsExpr(e.a, ctx)}, ${stsExpr(e.b, ctx)})`;
+        case 'bit_xor':
+          if (
+            stsNatMaxBound(e.a, ctx.varMaxBounds, ctx.condRules) <= 0xffffffff &&
+            stsNatMaxBound(e.b, ctx.varMaxBounds, ctx.condRules) <= 0xffffffff
+          ) {
+            return `((${stsU32OperandWith(e.a, ctx)} ^ ${stsU32OperandWith(e.b, ctx)}) >>> 0)`;
+          }
+          ctx.used.natOps.add('bit_xor');
+          return `${rtId('nat_bit_xor')}(${stsExpr(e.a, ctx)}, ${stsExpr(e.b, ctx)})`;
         default:
           ctx.used.natOps.add(e.op);
           return `${rtId(`nat_${e.op}`)}(${stsExpr(e.a, ctx)}, ${stsExpr(e.b, ctx)})`;
@@ -227,9 +262,22 @@ export function stsExpr(e: Expr, ctx: StsEmitCtx): string {
         const ua = stsU32OperandWith(e.a, ctx);
         return `((((${ua} & 1) === 0 ? Math.imul(${ua} >>> 1, (${ua} - 1) | 0) : Math.imul(${ua} | 0, (${ua} - 1) >>> 1)) >>> 0))`;
       }
-      if (ctx.natRepr !== 'u32' && e.op === 'double') {
-        if (stsNatMaxBound(e, ctx.varMaxBounds, ctx.condRules) <= MAX_SAFE_NAT) {
+      if (ctx.natRepr !== 'u32') {
+        const aMax = stsNatMaxBound(e.a, ctx.varMaxBounds, ctx.condRules);
+        const eMax = stsNatMaxBound(e, ctx.varMaxBounds, ctx.condRules);
+        if (e.op === 'double' && eMax <= MAX_SAFE_NAT) {
           return `(${stsExpr(e.a, ctx)} * 2)`;
+        }
+        if (e.op === 'tri' && eMax <= MAX_SAFE_NAT && isStsCheapAtom(e.a)) {
+          const ac = stsExpr(e.a, ctx);
+          return `(${ac} <= 1 ? 0 : ((${ac} * (${ac} - 1)) / 2))`;
+        }
+        if (e.op === 'bit_len' && aMax <= 0xffffffff) {
+          return `(32 - Math.clz32(${stsU32OperandWith(e.a, ctx)}))`;
+        }
+        if (e.op === 'log2' && aMax <= 0xffffffff && isStsCheapAtom(e.a)) {
+          const ua = stsU32OperandWith(e.a, ctx);
+          return `(${ua} === 0 ? 0 : (31 - Math.clz32(${ua})))`;
         }
       }
       ctx.used.natOps.add(e.op);
@@ -389,13 +437,21 @@ export function stsExpr(e: Expr, ctx: StsEmitCtx): string {
           if (exp.trueExpr.v && !exp.falseExpr.v) return cCode;
           return String(exp.trueExpr.v);
         }
+        const tCtx: StsEmitCtx = {
+          ...ctx,
+          varMaxBounds: refineStsBoundsForCond(exp.cond, true, ctx.varMaxBounds, ctx.condRules),
+        };
+        const fCtx: StsEmitCtx = {
+          ...ctx,
+          varMaxBounds: refineStsBoundsForCond(exp.cond, false, ctx.varMaxBounds, ctx.condRules),
+        };
         if (exp.falseExpr.k === 'bool' && !exp.falseExpr.v) {
-          return `(${cCode} && ${stsExpr(exp.trueExpr, ctx)})`;
+          return `(${cCode} && ${stsExpr(exp.trueExpr, tCtx)})`;
         }
         if (exp.trueExpr.k === 'bool' && exp.trueExpr.v) {
-          return `(${cCode} || ${stsExpr(exp.falseExpr, ctx)})`;
+          return `(${cCode} || ${stsExpr(exp.falseExpr, fCtx)})`;
         }
-        return `(${cCode} ? ${stsExpr(exp.trueExpr, ctx)} : ${stsExpr(exp.falseExpr, ctx)})`;
+        return `(${cCode} ? ${stsExpr(exp.trueExpr, tCtx)} : ${stsExpr(exp.falseExpr, fCtx)})`;
       }
       return `${id(e.f)}(${e.args.map((a) => stsExpr(a, ctx)).join(', ')})`;
     }

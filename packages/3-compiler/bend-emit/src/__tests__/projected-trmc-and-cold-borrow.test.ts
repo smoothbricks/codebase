@@ -251,3 +251,142 @@ fn main() {
     }
   });
 });
+
+test('Wave 40: path-sensitive guard bound narrowing promotes Safe-Nat arithmetic & 32-bit bitwise ops to NoThrow<CheckFree<number>>', async () => {
+  await withTempDir(async (dir) => {
+    const bendPath = join(dir, 'wave40.bend');
+    writeFileSync(
+      bendPath,
+      `import Base
+
+def odd(n: Nat) -> Bool:
+  match n:
+    case 0n:
+      False{}
+    case 1n+p:
+      Bool.not(odd(p))
+
+def half(n: Nat) -> Nat:
+  match n:
+    case 0n:
+      0n
+    case 1n+0n:
+      0n
+    case 1n+1n+p:
+      1n+half(p)
+
+def bit_of(b: Bool) -> Nat:
+  match b:
+    case False{}:
+      0n
+    case True{}:
+      1n
+
+def bit_or_go(+k: Nat, +a: Nat, +b: Nat) -> Nat:
+  match k:
+    case 0n:
+      0n
+    case 1n+kp:
+      Nat.add(bit_of(Bool.or(odd(a), odd(b))), Nat.mul(2n, bit_or_go(kp, half(a), half(b))))
+
+def bit_or(+a: Nat, +b: Nat) -> Nat:
+  bit_or_go(Nat.add(a, b), a, b)
+
+def bit_xor_go(+k: Nat, +a: Nat, +b: Nat) -> Nat:
+  match k:
+    case 0n:
+      0n
+    case 1n+kp:
+      Nat.add(bit_of(Bool.xor(odd(a), odd(b))), Nat.mul(2n, bit_xor_go(kp, half(a), half(b))))
+
+def bit_xor(+a: Nat, +b: Nat) -> Nat:
+  bit_xor_go(Nat.add(a, b), a, b)
+
+def tri(+n: Nat) -> Nat:
+  match n:
+    case 0n:
+      0n
+    case 1n+p:
+      Nat.add(p, tri(p))
+
+def bit_len_go(+fuel: Nat, +n: Nat) -> Nat:
+  match fuel:
+    case 0n:
+      0n
+    case 1n+f:
+      match n:
+        case 0n:
+          0n
+        case 1n+_:
+          Nat.add(1n, bit_len_go(f, half(n)))
+
+def bit_len(+n: Nat) -> Nat:
+  bit_len_go(n, n)
+
+def pick_y(ok_y: Bool, +x: Nat, +y: Nat) -> Nat:
+  match ok_y:
+    case True{}:
+      mix = bit_xor(bit_or(Nat.mul(x, 16n), y), 255n)
+      Nat.add(Nat.mul(x, y), Nat.add(tri(x), bit_len(mix)))
+    case False{}:
+      0n
+
+def pick_x(ok_x: Bool, +x: Nat, +y: Nat) -> Nat:
+  match ok_x:
+    case True{}:
+      pick_y(Nat.is_le(y, 4095n), x, y)
+    case False{}:
+      0n
+
+def guarded_hash(+x: Nat, +y: Nat) -> Nat:
+  pick_x(Nat.is_lt(x, 4096n), x, y)
+
+law guarded_hash_smoke:
+  {guarded_hash(10n, 5n) == 102n : Nat}
+
+def guarded_hash_smoke():
+  {==}
+`,
+    );
+    const book = await checkBendFile(bendPath);
+    const stsMod = book.emit({
+      target: {
+        kind: 'sts-module',
+        natRepr: 'f64',
+        modelName: 'wave40.bend',
+        flags: ['--sts-module', '--proven-kernel'],
+      },
+      functions: ['guarded_hash'],
+      laws: ['guarded_hash_smoke'],
+      claimMode: 'proven-kernel',
+    });
+    if (stsMod.kind !== 'module') throw new Error('expected module');
+    expect(stsMod.source).toMatch(/export function guarded_hash\([^)]*\): NoThrow<CheckFree<number>>/);
+    expect(stsMod.source).not.toContain('nat_mul(');
+    expect(stsMod.source).not.toContain('nat_add(');
+    expect(stsMod.source).not.toContain('nat_bit_or(');
+    expect(stsMod.source).not.toContain('nat_bit_xor(');
+    expect(stsMod.source).not.toContain('nat_tri(');
+    expect(stsMod.source).not.toContain('nat_bit_len(');
+
+    const tsMod = book.emit({
+      target: {
+        kind: 'ts-module',
+        natRepr: 'f64',
+        modelName: 'wave40.bend',
+        flags: ['--ts-module', '--proven-kernel'],
+      },
+      functions: ['guarded_hash'],
+      laws: ['guarded_hash_smoke'],
+      claimMode: 'proven-kernel',
+    });
+    if (tsMod.kind !== 'module') throw new Error('expected module');
+    const tsOut = join(dir, 'wave40_mod.ts');
+    writeFileSync(tsOut, tsMod.source);
+    const mod: { readonly guarded_hash: (x: number, y: number) => number } = await import(tsOut);
+    expect(mod.guarded_hash(10, 5)).toBe(102);
+    expect(mod.guarded_hash(4095, 4095)).toBe(4095 * 4095 + (4095 * 4094) / 2 + 16);
+    expect(mod.guarded_hash(4096, 5)).toBe(0);
+    expect(mod.guarded_hash(10, 4096)).toBe(0);
+  });
+});
