@@ -48,6 +48,8 @@ export const DUMMY_SYSTEM = new ArrayBuffer(8);
 export const DUMMY_IDENTITY = new Uint8Array(12);
 export const FLOAT64_SINK = new Float64Array(1);
 export const UINT64_SINK = new BigUint64Array(1);
+export const EMPTY_UINT16 = new Uint16Array(0);
+export const SHARED_MSG_TARGET: (string | undefined)[] = [];
 
 const f64Scratch = new DataView(new ArrayBuffer(8));
 
@@ -67,11 +69,9 @@ export interface CellViews {
 /**
  * Stores attribute values straight into a row store's cells.
  *
- * One per binding, created with it, so no span pays for views. When `capacity`
- * is a power of two (8, 16, 64, 128, …), block and row-in-block indices use
- * single-cycle bitshift and mask (`row >>> capShift`, `row & capMask`) and a
- * dedicated `_block0` fast slot instead of repeated floating-point division and
- * modulo per attribute store.
+ * Block-0 rows (`row < capacity`) use a single integer bound check (`local = row`)
+ * with zero shifts, masks, or divisions regardless of whether `capacity` is a
+ * power of two; multi-block indices use bitshift/mask on power-of-two capacities.
  */
 export class ThreadSpanCells<B extends ThreadSpanViewBinding = FullThreadSpanBufferBinding> {
   readonly binding: B;
@@ -115,53 +115,71 @@ export class ThreadSpanCells<B extends ThreadSpanViewBinding = FullThreadSpanBuf
    * only when a Wasm memory growth detached them.
    */
   views(row: number): CellViews {
+    if (row < this.capacity) {
+      const b0 = this._block0;
+      return b0 !== undefined && b0.bytes.byteLength !== 0 ? b0 : this.loadBlock(0);
+    }
     const block = this.capMask >= 0 ? row >>> this.capShift : Math.floor(row / this.capacity);
-    const cached = block === 0 ? this._block0 : this.blocks[block];
+    const cached = this.blocks[block];
     if (cached !== undefined && cached.bytes.byteLength !== 0) return cached;
     return this.loadBlock(block);
   }
 
   /** Word index of `field`'s value cell for `row`. */
   word(field: number, row: number): number {
-    const local = this.capMask >= 0 ? row & this.capMask : row % this.capacity;
+    const local = row < this.capacity ? row : this.capMask >= 0 ? row & this.capMask : row % this.capacity;
     return field * this.stride + local;
   }
 
   /** Mark `field` valid at `row` in the block `views` covers. */
   valid(views: CellViews, field: number, row: number): void {
-    const local = this.capMask >= 0 ? row & this.capMask : row % this.capacity;
+    const local = row < this.capacity ? row : this.capMask >= 0 ? row & this.capMask : row % this.capacity;
     views.bytes[((field * this.stride + this.capacity) << 3) + (local >>> 3)] |= 1 << (local & 7);
   }
 
   storeNumber(field: number, row: number, value: number): void {
-    let block: number;
+    let v: CellViews | undefined;
     let local: number;
-    if (this.capMask >= 0) {
-      block = row >>> this.capShift;
-      local = row & this.capMask;
+    if (row < this.capacity) {
+      local = row;
+      v = this._block0;
+      if (v === undefined || v.bytes.byteLength === 0) v = this.loadBlock(0);
     } else {
-      block = Math.floor(row / this.capacity);
-      local = row - block * this.capacity;
+      let block: number;
+      if (this.capMask >= 0) {
+        block = row >>> this.capShift;
+        local = row & this.capMask;
+      } else {
+        block = Math.floor(row / this.capacity);
+        local = row - block * this.capacity;
+      }
+      v = this.blocks[block];
+      if (v === undefined || v.bytes.byteLength === 0) v = this.loadBlock(block);
     }
-    let v = block === 0 ? this._block0 : this.blocks[block];
-    if (v === undefined || v.bytes.byteLength === 0) v = this.loadBlock(block);
     const fieldBase = field * this.stride;
     v.f64[fieldBase + local] = value;
     v.bytes[((fieldBase + this.capacity) << 3) + (local >>> 3)] |= 1 << (local & 7);
   }
 
   storeUint64(field: number, row: number, value: bigint): void {
-    let block: number;
+    let v: CellViews | undefined;
     let local: number;
-    if (this.capMask >= 0) {
-      block = row >>> this.capShift;
-      local = row & this.capMask;
+    if (row < this.capacity) {
+      local = row;
+      v = this._block0;
+      if (v === undefined || v.bytes.byteLength === 0) v = this.loadBlock(0);
     } else {
-      block = Math.floor(row / this.capacity);
-      local = row - block * this.capacity;
+      let block: number;
+      if (this.capMask >= 0) {
+        block = row >>> this.capShift;
+        local = row & this.capMask;
+      } else {
+        block = Math.floor(row / this.capacity);
+        local = row - block * this.capacity;
+      }
+      v = this.blocks[block];
+      if (v === undefined || v.bytes.byteLength === 0) v = this.loadBlock(block);
     }
-    let v = block === 0 ? this._block0 : this.blocks[block];
-    if (v === undefined || v.bytes.byteLength === 0) v = this.loadBlock(block);
     const fieldBase = field * this.stride;
     v.u64[fieldBase + local] = value;
     v.bytes[((fieldBase + this.capacity) << 3) + (local >>> 3)] |= 1 << (local & 7);
@@ -169,17 +187,24 @@ export class ThreadSpanCells<B extends ThreadSpanViewBinding = FullThreadSpanBuf
 
   /** Boolean, intern-ordinal and enum-index cells: the low half of the word. */
   storeUint32(field: number, row: number, value: number): void {
-    let block: number;
+    let v: CellViews | undefined;
     let local: number;
-    if (this.capMask >= 0) {
-      block = row >>> this.capShift;
-      local = row & this.capMask;
+    if (row < this.capacity) {
+      local = row;
+      v = this._block0;
+      if (v === undefined || v.bytes.byteLength === 0) v = this.loadBlock(0);
     } else {
-      block = Math.floor(row / this.capacity);
-      local = row - block * this.capacity;
+      let block: number;
+      if (this.capMask >= 0) {
+        block = row >>> this.capShift;
+        local = row & this.capMask;
+      } else {
+        block = Math.floor(row / this.capacity);
+        local = row - block * this.capacity;
+      }
+      v = this.blocks[block];
+      if (v === undefined || v.bytes.byteLength === 0) v = this.loadBlock(block);
     }
-    let v = block === 0 ? this._block0 : this.blocks[block];
-    if (v === undefined || v.bytes.byteLength === 0) v = this.loadBlock(block);
     const fieldBase = field * this.stride;
     v.u32[(fieldBase + local) << 1] = value;
     v.bytes[((fieldBase + this.capacity) << 3) + (local >>> 3)] |= 1 << (local & 7);
@@ -188,41 +213,61 @@ export class ThreadSpanCells<B extends ThreadSpanViewBinding = FullThreadSpanBuf
 
 export type ThreadLaneScalar = string | number | bigint | boolean | null | undefined;
 
+/** Parse non-negative integer property keys with 1- and 2-digit charCode fast paths (`0..99`). */
+export function parseNonNegIndex(prop: string): number {
+  const len = prop.length;
+  if (len === 0) return -1;
+  const c0 = prop.charCodeAt(0);
+  if (c0 < 48 || c0 > 57) return -1;
+  if (len === 1) return c0 - 48;
+  if (len === 2) {
+    const c1 = prop.charCodeAt(1);
+    return c1 >= 48 && c1 <= 57 ? (c0 - 48) * 10 + (c1 - 48) : -1;
+  }
+  const index = +prop;
+  return Number.isInteger(index) && index >= 0 ? index : -1;
+}
+
 /**
  * Write-only indexable sink forwarding `lane[i] = v` into the row store.
- * Fast-paths single-digit (`'0'..'9'`) and multi-digit ASCII indices via
- * charCode check before string/float conversion.
+ * Fast-paths 1-digit (`0..9`) and 2-digit (`10..99`) ASCII indices via integer
+ * charCode arithmetic without float parsing.
+ */
+class IndexedLaneHandler<A extends object> implements ProxyHandler<A> {
+  highWater = 0;
+  readonly write: (index: number, value: ThreadLaneScalar) => void;
+
+  constructor(write: (index: number, value: ThreadLaneScalar) => void) {
+    this.write = write;
+  }
+
+  get(obj: A, prop: string | symbol, receiver: unknown): unknown {
+    if (prop === 'length') return this.highWater;
+    return Reflect.get(obj, prop, receiver);
+  }
+
+  set(obj: A, prop: string | symbol, value: ThreadLaneScalar): boolean {
+    if (typeof prop === 'string') {
+      const index = parseNonNegIndex(prop);
+      if (index >= 0) {
+        this.write(index, value);
+        if (index >= this.highWater) this.highWater = index + 1;
+        return true;
+      }
+      if (prop === 'length') {
+        this.highWater = Number(value);
+        return true;
+      }
+    }
+    Reflect.set(obj, prop, value);
+    return true;
+  }
+}
+
+/**
+ * Write-only indexable sink forwarding `lane[i] = v` into the row store using a
+ * prototype-backed ProxyHandler and 1-/2-digit charCode index fast paths.
  */
 export function laneProxy<A extends object>(target: A, write: (index: number, value: ThreadLaneScalar) => void): A {
-  let highWater = 0;
-  return new Proxy(target, {
-    get(obj, prop, receiver) {
-      if (prop === 'length') return highWater;
-      return Reflect.get(obj, prop, receiver);
-    },
-    set(obj, prop, value: ThreadLaneScalar) {
-      if (typeof prop === 'string') {
-        const c0 = prop.charCodeAt(0);
-        if (c0 >= 48 && c0 <= 57) {
-          if (prop.length === 1) {
-            const index = c0 - 48;
-            write(index, value);
-            if (index >= highWater) highWater = index + 1;
-            return true;
-          }
-          const index = +prop;
-          if (Number.isInteger(index) && index >= 0) {
-            write(index, value);
-            if (index >= highWater) highWater = index + 1;
-            return true;
-          }
-        } else if (prop === 'length') {
-          highWater = Number(value);
-          return true;
-        }
-      }
-      Reflect.set(obj, prop, value);
-      return true;
-    },
-  });
+  return new Proxy(target, new IndexedLaneHandler<A>(write));
 }

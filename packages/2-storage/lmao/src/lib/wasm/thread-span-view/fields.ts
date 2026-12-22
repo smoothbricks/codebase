@@ -4,14 +4,16 @@
  *
  * Specializing writers and value lanes by `field.kind` at schema-layout
  * construction time eliminates per-attribute runtime `switch (field.kind)`
- * dispatch and bridges `SpanLogger`'s bit-packed boolean lane writes
- * (`values[idx >>> 3] |= 1 << (idx & 7)`) directly into `ThreadSpanCells`.
+ * dispatch, avoids closure allocation on `<attr>_values` cache hits, and
+ * bridges `SpanLogger`'s bit-packed boolean lane writes directly into
+ * `ThreadSpanCells`.
  */
 
 import { NO_ROW, type ThreadAttributeKind } from '../threadSpanBuffer.js';
 import {
   laneProxy,
   NULL_SINK_DESCRIPTOR,
+  parseNonNegIndex,
   type ThreadLaneScalar,
   type ThreadSpanCells,
   type ThreadSpanViewBinding,
@@ -22,10 +24,9 @@ export const KIND_UINT64 = 2 as const;
 export const KIND_BOOLEAN = 3 as const;
 export const KIND_TEXT = 4 as const;
 
-export const LANE_ERROR_CODE = 0;
-export const LANE_EXCEPTION_STACK = 1;
-export const LANE_FF_VALUE = 2;
-export const LANE_SCHEMA_BASE = 3;
+export const LANE_SCHEMA_BASE = 0;
+
+export type SchemaLaneValue = ThreadLaneScalar[] | Uint8Array;
 
 /** One schema attribute as the thread lane writes it. */
 export interface ThreadAttributeField {
@@ -47,7 +48,8 @@ export interface ThreadAttributeWriterHost {
   writable(): boolean;
   _resolvedPhysicalRow(index: number): number;
   physicalRow(index: number): number;
-  _getOrCreateSchemaLane<L extends object>(slot: number, create: () => L): L;
+  _getSchemaLane(slot: number): SchemaLaneValue | undefined;
+  _setSchemaLane(slot: number, lane: SchemaLaneValue): SchemaLaneValue;
 }
 
 export function createSpecializedAttributeWriter(
@@ -62,13 +64,15 @@ export function createSpecializedAttributeWriter(
       pos: number,
       val: ThreadLaneScalar,
     ): ThreadAttributeWriterHost {
+      if (typeof val === 'number') {
+        if (!this.writable()) return this;
+        const row = this._resolvedPhysicalRow(pos);
+        if (row !== NO_ROW) this.cells.storeNumber(fieldIndex, row, val);
+        return this;
+      }
       if (val === null || val === undefined) return this;
-      if (!this.writable()) return this;
-      const row = this._resolvedPhysicalRow(pos);
-      if (row === NO_ROW) return this;
-      if (typeof val !== 'number') throw new TypeError(`${fieldName} expects number`);
-      this.cells.storeNumber(fieldIndex, row, val);
-      return this;
+      if (!this.writable() || this._resolvedPhysicalRow(pos) === NO_ROW) return this;
+      throw new TypeError(`${fieldName} expects number`);
     };
   }
 
@@ -78,13 +82,15 @@ export function createSpecializedAttributeWriter(
       pos: number,
       val: ThreadLaneScalar,
     ): ThreadAttributeWriterHost {
+      if (typeof val === 'bigint') {
+        if (!this.writable()) return this;
+        const row = this._resolvedPhysicalRow(pos);
+        if (row !== NO_ROW) this.cells.storeUint64(fieldIndex, row, val);
+        return this;
+      }
       if (val === null || val === undefined) return this;
-      if (!this.writable()) return this;
-      const row = this._resolvedPhysicalRow(pos);
-      if (row === NO_ROW) return this;
-      if (typeof val !== 'bigint') throw new TypeError(`${fieldName} expects bigint`);
-      this.cells.storeUint64(fieldIndex, row, val);
-      return this;
+      if (!this.writable() || this._resolvedPhysicalRow(pos) === NO_ROW) return this;
+      throw new TypeError(`${fieldName} expects bigint`);
     };
   }
 
@@ -94,13 +100,15 @@ export function createSpecializedAttributeWriter(
       pos: number,
       val: ThreadLaneScalar,
     ): ThreadAttributeWriterHost {
+      if (typeof val === 'boolean') {
+        if (!this.writable()) return this;
+        const row = this._resolvedPhysicalRow(pos);
+        if (row !== NO_ROW) this.cells.storeUint32(fieldIndex, row, val ? 1 : 0);
+        return this;
+      }
       if (val === null || val === undefined) return this;
-      if (!this.writable()) return this;
-      const row = this._resolvedPhysicalRow(pos);
-      if (row === NO_ROW) return this;
-      if (typeof val !== 'boolean') throw new TypeError(`${fieldName} expects boolean`);
-      this.cells.storeUint32(fieldIndex, row, val ? 1 : 0);
-      return this;
+      if (!this.writable() || this._resolvedPhysicalRow(pos) === NO_ROW) return this;
+      throw new TypeError(`${fieldName} expects boolean`);
     };
   }
 
@@ -110,15 +118,18 @@ export function createSpecializedAttributeWriter(
       pos: number,
       val: ThreadLaneScalar,
     ): ThreadAttributeWriterHost {
+      if (typeof val === 'string') {
+        if (!this.writable()) return this;
+        const row = this._resolvedPhysicalRow(pos);
+        if (row === NO_ROW) return this;
+        const ordinal = this.binding.intern(val);
+        if (ordinal === 0) throw new Error(`thread span buffer refused to intern a value of ${fieldName}`);
+        this.cells.storeUint32(fieldIndex, row, ordinal);
+        return this;
+      }
       if (val === null || val === undefined) return this;
-      if (!this.writable()) return this;
-      const row = this._resolvedPhysicalRow(pos);
-      if (row === NO_ROW) return this;
-      if (typeof val !== 'string') throw new TypeError(`${fieldName} expects string`);
-      const ordinal = this.binding.intern(val);
-      if (ordinal === 0) throw new Error(`thread span buffer refused to intern a value of ${fieldName}`);
-      this.cells.storeUint32(fieldIndex, row, ordinal);
-      return this;
+      if (!this.writable() || this._resolvedPhysicalRow(pos) === NO_ROW) return this;
+      throw new TypeError(`${fieldName} expects string`);
     };
   }
 
@@ -151,58 +162,53 @@ function createBooleanBitLane(host: ThreadAttributeWriterHost, field: ThreadAttr
     get(obj, prop, receiver) {
       if (prop === 'length') return highWater;
       if (typeof prop === 'string') {
-        const c0 = prop.charCodeAt(0);
-        if (c0 >= 48 && c0 <= 57) {
-          const idx = prop.length === 1 ? c0 - 48 : +prop;
-          if (prop.length === 1 || (Number.isInteger(idx) && idx >= 0)) return backing[idx] ?? 0;
-        }
+        const idx = parseNonNegIndex(prop);
+        if (idx >= 0) return backing[idx] ?? 0;
       }
       return Reflect.get(obj, prop, receiver);
     },
     set(obj, prop, value: ThreadLaneScalar) {
       if (typeof prop === 'string') {
-        const c0 = prop.charCodeAt(0);
-        if (c0 >= 48 && c0 <= 57) {
-          const index = prop.length === 1 ? c0 - 48 : +prop;
-          if (prop.length === 1 || (Number.isInteger(index) && index >= 0)) {
-            if (typeof value === 'boolean') {
-              const row = host.physicalRow(index);
-              if (row !== NO_ROW) host.cells.storeUint32(fieldIndex, row, value ? 1 : 0);
-            } else if (typeof value === 'number') {
-              const prev = backing[index] ?? 0;
-              const next = value & 0xff;
-              backing[index] = next;
-              const diff = prev ^ next;
-              if (diff !== 0) {
-                for (let bit = 0; bit < 8; bit++) {
-                  if ((diff & (1 << bit)) !== 0) {
-                    const r = host.physicalRow((index << 3) | bit);
-                    if (r !== NO_ROW) host.cells.storeUint32(fieldIndex, r, (next >>> bit) & 1);
-                  }
-                }
-              } else {
-                const activeRow =
-                  host._writeIndex <= 2
-                    ? index === 0
-                      ? 0
-                      : -1
-                    : (host._writeIndex - 1) >>> 3 === index
-                      ? host._writeIndex - 1
-                      : index === 0
-                        ? 0
-                        : -1;
-                if (activeRow >= 0) {
-                  const r = host.physicalRow(activeRow);
-                  if (r !== NO_ROW) host.cells.storeUint32(fieldIndex, r, (next >>> (activeRow & 7)) & 1);
+        const index = parseNonNegIndex(prop);
+        if (index >= 0) {
+          if (typeof value === 'boolean') {
+            const row = host.physicalRow(index);
+            if (row !== NO_ROW) host.cells.storeUint32(fieldIndex, row, value ? 1 : 0);
+          } else if (typeof value === 'number') {
+            const prev = backing[index] ?? 0;
+            const next = value & 0xff;
+            backing[index] = next;
+            const diff = prev ^ next;
+            if (diff !== 0) {
+              for (let bit = 0; bit < 8; bit++) {
+                if ((diff & (1 << bit)) !== 0) {
+                  const r = host.physicalRow((index << 3) | bit);
+                  if (r !== NO_ROW) host.cells.storeUint32(fieldIndex, r, (next >>> bit) & 1);
                 }
               }
-            } else if (value !== null && value !== undefined) {
-              throw new TypeError(`${fieldName} expects boolean`);
+            } else {
+              const activeRow =
+                host._writeIndex <= 2
+                  ? index === 0
+                    ? 0
+                    : -1
+                  : (host._writeIndex - 1) >>> 3 === index
+                    ? host._writeIndex - 1
+                    : index === 0
+                      ? 0
+                      : -1;
+              if (activeRow >= 0) {
+                const r = host.physicalRow(activeRow);
+                if (r !== NO_ROW) host.cells.storeUint32(fieldIndex, r, (next >>> (activeRow & 7)) & 1);
+              }
             }
-            if (index >= highWater) highWater = index + 1;
-            return true;
+          } else if (value !== null && value !== undefined) {
+            throw new TypeError(`${fieldName} expects boolean`);
           }
-        } else if (prop === 'length') {
+          if (index >= highWater) highWater = index + 1;
+          return true;
+        }
+        if (prop === 'length') {
           highWater = Number(value);
           backing.length = highWater;
           return true;
@@ -214,30 +220,33 @@ function createBooleanBitLane(host: ThreadAttributeWriterHost, field: ThreadAttr
   });
 }
 
-function createSpecializedAttributeLane(
-  host: ThreadAttributeWriterHost,
-  field: ThreadAttributeField,
-): ThreadLaneScalar[] | Uint8Array {
+function createSpecializedAttributeLane(host: ThreadAttributeWriterHost, field: ThreadAttributeField): SchemaLaneValue {
   const fieldIndex = field.index;
   const fieldName = field.name;
 
   if (field.kind === KIND_NUMBER) {
     return laneProxy<ThreadLaneScalar[]>([], (rowIndex, value) => {
+      if (typeof value === 'number') {
+        const row = host.physicalRow(rowIndex);
+        if (row !== NO_ROW) host.cells.storeNumber(fieldIndex, row, value);
+        return;
+      }
       if (value === null || value === undefined) return;
-      const row = host.physicalRow(rowIndex);
-      if (row === NO_ROW) return;
-      if (typeof value !== 'number') throw new TypeError(`${fieldName} expects number`);
-      host.cells.storeNumber(fieldIndex, row, value);
+      if (host.physicalRow(rowIndex) === NO_ROW) return;
+      throw new TypeError(`${fieldName} expects number`);
     });
   }
 
   if (field.kind === KIND_UINT64) {
     return laneProxy<ThreadLaneScalar[]>([], (rowIndex, value) => {
+      if (typeof value === 'bigint') {
+        const row = host.physicalRow(rowIndex);
+        if (row !== NO_ROW) host.cells.storeUint64(fieldIndex, row, value);
+        return;
+      }
       if (value === null || value === undefined) return;
-      const row = host.physicalRow(rowIndex);
-      if (row === NO_ROW) return;
-      if (typeof value !== 'bigint') throw new TypeError(`${fieldName} expects bigint`);
-      host.cells.storeUint64(fieldIndex, row, value);
+      if (host.physicalRow(rowIndex) === NO_ROW) return;
+      throw new TypeError(`${fieldName} expects bigint`);
     });
   }
 
@@ -247,13 +256,17 @@ function createSpecializedAttributeLane(
 
   if (field.kind === KIND_TEXT) {
     return laneProxy<ThreadLaneScalar[]>([], (rowIndex, value) => {
+      if (typeof value === 'string') {
+        const row = host.physicalRow(rowIndex);
+        if (row === NO_ROW) return;
+        const ordinal = host.binding.intern(value);
+        if (ordinal === 0) throw new Error(`thread span buffer refused to intern a value of ${fieldName}`);
+        host.cells.storeUint32(fieldIndex, row, ordinal);
+        return;
+      }
       if (value === null || value === undefined) return;
-      const row = host.physicalRow(rowIndex);
-      if (row === NO_ROW) return;
-      if (typeof value !== 'string') throw new TypeError(`${fieldName} expects string`);
-      const ordinal = host.binding.intern(value);
-      if (ordinal === 0) throw new Error(`thread span buffer refused to intern a value of ${fieldName}`);
-      host.cells.storeUint32(fieldIndex, row, ordinal);
+      if (host.physicalRow(rowIndex) === NO_ROW) return;
+      throw new TypeError(`${fieldName} expects string`);
     });
   }
 
@@ -263,12 +276,16 @@ function createSpecializedAttributeLane(
     if (value === null || value === undefined) return;
     const row = host.physicalRow(rowIndex);
     if (row === NO_ROW) return;
-    const index = typeof value === 'number' ? value : variants.get(String(value));
+    const index = typeof value === 'number' ? valToIndex(value) : variants.get(String(value));
     if (index === undefined || !Number.isInteger(index) || index < 0 || index >= variantCount) {
       throw new TypeError(`${fieldName} has no variant ${String(value)}`);
     }
     host.cells.storeUint32(fieldIndex, row, index);
   });
+}
+
+function valToIndex(v: number): number {
+  return v;
 }
 
 export function installSchemaPrototypeProperties(
@@ -285,8 +302,10 @@ export function installSchemaPrototypeProperties(
       enumerable: false,
     };
     descriptors[`${field.name}_values`] = {
-      get: function attributeLane(this: ThreadAttributeWriterHost): ThreadLaneScalar[] | Uint8Array {
-        return this._getOrCreateSchemaLane(valuesSlot, () => createSpecializedAttributeLane(this, field));
+      get: function attributeLane(this: ThreadAttributeWriterHost): SchemaLaneValue {
+        const existing = this._getSchemaLane(valuesSlot);
+        if (existing !== undefined) return existing;
+        return this._setSchemaLane(valuesSlot, createSpecializedAttributeLane(this, field));
       },
       configurable: true,
       enumerable: false,

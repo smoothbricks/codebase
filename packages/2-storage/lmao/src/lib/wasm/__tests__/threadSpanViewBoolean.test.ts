@@ -121,3 +121,91 @@ describe('ThreadSpanView boolean bit-packed lane writes', () => {
     expect(interned[0]).not.toBe('0');
   });
 });
+
+describe('Wave 50: zero-Map inline/dense-array log rows, lazy fakeToReal sync, and non-pow2 multi-block ThreadSpanCells', () => {
+  it('tracks 1-log inline and multi-log dense rows without eager Map, invalidates across rowGeneration, and syncs lazy fakeToReal', () => {
+    const schema = createTestSchema({ count: S.number() });
+    const block0 = new Uint8Array(512);
+    const block1 = new Uint8Array(512);
+    let nextRow = 2;
+    let gen = 1;
+    let released = false;
+    const binding: ThreadSpanBufferBinding = {
+      capacity: 5,
+      get rowGeneration() {
+        return gen;
+      },
+      intern: (text: string) => (text.length > 0 ? 1 : 0),
+      free: () => {},
+      reset: () => 0,
+      openSpan: () => (7n << 32n) | 0n,
+      openSpanStatic: () => (7n << 32n) | 0n,
+      end: () => 0,
+      setCompletionMessage: () => 0,
+      appendLog: () => {
+        const r = nextRow;
+        nextRow += 1;
+        return (7n << 32n) | BigInt(r);
+      },
+      appendLogStatic: () => (7n << 32n) | 2n,
+      setScope: () => 0,
+      spanStartRow: () => (released ? -1 : 0),
+      attributeCells: (b: number) => (b === 0 ? block0 : block1),
+    };
+    const cells = new ThreadSpanCells(binding);
+    const traceRoot = createTestTraceRoot('w50-trace');
+    const opMetadata = createTestOpMetadata({ name: 'w50-op', line: 1 });
+    const view = createThreadSpanView({
+      provider: createUnusedProvider(binding),
+      cells,
+      schema,
+      traceRoot,
+      opMetadata,
+      callsiteMetadata: opMetadata,
+      stats: { spansCreated: 0 },
+    });
+    if (!isThreadSpanView(view)) throw new Error('expected ThreadSpanView');
+    expect(isThreadSpanView(null)).toBe(false);
+    expect(isThreadSpanView(42)).toBe(false);
+
+    view.openSpan('w50-op');
+    // 1st log row (stored inline in _lastFake/_lastFakeRow, block 0 row 2)
+    const f2 = view.beginLog(8);
+    view.message(f2, 'first');
+    view.count_values[f2] = 100;
+    expect(view.physicalRow(f2)).toBe(2);
+
+    // Generation bump while still 1-log inline: invalidates row 2 -> NO_ROW without throwing
+    gen = 2;
+    expect(view.physicalRow(f2)).toBe(-1);
+
+    // 2nd .. 6th log rows cross into dense _fakeRows and block 1 (rows >= 5 on capacity=5)
+    const f3 = view.beginLog(8);
+    view.message(f3, 'second');
+    const f4 = view.beginLog(8);
+    view.message(f4, 'third');
+    const f5 = view.beginLog(8);
+    view.message(f5, 'fourth');
+    const f6 = view.beginLog(8);
+    view.message(f6, 'fifth'); // physical row 6 -> block 1 local 1!
+    view.count_values[f6] = 600;
+
+    const countField = view.fields.get('count');
+    if (!countField) throw new Error('expected count field');
+    const b1f64 = new Float64Array(block1.buffer);
+    expect(b1f64[cells.word(countField.index, 6)]).toBe(600);
+
+    // Lazy fakeToReal materialization preserves all insertion-order mappings
+    expect([...view.fakeToReal.entries()]).toEqual([
+      [2, -1],
+      [3, 3],
+      [4, 4],
+      [5, 5],
+      [6, 6],
+    ]);
+
+    released = true;
+    gen = 3;
+    expect(view.physicalRow(f6)).toBe(-1);
+  });
+});
