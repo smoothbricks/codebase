@@ -108,32 +108,17 @@ export function resolveColumnName(buffer: AnySpanBuffer, outputName: string, rem
 // Arrow conversion. These typed readers pull from the buffer's immutable _scopeValues; the
 // per-column fill loops below call them so a row with a direct write keeps its value and scope
 // only fills the gaps.
-export function getStringScopeValue(
-  buffer: AnySpanBuffer,
-  fieldName: string,
-  remaps?: RemapsByBuffer,
-): string | undefined {
-  const sourceName = remaps ? resolveColumnName(buffer, fieldName, remaps) : fieldName;
+export function getStringScopeValue(buffer: AnySpanBuffer, sourceName: string): string | undefined {
   const value = buffer._scopeValues?.[sourceName];
   return typeof value === 'string' ? value : undefined;
 }
 
-export function getNumberScopeValue(
-  buffer: AnySpanBuffer,
-  fieldName: string,
-  remaps?: RemapsByBuffer,
-): number | undefined {
-  const sourceName = remaps ? resolveColumnName(buffer, fieldName, remaps) : fieldName;
+export function getNumberScopeValue(buffer: AnySpanBuffer, sourceName: string): number | undefined {
   const value = buffer._scopeValues?.[sourceName];
   return typeof value === 'number' ? value : undefined;
 }
 
-export function getBooleanScopeValue(
-  buffer: AnySpanBuffer,
-  fieldName: string,
-  remaps?: RemapsByBuffer,
-): boolean | undefined {
-  const sourceName = remaps ? resolveColumnName(buffer, fieldName, remaps) : fieldName;
+export function getBooleanScopeValue(buffer: AnySpanBuffer, sourceName: string): boolean | undefined {
   const value = buffer._scopeValues?.[sourceName];
   return typeof value === 'boolean' ? value : undefined;
 }

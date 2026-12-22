@@ -58,10 +58,17 @@ export function buildMessageColumn(
   let rowOffset = 0;
   let suffixValues: string[] | undefined;
   let suffixIndices: Map<string, number> | undefined;
+  let lastDynamicMessage: string | undefined;
+  let lastDynamicResolved = 0;
 
   const resolveDynamicMessage = (message: string): number => {
+    if (message === lastDynamicMessage) return lastDynamicResolved;
     const staticIndex = valueToDenseIndex.get(message);
-    if (staticIndex !== undefined) return staticIndex;
+    if (staticIndex !== undefined) {
+      lastDynamicMessage = message;
+      lastDynamicResolved = staticIndex;
+      return staticIndex;
+    }
     let dynamicIndex = suffixIndices?.get(message);
     if (dynamicIndex === undefined) {
       suffixValues ??= [];
@@ -70,7 +77,10 @@ export function buildMessageColumn(
       suffixValues.push(message);
       suffixIndices.set(message, dynamicIndex);
     }
-    return prefixLen + dynamicIndex;
+    const resolved = prefixLen + dynamicIndex;
+    lastDynamicMessage = message;
+    lastDynamicResolved = resolved;
+    return resolved;
   };
 
   for (let b = 0; b < buffers.length; b++) {
