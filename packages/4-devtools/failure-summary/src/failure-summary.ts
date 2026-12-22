@@ -12,6 +12,61 @@ const TASK_ITEM = /^- (\S+)$/;
 const NX_RUN_LINE = /^(?:> |\S\s+)nx run (\S+)/;
 const SECTION_BOUNDARY = /^\s*NX\s|^Failed tasks:|^Tasks (?:not run|stopped|the run ended)/;
 
+function firstNonWhitespaceIndex(line: string): number {
+  const len = line.length;
+  for (let i = 0; i < len; i++) {
+    const ch = line.charCodeAt(i);
+    if (ch !== 32 && ch !== 9 && ch !== 13) return i;
+  }
+  return -1;
+}
+
+function fastKnownProgressKind(line: string, nonWs: number, lead: number): number {
+  // Fast zero-regex path for common test/cargo progress lines without `: ` (cannot match DIAGNOSTIC's `:\d+: error`).
+  if (lead === 40) {
+    if ((line.startsWith('(pass) ', nonWs) || line.startsWith('(skip) ', nonWs)) && !line.includes(': ')) {
+      return 1;
+    }
+    return 0;
+  }
+  if (lead === 67) {
+    if ((line.startsWith('Compiling ', nonWs) || line.startsWith('Checking ', nonWs)) && !line.includes(': ')) {
+      return 1;
+    }
+    return 0;
+  }
+  if (lead === 70 && line.startsWith('Finished ', nonWs) && !line.includes(': ')) return 1;
+  if (
+    lead === 68 &&
+    (line.startsWith('Downloaded ', nonWs) || line.startsWith('Downloading ', nonWs)) &&
+    !line.includes(': ')
+  ) {
+    return 1;
+  }
+  return 0;
+}
+
+function progressLeadCharCode(ch: number): number {
+  if (
+    ch === 40 || // '('
+    ch === 45 || // '-'
+    ch === 46 || // '.'
+    (ch >= 48 && ch <= 57) || // '0'..'9'
+    ch === 67 || // 'C'
+    ch === 68 || // 'D'
+    ch === 70 || // 'F'
+    ch === 80 || // 'P'
+    ch === 82 || // 'R'
+    ch === 83 || // 'S'
+    ch === 84 || // 'T'
+    ch === 91 || // '['
+    ch === 98 // 'b'
+  ) {
+    return ch;
+  }
+  return -1;
+}
+
 /** A summary is not a verdict: it selects diagnostic text, never changes it or excuses a failed command. */
 function diagnostics(lines: readonly string[]): string[] {
   const messages = new Set<string>();
@@ -21,32 +76,62 @@ function diagnostics(lines: readonly string[]): string[] {
     block = [];
   };
   for (const line of lines) {
+    const nonWs = firstNonWhitespaceIndex(line);
+    if (nonWs < 0) {
+      if (block.length > 0) block.push(line);
+      continue;
+    }
+    const lead = line.charCodeAt(nonWs);
+    if (fastKnownProgressKind(line, nonWs, lead) === 1) {
+      flush();
+      continue;
+    }
     if (DIAGNOSTIC.test(line)) {
       flush();
       block.push(line);
-    } else if (PROGRESS.test(line)) {
+    } else if (progressLeadCharCode(lead) >= 0 && PROGRESS.test(line)) {
       flush();
     } else if (block.length > 0) {
       block.push(line);
-      if (FAILED_TEST.test(line)) flush();
+      if ((lead === 40 || lead === 0x2717) && FAILED_TEST.test(line)) flush();
     }
   }
   flush();
   if (messages.size > 0) return [...messages];
-  return [
-    ...new Set(
-      lines
-        .filter((line) => !PROGRESS.test(line))
-        .join('\n')
-        .split(/\n[ \t]*\n/)
-        .map((part) => part.replace(/^\n+/, '').trimEnd())
-        .filter((part) => part.trim() !== ''),
-    ),
-  ];
+
+  const fallback = new Set<string>();
+  let para: string[] = [];
+  const flushPara = (): void => {
+    if (para.length > 0) {
+      const text = para.join('\n').trimEnd();
+      if (firstNonWhitespaceIndex(text) >= 0) fallback.add(text);
+      para = [];
+    }
+  };
+  for (const line of lines) {
+    const nonWs = firstNonWhitespaceIndex(line);
+    if (nonWs < 0) {
+      flushPara();
+      continue;
+    }
+    const lead = line.charCodeAt(nonWs);
+    if (fastKnownProgressKind(line, nonWs, lead) === 1 || (progressLeadCharCode(lead) >= 0 && PROGRESS.test(line))) {
+      continue;
+    }
+    para.push(line);
+  }
+  flushPara();
+  return [...fallback];
 }
 
 function readTrimmedLine(text: string, start: number, end: number): string {
-  return text.slice(start, end).trimEnd();
+  let trimEnd = end;
+  while (trimEnd > start) {
+    const ch = text.charCodeAt(trimEnd - 1);
+    if (ch !== 32 && ch !== 9 && ch !== 13) break;
+    trimEnd -= 1;
+  }
+  return text.slice(start, trimEnd);
 }
 
 /** Nx's final named list, never an earlier task's own nested run. */
@@ -80,7 +165,7 @@ function taskListFromText(text: string, header: string, minPos = 0): string[] {
   return [...tasks];
 }
 
-function collectFailedTaskBodies(text: string): Map<string, string[]> {
+function collectFailedTaskBodies(text: string, wantedTasks: ReadonlySet<string>): Map<string, string[]> {
   const bodies = new Map<string, string[]>();
   const len = text.length;
   let pos = 0;
@@ -102,7 +187,7 @@ function collectFailedTaskBodies(text: string): Map<string, string[]> {
     const hdrLine = readTrimmedLine(text, hdrStart, hdrEnd);
     const command = NX_RUN_LINE.exec(hdrLine)?.[1];
     if (hdrNl < 0) {
-      if (command !== undefined) {
+      if (command !== undefined && wantedTasks.has(command)) {
         const body = bodies.get(command) ?? [];
         bodies.set(command, body);
         body.push('');
@@ -110,7 +195,7 @@ function collectFailedTaskBodies(text: string): Map<string, string[]> {
       break;
     }
     pos = hdrNl + 1;
-    if (command === undefined) continue;
+    if (command === undefined || !wantedTasks.has(command)) continue;
 
     const body = bodies.get(command) ?? [];
     bodies.set(command, body);
@@ -120,15 +205,18 @@ function collectFailedTaskBodies(text: string): Map<string, string[]> {
       const nl = text.indexOf('\n', pos);
       const lineEnd = nl < 0 ? len : nl;
       const line = readTrimmedLine(text, pos, lineEnd);
-      if (NX_RUN_LINE.test(line)) {
-        if (!line.startsWith('> nx run ')) {
-          pos = nl < 0 ? len + 1 : nl + 1;
+      if (line.length >= 2) {
+        if (line.includes('nx run ') && NX_RUN_LINE.test(line)) {
+          if (!line.startsWith('> nx run ')) {
+            pos = nl < 0 ? len + 1 : nl + 1;
+          }
+          break;
         }
-        break;
-      }
-      if (SECTION_BOUNDARY.test(line)) {
-        pos = nl < 0 ? len + 1 : nl + 1;
-        break;
+        const c0 = line.charCodeAt(0);
+        if ((c0 === 70 || c0 === 84 || c0 === 78 || c0 === 32 || c0 === 9) && SECTION_BOUNDARY.test(line)) {
+          pos = nl < 0 ? len + 1 : nl + 1;
+          break;
+        }
       }
       body.push(line);
       if (nl < 0) {
@@ -141,6 +229,20 @@ function collectFailedTaskBodies(text: string): Map<string, string[]> {
   return bodies;
 }
 
+function splitTrimmedLines(text: string): string[] {
+  const lines: string[] = [];
+  const len = text.length;
+  let pos = 0;
+  while (pos <= len) {
+    const nl = text.indexOf('\n', pos);
+    const lineEnd = nl < 0 ? len : nl;
+    lines.push(readTrimmedLine(text, pos, lineEnd));
+    if (nl < 0) break;
+    pos = nl + 1;
+  }
+  return lines;
+}
+
 /** Reporting only: the caller must retain the raw output and propagate the gate's actual exit status. */
 export function summarizeFailures(output: string): string {
   const clean = output.includes('\x1b') ? output.replace(ANSI, '') : output;
@@ -151,7 +253,7 @@ export function summarizeFailures(output: string): string {
     tasksHdrAt < 0 ? [] : taskListFromText(clean, 'Tasks the run ended without finishing:', tasksHdrAt);
   const sections: string[] = [];
   if (failed.length > 0) {
-    const bodies = collectFailedTaskBodies(clean);
+    const bodies = collectFailedTaskBodies(clean, new Set(failed));
     for (const task of failed) {
       const messages = diagnostics(bodies.get(task) ?? []);
       sections.push(
@@ -164,7 +266,7 @@ export function summarizeFailures(output: string): string {
   for (const task of stopped) sections.push(`stopped ${task}: Nx stopped it before it finished`);
   for (const task of unfinished) sections.push(`unfinished ${task}: the run ended without finishing it`);
   if (sections.length === 0) {
-    const lines = clean.split('\n').map((line) => line.trimEnd());
+    const lines = splitTrimmedLines(clean);
     sections.push(
       `Gate failed without a task-level failure summary:\n${
         diagnostics(lines).join('\n\n') || 'diagnostic unavailable: this run printed no output'

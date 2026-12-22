@@ -120,6 +120,33 @@ describe('failure summary', () => {
     expect(summarizeFailures(output)).toBe(`failed nx-plugin:test-shard3\n${message}\n`);
   });
 
+  it('skips passing task bodies while preserving compiler diagnostics and multi-paragraph fallbacks', () => {
+    const gateLog = [
+      '> nx run ok-pkg:test',
+      '',
+      '(pass) ok-pkg > fast case [0.20ms]',
+      '   Compiling ok_crate v0.1.0 (/ws/crates/ok_crate)',
+      '   Finished dev profile in 0.40s',
+      '> nx run bad-pkg:build',
+      '',
+      '   Compiling bad_crate v0.1.0 (/ws/crates/bad_crate)',
+      '(pass) src/lib.rs:14:2: error: unexpected token',
+      '> nx run ok-after:lint',
+      '',
+      '(pass) ok-after > clean [0.10ms]',
+      ' NX   Running target gate failed',
+      '',
+      'Failed tasks:',
+      '',
+      '- bad-pkg:build',
+      '',
+    ].join('\n');
+    expect(summarizeFailures(gateLog)).toBe('failed bad-pkg:build\n(pass) src/lib.rs:14:2: error: unexpected token\n');
+    expect(summarizeFailures('first paragraph\n(pass) noisy [0.1ms]\nsecond line\n\n\nthird paragraph\n')).toBe(
+      'Gate failed without a task-level failure summary:\nfirst paragraph\nsecond line\n\nthird paragraph\n',
+    );
+  });
+
   it('does not hide failures before tasks start or invent evidence for an empty log', () => {
     expect(summarizeFailures('nx: the daemon died\nnx: an exact second error')).toBe(
       'Gate failed without a task-level failure summary:\nnx: the daemon died\nnx: an exact second error\n',
