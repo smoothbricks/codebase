@@ -195,6 +195,69 @@ describe('devenv-tool executor', () => {
     expect(merged.runtime_packs[1]?.path).toBe('./runtime-darwin-arm64');
   });
 
+  it('uses structured runtime-pack.json target.name (e.g. macos-arm64) in merged scriptc.json', async () => {
+    const root = makeTempDir();
+    mkdirSync(join(root, 'tooling', 'direnv'), { recursive: true });
+    writeFileSync(
+      join(root, 'tooling', 'direnv', 'devenv.lock'),
+      JSON.stringify({
+        root: 'root',
+        nodes: {
+          root: { inputs: { scriptc: 'scriptc' } },
+          scriptc: { locked: { type: 'github', owner: 'smoothbricks', repo: 'scriptc', rev: 'cafebabe' } },
+        },
+      }),
+    );
+
+    const baseDir = join(root, 'ambient-scriptc');
+    mkdirSync(join(baseDir, 'bin'), { recursive: true });
+    mkdirSync(join(baseDir, 'lib', 'runtime-linux-x64-gnu', 'artifacts'), { recursive: true });
+    const baseManifest = join(baseDir, 'bin', 'scriptc.json');
+    writeFileSync(
+      baseManifest,
+      JSON.stringify({
+        runtime_packs: [{ target: 'linux-x64-gnu', path: '../lib/runtime-linux-x64-gnu' }],
+      }),
+    );
+
+    const fakeStore = join(root, 'fake-nix-store-darwin-arm64-v1');
+    mkdirSync(join(fakeStore, 'artifacts'), { recursive: true });
+    writeFileSync(
+      join(fakeStore, 'runtime-pack.json'),
+      JSON.stringify({
+        package: '@scriptc/runtime-darwin-arm64',
+        version: '0.5.2',
+        target: { name: 'macos-arm64', llvm_triple: 'arm64-apple-macosx14.0.0' },
+      }),
+    );
+
+    const result = await runDevenvTool(
+      {
+        input: 'scriptc',
+        attribute: 'runtime-darwin-arm64',
+        outputFile: '.cache/devenv-tools/scriptc-runtime-darwin-arm64/receipt.json',
+        mode: 'scriptc-runtime',
+        scriptcTarget: 'darwin-arm64',
+      },
+      { root },
+      {
+        nixBuild: async () => fakeStore,
+        findAmbientScriptcToolchain: () => baseManifest,
+      },
+      {},
+      'linux',
+      'x64',
+    );
+
+    expect(result.success).toBe(true);
+    const resolvedManifest = join(root, '.cache/devenv-tools/scriptc-runtime-darwin-arm64/scriptc.json');
+    const merged: {
+      runtime_packs: Array<{ target: string; path: string }>;
+    } = JSON.parse(readFileSync(resolvedManifest, 'utf8'));
+    expect(merged.runtime_packs.map((p) => p.target)).toEqual(['linux-x64-gnu', 'macos-arm64']);
+    expect(merged.runtime_packs[1]?.path).toBe('./runtime-darwin-arm64');
+  });
+
   it('discovers ambient scriptc.json from wrapper scripts on PATH', () => {
     const root = makeTempDir();
     const binDir = join(root, 'bin');

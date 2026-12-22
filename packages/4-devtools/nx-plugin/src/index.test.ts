@@ -872,6 +872,56 @@ describe('@smoothbricks/nx-plugin inferred targets', () => {
     }
   });
 
+  it('wires on-demand devenv-tool runtime dependencies for cross-platform scriptc targets including macOS', async () => {
+    const workspace = await createWorkspace();
+    try {
+      await workspace.write('package.json', JSON.stringify({ name: '@scope/root', private: true }));
+      await workspace.write(
+        'tooling/direnv/devenv.lock',
+        JSON.stringify({
+          root: 'root',
+          nodes: {
+            root: { inputs: { scriptc: 'scriptc' } },
+            scriptc: { locked: { type: 'github', owner: 'smoothbricks', repo: 'scriptc', rev: 'deadbeef' } },
+          },
+        }),
+      );
+      await workspace.write(
+        'packages/tool/tsconfig.lib.json',
+        '{"compilerOptions":{"rootDir":"src","outDir":"dist/ts"}}\n',
+      );
+      await workspace.write(
+        'packages/tool/package.json',
+        JSON.stringify({
+          name: '@scope/tool',
+          bin: { 'smoo-nx-tool': './dist/ts/bin/smoo-nx-tool.js' },
+          scriptc: {},
+        }),
+      );
+      const linux = await inferProjectTargets(
+        workspace,
+        'packages/tool/package.json',
+        createNodesV2ForPlatform('linux', 'x64'),
+      );
+      expect(linux['scriptc-arm64-macos']?.dependsOn).toContainEqual({
+        target: 'devenv-tool-scriptc-runtime-darwin-arm64',
+        projects: ['@scope/root'],
+      });
+      expect(linux['scriptc-arm64-macos']?.options).toMatchObject({
+        toolchainReceipt: '.cache/devenv-tools/scriptc-runtime-darwin-arm64/receipt.json',
+      });
+      expect(linux['scriptc-x64-macos']?.dependsOn).toContainEqual({
+        target: 'devenv-tool-scriptc-runtime-darwin-x64',
+        projects: ['@scope/root'],
+      });
+      expect(linux['scriptc-x64-macos']?.options).toMatchObject({
+        toolchainReceipt: '.cache/devenv-tools/scriptc-runtime-darwin-x64/receipt.json',
+      });
+    } finally {
+      await workspace.cleanup();
+    }
+  });
+
   it("hands a scriptc package's FFI to every platform target and hashes the files it is built from", async () => {
     const workspace = await createWorkspace();
     try {

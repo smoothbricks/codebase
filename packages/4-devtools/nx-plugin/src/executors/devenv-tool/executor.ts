@@ -72,6 +72,7 @@ const parseFlakeLock = typia.json.createIsParse<FlakeLockFile>();
 interface RuntimePackManifest {
   readonly package?: string;
   readonly version?: string;
+  readonly target?: string | { readonly name?: string };
 }
 
 const parseScriptcManifest = typia.json.createIsParse<ScriptcToolchainManifest>();
@@ -219,12 +220,19 @@ function readScriptcManifest(manifestPath: string): ScriptcToolchainManifest | n
   }
 }
 
+function scriptcManifestTargetName(target: string): string {
+  if (target === 'darwin-arm64') return 'macos-arm64';
+  if (target === 'darwin-x64') return 'macos-x64';
+  return target;
+}
+
 function manifestHasTargetRuntime(manifestPath: string, target: string): boolean {
   const manifest = readScriptcManifest(manifestPath);
   if (manifest?.runtime_packs === undefined) return false;
   const manifestDir = dirname(manifestPath);
+  const canonicalTarget = scriptcManifestTargetName(target);
   for (const pack of manifest.runtime_packs) {
-    if (pack.target !== target) continue;
+    if (pack.target !== target && pack.target !== canonicalTarget) continue;
     const absPackDir = isAbsolute(pack.path) ? pack.path : resolve(manifestDir, pack.path);
     if (existsSync(join(absPackDir, 'runtime-pack.json')) || existsSync(join(absPackDir, 'artifacts'))) {
       return true;
@@ -249,10 +257,13 @@ async function writeMergedScriptcManifest(
   await mkdir(runtimeDir, { recursive: true });
   let packName = `@scriptc/runtime-${target}`;
   let packVersion = '0.0.0';
+  let packTarget = scriptcManifestTargetName(target);
   try {
     const parsedPack = parseRuntimePackManifest(readFileSync(join(storePath, 'runtime-pack.json'), 'utf8'));
     if (parsedPack?.package !== undefined && parsedPack.package.length > 0) packName = parsedPack.package;
     if (parsedPack?.version !== undefined && parsedPack.version.length > 0) packVersion = parsedPack.version;
+    const rawTarget = typeof parsedPack?.target === 'string' ? parsedPack.target : parsedPack?.target?.name;
+    if (rawTarget !== undefined && rawTarget.length > 0) packTarget = rawTarget;
   } catch {
     // Fall back to default package metadata when runtime-pack.json is absent.
   }
@@ -268,12 +279,12 @@ async function writeMergedScriptcManifest(
   const existingPacks: ScriptcRuntimePackEntry[] = [];
   if (baseManifest.runtime_packs !== undefined) {
     for (const pack of baseManifest.runtime_packs) {
-      if (pack.target === target) continue;
+      if (pack.target === target || pack.target === packTarget) continue;
       const absPath = isAbsolute(pack.path) ? pack.path : resolve(baseDir, pack.path);
       existingPacks.push({ target: pack.target, path: absPath });
     }
   }
-  existingPacks.push({ target, path: `./runtime-${target}` });
+  existingPacks.push({ target: packTarget, path: `./runtime-${target}` });
 
   const ts7 = rebaseRelativePath(baseDir, baseManifest.ts7);
   const tscTs = rebaseRelativePath(baseDir, baseManifest.tsc_ts);

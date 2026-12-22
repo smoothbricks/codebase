@@ -1815,6 +1815,8 @@ async function readWorkspacePlatforms(workspaceRoot: string, options: unknown): 
 }
 
 const SCRIPTC_TRIPLE_TO_RUNTIME_TARGET: Readonly<Record<string, string>> = {
+  'aarch64-macos': 'darwin-arm64',
+  'x86_64-macos': 'darwin-x64',
   'aarch64-apple-darwin': 'darwin-arm64',
   'x86_64-apple-darwin': 'darwin-x64',
   'aarch64-linux-musl': 'linux-arm64-musl',
@@ -1873,7 +1875,12 @@ function devenvScriptcRuntimeTargets(
       ? {
           executor: '@smoothbricks/nx-plugin:devenv-tool',
           cache: true,
-          inputs: [`{workspaceRoot}/${devenvScriptc.lockFileRel}`, hostPlatformInput(), scriptcVersionInput()],
+          inputs: [
+            `{workspaceRoot}/${devenvScriptc.lockFileRel}`,
+            { externalDependencies: [PLUGIN_PACKAGE] },
+            hostPlatformInput(),
+            scriptcVersionInput(),
+          ],
           outputs: [`{workspaceRoot}/.cache/devenv-tools/scriptc-runtime-${runtimeTarget}`],
           options: {
             input: 'scriptc',
@@ -1887,7 +1894,12 @@ function devenvScriptcRuntimeTargets(
       : {
           executor: 'nx:run-commands',
           cache: true,
-          inputs: [`{workspaceRoot}/${devenvScriptc.lockFileRel}`, hostPlatformInput(), scriptcVersionInput()],
+          inputs: [
+            `{workspaceRoot}/${devenvScriptc.lockFileRel}`,
+            '{workspaceRoot}/packages/4-devtools/nx-plugin/src/executors/devenv-tool/**',
+            hostPlatformInput(),
+            scriptcVersionInput(),
+          ],
           outputs: [`{workspaceRoot}/.cache/devenv-tools/scriptc-runtime-${runtimeTarget}`],
           options: {
             command: [
