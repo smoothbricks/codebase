@@ -414,13 +414,26 @@ try {
           `! ${integrityError.message}\n! Clearing Bun cache and retrying once with --force to repair corrupted store entry.`,
         );
         try {
-          await runSetupCommand('bun pm cache rm', $`bun pm cache rm`, { quiet: false });
+          // Clear entries inside Bun's cache directory rather than calling `bun pm cache rm`,
+          // which tries to rmdir the cache root and fails with EACCES when it is a mountpoint.
+          const configuredCacheDir = process.env.BUN_INSTALL_CACHE_DIR?.trim();
+          const cacheDir =
+            configuredCacheDir !== undefined && configuredCacheDir.length > 0
+              ? configuredCacheDir
+              : (await runSetupCommand('bun pm cache', $`bun pm cache`)).stdout.toString().trim();
+          if (cacheDir.length > 0 && existsSync(cacheDir)) {
+            for (const entry of readdirSync(cacheDir)) {
+              rmSync(path.join(cacheDir, entry), { recursive: true, force: true });
+            }
+          }
           await keepDeveloperLinks(
             projectRoot,
             () =>
-              runSetupCommand('bun install --frozen-lockfile --force', $`bun install --frozen-lockfile --force`, {
-                quiet: false,
-              }),
+              runSetupCommand(
+                'bun install --frozen-lockfile --force --no-cache',
+                $`bun install --frozen-lockfile --force --no-cache`,
+                { quiet: false },
+              ),
             { relink: ['nx'] },
           );
           integrityError = stamp.record();
