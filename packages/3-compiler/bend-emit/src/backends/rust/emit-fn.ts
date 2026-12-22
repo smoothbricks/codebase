@@ -122,13 +122,19 @@ function detectRefCursorLoopSlots(
   return out;
 }
 
-export function rsEmitFunction(f: Fn): string {
-  const roSlots = activeRsRules.roParams.get(f.name) ?? new Set<number>();
+function rsEmitSingleFnBody(f: Fn, rawRoSlots: ReadonlySet<number>, splitRoWorker: boolean): string {
   const roKinds = activeRsRules.roParamKinds.get(f.name);
-  const hasRo = roSlots.size > 0;
-  const splitRoWorker = hasRo && activeRsRules.roWorkerFns.has(f.name);
-  const sliceLifetime = splitRoWorker ? "'a " : '';
   const mutatedParams = collectMutatedLoopParams(f);
+  const roSlots = splitRoWorker
+    ? rawRoSlots
+    : new Set(
+        Array.from(rawRoSlots).filter((idx) => {
+          const p = f.params[idx];
+          return p !== undefined && mutatedParams.has(p.name);
+        }),
+      );
+  const hasRo = roSlots.size > 0;
+  const sliceLifetime = splitRoWorker ? "'a " : '';
   const refCursorSlots = detectRefCursorLoopSlots(f, rsTcoCtxForFn(f), roSlots, mutatedParams);
   const ownedParams = new Set<string>();
   const loopOwnedParams = new Set<string>();
@@ -138,6 +144,7 @@ export function rsEmitFunction(f: Fn): string {
   const initRefRoots = new Map<string, string>();
   const loopRefRoots = new Map<string, string>();
   const extRoots = new Set<string>();
+
   f.params.forEach((x, idx) => {
     if (roSlots.has(idx)) {
       const kind = roKinds?.get(idx) ?? 'list';
@@ -235,7 +242,6 @@ export function rsEmitFunction(f: Fn): string {
       ? `\n#[inline]\nfn __ro_${id(f.name)}<'a>(${paramsStr}) -> ${rsTy(f.ret)}`
       : `\npub fn ${id(f.name)}(${paramsStr}) -> ${rsTy(f.ret)}`;
 
-  let o = '';
   if (f.tailRecursive) {
     const tcoParams = f.additiveAcc !== undefined ? [...f.params, f.additiveAcc] : f.params;
     const accDecl =
@@ -243,48 +249,64 @@ export function rsEmitFunction(f: Fn): string {
         ? `  let mut ${f.additiveAcc.name}: ${rsTy(f.additiveAcc.ty)} = ${f.additiveAcc.ty.k === 'u32' ? `${(f.additiveAcc.init ?? 0) >>> 0}u32` : `${f.additiveAcc.init ?? 0}u64`};\n`
         : '';
     const tco: RsTcoCtx = { name: f.name, params: tcoParams };
-    o += `${fnHeader(fmtLoopParams())} {\n${inlineRoRebinds}${refCursorRebinds}${accDecl}  loop {\n${rsStmt(f.body, '    ', tco, calcLoopMoves(tco), loopScope)}  }\n}\n`;
-  } else if (f.trmc === true && f.ret.k === 'list') {
+    return `${fnHeader(fmtLoopParams())} {\n${inlineRoRebinds}${refCursorRebinds}${accDecl}  loop {\n${rsStmt(f.body, '    ', tco, calcLoopMoves(tco), loopScope)}  }\n}\n`;
+  }
+  if (f.trmc === true && f.ret.k === 'list') {
     const elTy = rsTy(f.ret.el);
     const tco: RsTcoCtx = { name: f.name, params: f.params, trmcElTy: elTy, trmcElCopy: rsIsCopyTy(f.ret.el) };
-    o += `${fnHeader(fmtLoopParams())} {\n${inlineRoRebinds}${refCursorRebinds}  let mut __trmc_acc: Vec<${elTy}> = Vec::new();\n  loop {\n${rsStmt(f.body, '    ', tco, calcLoopMoves(tco), loopScope)}  }\n}\n`;
-  } else if (f.recordTrmc !== undefined) {
+    return `${fnHeader(fmtLoopParams())} {\n${inlineRoRebinds}${refCursorRebinds}  let mut __trmc_acc: Vec<${elTy}> = Vec::new();\n  loop {\n${rsStmt(f.body, '    ', tco, calcLoopMoves(tco), loopScope)}  }\n}\n`;
+  }
+  if (f.recordTrmc !== undefined) {
     const decls = [
       ...f.recordTrmc.listFields.map((lf) => `  let mut __trmc_h_${lf.idx}: Vec<${rsTy(lf.elTy)}> = Vec::new();\n`),
       ...f.recordTrmc.addFields.map((af) => `  let mut __trmc_a_${af.idx}: ${rsTy(af.ty)} = 0;\n`),
     ].join('');
     const tco: RsTcoCtx = { name: f.name, params: f.params, recordTrmc: f.recordTrmc };
-    o += `${fnHeader(fmtLoopParams())} {\n${inlineRoRebinds}${refCursorRebinds}${decls}  loop {\n${rsStmt(f.body, '    ', tco, calcLoopMoves(tco), loopScope)}  }\n}\n`;
-  } else if (f.optionTrmc !== undefined) {
+    return `${fnHeader(fmtLoopParams())} {\n${inlineRoRebinds}${refCursorRebinds}${decls}  loop {\n${rsStmt(f.body, '    ', tco, calcLoopMoves(tco), loopScope)}  }\n}\n`;
+  }
+  if (f.optionTrmc !== undefined) {
     const elTy = rsTy(f.optionTrmc.elTy);
     const tco: RsTcoCtx = { name: f.name, params: f.params, optionTrmc: f.optionTrmc };
-    o += `${fnHeader(fmtLoopParams())} {\n${inlineRoRebinds}${refCursorRebinds}  let mut __trmc_acc: Vec<${elTy}> = Vec::new();\n  loop {\n${rsStmt(f.body, '    ', tco, calcLoopMoves(tco), loopScope)}  }\n}\n`;
-  } else if (f.rightFold !== undefined) {
+    return `${fnHeader(fmtLoopParams())} {\n${inlineRoRebinds}${refCursorRebinds}  let mut __trmc_acc: Vec<${elTy}> = Vec::new();\n  loop {\n${rsStmt(f.body, '    ', tco, calcLoopMoves(tco), loopScope)}  }\n}\n`;
+  }
+  if (f.rightFold !== undefined) {
     const frameTy =
       f.rightFold.captured.length === 1
         ? rsTy((f.rightFold.captured[0] ?? refuse('missing captured')).ty)
         : `(${f.rightFold.captured.map((c) => rsTy(c.ty)).join(', ')})`;
     const retRs = rsTy(f.ret);
     const tco: RsTcoCtx = { name: f.name, params: f.params, rightFold: f.rightFold, recordRetTy: retRs };
-    o += `${fnHeader(fmtLoopParams())} {\n${inlineRoRebinds}${refCursorRebinds}  let mut __rf_acc: Vec<${frameTy}> = Vec::new();\n  loop {\n${rsStmt(f.body, '    ', tco, calcLoopMoves(tco), loopScope)}  }\n}\n`;
-  } else {
-    const initMoves = new Set<string>();
-    f.params.forEach((x, idx) => {
-      if (roSlots.has(idx) || rsIsCopyTy(x.ty)) return;
-      if (rsCountVarUsesStmt(f.body, x.name, null) === 1) initMoves.add(x.name);
-    });
-    o += `${fnHeader(fmtNonLoopParams())} {\n${inlineRoRebinds}${refCursorRebinds}${rsStmt(f.body, '  ', null, initMoves, nonLoopScope)}}\n`;
+    return `${fnHeader(fmtLoopParams())} {\n${inlineRoRebinds}${refCursorRebinds}  let mut __rf_acc: Vec<${frameTy}> = Vec::new();\n  loop {\n${rsStmt(f.body, '    ', tco, calcLoopMoves(tco), loopScope)}  }\n}\n`;
   }
+  const initMoves = new Set<string>();
+  f.params.forEach((x, idx) => {
+    if (roSlots.has(idx) || rsIsCopyTy(x.ty)) return;
+    if (rsCountVarUsesStmt(f.body, x.name, null) === 1) initMoves.add(x.name);
+  });
+  return `${fnHeader(fmtNonLoopParams())} {\n${inlineRoRebinds}${refCursorRebinds}${rsStmt(f.body, '  ', null, initMoves, nonLoopScope)}}\n`;
+}
 
-  if (splitRoWorker) {
-    const pubParams = f.params.map((x) => `${x.name}: ${rsTy(x.ty)}`).join(', ');
-    const callArgs = f.params
-      .map((x, idx) => {
-        if (!roSlots.has(idx)) return x.name;
-        return (roKinds?.get(idx) ?? 'list') === 'adt' ? `&${x.name}` : `&*${x.name}`;
-      })
-      .join(', ');
-    o += `pub fn ${id(f.name)}(${pubParams}) -> ${rsTy(f.ret)} {\n  __ro_${id(f.name)}(${callArgs})\n}\n`;
+export function rsEmitFunction(f: Fn): string {
+  const roSlots = activeRsRules.roParams.get(f.name) ?? new Set<number>();
+  const roKinds = activeRsRules.roParamKinds.get(f.name);
+  const coldSlots = activeRsRules.coldCloneRoParams?.get(f.name);
+  const hasColdSlots = coldSlots !== undefined && coldSlots.size > 0;
+  const splitRoWorker = roSlots.size > 0 && activeRsRules.roWorkerFns.has(f.name);
+  const pureRoSlots = hasColdSlots ? new Set(Array.from(roSlots).filter((idx) => !coldSlots.has(idx))) : roSlots;
+
+  if (!splitRoWorker) {
+    return rsEmitSingleFnBody(f, pureRoSlots, false);
   }
-  return o;
+  const workerCode = rsEmitSingleFnBody(f, roSlots, true);
+  if (hasColdSlots) {
+    return workerCode + rsEmitSingleFnBody(f, pureRoSlots, false);
+  }
+  const pubParams = f.params.map((x) => `${x.name}: ${rsTy(x.ty)}`).join(', ');
+  const callArgs = f.params
+    .map((x, idx) => {
+      if (!roSlots.has(idx)) return x.name;
+      return (roKinds?.get(idx) ?? 'list') === 'adt' ? `&${x.name}` : `&*${x.name}`;
+    })
+    .join(', ');
+  return `${workerCode}pub fn ${id(f.name)}(${pubParams}) -> ${rsTy(f.ret)} {\n  __ro_${id(f.name)}(${callArgs})\n}\n`;
 }

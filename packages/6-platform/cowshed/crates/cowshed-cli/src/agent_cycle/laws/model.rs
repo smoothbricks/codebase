@@ -297,8 +297,7 @@ pub fn refuses(qs_58: Rc<List<RQ>>) -> bool {
 }
 
 pub fn read_fences(qs_50: Rc<List<RQ>>) -> bool {
-    let qs_50: &List<RQ> = &*qs_50;
-    let __ms_0: IR = (if __ro_refuses(qs_50) {
+    let __ms_0: IR = (if __ro_refuses(&*qs_50) {
         IR::IRRefused
     } else {
         IR::IRClear

@@ -292,11 +292,17 @@ export function rsExpr(
         return `(if ${cCode} { ${tCode} } else { ${fCode} })`;
       }
       const plan = rsCallEvalOrder(e, scope.refRoots);
-      const isRoCall = plan.calleeRo !== undefined && plan.calleeRo.size > 0;
+      const coldSlots = activeRsRules.coldCloneRoParams?.get(e.f);
+      const preferOwnedColdCall =
+        coldSlots !== undefined &&
+        plan.calleeRo !== undefined &&
+        plan.calleeRo.size === coldSlots.size &&
+        plan.directBorrowSlots.size === 0;
+      const isRoCall = !preferOwnedColdCall && plan.calleeRo !== undefined && plan.calleeRo.size > 0;
       const fnName = isRoCall ? `__ro_${id(e.f)}` : id(e.f);
       if (!plan.reordered) {
         const renderedArgs = e.args.map((a, idx) =>
-          plan.calleeRo?.has(idx) === true
+          isRoCall && plan.calleeRo?.has(idx) === true
             ? rsFormatBorrowedArg(
                 a,
                 plan.calleeRoKinds?.get(idx) ?? 'list',
@@ -317,10 +323,10 @@ export function rsExpr(
       }
       const callArgs = e.args.map((a, idx) => {
         const kind = plan.calleeRoKinds?.get(idx) ?? 'list';
-        if (plan.directBorrowSlots.has(idx)) {
+        if (isRoCall && plan.directBorrowSlots.has(idx)) {
           return rsFormatBorrowedArg(a, kind, true, moveSet, remMoves, scope);
         }
-        if (plan.calleeRo?.has(idx) === true) {
+        if (isRoCall && plan.calleeRo?.has(idx) === true) {
           return kind === 'adt' ? `&__hoist_${idx}__` : `&*__hoist_${idx}__`;
         }
         return `__hoist_${idx}__`;

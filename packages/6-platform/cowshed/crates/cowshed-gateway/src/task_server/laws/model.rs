@@ -543,13 +543,12 @@ pub fn remove(x_134: u64, xs_135: Rc<List<u64>>) -> Rc<List<u64>> {
 }
 
 pub fn release(i_138: u64, h_139: Hold) -> Hold {
-    let h_139: &Hold = &h_139;
     match h_139 {
         Hold::Hold(hn_311, hi_312, hl_313) => {
             return Hold::Hold(
-                __ro_remove(i_138, &**hn_311),
-                __ro_remove(i_138, &**hi_312),
-                __ro_remove(i_138, &**hl_313),
+                __ro_remove(i_138, &*hn_311),
+                __ro_remove(i_138, &*hi_312),
+                __ro_remove(i_138, &*hl_313),
             );
         }
     }
@@ -684,10 +683,9 @@ pub fn any_fits(q_379: Rc<List<U>>, h_380: Hold) -> bool {
 }
 
 pub fn any_fits_st(s_145: St) -> bool {
-    let s_145: &St = &s_145;
     match s_145 {
         St::St(q_370, _f1__, hold_372, _f3__, _f4__, _f5__, _f6__) => {
-            return __ro_any_fits(&**q_370, hold_372);
+            return __ro_any_fits(&*q_370, &hold_372);
         }
     }
 }
@@ -1258,12 +1256,9 @@ pub fn pick(q_183: Rc<List<U>>, h_184: Hold, now_185: u64, bound_186: u64) -> Pi
 }
 
 pub fn pick_st(s_196: St) -> Pick {
-    let s_196: &St = &s_196;
     match s_196 {
-        St::St(q_763, _f1__, hold_765, f3__, f4__, _f5__, _f6__) => {
-            let now_766: u64 = *f3__;
-            let bound_767: u64 = *f4__;
-            return __ro_pick(&**q_763, hold_765, now_766, bound_767);
+        St::St(q_763, _f1__, hold_765, now_766, bound_767, _f5__, _f6__) => {
+            return __ro_pick(&*q_763, &hold_765, now_766, bound_767);
         }
     }
 }
@@ -1338,9 +1333,8 @@ pub fn len(xs_178: Rc<List<U>>) -> u64 {
 }
 
 pub fn len_st(s_194: St) -> u64 {
-    let s_194: &St = &s_194;
     match s_194 {
-        St::St(q_566, _f1__, _f2__, _f3__, _f4__, _f5__, _f6__) => return __ro_len(&**q_566),
+        St::St(q_566, _f1__, _f2__, _f3__, _f4__, _f5__, _f6__) => return __ro_len(&*q_566),
     }
 }
 
@@ -1572,14 +1566,11 @@ pub fn free_in(q_456: Rc<List<U>>, h_457: Hold, now_458: u64, bound_459: u64, k_
 }
 
 pub fn sf_step(s_419: St, u_420: U) -> bool {
-    let s_419: &St = &s_419;
     match s_419 {
-        St::St(q_642, _f1__, hold_644, f3__, f4__, _f5__, _f6__) => {
-            let now_645: u64 = *f3__;
-            let bound_646: u64 = *f4__;
+        St::St(q_642, _f1__, hold_644, now_645, bound_646, _f5__, _f6__) => {
             return af_f(
                 u_aged(now_645, bound_646, u_420),
-                __ro_free_in(&**q_642, hold_644, now_645, bound_646, Sel::SAged),
+                __ro_free_in(&*q_642, &hold_644, now_645, bound_646, Sel::SAged),
             );
         }
     }
@@ -1686,8 +1677,6 @@ pub fn gf_f(ag_437: bool, ld_438: bool, gt_439: bool, fr_440: bool) -> bool {
 }
 
 pub fn gf_p(p_216: Pick, q_217: Rc<List<U>>, h_218: Hold, now_219: u64, bound_220: u64) -> bool {
-    let q_217: &List<U> = &*q_217;
-    let h_218: &Hold = &h_218;
     match p_216 {
         Pick::PNone => return true,
         Pick::PSome(u_432) => match u_432 {
@@ -1699,8 +1688,8 @@ pub fn gf_p(p_216: Pick, q_217: Rc<List<U>>, h_218: Hold, now_219: u64, bound_22
                         Cls::CGate => return true,
                         _ => {
                             return (!__ro_free_in(
-                                q_217,
-                                h_218,
+                                &*q_217,
+                                &h_218,
                                 now_219,
                                 bound_220,
                                 Sel::SFreshGate,
@@ -1751,14 +1740,12 @@ pub fn gate_first_b(s_20: St) -> bool {
 }
 
 pub fn af_p(p_244: Pick, q_245: Rc<List<U>>, h_246: Hold, now_247: u64, bound_248: u64) -> bool {
-    let q_245: &List<U> = &*q_245;
-    let h_246: &Hold = &h_246;
     match p_244 {
         Pick::PNone => return true,
         Pick::PSome(u_462) => {
             return af_f(
                 u_aged(now_247, bound_248, u_462),
-                __ro_free_in(q_245, h_246, now_247, bound_248, Sel::SAged),
+                __ro_free_in(&*q_245, &h_246, now_247, bound_248, Sel::SAged),
             );
         }
     }
@@ -2116,22 +2103,14 @@ pub fn empty(bound_9: u64) -> St {
 }
 
 pub fn bound_of(s_1323: St) -> u64 {
-    let s_1323: &St = &s_1323;
     match s_1323 {
-        St::St(_f0__, _f1__, _f2__, _f3__, f4__, _f5__, _f6__) => {
-            let bound_1335: u64 = *f4__;
-            return bound_1335;
-        }
+        St::St(_f0__, _f1__, _f2__, _f3__, bound_1335, _f5__, _f6__) => return bound_1335,
     }
 }
 
 pub fn now_of(s_1338: St) -> u64 {
-    let s_1338: &St = &s_1338;
     match s_1338 {
-        St::St(_f0__, _f1__, _f2__, f3__, _f4__, _f5__, _f6__) => {
-            let now_1349: u64 = *f3__;
-            return now_1349;
-        }
+        St::St(_f0__, _f1__, _f2__, now_1349, _f4__, _f5__, _f6__) => return now_1349,
     }
 }
 

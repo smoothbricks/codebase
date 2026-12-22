@@ -62,8 +62,16 @@ export type CFn = {
   body: CStmt;
   recursive: boolean;
   tailRecursive: boolean;
+  trmc?: boolean;
   additiveAcc?: CParam & { init?: number };
 };
+
+export interface CTcoCtx {
+  readonly name: string;
+  readonly params: readonly CParam[];
+  readonly trmcListKey?: string;
+  readonly trmcStructName?: string;
+}
 
 export type CCtorField = { name: string; ty: CTy };
 export type CCtorInfo = { adt: CAdtTy; name: string; fields: CCtorField[] };
@@ -172,6 +180,12 @@ const C_RESERVED = new Set([
   'wchar_t',
   'xor',
   'xor_eq',
+  'bend_arena',
+  'bend_trmc_head',
+  'bend_trmc_tail',
+  'bend_trmc_node',
+  'bend_trmc_seg',
+  'bend_trmc_base',
 ]);
 
 export function isCReservedIdentifier(s: string): boolean {
@@ -319,22 +333,39 @@ export function exprChildren(e: CExpr): CExpr[] {
   }
 }
 
-export function collectUsedVars(
-  s: CStmt,
-  used: Set<string>,
-  tco: { readonly name: string; readonly params: readonly CParam[] } | null = null,
-): void {
+export function collectUsedVars(s: CStmt, used: Set<string>, tco: CTcoCtx | null = null): void {
   const walkExpr = (e: CExpr): void => {
     if (e.k === 'var') used.add(e.n);
     else for (const child of exprChildren(e)) walkExpr(child);
   };
+  const walkSelfArgs = (args: readonly CExpr[], params: readonly CParam[]): void => {
+    args.forEach((a, i) => {
+      const p = params[i];
+      if (p === undefined || !(a.k === 'var' && a.n === p.name)) walkExpr(a);
+    });
+  };
   switch (s.k) {
     case 'ret':
       if (tco !== null && s.e.k === 'call' && s.e.f === tco.name) {
-        s.e.args.forEach((a, i) => {
-          const p = tco.params[i];
-          if (p === undefined || !(a.k === 'var' && a.n === p.name)) walkExpr(a);
-        });
+        walkSelfArgs(s.e.args, tco.params);
+      } else if (
+        tco !== null &&
+        tco.trmcListKey !== undefined &&
+        s.e.k === 'cons' &&
+        s.e.t.k === 'call' &&
+        s.e.t.f === tco.name
+      ) {
+        walkExpr(s.e.h);
+        walkSelfArgs(s.e.t.args, tco.params);
+      } else if (
+        tco !== null &&
+        tco.trmcListKey !== undefined &&
+        s.e.k === 'append' &&
+        s.e.b.k === 'call' &&
+        s.e.b.f === tco.name
+      ) {
+        walkExpr(s.e.a);
+        walkSelfArgs(s.e.b.args, tco.params);
       } else {
         walkExpr(s.e);
       }

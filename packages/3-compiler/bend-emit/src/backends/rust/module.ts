@@ -26,6 +26,7 @@ import {
   type U32Op,
   type Val,
   valExpr,
+  withChildren,
 } from '../../phases/ir.js';
 import { matchOptionTrmcStep, matchRecordTrmcStmt, matchRightFoldStep } from '../../phases/loop-superopt.js';
 import {
@@ -120,7 +121,14 @@ export function emitRust(p: Program, module: string | null = null): string {
   const nullaryEqs = collectNullaryAdtEqRules(p.fns, tagPreds);
   const conds = collectCondInlineRules(p.fns);
   const copyAdts = computeCopyAdts(p.adts);
-  const { roParams, roParamKinds } = computeBorrowedParams(p.fns, conds, tagPreds, nullaryEqs, copyAdts);
+  const { roParams, roParamKinds, coldCloneRoParams } = computeBorrowedParams(
+    p.fns,
+    conds,
+    tagPreds,
+    nullaryEqs,
+    copyAdts,
+    p.laws,
+  );
   const roWorkerFns = new Set<string>();
   let needsListAppend = false;
   let allAppendElemCopy = true;
@@ -207,7 +215,16 @@ export function emitRust(p: Program, module: string | null = null): string {
     scanExprCalls(l.a);
     scanExprCalls(l.b);
   }
-  setActiveRsRules({ conds, tagPreds, nullaryEqs, copyAdts, roParams, roParamKinds, roWorkerFns });
+  setActiveRsRules({
+    conds,
+    tagPreds,
+    nullaryEqs,
+    copyAdts,
+    roParams,
+    roParamKinds,
+    coldCloneRoParams,
+    roWorkerFns,
+  });
 
   let o =
     module !== null
@@ -257,62 +274,124 @@ export function emitRust(p: Program, module: string | null = null): string {
   for (const f of p.fns) {
     o += rsEmitFunction(f);
   }
+  const fnByName = new Map(p.fns.map((f) => [f.name, f]));
   const emptyMoveSet: ReadonlySet<string> = new Set();
   for (const l of p.laws) {
+    let lawA = l.a;
+    let lawB = l.b;
+    const cseLets: { readonly name: string; readonly ty: Ty; readonly expr: Expr }[] = [];
+    let cseSeq = 0;
+    for (;;) {
+      const counts = new Map<string, { count: number; expr: Expr }>();
+      const scanCse = (ex: Expr): void => {
+        for (const ch of children(ex)) scanCse(ch);
+        if (
+          ex.k === 'call' &&
+          ex.args.length > 0 &&
+          !conds.has(ex.f) &&
+          !tagPreds.has(ex.f) &&
+          !nullaryEqs.has(ex.f) &&
+          fnByName.has(ex.f)
+        ) {
+          const key = JSON.stringify(ex);
+          const prev = counts.get(key);
+          if (prev !== undefined) prev.count += 1;
+          else counts.set(key, { count: 1, expr: ex });
+        }
+      };
+      scanCse(lawA);
+      scanCse(lawB);
+      let pickedKey: string | null = null;
+      let pickedExpr: Expr | null = null;
+      for (const [k, entry] of counts) {
+        if (entry.count >= 2) {
+          pickedKey = k;
+          pickedExpr = entry.expr;
+          break;
+        }
+      }
+      if (pickedKey === null || pickedExpr === null || pickedExpr.k !== 'call') break;
+      const callee = fnByName.get(pickedExpr.f);
+      if (callee === undefined) break;
+      const cseName = `__law_cse_${cseSeq++}`;
+      const varReplacement: Expr = { k: 'var', n: cseName, ty: callee.ret };
+      const targetKey = pickedKey;
+      const replaceExpr = (ex: Expr): Expr => {
+        if (ex.k === 'call' && JSON.stringify(ex) === targetKey) return varReplacement;
+        return withChildren(ex, replaceExpr);
+      };
+      cseLets.push({ name: cseName, ty: callee.ret, expr: pickedExpr });
+      lawA = replaceExpr(lawA);
+      lawB = replaceExpr(lawB);
+    }
+
     const lawOwned = new Set(l.params.filter((x) => !rsIsCopyTy(x.ty)).map((x) => x.name));
+    for (const c of cseLets) {
+      if (!rsIsCopyTy(c.ty)) lawOwned.add(c.name);
+    }
     const lawScope: RsScope = { ...EMPTY_RS_SCOPE, ownedVars: lawOwned };
-    const bIsDirectParamBorrow = l.b.k === 'var' && lawOwned.has(l.b.n) && rsCountRawOwnedExpr(l.a, l.b.n) > 0;
+    const bIsDirectParamBorrow = lawB.k === 'var' && lawOwned.has(lawB.n) && rsCountRawOwnedExpr(lawA, lawB.n) > 0;
     const aIsDirectParamBorrow =
-      !bIsDirectParamBorrow && l.a.k === 'var' && lawOwned.has(l.a.n) && rsCountRawOwnedExpr(l.b, l.a.n) > 0;
+      !bIsDirectParamBorrow && lawA.k === 'var' && lawOwned.has(lawA.n) && rsCountRawOwnedExpr(lawB, lawA.n) > 0;
     let evalBFirst = false;
     let aBorrowsMovedByB = false;
-    for (const param of l.params) {
+    const trackedLawVars = [
+      ...l.params.map((x) => ({ name: x.name, ty: x.ty })),
+      ...cseLets.map((c) => ({ name: c.name, ty: c.ty })),
+    ];
+    for (const param of trackedLawVars) {
       if (rsIsCopyTy(param.ty)) continue;
       const aOwned =
-        aIsDirectParamBorrow && param.name === (l.a.k === 'var' ? l.a.n : '')
+        aIsDirectParamBorrow && param.name === (lawA.k === 'var' ? lawA.n : '')
           ? 0
-          : rsCountRawOwnedExpr(l.a, param.name);
+          : rsCountRawOwnedExpr(lawA, param.name);
       const bOwned =
-        bIsDirectParamBorrow && param.name === (l.b.k === 'var' ? l.b.n : '')
+        bIsDirectParamBorrow && param.name === (lawB.k === 'var' ? lawB.n : '')
           ? 0
-          : rsCountRawOwnedExpr(l.b, param.name);
-      if (aOwned === 0 && exprReadsVar(l.a, param.name) && bOwned > 0) aBorrowsMovedByB = true;
-      if (bOwned === 0 && exprReadsVar(l.b, param.name) && aOwned > 0) evalBFirst = true;
+          : rsCountRawOwnedExpr(lawB, param.name);
+      if (aOwned === 0 && exprReadsVar(lawA, param.name) && bOwned > 0) aBorrowsMovedByB = true;
+      if (bOwned === 0 && exprReadsVar(lawB, param.name) && aOwned > 0) evalBFirst = true;
     }
     if (aBorrowsMovedByB) evalBFirst = false;
     const lawExprs: Expr[] = [];
     for (const h of l.hyps) {
       lawExprs.push(h.a, h.b);
     }
+    for (const c of cseLets) {
+      lawExprs.push(c.expr);
+    }
     if (bIsDirectParamBorrow) {
-      lawExprs.push(l.a);
+      lawExprs.push(lawA);
     } else if (aIsDirectParamBorrow) {
-      lawExprs.push(l.b);
+      lawExprs.push(lawB);
     } else if (evalBFirst) {
-      lawExprs.push(l.b, l.a);
+      lawExprs.push(lawB, lawA);
     } else {
-      lawExprs.push(l.a, l.b);
+      lawExprs.push(lawA, lawB);
     }
     const lawRem = rsBuildRemMoves(lawExprs, 'exit', null, lawScope);
     o += `\npub fn law_${id(l.name)}(${l.params.map((x) => `${x.name}: ${rsTy(x.ty)}`).join(', ')}) -> (bool, String) {\n`;
     for (const h of l.hyps)
       o += `  if ${rsShow(h.ty, `(${rsExpr(h.a, emptyMoveSet, lawRem, lawScope)})`)} != ${rsShow(h.ty, `(${rsExpr(h.b, emptyMoveSet, lawRem, lawScope)})`)} { return (true, "vacuous".to_string()); }\n`;
-    if (bIsDirectParamBorrow && l.b.k === 'var') {
-      const sbCode = rsShow(l.ty, l.b.n);
-      const aCode = rsExpr(l.a, emptyMoveSet, lawRem, lawScope);
+    for (const c of cseLets) {
+      o += `  let ${c.name}: ${rsTy(c.ty)} = ${rsExpr(c.expr, emptyMoveSet, lawRem, lawScope)};\n`;
+    }
+    if (bIsDirectParamBorrow && lawB.k === 'var') {
+      const sbCode = rsShow(l.ty, lawB.n);
+      const aCode = rsExpr(lawA, emptyMoveSet, lawRem, lawScope);
       o += `  let sb = ${sbCode};\n  let a = ${aCode};\n  let sa = ${rsShow(l.ty, 'a')};\n  (sa == sb, sa)\n}\n`;
-    } else if (aIsDirectParamBorrow && l.a.k === 'var') {
-      const saCode = rsShow(l.ty, l.a.n);
-      const bCode = rsExpr(l.b, emptyMoveSet, lawRem, lawScope);
+    } else if (aIsDirectParamBorrow && lawA.k === 'var') {
+      const saCode = rsShow(l.ty, lawA.n);
+      const bCode = rsExpr(lawB, emptyMoveSet, lawRem, lawScope);
       o += `  let sa = ${saCode};\n  let b = ${bCode};\n  (sa == ${rsShow(l.ty, 'b')}, sa)\n}\n`;
     } else {
       if (evalBFirst) {
-        const bCode = rsExpr(l.b, emptyMoveSet, lawRem, lawScope);
-        const aCode = rsExpr(l.a, emptyMoveSet, lawRem, lawScope);
+        const bCode = rsExpr(lawB, emptyMoveSet, lawRem, lawScope);
+        const aCode = rsExpr(lawA, emptyMoveSet, lawRem, lawScope);
         o += `  let b = ${bCode};\n  let a = ${aCode};\n`;
       } else {
-        const aCode = rsExpr(l.a, emptyMoveSet, lawRem, lawScope);
-        const bCode = rsExpr(l.b, emptyMoveSet, lawRem, lawScope);
+        const aCode = rsExpr(lawA, emptyMoveSet, lawRem, lawScope);
+        const bCode = rsExpr(lawB, emptyMoveSet, lawRem, lawScope);
         o += `  let a = ${aCode};\n  let b = ${bCode};\n`;
       }
       o += `  let sa = ${rsShow(l.ty, 'a')};\n  (sa == ${rsShow(l.ty, 'b')}, sa)\n}\n`;

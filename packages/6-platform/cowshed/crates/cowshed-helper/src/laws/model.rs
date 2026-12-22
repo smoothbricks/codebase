@@ -357,8 +357,7 @@ pub fn all_below(root_4: Rc<List<u64>>, ds_5: Rc<List<Rc<List<u64>>>>) -> bool {
 }
 
 pub fn cat(xs_72: Rc<List<u64>>, ys_73: Rc<List<u64>>) -> Rc<List<u64>> {
-    let xs_72: &List<u64> = &*xs_72;
-    return list_append(xs_72, ys_73);
+    return list_append(&*xs_72, ys_73);
 }
 
 #[inline]

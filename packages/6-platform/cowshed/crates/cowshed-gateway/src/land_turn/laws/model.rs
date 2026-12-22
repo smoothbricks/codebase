@@ -327,12 +327,8 @@ pub fn and(a_31: bool, b_32: bool) -> bool {
 }
 
 pub fn num(e_36: E) -> u64 {
-    let e_36: &E = &e_36;
     match e_36 {
-        E::E(f0__, _f1__, _f2__, _f3__, _f4__, _f5__, _f6__) => {
-            let num_89: u64 = *f0__;
-            return num_89;
-        }
+        E::E(num_89, _f1__, _f2__, _f3__, _f4__, _f5__, _f6__) => return num_89,
     }
 }
 
@@ -378,12 +374,8 @@ pub fn counter(s_20: St) -> u64 {
 }
 
 pub fn held(e_56: E) -> bool {
-    let e_56: &E = &e_56;
     match e_56 {
-        E::E(_f0__, _f1__, _f2__, _f3__, f4__, _f5__, _f6__) => {
-            let held_118: bool = *f4__;
-            return held_118;
-        }
+        E::E(_f0__, _f1__, _f2__, _f3__, held_118, _f5__, _f6__) => return held_118,
     }
 }
 
@@ -407,11 +399,9 @@ pub fn is_nil(xs_379: Rc<List<u64>>) -> bool {
 }
 
 pub fn idle_b(e_105: E) -> bool {
-    let e_105: &E = &e_105;
     match e_105 {
-        E::E(_f0__, _f1__, _f2__, bound_370, f4__, _f5__, _f6__) => {
-            let held_371: bool = *f4__;
-            return ((!held_371) && __ro_is_nil(&**bound_370));
+        E::E(_f0__, _f1__, _f2__, bound_370, held_371, _f5__, _f6__) => {
+            return ((!held_371) && __ro_is_nil(&*bound_370));
         }
     }
 }
@@ -610,12 +600,8 @@ pub fn or(a_506: bool, b_507: bool) -> bool {
 }
 
 pub fn bounded(e_995: E) -> bool {
-    let e_995: &E = &e_995;
     match e_995 {
-        E::E(_f0__, _f1__, _f2__, _f3__, _f4__, f5__, _f6__) => {
-            let bounded_1013: bool = *f5__;
-            return bounded_1013;
-        }
+        E::E(_f0__, _f1__, _f2__, _f3__, _f4__, bounded_1013, _f6__) => return bounded_1013,
     }
 }
 
@@ -1221,22 +1207,15 @@ pub fn find_held(h_582: bool, f_583: bool) -> Bound {
 }
 
 pub fn is_fenced(e_586: E) -> bool {
-    let e_586: &E = &e_586;
     match e_586 {
-        E::E(_f0__, _f1__, _f2__, _f3__, _f4__, _f5__, f6__) => {
-            let fenced_869: bool = *f6__;
-            return fenced_869;
-        }
+        E::E(_f0__, _f1__, _f2__, _f3__, _f4__, _f5__, fenced_869) => return fenced_869,
     }
 }
 
 pub fn find_if(e_463: E, r_464: Bound, b_465: bool) -> Bound {
-    let e_463: &E = &e_463;
     if b_465 {
         match e_463 {
-            E::E(_f0__, _f1__, _f2__, _f3__, f4__, _f5__, f6__) => {
-                let __rp_0_4: bool = *f4__;
-                let __rp_0_6: bool = *f6__;
+            E::E(_f0__, _f1__, _f2__, _f3__, __rp_0_4, _f5__, __rp_0_6) => {
                 return find_held(__rp_0_4, __rp_0_6);
             }
         }
@@ -1341,6 +1320,15 @@ pub fn wake(q_205: Rc<List<E>>, c_206: u64, f_207: u64, w_208: u64, p_209: Rc<Li
     }
 }
 
+#[inline]
+fn __ro_drop_if<'a>(e_734: &'a E, t_735: Rc<List<E>>, b_736: bool) -> Rc<List<E>> {
+    if b_736 {
+        return t_735;
+    } else {
+        return Rc::new(List::Con(e_734.clone(), t_735));
+    }
+}
+
 pub fn drop_if(e_734: E, t_735: Rc<List<E>>, b_736: bool) -> Rc<List<E>> {
     if b_736 {
         return t_735;
@@ -1368,12 +1356,7 @@ pub fn done(e_738: E) -> bool {
 
 pub fn sweep_if(e_567: E, t_568: Rc<List<E>>, r_569: Rc<List<E>>, b_570: bool) -> Rc<List<E>> {
     if b_570 {
-        return {
-            let __hoist_1__ = t_568;
-            let __hoist_2__ = __ro_done(&e_567);
-            let __hoist_0__ = e_567;
-            drop_if(__hoist_0__, __hoist_1__, __hoist_2__)
-        };
+        return __ro_drop_if(&e_567, t_568, __ro_done(&e_567));
     } else {
         return Rc::new(List::Con(e_567, r_569));
     }
@@ -1392,24 +1375,20 @@ fn __ro_sweep<'a>(n_431: u64, mut q_432: &'a List<E>) -> Rc<List<E>> {
                 return __res;
             }
             List::Con(h__, t__) => {
-                let head_561: E = h__.clone();
+                let head_561: &'a E = h__;
                 let tail_562: &'a Rc<List<E>> = t__;
-                match &head_561 {
+                match head_561 {
                     E::E(f0__, _f1__, _f2__, _f3__, _f4__, _f5__, _f6__) => {
                         let __rp_1_0: u64 = *f0__;
                         if (n_431 == __rp_1_0) {
-                            let mut __res: Rc<List<E>> = {
-                                let __hoist_1__ = tail_562.clone();
-                                let __hoist_2__ = __ro_done(&head_561);
-                                let __hoist_0__ = head_561;
-                                drop_if(__hoist_0__, __hoist_1__, __hoist_2__)
-                            };
+                            let mut __res: Rc<List<E>> =
+                                __ro_drop_if(head_561, tail_562.clone(), __ro_done(head_561));
                             while let Some(__h) = __trmc_acc.pop() {
                                 __res = Rc::new(List::Con(__h, __res));
                             }
                             return __res;
                         } else {
-                            __trmc_acc.push(head_561);
+                            __trmc_acc.push(head_561.clone());
                             q_432 = &**tail_562;
                             continue;
                         }
@@ -1831,22 +1810,14 @@ pub fn parked(s_1019: St) -> Rc<List<P>> {
 }
 
 pub fn waiting(s_1030: St) -> u64 {
-    let s_1030: &St = &s_1030;
     match s_1030 {
-        St::St(_f0__, _f1__, _f2__, f3__, _f4__) => {
-            let waiting_1039: u64 = *f3__;
-            return waiting_1039;
-        }
+        St::St(_f0__, _f1__, _f2__, waiting_1039, _f4__) => return waiting_1039,
     }
 }
 
 pub fn fences(s_1041: St) -> u64 {
-    let s_1041: &St = &s_1041;
     match s_1041 {
-        St::St(_f0__, _f1__, f2__, _f3__, _f4__) => {
-            let fences_1049: u64 = *f2__;
-            return fences_1049;
-        }
+        St::St(_f0__, _f1__, fences_1049, _f3__, _f4__) => return fences_1049,
     }
 }
 
@@ -1858,11 +1829,13 @@ pub fn law_one_holder_check(os_0: Rc<List<Op>>) -> (bool, String) {
 }
 
 pub fn law_fifo_check(os_9: Rc<List<Op>>) -> (bool, String) {
-    let a = __ro_chain_b(
-        &*(queue(__ro_run(&*os_9, empty()))),
-        0u64,
-        __ro_counter(&(__ro_run(&*os_9, empty()))),
-    );
+    let __law_cse_0: St = __ro_run(&*os_9, empty());
+    let a = {
+        let __hoist_1__ = 0u64;
+        let __hoist_2__ = __ro_counter(&__law_cse_0);
+        let __hoist_0__ = queue(__law_cse_0);
+        __ro_chain_b(&*__hoist_0__, __hoist_1__, __hoist_2__)
+    };
     let b = true;
     let sa = show_Bool(&a);
     (sa == show_Bool(&b), sa)

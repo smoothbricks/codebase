@@ -1,0 +1,177 @@
+// Regression tests for Wave 36 projected Record-TRMC scalar loops, cold-branch &Adt borrows, Rc::unwrap_or_clone, law CSE, and --c-arena pointer-to-pointer TRMC.
+import { expect, test } from 'bun:test';
+import { spawnSync } from 'node:child_process';
+import { writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { checkBendFile } from '../emit.js';
+import { findTool, withTempDir } from './sts-test-helpers.js';
+
+test('Wave 36: projected Record-TRMC specialization, cold-branch &Adt borrows, Rc::unwrap_or_clone, law call CSE, and --c-arena pointer-to-pointer TRMC', async () => {
+  await withTempDir(async (dir) => {
+    const bendPath = join(dir, 'wave36.bend');
+    writeFileSync(
+      bendPath,
+      `import Base
+
+type WalkPair is Data:
+  P{+acc: Nat, out: +List<Nat>}
+
+type Boxed is Data:
+  B{xs: +List<Nat>, ys: +List<Nat>}
+
+def pf(p: WalkPair) -> Nat:
+  match p:
+    case P{a, _}:
+      a
+
+def p_cons(+h: Nat, p: WalkPair) -> WalkPair:
+  match p:
+    case P{a, out}:
+      P{a, h<>out}
+
+def walk_pair(xs: +List<Nat>, +free: Nat) -> WalkPair:
+  match xs:
+    case []:
+      P{free, []}
+    case +h<>+t:
+      p_cons(1n+h, walk_pair(t, Nat.sub(free, h)))
+
+def only_free(xs: +List<Nat>, +free: Nat) -> Nat:
+  pf(walk_pair(xs, free))
+
+def box_head_len(b: Boxed) -> Nat:
+  match b:
+    case B{xs, _}:
+      match xs:
+        case []:
+          0n
+        case _<>_:
+          1n
+
+def cold_keep(b: Boxed, +skip: Bool, +free: Nat) -> WalkPair:
+  match b:
+    case B{xs, _}:
+      match skip:
+        case True{}:
+          P{free, xs}
+        case False{}:
+          P{only_free(xs, free), []}
+
+def use_cold(bs: +List<Boxed>, +free: Nat) -> Nat:
+  match bs:
+    case []:
+      free
+    case +h<>+t:
+      Nat.add(Nat.add(pf(cold_keep(h, False{}, free)), box_head_len(h)), use_cold(t, free))
+
+def tail_only(xs: +List<Nat>) -> +List<Nat>:
+  match xs:
+    case []:
+      []
+    case _<>t:
+      t
+
+def map_inc(xs: +List<Nat>) -> +List<Nat>:
+  match xs:
+    case []:
+      []
+    case +h<>+t:
+      (1n+h)<>map_inc(t)
+
+law cse_dup:
+  for xs: +List<Nat>
+  {P{pf(walk_pair(xs, 10n)), []} == P{pf(walk_pair(xs, 10n)), []} : WalkPair}
+
+def cse_dup(xs):
+  {==}
+`,
+      'utf8',
+    );
+    const book = await checkBendFile(bendPath);
+    const rsMod = book.emit({
+      target: { kind: 'rust-module', modelName: 'wave36.bend', flags: ['--rust-module'] },
+      functions: ['only_free', 'use_cold', 'tail_only', 'map_inc', 'walk_pair'],
+      laws: ['cse_dup'],
+    });
+    if (rsMod.kind !== 'module') throw new Error('expected module');
+    expect(rsMod.source).toContain('walk_pair__proj_0');
+    expect(rsMod.source).toContain('fn __ro_cold_keep');
+    expect(rsMod.source).toContain('Rc::unwrap_or_clone');
+    expect(rsMod.source).toContain('let __law_cse_0');
+
+    const cMod = book.emit({
+      target: {
+        kind: 'c-module',
+        modelName: 'wave36.bend',
+        flags: ['--c-module', '--c-arena'],
+        prefix: 'w36',
+        arena: true,
+      },
+      functions: ['only_free', 'map_inc'],
+      laws: [],
+      claimMode: 'code-only',
+    });
+    if (cMod.kind !== 'c-module') throw new Error('expected c-module');
+    expect(cMod.source).toContain('bend_trmc_tail = &bend_trmc_node->tail;');
+    expect(cMod.source).toContain('bend_fn_walk_pair__proj_0');
+
+    const rustc = findTool('rustc');
+    if (rustc !== null) {
+      const rsFile = join(dir, 'wave36.rs');
+      writeFileSync(
+        rsFile,
+        `${rsMod.source}
+fn main() {
+  let xs = Rc::new(List::Con(3u64, Rc::new(List::Con(4u64, Rc::new(List::Nil)))));
+  assert_eq!(only_free(xs.clone(), 10u64), 3u64);
+  assert!(tail_only(xs.clone()) == Rc::new(List::Con(4u64, Rc::new(List::Nil))));
+  assert!(law_cse_dup(xs.clone()).0);
+  let bs = Rc::new(List::Con(Boxed::B(xs, Rc::new(List::Nil)), Rc::new(List::Nil)));
+  assert_eq!(use_cold(bs, 10u64), 14u64);
+}
+`,
+        'utf8',
+      );
+      const binFile = join(dir, 'wave36_bin');
+      const rc = spawnSync(rustc, ['--edition', '2024', '-D', 'warnings', rsFile, '-o', binFile], {
+        encoding: 'utf8',
+      });
+      if (rc.status !== 0) throw new Error(`rustc -D warnings failed:\n${rc.stderr}`);
+      const rr = spawnSync(binFile, [], { encoding: 'utf8' });
+      expect(rr.status).toBe(0);
+    }
+
+    const clang = findTool('clang');
+    if (clang !== null) {
+      const hFile = join(dir, 'wave36.h');
+      const cFile = join(dir, 'wave36.c');
+      const dFile = join(dir, 'driver36.c');
+      const cBin = join(dir, 'wave36_c_bin');
+      writeFileSync(hFile, cMod.header, 'utf8');
+      writeFileSync(cFile, cMod.source, 'utf8');
+      writeFileSync(
+        dFile,
+        `#include <assert.h>
+#include <stdint.h>
+#include "wave36.h"
+int main(void) {
+  uint8_t buf[4096];
+  w36_Arena a = w36_arena_init(buf, sizeof(buf));
+  w36_ListNat *xs = w36_cons_ListNat(&a, 3u, w36_cons_ListNat(&a, 4u, NULL));
+  assert(w36_only_free(&a, xs, 10u) == 3u);
+  w36_ListNat *ys = w36_map_inc(&a, xs);
+  assert(ys != NULL && ys->head == 4u && ys->tail != NULL && ys->tail->head == 5u && ys->tail->tail == NULL);
+  return 0;
+}
+`,
+        'utf8',
+      );
+      const cc = spawnSync(clang, ['-std=c11', '-O2', '-Wall', '-Wextra', '-Werror', dFile, cFile, '-o', cBin], {
+        encoding: 'utf8',
+      });
+      if (cc.status !== 0) throw new Error(`clang -Werror failed:\n${cc.stderr}`);
+      const cr = spawnSync(cBin, [], { encoding: 'utf8' });
+      expect(cr.status).toBe(0);
+    }
+  });
+});

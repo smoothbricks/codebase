@@ -414,18 +414,15 @@ pub fn root_of(d_30: Rc<List<u64>>) -> Found {
 }
 
 pub fn cat(xs_159: Rc<List<u64>>, ys_160: Rc<List<u64>>) -> Rc<List<u64>> {
-    let xs_159: &List<u64> = &*xs_159;
-    return list_append(xs_159, ys_160);
+    return list_append(&*xs_159, ys_160);
 }
 
 pub fn root_names(r_109: R) -> Rc<List<u64>> {
-    let r_109: &R = &r_109;
     match r_109 {
-        R::R(f0__, parents_156) => {
-            let pool_155: u64 = *f0__;
+        R::R(pool_155, parents_156) => {
             return Rc::new(List::Con(
                 pool_155,
-                list_append(&**parents_156, Rc::new(List::Con(0u64, Rc::new(List::Nil)))),
+                list_append(&*parents_156, Rc::new(List::Con(0u64, Rc::new(List::Nil)))),
             ));
         }
     }
@@ -786,7 +783,6 @@ pub fn needs_holding(m_170: Main) -> bool {
 }
 
 pub fn needs_serving(m_171: Main, a_172: bool) -> bool {
-    let m_171: &Main = &m_171;
     match m_171 {
         Main::MAbsent => return a_172,
         _ => return false,

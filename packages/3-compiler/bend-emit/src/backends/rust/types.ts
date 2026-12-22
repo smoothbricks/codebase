@@ -42,6 +42,7 @@ export interface RsInlineRules {
   readonly copyAdts: ReadonlySet<string>;
   readonly roParams: ReadonlyMap<string, ReadonlySet<number>>;
   readonly roParamKinds: ReadonlyMap<string, ReadonlyMap<number, RsParamRoKind>>;
+  readonly coldCloneRoParams?: ReadonlyMap<string, ReadonlySet<number>>;
   readonly roWorkerFns: ReadonlySet<string>;
 }
 

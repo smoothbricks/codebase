@@ -27,6 +27,7 @@ import {
   tryDetectRecordTrmc,
   tryDetectRightFold,
 } from './extended-trmc.js';
+import { specializeProjectedRecordTrmcCalls } from './projected-record-trmc.js';
 
 function collectLiveVarsExpr(e: Expr, out: Set<string>): void {
   if (e.k === 'var') out.add(e.n);
@@ -159,7 +160,7 @@ export function lower(order: readonly Fn[]): Fn[] {
     sharedAndHoisted = sharedAndHoisted.map((f) => simplifyCanonicalFn(f, preCleanMap));
   }
   const postHoistMap = new Map(sharedAndHoisted.map((f) => [f.name, f]));
-  return sharedAndHoisted.map((f) => {
+  const promotedFns = sharedAndHoisted.map((f) => {
     const withTco = { ...f, tailRecursive: isSelfTailRecursive(f) };
     const promotedAdd = tryPromoteAdditiveTailRec(withTco);
     const promotedScalar = tryPromoteAssociativeMonoidTailRec(postHoistMap, promotedAdd);
@@ -173,6 +174,7 @@ export function lower(order: readonly Fn[]): Fn[] {
     if (rf !== undefined) return pruneDeadExtendedTrmcLets({ ...promoted, rightFold: rf });
     return promoted.recursive ? hoistSingleCtorRecordMatches(postHoistMap, recAdts, promoted, true) : promoted;
   });
+  return specializeProjectedRecordTrmcCalls(promotedFns, recProjs);
 }
 
 // ---- corpus: values enumerated from the law parameter types --------------------

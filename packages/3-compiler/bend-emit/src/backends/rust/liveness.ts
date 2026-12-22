@@ -501,7 +501,7 @@ export function rsCountTotalOwnedStmt(
   }
 }
 
-function rsReadsOwnedOnEveryPath(
+export function rsReadsOwnedOnEveryPath(
   s: Stmt | undefined,
   target: string,
   tco: TcoCtx | null,
@@ -578,7 +578,8 @@ export function rsCanBindAsRef(
   if (!stmtReadsVar(s, target)) return false;
   const totalOwned = rsCountTotalOwnedStmt(s, target, tco, selfRoSlots);
   if (totalOwned === 0) return true;
-  if (totalOwned > 1) return false;
+  if (tco !== null && totalOwned > 1) return false;
+  if (tco === null && rsMaxOwnedPathUsesStmt(s, target, null, selfRoSlots) > 1) return false;
   return !rsReadsOwnedOnEveryPath(s, target, tco, selfRoSlots) || rsCountVarUsesStmt(s, target, tco, true) > 1;
 }
 

@@ -170,6 +170,89 @@ export function rsStmt(
         const cBody = c?.body ?? s.dflt ?? undefined;
         const useH = hb !== undefined && stmtReadsVar(cBody, hb.n);
         const useT = tb !== undefined && stmtReadsVar(cBody, tb.n);
+        const includeUnchangedList = tco !== null && scope.loopCarryParams.has(s.scrut);
+        const canMoveOwnedList =
+          !scope.sliceVars.has(s.scrut) &&
+          !scope.refVars.has(s.scrut) &&
+          scope.ownedVars.has(s.scrut) &&
+          !rsHasLiveRefBorrow(s, s.scrut, scope.refRoots) &&
+          rsCountVarUsesStmt(s, s.scrut, tco, includeUnchangedList) === 1;
+        const hWouldClone =
+          useH &&
+          hb !== undefined &&
+          !rsIsCopyTy(hb.ty) &&
+          (scope.mutatedParams.has(hb.n) || !rsCanBindAsRef(cBody, hb.n, tco, rsBorrowStepSlots(scope)));
+        const tWouldClone =
+          useT &&
+          tb !== undefined &&
+          (scope.mutatedParams.has(tb.n) || !rsCanBindAsRef(cBody, tb.n, tco, rsBorrowStepSlots(scope)));
+        if (canMoveOwnedList && (hWouldClone || tWouldClone) && (useH || rsIsCopyTy(t.el)) && (useT || hWouldClone)) {
+          const nilMoves = new Set(moveSet);
+          const nilOwned = new Set(scope.ownedVars);
+          nilMoves.delete(s.scrut);
+          nilOwned.delete(s.scrut);
+          const nilScope: RsScope = { ...scope, ownedVars: nilOwned };
+          const unwrapMoves = new Set(nilMoves);
+          const unwrapOwned = new Set(nilOwned);
+          const unwrapRefs = new Set(scope.refVars);
+          const unwrapRoots = new Map(scope.refRoots);
+          const unwrapSlices = new Set(scope.sliceVars);
+          const unwrapExt = new Set(scope.extRoots);
+          let hPat = '_h__';
+          let tPat = '_t__';
+          let unwrapDecls = '';
+          if (hb !== undefined) {
+            unwrapMoves.delete(hb.n);
+            unwrapOwned.delete(hb.n);
+            unwrapRefs.delete(hb.n);
+            unwrapRoots.delete(hb.n);
+            unwrapSlices.delete(hb.n);
+            unwrapExt.delete(hb.n);
+            if (useH) {
+              unwrapOwned.add(hb.n);
+              if (!rsIsCopyTy(hb.ty) && rsCountVarUsesStmt(cBody, hb.n, tco) === 1) unwrapMoves.add(hb.n);
+              if (/^[a-z_]/.test(hb.n) && hb.n !== '_' && !scope.mutatedParams.has(hb.n)) {
+                hPat = hb.n;
+              } else {
+                hPat = 'h__';
+                unwrapDecls += `${ind}    let ${hb.n}: ${rsTy(hb.ty)} = h__;\n`;
+              }
+            }
+          }
+          if (tb !== undefined) {
+            unwrapMoves.delete(tb.n);
+            unwrapOwned.delete(tb.n);
+            unwrapRefs.delete(tb.n);
+            unwrapRoots.delete(tb.n);
+            unwrapSlices.delete(tb.n);
+            unwrapExt.delete(tb.n);
+            if (useT) {
+              unwrapOwned.add(tb.n);
+              if (rsCountVarUsesStmt(cBody, tb.n, tco) === 1) unwrapMoves.add(tb.n);
+              if (/^[a-z_]/.test(tb.n) && tb.n !== '_' && tb.n !== hPat && !scope.mutatedParams.has(tb.n)) {
+                tPat = tb.n;
+              } else {
+                tPat = 't__';
+                unwrapDecls += `${ind}    let ${tb.n}: ${rsTy(tb.ty)} = t__;\n`;
+              }
+            }
+          }
+          const unwrapScope: RsScope = {
+            ...scope,
+            ownedVars: unwrapOwned,
+            refVars: unwrapRefs,
+            refRoots: unwrapRoots,
+            sliceVars: unwrapSlices,
+            extRoots: unwrapExt,
+          };
+          const nilArm = formatMatchArm('List::Nil', '', body(arm('Nil'), `${ind}    `, nilMoves, nilScope));
+          const conArm = formatMatchArm(
+            `List::Con(${hPat}, ${tPat})`,
+            unwrapDecls,
+            body(c, `${ind}    `, unwrapMoves, unwrapScope),
+          );
+          return `${ind}match Rc::unwrap_or_clone(${s.scrut}) {\n${nilArm}${conArm}${ind}}\n`;
+        }
         const conMoves = new Set(moveSet);
         const conOwned = new Set(scope.ownedVars);
         const conRefVars = new Set(scope.refVars);

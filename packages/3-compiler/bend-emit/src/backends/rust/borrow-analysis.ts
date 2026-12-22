@@ -1,3 +1,4 @@
+import { adtCtors } from '../../phases/frontend.js';
 // Interprocedural greatest-fixed-point analysis for zero-clone &'a List<T> and &'a Adt parameters.
 import {
   type AdtTagPredRule,
@@ -6,11 +7,13 @@ import {
   type NullaryAdtEqRule,
 } from '../../phases/interproc-superopt.js';
 import {
+  type AdtTy,
   children,
   compilerState,
   type Expr,
   exprReadsVar,
   type Fn,
+  type Law,
   type Stmt,
   stmtReadsVar,
   type TcoCtx,
@@ -22,17 +25,31 @@ import {
   matchRecordTrmcStmt,
   matchRightFoldStep,
 } from '../../phases/loop-superopt.js';
+import { refineColdCloneBorrowedParams } from './cold-borrow-analysis.js';
 import {
   rsCountTotalOwnedStmt,
   rsIsBorrowedAppendLhs,
   rsIsBorrowedCallArgWith,
   rsIsBorrowedNullaryEqArgs,
+  rsMaxOwnedPathUsesStmt,
+  rsReadsOwnedOnEveryPath,
 } from './liveness.js';
 import { activeRsRules, isCopyTyWith, type RsParamRoKind, rsTcoCtxForFn, setActiveRsRules } from './types.js';
 
 const EMPTY_MUTATED: ReadonlySet<string> = new Set();
 
-function rsVarValidAsBorrowedInStmtWith(
+function rsIsShallowRcOrCopyAdt(adt: AdtTy, copyAdts: ReadonlySet<string>): boolean {
+  return adtCtors(adt).every((c) =>
+    c.fields.every(
+      (fl) =>
+        isCopyTyWith(fl.ty, copyAdts) ||
+        fl.ty.k === 'list' ||
+        (fl.ty.k === 'adt' && compilerState.recursiveAdts.has(tyName(fl.ty))),
+    ),
+  );
+}
+
+export function rsVarValidAsBorrowedInStmtWith(
   s: Stmt | undefined,
   targetVar: string,
   paramKind: RsParamRoKind,
@@ -44,9 +61,19 @@ function rsVarValidAsBorrowedInStmtWith(
   tagPreds: ReadonlyMap<string, AdtTagPredRule>,
   copyAdts: ReadonlySet<string>,
   mutated: ReadonlySet<string> = EMPTY_MUTATED,
+  allowColdRcFields = false,
 ): boolean {
+  const canColdCloneTargetAdt =
+    allowColdRcFields &&
+    tco === null &&
+    paramKind === 'adt' &&
+    rsMaxOwnedPathUsesStmt(s, targetVar, null, selfRoSlots) <= 1 &&
+    !rsReadsOwnedOnEveryPath(s, targetVar, null, selfRoSlots);
   const checkOwnedExpr = (e: Expr): boolean => {
-    if (e.k === 'var') return e.n !== targetVar;
+    if (e.k === 'var') {
+      if (e.n !== targetVar) return true;
+      return canColdCloneTargetAdt && e.ty.k === 'adt' && rsIsShallowRcOrCopyAdt(e.ty, copyAdts);
+    }
     if (e.k === 'append' && paramKind === 'list' && rsIsBorrowedAppendLhs(e)) {
       return checkOwnedExpr(e.b);
     }
@@ -130,6 +157,12 @@ function rsVarValidAsBorrowedInStmtWith(
                 if (isCopyTyWith(b.ty, copyAdts)) continue;
                 if (!stmtReadsVar(a.body, b.n)) continue;
                 if (mutated.has(b.n)) return false;
+                const canColdCloneRcField = (): boolean =>
+                  allowColdRcFields &&
+                  tco === null &&
+                  (b.ty.k === 'list' || (b.ty.k === 'adt' && compilerState.recursiveAdts.has(tyName(b.ty)))) &&
+                  rsMaxOwnedPathUsesStmt(a.body, b.n, null, selfRoSlots) <= 1 &&
+                  !rsReadsOwnedOnEveryPath(a.body, b.n, null, selfRoSlots);
                 if (b.ty.k === 'list') {
                   if (
                     !rsVarValidAsBorrowedInStmtWith(
@@ -144,7 +177,8 @@ function rsVarValidAsBorrowedInStmtWith(
                       tagPreds,
                       copyAdts,
                       mutated,
-                    )
+                    ) &&
+                    !canColdCloneRcField()
                   ) {
                     return false;
                   }
@@ -162,11 +196,12 @@ function rsVarValidAsBorrowedInStmtWith(
                       tagPreds,
                       copyAdts,
                       mutated,
+                      allowColdRcFields,
                     )
                   ) {
                     return false;
                   }
-                } else if (rsCountTotalOwnedStmt(a.body, b.n, tco, selfRoSlots) > 0) {
+                } else if (rsCountTotalOwnedStmt(a.body, b.n, tco, selfRoSlots) > 0 && !canColdCloneRcField()) {
                   return false;
                 }
               }
@@ -238,9 +273,11 @@ export function computeBorrowedParams(
   tagPreds: ReadonlyMap<string, AdtTagPredRule>,
   nullaryEqs: ReadonlyMap<string, NullaryAdtEqRule>,
   copyAdts: ReadonlySet<string>,
+  laws: readonly Law[] = [],
 ): {
   readonly roParams: Map<string, Set<number>>;
   readonly roParamKinds: Map<string, Map<number, RsParamRoKind>>;
+  readonly coldCloneRoParams: Map<string, Set<number>>;
 } {
   const fnMap = new Map(fns.map((f) => [f.name, f]));
   const roMap = new Map<string, Set<number>>();
@@ -506,5 +543,16 @@ export function computeBorrowedParams(
     }
   }
 
-  return { roParams: roMap, roParamKinds: roKindMap };
+  const coldCloneRoParams = refineColdCloneBorrowedParams(
+    fns,
+    fnMap,
+    roMap,
+    roKindMap,
+    conds,
+    tagPreds,
+    nullaryEqs,
+    copyAdts,
+    laws,
+  );
+  return { roParams: roMap, roParamKinds: roKindMap, coldCloneRoParams };
 }

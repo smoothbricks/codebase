@@ -16,6 +16,7 @@ export {
   rsIsBorrowedCallArgWith,
   rsIsBorrowedNullaryEqArgs,
   rsMaxOwnedPathUsesStmt,
+  rsReadsOwnedOnEveryPath,
   rsOrderOwnedExprIndices,
   type RsTupleEvalPlan,
   rsTupleEvalOrder,
