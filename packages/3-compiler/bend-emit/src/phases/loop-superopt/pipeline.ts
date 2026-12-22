@@ -26,6 +26,7 @@ import {
   tryDetectOptionTrmc,
   tryDetectRecordTrmc,
   tryDetectRightFold,
+  tryOutlineCompoundRightFold,
 } from './extended-trmc.js';
 import { specializeProjectedRecordTrmcCalls } from './projected-record-trmc.js';
 
@@ -162,20 +163,42 @@ export function lower(order: readonly Fn[]): Fn[] {
     sharedAndHoisted = sharedAndHoisted.map((f) => simplifyCanonicalFn(f, preCleanMap));
   }
   const postHoistMap = new Map(sharedAndHoisted.map((f) => [f.name, f]));
-  const promotedFns = sharedAndHoisted.map((f) => {
+  const promotedFns: Fn[] = [];
+  for (const f of sharedAndHoisted) {
     const withTco = { ...f, tailRecursive: isSelfTailRecursive(f) };
     const promotedAdd = tryPromoteAdditiveTailRec(withTco);
     const promotedScalar = tryPromoteAssociativeMonoidTailRec(postHoistMap, promotedAdd);
     const promoted = tryPromoteAdtAdditiveTailRec(bumpHelpers, promotedScalar);
-    if (isSelfTrmc(promoted)) return { ...promoted, trmc: true };
+    if (isSelfTrmc(promoted)) {
+      promotedFns.push({ ...promoted, trmc: true });
+      continue;
+    }
     const recTrmc = tryDetectRecordTrmc(recProjs, recStepWrappers, promoted);
-    if (recTrmc !== undefined) return pruneDeadExtendedTrmcLets({ ...promoted, recordTrmc: recTrmc });
+    if (recTrmc !== undefined) {
+      promotedFns.push(pruneDeadExtendedTrmcLets({ ...promoted, recordTrmc: recTrmc }));
+      continue;
+    }
     const optTrmc = tryDetectOptionTrmc(optConsWrappers, promoted);
-    if (optTrmc !== undefined) return pruneDeadExtendedTrmcLets({ ...promoted, optionTrmc: optTrmc });
+    if (optTrmc !== undefined) {
+      promotedFns.push(pruneDeadExtendedTrmcLets({ ...promoted, optionTrmc: optTrmc }));
+      continue;
+    }
     const rf = tryDetectRightFold(postHoistMap, promoted);
-    if (rf !== undefined) return pruneDeadExtendedTrmcLets({ ...promoted, rightFold: rf });
-    return promoted.recursive ? hoistSingleCtorRecordMatches(postHoistMap, recAdts, promoted, true) : promoted;
-  });
+    if (rf !== undefined) {
+      promotedFns.push(pruneDeadExtendedTrmcLets({ ...promoted, rightFold: rf }));
+      continue;
+    }
+    const outlinedRf = tryOutlineCompoundRightFold(postHoistMap, promoted);
+    if (outlinedRf !== null) {
+      postHoistMap.set(outlinedRf.helper.name, outlinedRf.helper);
+      promotedFns.push(outlinedRf.helper);
+      promotedFns.push(pruneDeadExtendedTrmcLets({ ...outlinedRf.fn, rightFold: outlinedRf.spec }));
+      continue;
+    }
+    promotedFns.push(
+      promoted.recursive ? hoistSingleCtorRecordMatches(postHoistMap, recAdts, promoted, true) : promoted,
+    );
+  }
   return specializeProjectedRecordTrmcCalls(promotedFns, recProjs);
 }
 

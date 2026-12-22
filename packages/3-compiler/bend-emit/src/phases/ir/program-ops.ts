@@ -170,6 +170,7 @@ export type TcoCtx = {
   recordTrmc?: RecordTrmcSpec;
   optionTrmc?: OptionTrmcSpec;
   rightFold?: RightFoldSpec;
+  rfScalarPrefix?: string;
   recordRetTy?: string;
 };
 

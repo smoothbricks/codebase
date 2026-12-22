@@ -25,6 +25,7 @@ import {
   valExpr,
   withChildren,
 } from '../../phases/ir.js';
+import { matchRightFoldStep } from '../../phases/loop-superopt.js';
 import { setActiveTsRules, tsExpr, tsNatHelpers, tsStmt, tsTy, tsU32Helpers } from './ts-expr-stmt.js';
 
 function tsGens(p: Program, ex: string): string {
@@ -230,6 +231,71 @@ export function emitTs(p: Program, module: string | null = null): string {
   }
   const headerOut = o;
   o = '';
+  const fnMapForRf = new Map(p.fns.map((fn) => [fn.name, fn]));
+  const resolveScalarRfPrefix = (fn: (typeof p.fns)[number]): string | undefined => {
+    const spec = fn.rightFold;
+    if (spec === undefined || spec.captured[0] === undefined) return undefined;
+    if (!spec.captured.every((c) => c.ty.k === 'nat' || c.ty.k === 'u32' || c.ty.k === 'bool')) return undefined;
+    const directOtherCalls = new Set<string>();
+    const collectExpr = (ex: Expr): void => {
+      if (ex.k === 'call') directOtherCalls.add(ex.f);
+      for (const ch of children(ex)) collectExpr(ch);
+    };
+    const collectStmt = (st: typeof fn.body): void => {
+      if (st.k === 'unreachable') return;
+      if (st.k === 'let') {
+        collectExpr(st.e);
+        collectStmt(st.body);
+        return;
+      }
+      if (st.k === 'match') {
+        for (const a of st.arms) collectStmt(a.body);
+        if (st.dflt !== null) collectStmt(st.dflt);
+        return;
+      }
+      if (st.e.k === 'call' && st.e.f === fn.name) {
+        for (const arg of st.e.args) collectExpr(arg);
+        return;
+      }
+      const rfStep = matchRightFoldStep(st.e, fn.name, spec);
+      if (rfStep !== null) {
+        for (const ce of rfStep.capturedExprs) collectExpr(ce);
+        for (const sa of rfStep.selfArgs) collectExpr(sa);
+        return;
+      }
+      collectExpr(st.e);
+    };
+    collectStmt(fn.body);
+    if (spec.k === 'call') directOtherCalls.add(spec.stepFn);
+    const seen = new Set<string>();
+    const queue = [...directOtherCalls];
+    while (queue.length > 0) {
+      const cur = queue.pop();
+      if (cur === undefined || seen.has(cur)) continue;
+      if (cur === fn.name) return undefined;
+      seen.add(cur);
+      const callee = fnMapForRf.get(cur);
+      if (callee !== undefined) {
+        const subExpr = (ex: Expr): void => {
+          if (ex.k === 'call') queue.push(ex.f);
+          for (const ch of children(ex)) subExpr(ch);
+        };
+        const subStmt = (st: typeof callee.body): void => {
+          if (st.k === 'ret') subExpr(st.e);
+          else if (st.k === 'let') {
+            subExpr(st.e);
+            subStmt(st.body);
+          } else if (st.k === 'match') {
+            for (const a of st.arms) subStmt(a.body);
+            if (st.dflt !== null) subStmt(st.dflt);
+          }
+        };
+        subStmt(callee.body);
+      }
+    }
+    return `__RF_${id(fn.name)}`;
+  };
+  const rfTaType = (k: string): string => (k === 'u32' ? 'Uint32Array' : k === 'bool' ? 'Uint8Array' : 'Float64Array');
   for (const f of p.fns) {
     if (f.tailRecursive) {
       const tcoParams = f.additiveAcc !== undefined ? [...f.params, f.additiveAcc] : f.params;
@@ -263,11 +329,33 @@ export function emitTs(p: Program, module: string | null = null): string {
       o += `\nexport function ${id(f.name)}(${f.params.map((x) => `${x.name}: ${tsTy(x.ty)}`).join(', ')}): ${retTs} {\n${trmcDecls}  tail: for (;;) {\n${tsStmt(f.body, '    ', tco)}  }\n}\n`;
     } else if (f.rightFold !== undefined) {
       const retTs = tsTy(f.ret);
-      const rfTyName = `__Rf_${id(f.name)}`;
-      const rfFields = f.rightFold.captured.map((c, i) => `readonly a${i}: ${tsTy(c.ty)}; `).join('');
-      const rfTypeDecl = `type ${rfTyName} = { ${rfFields}readonly prev: ${rfTyName} | null };\n`;
-      const tco: TcoCtx = { name: f.name, params: f.params, rightFold: f.rightFold, recordRetTy: retTs };
-      o += `\n${rfTypeDecl}export function ${id(f.name)}(${f.params.map((x) => `${x.name}: ${tsTy(x.ty)}`).join(', ')}): ${retTs} {\n  let __rf_top: ${rfTyName} | null = null;\n  tail: for (;;) {\n${tsStmt(f.body, '    ', tco)}  }\n}\n`;
+      const scalarRfPrefix = resolveScalarRfPrefix(f);
+      if (scalarRfPrefix !== undefined) {
+        const prefix = scalarRfPrefix;
+        const modBufs = f.rightFold.captured
+          .map((c, i) => {
+            const ta = rfTaType(c.ty.k);
+            return `let ${prefix}_${i}: ${ta} = new ${ta}(256);\n`;
+          })
+          .join('');
+        const locBufs = f.rightFold.captured
+          .map((c, i) => `  let __rf_b${i}: ${rfTaType(c.ty.k)} = ${prefix}_${i};\n`)
+          .join('');
+        const tco: TcoCtx = {
+          name: f.name,
+          params: f.params,
+          rightFold: f.rightFold,
+          recordRetTy: retTs,
+          rfScalarPrefix: prefix,
+        };
+        o += `\n${modBufs}export function ${id(f.name)}(${f.params.map((x) => `${x.name}: ${tsTy(x.ty)}`).join(', ')}): ${retTs} {\n${locBufs}  let __rf_sp: number = 0;\n  tail: for (;;) {\n${tsStmt(f.body, '    ', tco)}  }\n}\n`;
+      } else {
+        const rfTyName = `__Rf_${id(f.name)}`;
+        const rfFields = f.rightFold.captured.map((c, i) => `readonly a${i}: ${tsTy(c.ty)}; `).join('');
+        const rfTypeDecl = `type ${rfTyName} = { ${rfFields}readonly prev: ${rfTyName} | null };\n`;
+        const tco: TcoCtx = { name: f.name, params: f.params, rightFold: f.rightFold, recordRetTy: retTs };
+        o += `\n${rfTypeDecl}export function ${id(f.name)}(${f.params.map((x) => `${x.name}: ${tsTy(x.ty)}`).join(', ')}): ${retTs} {\n  let __rf_top: ${rfTyName} | null = null;\n  tail: for (;;) {\n${tsStmt(f.body, '    ', tco)}  }\n}\n`;
+      }
     } else {
       o += `\nexport function ${id(f.name)}(${f.params.map((x) => `${x.name}: ${tsTy(x.ty)}`).join(', ')}): ${tsTy(f.ret)} {\n${tsStmt(f.body, '  ', null)}}\n`;
     }

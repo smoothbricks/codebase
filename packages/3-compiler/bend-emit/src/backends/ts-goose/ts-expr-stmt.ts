@@ -330,6 +330,43 @@ export function tsStmt(s: Stmt, ind: string, tco: TcoCtx | null): string {
       if (tco?.rightFold !== undefined && tco.recordRetTy !== undefined) {
         const spec = tco.rightFold;
         const step = matchRightFoldStep(s.e, tco.name, spec);
+        if (tco.rfScalarPrefix !== undefined) {
+          const prefix = tco.rfScalarPrefix;
+          const rfTa = (k: string): string =>
+            k === 'u32' ? 'Uint32Array' : k === 'bool' ? 'Uint8Array' : 'Float64Array';
+          if (step !== null) {
+            const growLines = spec.captured
+              .map((c, i) => {
+                const ta = rfTa(c.ty.k);
+                return `const __n${i}: ${ta} = new ${ta}(__rf_b${i}.length << 1); __n${i}.set(__rf_b${i}); ${prefix}_${i} = __n${i}; __rf_b${i} = __n${i};`;
+              })
+              .join(` `);
+            const writeLines = step.capturedExprs
+              .map((ce, i) => {
+                const cTy = spec.captured[i]?.ty.k;
+                const valCode = cTy === 'bool' ? `(${tsExpr(ce)} ? 1 : 0)` : tsExpr(ce);
+                return `${ind}__rf_b${i}[__rf_sp] = ${valCode};\n`;
+              })
+              .join('');
+            const pushCode = `${ind}if (__rf_sp === __rf_b0.length) { ${growLines} }\n${writeLines}${ind}__rf_sp += 1;\n`;
+            return `${pushCode}${tsEmitSelfStepAssigns(step.selfArgs, tco, ind)}${ind}continue tail;\n`;
+          }
+          const readSlot = (i: number): string =>
+            spec.captured[i]?.ty.k === 'bool' ? `((__rf_b${i}[__rf_sp] ?? 0) !== 0)` : `(__rf_b${i}[__rf_sp] ?? 0)`;
+          let foldExpr: string;
+          if (spec.k === 'call') {
+            const argsArr = Array.from({ length: spec.totalArity }, () => '__res');
+            spec.captured.forEach((c, i) => {
+              argsArr[c.argIdx] = readSlot(i);
+            });
+            foldExpr = `${id(spec.stepFn)}(${argsArr.join(', ')})`;
+          } else {
+            const lhs = spec.recIdx === 0 ? '__res' : readSlot(0);
+            const rhs = spec.recIdx === 0 ? readSlot(0) : '__res';
+            foldExpr = `${rtId(`${spec.binKind === 'natbin' ? 'nat' : 'u32'}_${spec.op}`)}(${lhs}, ${rhs})`;
+          }
+          return `${ind}let __res: ${tco.recordRetTy} = ${tsExpr(s.e)};\n${ind}while (__rf_sp > 0) { __rf_sp -= 1; __res = ${foldExpr}; }\n${ind}return __res;\n`;
+        }
         if (step !== null) {
           const fields = step.capturedExprs.map((ce, i) => `a${i}: ${tsExpr(ce)}, `).join('');
           const pushCode = `${ind}__rf_top = { ${fields}prev: __rf_top };\n`;

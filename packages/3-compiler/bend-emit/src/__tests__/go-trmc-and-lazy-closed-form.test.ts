@@ -113,6 +113,18 @@ def list_corpus_law(xs, ys):
     } = await import(tsModPath);
     expect(tsMod.lazy_closed_mux(false, 1_000_000)).toBe(42);
     expect(tsMod.lazy_closed_mux(true, 4)).toBe(14);
+    expect(tsEm.source).toContain('new Uint32Array(256)');
+    const tsFullMod = await import(tsModPath);
+    const bigList = tsFullMod.build_u32_list(50_000, 17);
+    expect(tsFullMod.hash_right(bigList) >>> 0).toBeGreaterThan(0);
+
+    const rsEm = book.emit({
+      target: { kind: 'rust-module', modelName: 'wave46.bend', flags: ['--rust-module'] },
+      functions: ['hash_right'],
+      claimMode: 'code-only',
+    });
+    if (rsEm.kind !== 'module') throw new Error('expected rust module');
+    expect(rsEm.source).toContain('__rf_acc');
 
     // 2. Go module emits branchless **List[uint32] TRMC, Record-TRMC, Option-TRMC, slice Right-Fold, inline >>/& U32 ops, and DAG corpus pools.
     const goEm = book.emit({
