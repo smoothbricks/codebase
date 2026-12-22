@@ -3993,23 +3993,81 @@ fn read_records_under_lock(
             .ok_or_else(|| integrity(frame_start, "records offset overflow"))?;
     }
 
-    type DecodedFrame = (usize, RecordBatch, Sha256Digest, usize);
-    let decode_raw = |raw: &RawFrame| -> Result<DecodedFrame, ArtifactError> {
-        let payload = &body[raw.payload_start..raw.payload_end];
+    enum DecodedPayload {
+        NewerLayout(UnknownLayout),
+        EarlierLayout {
+            layout: u64,
+            leading_job_id: Result<u64, String>,
+        },
+        Current {
+            intact_current: Result<bool, String>,
+            leading_job_id: Result<u64, String>,
+            retired_manifest: bool,
+            record: Option<Result<Box<JobArtifactRecord>, String>>,
+        },
+    }
+
+    type DecodedFrame = (usize, DecodedPayload, Sha256Digest, usize);
+    let decode_raw_from = |raw: &RawFrame,
+                           body_ref: &[u8]|
+     -> Result<DecodedFrame, ArtifactError> {
+        let payload = &body_ref[raw.payload_start..raw.payload_end];
         let digest = Sha256Digest::from_bytes(raw.digest_bytes);
         if Sha256Digest::compute(payload) != digest {
             return Err(integrity(raw.frame_start, "complete batch digest mismatch"));
         }
         let batch = decode_single_batch(payload)
             .map_err(|error| integrity(raw.frame_start, &format!("invalid Arrow IPC: {error}")))?;
-        Ok((raw.frame_start, batch, digest, raw.frame_len))
+        let decoded = if let Some(layout) = newer_layout(&batch) {
+            DecodedPayload::NewerLayout(layout)
+        } else if let Some(layout) = earlier_layout(&batch) {
+            DecodedPayload::EarlierLayout {
+                layout,
+                leading_job_id: leading_job_id(&batch).map_err(|error| error.to_string()),
+            }
+        } else {
+            let intact_current = if is_current_layout(&batch) && batch.num_rows() == 1 {
+                uint64(&batch, 1)
+                    .map(|version| version.is_valid(0) && version.value(0) == RECORD_SCHEMA_VERSION)
+                    .map_err(|error| error.to_string())
+            } else {
+                Ok(false)
+            };
+            let retired_manifest = is_retired_manifest(&batch);
+            if retired_manifest {
+                DecodedPayload::Current {
+                    intact_current,
+                    leading_job_id: leading_job_id(&batch).map_err(|error| error.to_string()),
+                    retired_manifest: true,
+                    record: None,
+                }
+            } else {
+                let record = batch_to_protected_record(&batch)
+                    .and_then(|record| {
+                        record.validate()?;
+                        Ok(Box::new(record))
+                    })
+                    .map_err(|error| error.to_string());
+                let leading_job_id = match &record {
+                    Ok(record) => Ok(record.job_id.get()),
+                    Err(_) => leading_job_id(&batch).map_err(|error| error.to_string()),
+                };
+                DecodedPayload::Current {
+                    intact_current,
+                    leading_job_id,
+                    retired_manifest: false,
+                    record: Some(record),
+                }
+            }
+        };
+        Ok((raw.frame_start, decoded, digest, raw.frame_len))
     };
 
     let decoded_frames: Vec<DecodedFrame> = if raw_frames.len() >= 8 {
         let workers = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(1)
-            .min(8)
+            .min(32)
             .min(raw_frames.len());
         if workers > 1 {
             let chunk_size = raw_frames.len().div_ceil(workers);
@@ -4022,21 +4080,7 @@ fn read_records_under_lock(
                             scope.spawn(move || {
                                 let mut out = Vec::with_capacity(chunk.len());
                                 for raw in chunk {
-                                    let payload = &body_ref[raw.payload_start..raw.payload_end];
-                                    let digest = Sha256Digest::from_bytes(raw.digest_bytes);
-                                    if Sha256Digest::compute(payload) != digest {
-                                        return Err(integrity(
-                                            raw.frame_start,
-                                            "complete batch digest mismatch",
-                                        ));
-                                    }
-                                    let batch = decode_single_batch(payload).map_err(|error| {
-                                        integrity(
-                                            raw.frame_start,
-                                            &format!("invalid Arrow IPC: {error}"),
-                                        )
-                                    })?;
-                                    out.push((raw.frame_start, batch, digest, raw.frame_len));
+                                    out.push(decode_raw_from(raw, body_ref)?);
                                 }
                                 Ok(out)
                             })
@@ -4059,13 +4103,13 @@ fn read_records_under_lock(
         } else {
             raw_frames
                 .iter()
-                .map(decode_raw)
+                .map(|raw| decode_raw_from(raw, body.as_slice()))
                 .collect::<Result<Vec<_>, _>>()?
         }
     } else {
         raw_frames
             .iter()
-            .map(decode_raw)
+            .map(|raw| decode_raw_from(raw, body.as_slice()))
             .collect::<Result<Vec<_>, _>>()?
     };
 
@@ -4077,51 +4121,57 @@ fn read_records_under_lock(
     // Once a record in an earlier layout is met: that layout. From then on each frame's leading
     // `job_id` column is read and nothing else.
     let mut aside: Option<u64> = None;
-    for (frame_start, batch, batch_sha256, frame_len) in decoded_frames {
+    for (frame_start, payload, batch_sha256, frame_len) in decoded_frames {
         let next_offset = offset
             .checked_add(frame_len)
             .ok_or_else(|| integrity(frame_start, "records offset overflow"))?;
-        if let Some(layout) = newer_layout(&batch) {
-            return Err(ArtifactError::NewerLayout {
-                offset: frame_start as u64,
-                layout,
-                newest: RECORD_SCHEMA_VERSION,
-                newest_columns: protected_record_schema().fields().len(),
-            });
-        }
-        if aside.is_some() && earlier_layout(&batch).is_none() {
-            let intact_current = if is_current_layout(&batch) && batch.num_rows() == 1 {
-                let version = uint64(&batch, 1)
-                    .map_err(|error| integrity(frame_start, &error.to_string()))?;
-                version.is_valid(0) && version.value(0) == RECORD_SCHEMA_VERSION
-            } else {
-                false
-            };
-            if !intact_current {
-                return Err(integrity(
-                    frame_start,
-                    "a frame after an earlier layout has no intact supported allocation header",
-                ));
+        let record = match payload {
+            DecodedPayload::NewerLayout(layout) => {
+                return Err(ArtifactError::NewerLayout {
+                    offset: frame_start as u64,
+                    layout,
+                    newest: RECORD_SCHEMA_VERSION,
+                    newest_columns: protected_record_schema().fields().len(),
+                });
             }
-        }
-        if aside.is_some() || earlier_layout(&batch).is_some() {
-            aside = aside.or_else(|| earlier_layout(&batch));
-            highest_job_id = highest_job_id.max(
-                leading_job_id(&batch)
-                    .map_err(|error| integrity(frame_start, &error.to_string()))?,
-            );
-            offset = next_offset;
-            continue;
-        }
-        if is_retired_manifest(&batch) {
-            offset = next_offset;
-            continue;
-        }
-        let record = batch_to_protected_record(&batch)
-            .map_err(|error| integrity(frame_start, &error.to_string()))?;
-        record
-            .validate()
-            .map_err(|error| integrity(frame_start, &error.to_string()))?;
+            DecodedPayload::EarlierLayout {
+                layout,
+                leading_job_id,
+            } => {
+                aside = aside.or(Some(layout));
+                highest_job_id = highest_job_id
+                    .max(leading_job_id.map_err(|error| integrity(frame_start, &error))?);
+                offset = next_offset;
+                continue;
+            }
+            DecodedPayload::Current {
+                intact_current,
+                leading_job_id,
+                retired_manifest,
+                record,
+            } => {
+                if aside.is_some() {
+                    let intact = intact_current.map_err(|error| integrity(frame_start, &error))?;
+                    if !intact {
+                        return Err(integrity(
+                            frame_start,
+                            "a frame after an earlier layout has no intact supported allocation header",
+                        ));
+                    }
+                    highest_job_id = highest_job_id
+                        .max(leading_job_id.map_err(|error| integrity(frame_start, &error))?);
+                    offset = next_offset;
+                    continue;
+                }
+                if retired_manifest {
+                    offset = next_offset;
+                    continue;
+                }
+                *record
+                    .expect("non-retired current frame carries decoded record")
+                    .map_err(|error| integrity(frame_start, &error))?
+            }
+        };
         if let Some(previous) = previous_sequence
             && record.sequence <= previous
         {
