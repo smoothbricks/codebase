@@ -128,6 +128,11 @@ export function lower(order: readonly Fn[]): Fn[] {
   cur = cur.map((f) => inlineLazyBoolMuxCalls(preMuxMap, preRecordProjs, f));
   cur = inlineSingleUseTailHelpers(cur);
   {
+    const postTailMuxMap = new Map(cur.map((f) => [f.name, f]));
+    const postTailRecordProjs = detectRecordProjections(postTailMuxMap);
+    cur = cur.map((f) => inlineLazyBoolMuxCalls(postTailMuxMap, postTailRecordProjs, f));
+  }
+  {
     const postInlineMap = new Map(cur.map((f) => [f.name, f]));
     cur = cur.map((f) =>
       simplifyCanonicalFn(simplifyLinearNatFn(inlineTrivialPrimCalls(postInlineMap, f)), postInlineMap),

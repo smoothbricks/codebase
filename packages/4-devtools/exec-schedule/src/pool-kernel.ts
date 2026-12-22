@@ -175,6 +175,15 @@ export type AdmitResult = {
   readonly free: number;
   readonly held_kib: number;
 };
+const __C_StageWait_StageWaitMemory: StageWait = { $: 'StageWaitMemory' };
+const __C_StageWait_StageWaitSlots: StageWait = { $: 'StageWaitSlots' };
+const __C_StageWait_StageWaitNone: StageWait = { $: 'StageWaitNone' };
+const __C_WaitReason_WaitAlone: WaitReason = { $: 'WaitAlone' };
+const __C_WaitReason_WaitSettle: WaitReason = { $: 'WaitSettle' };
+const __C_WaitReason_WaitMemory: WaitReason = { $: 'WaitMemory' };
+const __C_WaitReason_WaitCpu: WaitReason = { $: 'WaitCpu' };
+const __C_WaitReason_WaitLock: WaitReason = { $: 'WaitLock' };
+const __C_WaitReason_WaitNone: WaitReason = { $: 'WaitNone' };
 function list_append_Nat(a: List<number>, b: List<number>): List<number> {
   if (a.$ === 'Nil') return b;
   const root: { $: 'Con'; head: number; tail: List<number> } = { $: 'Con', head: a.head, tail: b };
@@ -811,10 +820,10 @@ function stage_step(
     nat_add(mem_kib_1659, held_kib_896) > cap_kib_895 &&
     !(mem_kib_1659 > cap_kib_895 && held_kib_896 === 0)
   ) {
-    return { $: 'StageStop', reason: { $: 'StageWaitMemory' } };
+    return { $: 'StageStop', reason: __C_StageWait_StageWaitMemory };
   } else {
     if (slots_1658 > free_slots_893) {
-      return { $: 'StageStop', reason: { $: 'StageWaitSlots' } };
+      return { $: 'StageStop', reason: __C_StageWait_StageWaitSlots };
     } else {
       return {
         $: 'StageTake',
@@ -860,7 +869,7 @@ function stage_after(
             return {
               $: 'StageResult',
               grants: __out_0,
-              waiting: { $: 'StageWaitNone' },
+              waiting: __C_StageWait_StageWaitNone,
               free_slots: free_slots_883 > slots_1394 ? free_slots_883 - slots_1394 : 0,
               held_kib: nat_add(held_kib_886, mem_kib_1395),
             };
@@ -930,7 +939,7 @@ export function staging_slots_grant(
       return {
         $: 'StageResult',
         grants: NIL,
-        waiting: { $: 'StageWaitNone' },
+        waiting: __C_StageWait_StageWaitNone,
         free_slots: free_slots_596,
         held_kib: held_kib_599,
       };
@@ -1186,11 +1195,11 @@ function admit_step(
   const alone_1078: boolean = req_248.alone;
   const lend_1080: boolean = req_248.lend;
   if (alone_1078 && holders_253 > 0) {
-    return { $: 'Stop', reason: { $: 'WaitAlone' } };
+    return { $: 'Stop', reason: __C_WaitReason_WaitAlone };
   } else {
     if (locks_disjoint(lock_set_1077, active_locks_254)) {
       if (lend_1080 && !lendable_255) {
-        return { $: 'Stop', reason: { $: 'WaitSettle' } };
+        return { $: 'Stop', reason: __C_WaitReason_WaitSettle };
       } else {
         const __it_0_m1_m2_m3: boolean = has_mem_250 && charge_at(memory_1075, floor_kib_1076, 1) > cap_kib_251;
         if (
@@ -1198,11 +1207,11 @@ function admit_step(
           nat_add(charge_at(memory_1075, floor_kib_1076, 1), held_kib_252) > cap_kib_251 &&
           !(__it_0_m1_m2_m3 && holders_253 === 0 && held_kib_252 === 0)
         ) {
-          return { $: 'Stop', reason: { $: 'WaitMemory' } };
+          return { $: 'Stop', reason: __C_WaitReason_WaitMemory };
         } else {
           const __it_0_m1_m2_m3_m4_m5: number = want_1074 < free_249 ? want_1074 : free_249;
           if (__it_0_m1_m2_m3_m4_m5 === 0) {
-            return { $: 'Stop', reason: { $: 'WaitCpu' } };
+            return { $: 'Stop', reason: __C_WaitReason_WaitCpu };
           } else {
             const __it_0_m2_m3_m4_m5_m6_m7: number = decide_tokens(
               memory_1075,
@@ -1223,13 +1232,13 @@ function admit_step(
                 locks: lock_set_1077,
               },
               stop_after: alone_1078 || __it_0_m1_m2_m3,
-              stop_reason: alone_1078 ? { $: 'WaitAlone' } : { $: 'WaitMemory' },
+              stop_reason: alone_1078 ? __C_WaitReason_WaitAlone : __C_WaitReason_WaitMemory,
             };
           }
         }
       }
     } else {
-      return { $: 'Skip', reason: { $: 'WaitLock' }, is_lend: lend_1080 };
+      return { $: 'Skip', reason: __C_WaitReason_WaitLock, is_lend: lend_1080 };
     }
   }
 }
@@ -1317,7 +1326,7 @@ function admit_after(
                 return {
                   $: 'AdmitResult',
                   grants: __trmc_head_0,
-                  waiting: first_wait(wait_acc_1533, { $: 'WaitNone' }),
+                  waiting: first_wait(wait_acc_1533, __C_WaitReason_WaitNone),
                   needs_cpu: false,
                   free: free_1525,
                   held_kib: held_kib_1528,
@@ -1327,7 +1336,7 @@ function admit_after(
                 return {
                   $: 'AdmitResult',
                   grants: __trmc_head_0,
-                  waiting: first_wait(wait_acc_1533, { $: 'WaitCpu' }),
+                  waiting: first_wait(wait_acc_1533, __C_WaitReason_WaitCpu),
                   needs_cpu: true,
                   free: free_1525,
                   held_kib: held_kib_1528,
@@ -1348,7 +1357,7 @@ function admit_after(
                   );
                   const __t8: boolean = false;
                   const __t9: boolean = true;
-                  const __t10: WaitReason = first_wait(wait_acc_1533, { $: 'WaitMemory' });
+                  const __t10: WaitReason = first_wait(wait_acc_1533, __C_WaitReason_WaitMemory);
                   rest_1523 = __t0;
                   st_1524 = __t1;
                   lendable_1531 = __t8;
@@ -1359,7 +1368,7 @@ function admit_after(
                   return {
                     $: 'AdmitResult',
                     grants: __trmc_head_0,
-                    waiting: first_wait(wait_acc_1533, { $: 'WaitMemory' }),
+                    waiting: first_wait(wait_acc_1533, __C_WaitReason_WaitMemory),
                     needs_cpu: false,
                     free: free_1525,
                     held_kib: held_kib_1528,
@@ -1370,7 +1379,7 @@ function admit_after(
                 return {
                   $: 'AdmitResult',
                   grants: __trmc_head_0,
-                  waiting: first_wait(wait_acc_1533, { $: 'WaitAlone' }),
+                  waiting: first_wait(wait_acc_1533, __C_WaitReason_WaitAlone),
                   needs_cpu: false,
                   free: free_1525,
                   held_kib: held_kib_1528,
@@ -1380,7 +1389,7 @@ function admit_after(
                 return {
                   $: 'AdmitResult',
                   grants: __trmc_head_0,
-                  waiting: first_wait(wait_acc_1533, { $: 'WaitSettle' }),
+                  waiting: first_wait(wait_acc_1533, __C_WaitReason_WaitSettle),
                   needs_cpu: false,
                   free: free_1525,
                   held_kib: held_kib_1528,
@@ -1390,7 +1399,7 @@ function admit_after(
                 return {
                   $: 'AdmitResult',
                   grants: __trmc_head_0,
-                  waiting: first_wait(wait_acc_1533, { $: 'WaitLock' }),
+                  waiting: first_wait(wait_acc_1533, __C_WaitReason_WaitLock),
                   needs_cpu: false,
                   free: free_1525,
                   held_kib: held_kib_1528,
@@ -1498,7 +1507,7 @@ export function admit_queue(
         return {
           $: 'AdmitResult',
           grants: NIL,
-          waiting: { $: 'WaitNone' },
+          waiting: __C_WaitReason_WaitNone,
           needs_cpu: false,
           free: free_107,
           held_kib: held_kib_110,
@@ -1508,7 +1517,7 @@ export function admit_queue(
         return {
           $: 'AdmitResult',
           grants: NIL,
-          waiting: { $: 'WaitAlone' },
+          waiting: __C_WaitReason_WaitAlone,
           needs_cpu: false,
           free: free_107,
           held_kib: held_kib_110,
@@ -1521,7 +1530,7 @@ export function admit_queue(
         return {
           $: 'AdmitResult',
           grants: NIL,
-          waiting: { $: 'WaitNone' },
+          waiting: __C_WaitReason_WaitNone,
           needs_cpu: false,
           free: free_107,
           held_kib: held_kib_110,
@@ -1550,7 +1559,7 @@ export function admit_queue(
           held_locks_113,
           lendable_114,
           allow_backfill_115,
-          { $: 'WaitNone' },
+          __C_WaitReason_WaitNone,
         );
       }
     }

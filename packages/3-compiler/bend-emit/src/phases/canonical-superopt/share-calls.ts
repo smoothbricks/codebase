@@ -1,5 +1,31 @@
-// Common pure sub-call sharing (CSE) across canonical statement trees.
+// Common pure sub-call and heap-allocating cons sharing (CSE) across canonical statement trees.
 import { children, type Expr, exprCalls, exprReadsVar, type Fn, type Stmt, type Ty, withChildren } from '../ir.js';
+
+function firstFreeVarInExpr(e: Expr): string | null {
+  if (e.k === 'var') return e.n;
+  for (const ch of children(e)) {
+    const hit = firstFreeVarInExpr(ch);
+    if (hit !== null) return hit;
+  }
+  return null;
+}
+
+function getShareableExprTy(
+  x: Expr,
+  allowSelfCalls: boolean,
+  selfFnName: string,
+  fns: ReadonlyMap<string, Fn>,
+): Ty | null {
+  if (x.k === 'call') {
+    if (!allowSelfCalls && exprCalls(x, selfFnName)) return null;
+    return fns.get(x.f)?.ret ?? null;
+  }
+  if (x.k === 'cons') {
+    if (exprCalls(x, selfFnName) || firstFreeVarInExpr(x) === null) return null;
+    return { k: 'list', el: x.el };
+  }
+  return null;
+}
 
 export function shareCalls(fns: ReadonlyMap<string, Fn>, f: Fn): Fn {
   let bound = 0;
@@ -28,7 +54,7 @@ export function shareCalls(fns: ReadonlyMap<string, Fn>, f: Fn): Fn {
   const shareInExpr = (e: Expr, allowSelfCalls: boolean, buildTail: (sharedExpr: Expr) => Stmt): Stmt => {
     const seen = new Map<string, number>();
     const count = (x: Expr): void => {
-      if (x.k === 'call' && (allowSelfCalls || !exprCalls(x, f.name))) {
+      if (getShareableExprTy(x, allowSelfCalls, f.name, fns) !== null) {
         const key = JSON.stringify(x);
         seen.set(key, (seen.get(key) ?? 0) + 1);
       }
@@ -40,15 +66,14 @@ export function shareCalls(fns: ReadonlyMap<string, Fn>, f: Fn): Fn {
     const names = new Map<string, Expr>();
     const share = (x: Expr): Expr => {
       const y = withChildren(x, share);
-      if (x.k !== 'call' || (!allowSelfCalls && exprCalls(x, f.name))) return y;
+      const ty = getShareableExprTy(x, allowSelfCalls, f.name, fns);
+      if (ty === null) return y;
       const key = JSON.stringify(x);
       if ((seen.get(key) ?? 0) < 2) return y;
       const named = names.get(key);
       if (named !== undefined) return named;
-      const ty = fns.get(x.f)?.ret;
-      if (ty === undefined) throw new Error(`no def ${x.f}`);
       const v: Expr = { k: 'var', n: `c${bound++}__`, ty };
-      if (f.recursive && x.f === f.name) selfLets.push({ n: v.n, ty, e: y });
+      if (f.recursive && x.k === 'call' && x.f === f.name) selfLets.push({ n: v.n, ty, e: y });
       else nonSelfLets.push({ n: v.n, ty, e: y });
       names.set(key, v);
       return v;
@@ -57,24 +82,24 @@ export function shareCalls(fns: ReadonlyMap<string, Fn>, f: Fn): Fn {
     const lets = [...nonSelfLets, ...selfLets];
     return lets.reduceRight<Stmt>((s, l) => ({ k: 'let', ...l, body: s }), buildTail(body));
   };
-  interface AvailCallEntry {
+  interface AvailExprEntry {
     readonly expr: Expr;
     readonly varExpr: Expr & { readonly k: 'var' };
   }
-  const replaceAvailInExpr = (e: Expr, avail: ReadonlyMap<string, AvailCallEntry>): Expr => {
+  const replaceAvailInExpr = (e: Expr, avail: ReadonlyMap<string, AvailExprEntry>): Expr => {
     if (avail.size === 0) return e;
     const step = withChildren(e, (ch) => replaceAvailInExpr(ch, avail));
-    if (step.k === 'call') {
+    if (step.k === 'call' || step.k === 'cons') {
       const hit = avail.get(JSON.stringify(step));
       if (hit !== undefined) return hit.varExpr;
     }
     return step;
   };
   const filterAvailForShadow = (
-    avail: ReadonlyMap<string, AvailCallEntry>,
+    avail: ReadonlyMap<string, AvailExprEntry>,
     shadowed: ReadonlySet<string>,
-  ): Map<string, AvailCallEntry> => {
-    const next = new Map<string, AvailCallEntry>();
+  ): Map<string, AvailExprEntry> => {
+    const next = new Map<string, AvailExprEntry>();
     for (const [k, entry] of avail) {
       if (shadowed.has(entry.varExpr.n)) continue;
       let readsShadowed = false;
@@ -98,22 +123,23 @@ export function shareCalls(fns: ReadonlyMap<string, Fn>, f: Fn): Fn {
     }
     return true;
   };
-  const collectUncondSubCalls = (e: Expr, allowSelfCalls: boolean, out: (Expr & { readonly k: 'call' })[]): void => {
+  const collectUncondSubExprs = (e: Expr, allowSelfCalls: boolean, out: Expr[]): void => {
     if (e.k === 'call') {
       e.args.forEach((arg, idx) => {
-        if (isStrictCallArg(e.f, idx)) collectUncondSubCalls(arg, allowSelfCalls, out);
+        if (isStrictCallArg(e.f, idx)) collectUncondSubExprs(arg, allowSelfCalls, out);
       });
-      if (allowSelfCalls || !exprCalls(e, f.name)) out.push(e);
+      if (getShareableExprTy(e, allowSelfCalls, f.name, fns) !== null) out.push(e);
       return;
     }
-    for (const ch of children(e)) collectUncondSubCalls(ch, allowSelfCalls, out);
+    for (const ch of children(e)) collectUncondSubExprs(ch, allowSelfCalls, out);
+    if (getShareableExprTy(e, allowSelfCalls, f.name, fns) !== null) out.push(e);
   };
-  const stmtHasCallKey = (st: Stmt, targetKey: string, shadowed: ReadonlySet<string>, entryExpr: Expr): boolean => {
+  const stmtHasExprKey = (st: Stmt, targetKey: string, shadowed: ReadonlySet<string>, entryExpr: Expr): boolean => {
     for (const sh of shadowed) {
       if (exprReadsVar(entryExpr, sh)) return false;
     }
     const exprHas = (e: Expr): boolean => {
-      if (e.k === 'call' && JSON.stringify(e) === targetKey) return true;
+      if ((e.k === 'call' || e.k === 'cons') && JSON.stringify(e) === targetKey) return true;
       return children(e).some(exprHas);
     };
     switch (st.k) {
@@ -124,18 +150,18 @@ export function shareCalls(fns: ReadonlyMap<string, Fn>, f: Fn): Fn {
       case 'let': {
         if (exprHas(st.e)) return true;
         if (exprReadsVar(entryExpr, st.n)) return false;
-        return stmtHasCallKey(st.body, targetKey, shadowed, entryExpr);
+        return stmtHasExprKey(st.body, targetKey, shadowed, entryExpr);
       }
       case 'match': {
         for (const a of st.arms) {
           const armShadow = new Set(a.binds.map((b) => b.n));
-          if (stmtHasCallKey(a.body, targetKey, armShadow, entryExpr)) return true;
+          if (stmtHasExprKey(a.body, targetKey, armShadow, entryExpr)) return true;
         }
-        return st.dflt !== null && stmtHasCallKey(st.dflt, targetKey, new Set(), entryExpr);
+        return st.dflt !== null && stmtHasExprKey(st.dflt, targetKey, new Set(), entryExpr);
       }
     }
   };
-  const stmt = (s: Stmt, avail: ReadonlyMap<string, AvailCallEntry>): Stmt => {
+  const stmt = (s: Stmt, avail: ReadonlyMap<string, AvailExprEntry>): Stmt => {
     switch (s.k) {
       case 'ret':
         return shareInExpr(replaceAvailInExpr(s.e, avail), true, (body) => ({ k: 'ret', e: body }));
@@ -143,18 +169,17 @@ export function shareCalls(fns: ReadonlyMap<string, Fn>, f: Fn): Fn {
         const preE = replaceAvailInExpr(s.e, avail);
         const allowSelf = !f.recursive;
         return shareInExpr(preE, allowSelf, (initE) => {
-          const subCalls: (Expr & { readonly k: 'call' })[] = [];
-          collectUncondSubCalls(initE, allowSelf, subCalls);
+          const subExprs: Expr[] = [];
+          collectUncondSubExprs(initE, allowSelf, subExprs);
           const hoisted: { n: string; ty: Ty; e: Expr; key: string }[] = [];
           const seenKeys = new Set<string>();
-          for (const sc of subCalls) {
+          for (const sc of subExprs) {
             if (sc === initE) continue;
             const key = JSON.stringify(sc);
             if (seenKeys.has(key) || avail.has(key)) continue;
             seenKeys.add(key);
-            if (!stmtHasCallKey(s.body, key, new Set([s.n]), sc)) continue;
-            const ty = fns.get(sc.f)?.ret;
-            if (ty === undefined) continue;
+            const ty = getShareableExprTy(sc, allowSelf, f.name, fns);
+            if (ty === null || !stmtHasExprKey(s.body, key, new Set([s.n]), sc)) continue;
             hoisted.push({ n: `c${bound++}__`, ty, e: sc, key });
           }
           let curAvail = new Map(avail);
@@ -168,7 +193,7 @@ export function shareCalls(fns: ReadonlyMap<string, Fn>, f: Fn): Fn {
           }
           curInit = replaceAvailInExpr(curInit, curAvail);
           curAvail = filterAvailForShadow(curAvail, new Set([s.n]));
-          if (curInit.k === 'call' && (allowSelf || !exprCalls(curInit, f.name))) {
+          if (getShareableExprTy(curInit, allowSelf, f.name, fns) !== null) {
             curAvail.set(JSON.stringify(curInit), {
               expr: curInit,
               varExpr: { k: 'var', n: s.n, ty: s.ty },

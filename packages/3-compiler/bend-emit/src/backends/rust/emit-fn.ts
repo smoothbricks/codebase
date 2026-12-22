@@ -43,6 +43,7 @@ import {
   rsVarValidAsSliceInStmt,
 } from './analysis.js';
 import { rsExpr } from './emit-expr.js';
+import { rsTcoCtxForFn } from './types.js';
 
 export { rsExpr } from './emit-expr.js';
 
@@ -173,6 +174,13 @@ function collectExprVarNames(e: Expr, out: Set<string>): void {
   else for (const ch of children(e)) collectExprVarNames(ch, out);
 }
 
+function rsBorrowStepSlots(scope: RsScope): ReadonlySet<number> {
+  if (scope.selfRefCursorSlots === undefined || scope.selfRefCursorSlots.size === 0) return scope.selfRoSlots;
+  const u = new Set<number>(scope.selfRoSlots);
+  for (const s of scope.selfRefCursorSlots) u.add(s);
+  return u;
+}
+
 function rsEmitSelfStepAssigns(
   args: readonly Expr[],
   orderedIndices: readonly number[],
@@ -193,12 +201,26 @@ function rsEmitSelfStepAssigns(
       return '';
     }
     if (a.k === 'var' && a.n === p.name) continue;
+    if (scope.selfRefCursorSlots?.has(i) === true) {
+      if (a.k !== 'var' || !scope.refVars.has(a.n)) {
+        refuse(`internal: non-ref ${a.k} passed to ref-cursor loop slot ${p.name}`);
+        return '';
+      }
+      temps += `${ind}let __t${i} = ${a.n};\n`;
+      assigns += `${ind}${p.name} = __t${i};\n`;
+      continue;
+    }
     if (scope.selfRoSlots.has(i)) {
+      const kind = selfKinds?.get(i) ?? 'list';
+      if (a.k === 'nil' && kind === 'list' && p.ty.k === 'list') {
+        temps += `${ind}let __t${i}: &List<${rsTy(p.ty.el)}> = &List::Nil;\n`;
+        assigns += `${ind}${p.name} = __t${i};\n`;
+        continue;
+      }
       if (a.k !== 'var') {
         refuse(`internal: non-var ${a.k} passed to borrowed loop slot ${p.name}`);
         return '';
       }
-      const kind = selfKinds?.get(i) ?? 'list';
       const roRhs =
         kind === 'adt'
           ? scope.refVars.has(a.n)
@@ -236,7 +258,7 @@ function rsEmitRecordTrmcStep(
     const up = step.updates[af.idx];
     if (up?.k === 'add') stepExprs.push(up.delta);
   }
-  const sa = rsEvaluatedSelfArgs(step.selfArgs, tco, scope.selfRoSlots, scope.refRoots);
+  const sa = rsEvaluatedSelfArgs(step.selfArgs, tco, rsBorrowStepSlots(scope), scope.refRoots);
   stepExprs.push(...sa.exprs);
   const rem = rsBuildRemMoves(stepExprs, 'continue', tco, scope, sa.reassigned);
 
@@ -272,19 +294,19 @@ export function rsStmt(
   switch (s.k) {
     case 'ret': {
       if (tco !== null && s.e.k === 'call' && s.e.f === tco.name) {
-        const sa = rsEvaluatedSelfArgs(s.e.args, tco, scope.selfRoSlots, scope.refRoots);
+        const sa = rsEvaluatedSelfArgs(s.e.args, tco, rsBorrowStepSlots(scope), scope.refRoots);
         const rem = rsBuildRemMoves(sa.exprs, 'continue', tco, scope, sa.reassigned);
         return `${rsEmitSelfStepAssigns(s.e.args, sa.indices, tco, ind, moveSet, rem, scope)}${ind}continue;\n`;
       }
       if (tco?.trmcElTy !== undefined) {
         if (s.e.k === 'cons' && s.e.t.k === 'call' && s.e.t.f === tco.name) {
-          const sa = rsEvaluatedSelfArgs(s.e.t.args, tco, scope.selfRoSlots, scope.refRoots);
+          const sa = rsEvaluatedSelfArgs(s.e.t.args, tco, rsBorrowStepSlots(scope), scope.refRoots);
           const rem = rsBuildRemMoves([s.e.h, ...sa.exprs], 'continue', tco, scope, sa.reassigned);
           const pushCode = `${ind}__trmc_acc.push(${rsExpr(s.e.h, moveSet, rem, scope)});\n`;
           return `${pushCode}${rsEmitSelfStepAssigns(s.e.t.args, sa.indices, tco, ind, moveSet, rem, scope)}${ind}continue;\n`;
         }
         if (s.e.k === 'append' && s.e.b.k === 'call' && s.e.b.f === tco.name) {
-          const sa = rsEvaluatedSelfArgs(s.e.b.args, tco, scope.selfRoSlots, scope.refRoots);
+          const sa = rsEvaluatedSelfArgs(s.e.b.args, tco, rsBorrowStepSlots(scope), scope.refRoots);
           const lhsVar = s.e.a.k === 'var' ? s.e.a.n : null;
           const borrowedLhs =
             lhsVar !== null
@@ -393,7 +415,7 @@ export function rsStmt(
         const spec = tco.optionTrmc;
         const step = matchOptionTrmcStep(s.e, tco.name, spec);
         if (step !== null) {
-          const sa = rsEvaluatedSelfArgs(step.selfArgs, tco, scope.selfRoSlots, scope.refRoots);
+          const sa = rsEvaluatedSelfArgs(step.selfArgs, tco, rsBorrowStepSlots(scope), scope.refRoots);
           const rem = rsBuildRemMoves([step.elem, ...sa.exprs], 'continue', tco, scope, sa.reassigned);
           const pushCode = `${ind}__trmc_acc.push(${rsExpr(step.elem, moveSet, rem, scope)});\n`;
           return `${pushCode}${rsEmitSelfStepAssigns(step.selfArgs, sa.indices, tco, ind, moveSet, rem, scope)}${ind}continue;\n`;
@@ -406,7 +428,7 @@ export function rsStmt(
         const spec = tco.rightFold;
         const step = matchRightFoldStep(s.e, tco.name, spec);
         if (step !== null) {
-          const sa = rsEvaluatedSelfArgs(step.selfArgs, tco, scope.selfRoSlots, scope.refRoots);
+          const sa = rsEvaluatedSelfArgs(step.selfArgs, tco, rsBorrowStepSlots(scope), scope.refRoots);
           const rem = rsBuildRemMoves([...step.capturedExprs, ...sa.exprs], 'continue', tco, scope, sa.reassigned);
           const frameVal =
             step.capturedExprs.length === 1
@@ -574,7 +596,7 @@ export function rsStmt(
             if (rsIsCopyTy(hb.ty)) {
               conOwned.add(hb.n);
               hDecl = `${ind}    let ${hb.n}: ${rsTy(hb.ty)} = *h__;\n`;
-            } else if (!scope.mutatedParams.has(hb.n) && rsCanBindAsRef(cBody, hb.n, tco, scope.selfRoSlots)) {
+            } else if (!scope.mutatedParams.has(hb.n) && rsCanBindAsRef(cBody, hb.n, tco, rsBorrowStepSlots(scope))) {
               conRefVars.add(hb.n);
               conRefRoots.set(hb.n, scrutRoot);
               if (scrutIsExt) conExtRoots.add(hb.n);
@@ -602,7 +624,7 @@ export function rsStmt(
               conSliceVars.add(tb.n);
               conExtRoots.add(tb.n);
               tDecl = `${ind}    let ${tb.n}: &${scope.sliceLifetime}List<${rsTy(t.el)}> = &**t__;\n`;
-            } else if (!scope.mutatedParams.has(tb.n) && rsCanBindAsRef(cBody, tb.n, tco, scope.selfRoSlots)) {
+            } else if (!scope.mutatedParams.has(tb.n) && rsCanBindAsRef(cBody, tb.n, tco, rsBorrowStepSlots(scope))) {
               conRefVars.add(tb.n);
               conRefRoots.set(tb.n, scrutRoot);
               if (scrutIsExt) conExtRoots.add(tb.n);
@@ -745,6 +767,107 @@ export function rsStmt(
   }
 }
 
+function detectRefCursorLoopSlots(
+  f: Fn,
+  tco: RsTcoCtx | null,
+  roSlots: ReadonlySet<number>,
+  mutatedParams: ReadonlySet<string>,
+): Set<number> {
+  const out = new Set<number>();
+  if (tco === null) return out;
+  f.params.forEach((param, idx) => {
+    if (roSlots.has(idx) || param.ty.k !== 'list' || !mutatedParams.has(param.name)) return;
+    let valid = true;
+    let sawTailStep = false;
+    const checkSelfArgs = (selfArgs: readonly Expr[], tails: ReadonlySet<string>): void => {
+      const arg = selfArgs[idx];
+      if (arg === undefined || arg.k !== 'var' || !tails.has(arg.n)) {
+        valid = false;
+        return;
+      }
+      if (arg.n !== param.name) sawTailStep = true;
+    };
+    const walk = (st: Stmt | undefined, tails: ReadonlySet<string>): void => {
+      if (!valid || st === undefined) return;
+      if (tco.recordTrmc !== undefined) {
+        const recStep = matchRecordTrmcStmt(st, tco.name, tco.recordTrmc);
+        if (recStep !== null) {
+          checkSelfArgs(recStep.selfArgs, tails);
+          return;
+        }
+      }
+      switch (st.k) {
+        case 'unreachable':
+          return;
+        case 'let':
+          if (st.n === param.name || tails.has(st.n)) {
+            valid = false;
+            return;
+          }
+          walk(st.body, tails);
+          return;
+        case 'match': {
+          const scrutInTails = tails.has(st.scrut) && st.ty.k === 'list';
+          for (const a of st.arms) {
+            if (a.binds.some((b) => b.n === param.name || tails.has(b.n))) {
+              valid = false;
+              return;
+            }
+            let nextTails = tails;
+            if (scrutInTails && a.ctor === 'Con' && a.binds[1] !== undefined && !mutatedParams.has(a.binds[1].n)) {
+              const s = new Set(tails);
+              s.add(a.binds[1].n);
+              nextTails = s;
+            }
+            walk(a.body, nextTails);
+          }
+          if (st.dflt !== null) walk(st.dflt, tails);
+          return;
+        }
+        case 'ret': {
+          if (st.e.k === 'call' && st.e.f === tco.name) {
+            checkSelfArgs(st.e.args, tails);
+            return;
+          }
+          if (tco.trmcElTy !== undefined) {
+            if (st.e.k === 'cons' && st.e.t.k === 'call' && st.e.t.f === tco.name) {
+              checkSelfArgs(st.e.t.args, tails);
+              return;
+            }
+            if (st.e.k === 'append' && st.e.b.k === 'call' && st.e.b.f === tco.name) {
+              checkSelfArgs(st.e.b.args, tails);
+              return;
+            }
+          }
+          if (tco.optionTrmc !== undefined) {
+            const step = matchOptionTrmcStep(st.e, tco.name, tco.optionTrmc);
+            if (step !== null) {
+              checkSelfArgs(step.selfArgs, tails);
+              return;
+            }
+          }
+          if (tco.rightFold !== undefined && tco.recordRetTy !== undefined) {
+            const step = matchRightFoldStep(st.e, tco.name, tco.rightFold);
+            if (step !== null) {
+              checkSelfArgs(step.selfArgs, tails);
+              return;
+            }
+          }
+          return;
+        }
+      }
+    };
+    walk(f.body, new Set([param.name]));
+    if (!valid || !sawTailStep) return;
+    const probeBorrowSlots = new Set<number>(roSlots);
+    probeBorrowSlots.add(idx);
+    if (rsCountTotalOwnedStmt(f.body, param.name, tco, probeBorrowSlots) <= 1) {
+      out.add(idx);
+    }
+  });
+  return out;
+}
+
 export function rsEmitFunction(f: Fn): string {
   const roSlots = activeRsRules.roParams.get(f.name) ?? new Set<number>();
   const roKinds = activeRsRules.roParamKinds.get(f.name);
@@ -752,35 +875,47 @@ export function rsEmitFunction(f: Fn): string {
   const splitRoWorker = hasRo && activeRsRules.roWorkerFns.has(f.name);
   const sliceLifetime = splitRoWorker ? "'a " : '';
   const mutatedParams = collectMutatedLoopParams(f);
+  const refCursorSlots = detectRefCursorLoopSlots(f, rsTcoCtxForFn(f), roSlots, mutatedParams);
   const ownedParams = new Set<string>();
+  const loopOwnedParams = new Set<string>();
   const sliceParams = new Set<string>();
   const adtRefParams = new Set<string>();
+  const loopRefParams = new Set<string>();
   const initRefRoots = new Map<string, string>();
+  const loopRefRoots = new Map<string, string>();
   const extRoots = new Set<string>();
   f.params.forEach((x, idx) => {
     if (roSlots.has(idx)) {
       const kind = roKinds?.get(idx) ?? 'list';
       if (kind === 'adt') {
         adtRefParams.add(x.name);
+        loopRefParams.add(x.name);
         initRefRoots.set(x.name, x.name);
+        loopRefRoots.set(x.name, x.name);
       } else {
         sliceParams.add(x.name);
       }
       extRoots.add(x.name);
+    } else if (refCursorSlots.has(idx)) {
+      ownedParams.add(x.name);
+      loopRefParams.add(x.name);
+      loopRefRoots.set(x.name, x.name);
     } else {
       ownedParams.add(x.name);
+      loopOwnedParams.add(x.name);
     }
   });
 
   const loopScope: RsScope = {
-    ownedVars: ownedParams,
-    loopCarryParams: ownedParams,
+    ownedVars: loopOwnedParams,
+    loopCarryParams: loopOwnedParams,
     mutatedParams,
-    refVars: adtRefParams,
-    refRoots: initRefRoots,
+    refVars: loopRefParams,
+    refRoots: loopRefRoots,
     sliceVars: sliceParams,
     extRoots,
     selfRoSlots: roSlots,
+    selfRefCursorSlots: refCursorSlots,
     sliceLifetime,
   };
   const nonLoopScope: RsScope = {
@@ -797,7 +932,7 @@ export function rsEmitFunction(f: Fn): string {
   const calcLoopMoves = (tco: RsTcoCtx): Set<string> => {
     const m = new Set<string>();
     f.params.forEach((x, idx) => {
-      if (roSlots.has(idx) || rsIsCopyTy(x.ty)) return;
+      if (roSlots.has(idx) || refCursorSlots.has(idx) || rsIsCopyTy(x.ty)) return;
       if (rsCountVarUsesStmt(f.body, x.name, tco, true) === 1) m.add(x.name);
     });
     return m;
@@ -812,7 +947,7 @@ export function rsEmitFunction(f: Fn): string {
     f.params
       .map(
         (x, idx) =>
-          `${mutatedParams.has(x.name) && (splitRoWorker || !roSlots.has(idx)) ? 'mut ' : ''}${x.name}: ${fmtParamType(idx, x.ty)}`,
+          `${mutatedParams.has(x.name) && !refCursorSlots.has(idx) && (splitRoWorker || !roSlots.has(idx)) ? 'mut ' : ''}${x.name}: ${fmtParamType(idx, x.ty)}`,
       )
       .join(', ');
   const fmtNonLoopParams = (): string => f.params.map((x, idx) => `${x.name}: ${fmtParamType(idx, x.ty)}`).join(', ');
@@ -830,6 +965,17 @@ export function rsEmitFunction(f: Fn): string {
           .join('')
       : '';
 
+  const refCursorRebinds =
+    refCursorSlots.size > 0
+      ? f.params
+          .map((x, idx) =>
+            refCursorSlots.has(idx) && x.ty.k === 'list'
+              ? `  let mut ${x.name}: &Rc<List<${rsTy(x.ty.el)}>> = &${x.name};\n`
+              : '',
+          )
+          .join('')
+      : '';
+
   const fnHeader = (paramsStr: string): string =>
     splitRoWorker
       ? `\n#[inline]\nfn __ro_${id(f.name)}<'a>(${paramsStr}) -> ${rsTy(f.ret)}`
@@ -843,22 +989,22 @@ export function rsEmitFunction(f: Fn): string {
         ? `  let mut ${f.additiveAcc.name}: ${rsTy(f.additiveAcc.ty)} = ${f.additiveAcc.ty.k === 'u32' ? `${(f.additiveAcc.init ?? 0) >>> 0}u32` : `${f.additiveAcc.init ?? 0}u64`};\n`
         : '';
     const tco: RsTcoCtx = { name: f.name, params: tcoParams };
-    o += `${fnHeader(fmtLoopParams())} {\n${inlineRoRebinds}${accDecl}  loop {\n${rsStmt(f.body, '    ', tco, calcLoopMoves(tco), loopScope)}  }\n}\n`;
+    o += `${fnHeader(fmtLoopParams())} {\n${inlineRoRebinds}${refCursorRebinds}${accDecl}  loop {\n${rsStmt(f.body, '    ', tco, calcLoopMoves(tco), loopScope)}  }\n}\n`;
   } else if (f.trmc === true && f.ret.k === 'list') {
     const elTy = rsTy(f.ret.el);
     const tco: RsTcoCtx = { name: f.name, params: f.params, trmcElTy: elTy, trmcElCopy: rsIsCopyTy(f.ret.el) };
-    o += `${fnHeader(fmtLoopParams())} {\n${inlineRoRebinds}  let mut __trmc_acc: Vec<${elTy}> = Vec::new();\n  loop {\n${rsStmt(f.body, '    ', tco, calcLoopMoves(tco), loopScope)}  }\n}\n`;
+    o += `${fnHeader(fmtLoopParams())} {\n${inlineRoRebinds}${refCursorRebinds}  let mut __trmc_acc: Vec<${elTy}> = Vec::new();\n  loop {\n${rsStmt(f.body, '    ', tco, calcLoopMoves(tco), loopScope)}  }\n}\n`;
   } else if (f.recordTrmc !== undefined) {
     const decls = [
       ...f.recordTrmc.listFields.map((lf) => `  let mut __trmc_h_${lf.idx}: Vec<${rsTy(lf.elTy)}> = Vec::new();\n`),
       ...f.recordTrmc.addFields.map((af) => `  let mut __trmc_a_${af.idx}: ${rsTy(af.ty)} = 0;\n`),
     ].join('');
     const tco: RsTcoCtx = { name: f.name, params: f.params, recordTrmc: f.recordTrmc };
-    o += `${fnHeader(fmtLoopParams())} {\n${inlineRoRebinds}${decls}  loop {\n${rsStmt(f.body, '    ', tco, calcLoopMoves(tco), loopScope)}  }\n}\n`;
+    o += `${fnHeader(fmtLoopParams())} {\n${inlineRoRebinds}${refCursorRebinds}${decls}  loop {\n${rsStmt(f.body, '    ', tco, calcLoopMoves(tco), loopScope)}  }\n}\n`;
   } else if (f.optionTrmc !== undefined) {
     const elTy = rsTy(f.optionTrmc.elTy);
     const tco: RsTcoCtx = { name: f.name, params: f.params, optionTrmc: f.optionTrmc };
-    o += `${fnHeader(fmtLoopParams())} {\n${inlineRoRebinds}  let mut __trmc_acc: Vec<${elTy}> = Vec::new();\n  loop {\n${rsStmt(f.body, '    ', tco, calcLoopMoves(tco), loopScope)}  }\n}\n`;
+    o += `${fnHeader(fmtLoopParams())} {\n${inlineRoRebinds}${refCursorRebinds}  let mut __trmc_acc: Vec<${elTy}> = Vec::new();\n  loop {\n${rsStmt(f.body, '    ', tco, calcLoopMoves(tco), loopScope)}  }\n}\n`;
   } else if (f.rightFold !== undefined) {
     const frameTy =
       f.rightFold.captured.length === 1
@@ -866,14 +1012,14 @@ export function rsEmitFunction(f: Fn): string {
         : `(${f.rightFold.captured.map((c) => rsTy(c.ty)).join(', ')})`;
     const retRs = rsTy(f.ret);
     const tco: RsTcoCtx = { name: f.name, params: f.params, rightFold: f.rightFold, recordRetTy: retRs };
-    o += `${fnHeader(fmtLoopParams())} {\n${inlineRoRebinds}  let mut __rf_acc: Vec<${frameTy}> = Vec::new();\n  loop {\n${rsStmt(f.body, '    ', tco, calcLoopMoves(tco), loopScope)}  }\n}\n`;
+    o += `${fnHeader(fmtLoopParams())} {\n${inlineRoRebinds}${refCursorRebinds}  let mut __rf_acc: Vec<${frameTy}> = Vec::new();\n  loop {\n${rsStmt(f.body, '    ', tco, calcLoopMoves(tco), loopScope)}  }\n}\n`;
   } else {
     const initMoves = new Set<string>();
     f.params.forEach((x, idx) => {
       if (roSlots.has(idx) || rsIsCopyTy(x.ty)) return;
       if (rsCountVarUsesStmt(f.body, x.name, null) === 1) initMoves.add(x.name);
     });
-    o += `${fnHeader(fmtNonLoopParams())} {\n${inlineRoRebinds}${rsStmt(f.body, '  ', null, initMoves, nonLoopScope)}}\n`;
+    o += `${fnHeader(fmtNonLoopParams())} {\n${inlineRoRebinds}${refCursorRebinds}${rsStmt(f.body, '  ', null, initMoves, nonLoopScope)}}\n`;
   }
 
   if (splitRoWorker) {

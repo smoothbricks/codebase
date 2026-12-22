@@ -111,6 +111,7 @@ export type AdmWait =
 export type AdmEvent =
   | { readonly $: 'AdmSnap'; readonly at: number; readonly waiting: boolean }
   | { readonly $: 'AdmStop'; readonly at: number };
+const __C_OptNat_OptNone: OptNat = { $: 'OptNone' };
 
 function opt_if(cond_738: boolean, a_739: OptNat, b_740: OptNat): OptNat {
   if (cond_738) {
@@ -123,7 +124,7 @@ function opt_if(cond_738: boolean, a_739: OptNat, b_740: OptNat): OptNat {
 function opt_add(o_743: OptNat, at_744: number): OptNat {
   switch (o_743.$) {
     case 'OptNone': {
-      return { $: 'OptNone' };
+      return __C_OptNat_OptNone;
     }
     case 'OptSome': {
       const v_1239: number = o_743.v;
@@ -147,7 +148,7 @@ function opt_or(o_54: OptNat, fallback_55: number): number {
 export function effective_cpu_active_ms(idle_ms_58: OptNat, cpu_active_ms_59: OptNat): OptNat {
   switch (idle_ms_58.$) {
     case 'OptNone': {
-      return { $: 'OptNone' };
+      return __C_OptNat_OptNone;
     }
     case 'OptSome': {
       const v_763: number = idle_ms_58.v;
@@ -255,8 +256,8 @@ function step_prog_or_rep(
             const c1__: boolean = c0__ || admission_waiting_472;
             return {
               $: 'BoundsState',
-              idle: opt_if(c1__, { $: 'OptNone' }, { $: 'OptSome', v: nat_add(at_291, v_1116_m0_m0) }),
-              cpu_active_ceiling: opt_if(c1__, { $: 'OptNone' }, opt_add(max_cpu_290, at_291)),
+              idle: opt_if(c1__, __C_OptNat_OptNone, { $: 'OptSome', v: nat_add(at_291, v_1116_m0_m0) }),
+              cpu_active_ceiling: opt_if(c1__, __C_OptNat_OptNone, opt_add(max_cpu_290, at_291)),
               cpu_active_remaining: max_cpu_290,
               cpu_extended: false,
               fixture: fixture_467,
@@ -286,8 +287,8 @@ function step_prog_or_rep(
     } else {
       return {
         $: 'BoundsState',
-        idle: { $: 'OptNone' },
-        cpu_active_ceiling: { $: 'OptNone' },
+        idle: __C_OptNat_OptNone,
+        cpu_active_ceiling: __C_OptNat_OptNone,
         cpu_active_remaining: max_cpu_290,
         cpu_extended: false,
         fixture: fixture_467,
@@ -351,7 +352,7 @@ function step_cpu_active_gate(
           case 'OptNone': {
             return {
               $: 'BoundsState',
-              idle: { $: 'OptNone' },
+              idle: __C_OptNat_OptNone,
               cpu_active_ceiling: cac_445,
               cpu_active_remaining: car_446,
               cpu_extended: ce_447,
@@ -471,12 +472,12 @@ export function step_bounds(b_83: BoundsState, limits_84: BoundLimits, ev_85: Bo
       if (queued_201) {
         return {
           $: 'BoundsState',
-          idle: { $: 'OptNone' },
-          cpu_active_ceiling: { $: 'OptNone' },
+          idle: __C_OptNat_OptNone,
+          cpu_active_ceiling: __C_OptNat_OptNone,
           cpu_active_remaining: __it_0,
           cpu_extended: false,
-          fixture: opt_if(fixture_first_202, opt_add(fixture_ms_189, wall_at_198), { $: 'OptNone' }),
-          total: { $: 'OptNone' },
+          fixture: opt_if(fixture_first_202, opt_add(fixture_ms_189, wall_at_198), __C_OptNat_OptNone),
+          total: __C_OptNat_OptNone,
           queued: true,
           holds: { $: 'OptSome', v: 0 },
           idle_remaining: idle_ms_187,
@@ -485,14 +486,14 @@ export function step_bounds(b_83: BoundsState, limits_84: BoundLimits, ev_85: Bo
       } else {
         return {
           $: 'BoundsState',
-          idle: opt_if(testing_199, opt_add(idle_ms_187, at_197), { $: 'OptNone' }),
-          cpu_active_ceiling: opt_if(testing_199, opt_add(__it_0, at_197), { $: 'OptNone' }),
+          idle: opt_if(testing_199, opt_add(idle_ms_187, at_197), __C_OptNat_OptNone),
+          cpu_active_ceiling: opt_if(testing_199, opt_add(__it_0, at_197), __C_OptNat_OptNone),
           cpu_active_remaining: __it_0,
           cpu_extended: false,
-          fixture: opt_if(fixture_200, opt_add(fixture_ms_189, wall_at_198), { $: 'OptNone' }),
+          fixture: opt_if(fixture_200, opt_add(fixture_ms_189, wall_at_198), __C_OptNat_OptNone),
           total: opt_add(total_ms_190, wall_at_198),
           queued: false,
-          holds: { $: 'OptNone' },
+          holds: __C_OptNat_OptNone,
           idle_remaining: idle_ms_187,
           admission_waiting: false,
         };
@@ -525,7 +526,7 @@ export function step_bounds(b_83: BoundsState, limits_84: BoundLimits, ev_85: Bo
             fixture: fixture_671_m6,
             total: total_672_m7,
             queued: queued_673_m8,
-            holds: { $: 'OptNone' },
+            holds: __C_OptNat_OptNone,
             idle_remaining: idle_remaining_675_m10,
             admission_waiting: admission_waiting_676_m11,
           };
@@ -537,11 +538,11 @@ export function step_bounds(b_83: BoundsState, limits_84: BoundLimits, ev_85: Bo
             const c1__: boolean = c0__ && testing_231;
             return {
               $: 'BoundsState',
-              idle: opt_if(c1__, opt_add(idle_ms_187, at_229), { $: 'OptNone' }),
-              cpu_active_ceiling: opt_if(c1__, opt_add(__it_1, at_229), { $: 'OptNone' }),
+              idle: opt_if(c1__, opt_add(idle_ms_187, at_229), __C_OptNat_OptNone),
+              cpu_active_ceiling: opt_if(c1__, opt_add(__it_1, at_229), __C_OptNat_OptNone),
               cpu_active_remaining: __it_1,
               cpu_extended: false,
-              fixture: opt_if(fixture_232, opt_add(fixture_ms_189, wall_at_230), { $: 'OptNone' }),
+              fixture: opt_if(fixture_232, opt_add(fixture_ms_189, wall_at_230), __C_OptNat_OptNone),
               total: opt_add(total_ms_190, wall_at_230),
               queued: false,
               holds: { $: 'OptSome', v: 1 },
@@ -594,7 +595,7 @@ export function step_bounds(b_83: BoundsState, limits_84: BoundLimits, ev_85: Bo
             fixture: fixture_595_m18,
             total: total_596_m19,
             queued: queued_597_m20,
-            holds: { $: 'OptNone' },
+            holds: __C_OptNat_OptNone,
             idle_remaining: idle_remaining_599_m22,
             admission_waiting: admission_waiting_600_m23,
           };
@@ -620,8 +621,8 @@ export function step_bounds(b_83: BoundsState, limits_84: BoundLimits, ev_85: Bo
             if (pred_624_m25 === 0) {
               return {
                 $: 'BoundsState',
-                idle: { $: 'OptNone' },
-                cpu_active_ceiling: { $: 'OptNone' },
+                idle: __C_OptNat_OptNone,
+                cpu_active_ceiling: __C_OptNat_OptNone,
                 cpu_active_remaining: opt_sub_or(cpu_active_ceiling_592_m15, at_254, cpu_active_remaining_593_m16),
                 cpu_extended: cpu_extended_594_m17,
                 fixture: fixture_595_m18,
@@ -687,8 +688,8 @@ export function step_bounds(b_83: BoundsState, limits_84: BoundLimits, ev_85: Bo
           const c6__: boolean = c2__ && c5__;
           return {
             $: 'BoundsState',
-            idle: opt_if(c6__, opt_add(idle_remaining_523_m35, at_262), { $: 'OptNone' }),
-            cpu_active_ceiling: opt_if(c6__, opt_add(cpu_active_remaining_517_m29, at_262), { $: 'OptNone' }),
+            idle: opt_if(c6__, opt_add(idle_remaining_523_m35, at_262), __C_OptNat_OptNone),
+            cpu_active_ceiling: opt_if(c6__, opt_add(cpu_active_remaining_517_m29, at_262), __C_OptNat_OptNone),
             cpu_active_remaining: cpu_active_remaining_517_m29,
             cpu_extended: cpu_extended_518_m30,
             fixture: fixture_519_m31,
@@ -703,8 +704,8 @@ export function step_bounds(b_83: BoundsState, limits_84: BoundLimits, ev_85: Bo
         if (waiting_263) {
           return {
             $: 'BoundsState',
-            idle: { $: 'OptNone' },
-            cpu_active_ceiling: { $: 'OptNone' },
+            idle: __C_OptNat_OptNone,
+            cpu_active_ceiling: __C_OptNat_OptNone,
             cpu_active_remaining: opt_sub_or(cpu_active_ceiling_516_m28, at_262, cpu_active_remaining_517_m29),
             cpu_extended: cpu_extended_518_m30,
             fixture: fixture_519_m31,
@@ -798,8 +799,8 @@ export function step_bounds(b_83: BoundsState, limits_84: BoundLimits, ev_85: Bo
               const c8__: boolean = c7__ || admission_waiting_472_m47;
               return {
                 $: 'BoundsState',
-                idle: opt_if(c8__, { $: 'OptNone' }, { $: 'OptSome', v: nat_add(at_305, v_1116_m0_m0_m50_m71) }),
-                cpu_active_ceiling: opt_if(c8__, { $: 'OptNone' }, opt_add(__it_37, at_305)),
+                idle: opt_if(c8__, __C_OptNat_OptNone, { $: 'OptSome', v: nat_add(at_305, v_1116_m0_m0_m50_m71) }),
+                cpu_active_ceiling: opt_if(c8__, __C_OptNat_OptNone, opt_add(__it_37, at_305)),
                 cpu_active_remaining: __it_37,
                 cpu_extended: false,
                 fixture: fixture_467_m42,
@@ -814,8 +815,8 @@ export function step_bounds(b_83: BoundsState, limits_84: BoundLimits, ev_85: Bo
         } else {
           return {
             $: 'BoundsState',
-            idle: { $: 'OptNone' },
-            cpu_active_ceiling: { $: 'OptNone' },
+            idle: __C_OptNat_OptNone,
+            cpu_active_ceiling: __C_OptNat_OptNone,
             cpu_active_remaining: __it_37,
             cpu_extended: false,
             fixture: fixture_467_m42,
@@ -873,7 +874,7 @@ export function step_bounds(b_83: BoundsState, limits_84: BoundLimits, ev_85: Bo
         cpu_active_ceiling: cpu_active_ceiling_388_m62,
         cpu_active_remaining: cpu_active_remaining_389_m63,
         cpu_extended: cpu_extended_390_m64,
-        fixture: { $: 'OptNone' },
+        fixture: __C_OptNat_OptNone,
         total: total_392_m66,
         queued: queued_393_m67,
         holds: holds_394_m68,
@@ -929,13 +930,13 @@ export function step_admission_wait(wait_65: AdmWait, ev_66: AdmEvent): AdmWait 
           } else {
             switch (since_343.$) {
               case 'OptNone': {
-                return { $: 'AdmObserving', since: { $: 'OptNone' }, waited_ms: waited_ms_344 };
+                return { $: 'AdmObserving', since: __C_OptNat_OptNone, waited_ms: waited_ms_344 };
               }
               case 'OptSome': {
                 const v_1044_m1_m4: number = since_343.v;
                 return {
                   $: 'AdmObserving',
-                  since: { $: 'OptNone' },
+                  since: __C_OptNat_OptNone,
                   waited_ms: nat_add(waited_ms_344, at_778_m1 > v_1044_m1_m4 ? at_778_m1 - v_1044_m1_m4 : 0),
                 };
               }

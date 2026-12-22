@@ -100,6 +100,7 @@ export interface RsScope {
   readonly sliceVars: ReadonlySet<string>;
   readonly extRoots: ReadonlySet<string>;
   readonly selfRoSlots: ReadonlySet<number>;
+  readonly selfRefCursorSlots?: ReadonlySet<number>;
   readonly sliceLifetime: string;
 }
 

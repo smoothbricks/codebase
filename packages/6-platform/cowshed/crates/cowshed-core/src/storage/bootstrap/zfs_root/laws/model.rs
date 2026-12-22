@@ -903,8 +903,8 @@ pub fn first(es_136: Rc<List<Ev>>) -> Ev {
     __ro_first(&*es_136)
 }
 
-#[inline]
-fn __ro_rest<'a>(es_272: &'a List<Ev>) -> Rc<List<Ev>> {
+pub fn rest(es_272: Rc<List<Ev>>) -> Rc<List<Ev>> {
+    let es_272: &List<Ev> = &*es_272;
     match es_272 {
         List::Nil => return Rc::new(List::Nil),
         List::Con(_h__, t__) => {
@@ -913,14 +913,11 @@ fn __ro_rest<'a>(es_272: &'a List<Ev>) -> Rc<List<Ev>> {
         }
     }
 }
-pub fn rest(es_272: Rc<List<Ev>>) -> Rc<List<Ev>> {
-    __ro_rest(&*es_272)
-}
 
 #[inline]
 fn __ro_served_steps<'a>(
     mut rs_209: &'a List<R>,
-    mut es_210: Rc<List<Ev>>,
+    mut es_210: &'a List<Ev>,
     u_211: u64,
     a_212: bool,
 ) -> Rc<List<Step>> {
@@ -935,14 +932,38 @@ fn __ro_served_steps<'a>(
                 return __res;
             }
             List::Con(h__, t__) => {
-                let head_256: R = h__.clone();
+                let head_256: &'a R = h__;
                 let tail_257: &'a List<R> = &**t__;
-                __trmc_acc.push(served_step(head_256, __ro_first(&*es_210), u_211, a_212));
-                let __t0 = tail_257;
-                let __t1 = __ro_rest(&*es_210);
-                rs_209 = __t0;
-                es_210 = __t1;
-                continue;
+                match es_210 {
+                    List::Nil => match head_256 {
+                        R::R(f0__, f1__) => {
+                            let __rp_0_0: u64 = *f0__;
+                            let __rp_0_1: &'a Rc<List<u64>> = f1__;
+                            __trmc_acc.push(Step::SGone(Rc::new(List::Con(
+                                __rp_0_0,
+                                list_append(
+                                    &**__rp_0_1,
+                                    Rc::new(List::Con(0u64, Rc::new(List::Nil))),
+                                ),
+                            ))));
+                            let __t0 = tail_257;
+                            let __t1: &List<Ev> = &List::Nil;
+                            rs_209 = __t0;
+                            es_210 = __t1;
+                            continue;
+                        }
+                    },
+                    List::Con(h__, t__) => {
+                        let __ph_0: Ev = *h__;
+                        let __pt_1: &'a List<Ev> = &**t__;
+                        __trmc_acc.push(served_step(head_256.clone(), __ph_0, u_211, a_212));
+                        let __t0 = tail_257;
+                        let __t1 = __pt_1;
+                        rs_209 = __t0;
+                        es_210 = __t1;
+                        continue;
+                    }
+                }
             }
         }
     }
@@ -953,7 +974,7 @@ pub fn served_steps(
     u_211: u64,
     a_212: bool,
 ) -> Rc<List<Step>> {
-    __ro_served_steps(&*rs_209, es_210, u_211, a_212)
+    __ro_served_steps(&*rs_209, &*es_210, u_211, a_212)
 }
 
 pub fn unnamed_steps(
@@ -963,6 +984,7 @@ pub fn unnamed_steps(
     a_124: bool,
 ) -> Rc<List<Step>> {
     let rs_121: &List<R> = &*rs_121;
+    let es_122: &List<Ev> = &*es_122;
     match rs_121 {
         List::Nil => return Rc::new(List::Con(Step::SNameAPool, Rc::new(List::Nil))),
         List::Con(_h__, _t__) => return __ro_served_steps(rs_121, es_122, u_123, a_124),
@@ -1034,6 +1056,7 @@ pub fn zfs_steps(
     a_84: bool,
 ) -> Rc<List<Step>> {
     let s_81: &List<R> = &*s_81;
+    let es_82: &List<Ev> = &*es_82;
     match n_80 {
         Named::Unnamed => match s_81 {
             List::Nil => return Rc::new(List::Con(Step::SNameAPool, Rc::new(List::Nil))),
@@ -1042,7 +1065,7 @@ pub fn zfs_steps(
         Named::Name(f0__) => {
             let root_126: R = f0__;
             return Rc::new(List::Con(
-                named_step(root_126, __ro_first(&*es_82), u_83, a_84),
+                named_step(root_126, __ro_first(es_82), u_83, a_84),
                 Rc::new(List::Nil),
             ));
         }
@@ -1056,7 +1079,7 @@ fn __ro_root_steps<'a>(
     s_18: &'a List<R>,
     u_19: u64,
     a_20: bool,
-    es_21: Rc<List<Ev>>,
+    es_21: &'a List<Ev>,
 ) -> Rc<List<Step>> {
     if z_16 {
         match n_17 {
@@ -1067,7 +1090,7 @@ fn __ro_root_steps<'a>(
             Named::Name(f0__) => {
                 let root_126_m2: R = f0__;
                 return Rc::new(List::Con(
-                    named_step(root_126_m2, __ro_first(&*es_21), u_19, a_20),
+                    named_step(root_126_m2, __ro_first(es_21), u_19, a_20),
                     Rc::new(List::Nil),
                 ));
             }
@@ -1084,7 +1107,7 @@ pub fn root_steps(
     a_20: bool,
     es_21: Rc<List<Ev>>,
 ) -> Rc<List<Step>> {
-    __ro_root_steps(z_16, n_17, &*s_18, u_19, a_20, es_21)
+    __ro_root_steps(z_16, n_17, &*s_18, u_19, a_20, &*es_21)
 }
 
 #[inline]
@@ -1188,7 +1211,7 @@ pub fn law_created_check(
 ) -> (bool, String) {
     let a = __ro_created_ok(
         &(n_1.clone()),
-        &*(__ro_root_steps(z_0, n_1, &*s_2, u_3, a_4, es_5)),
+        &*(__ro_root_steps(z_0, n_1, &*s_2, u_3, a_4, &*es_5)),
     );
     let b = true;
     let sa = show_Bool(&a);

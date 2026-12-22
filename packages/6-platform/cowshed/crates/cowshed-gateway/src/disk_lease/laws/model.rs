@@ -1104,7 +1104,7 @@ pub fn snoc_f(q_784: Rc<List<Fx>>, x_785: Fx) -> Rc<List<Fx>> {
 }
 
 pub fn admit(
-    mut ws_874: Rc<List<Wt>>,
+    ws_874: Rc<List<Wt>>,
     c_875: Cls,
     cap_876: u64,
     now_877: u64,
@@ -1114,9 +1114,10 @@ pub fn admit(
     mut adm_881: bool,
     mut room_882: bool,
 ) -> Adm {
+    let mut ws_874: &Rc<List<Wt>> = &ws_874;
     let mut __trmc_h_2: Vec<Wt> = Vec::new();
     loop {
-        match &*ws_874 {
+        match &**ws_874 {
             List::Nil => {
                 let mut __list_2 = Rc::new(List::Nil);
                 while let Some(__h) = __trmc_h_2.pop() {
@@ -1126,7 +1127,7 @@ pub fn admit(
             }
             List::Con(h__, t__) => {
                 let head_973: Wt = *h__;
-                let tail_974: Rc<List<Wt>> = t__.clone();
+                let tail_974: &Rc<List<Wt>> = t__;
                 match head_973 {
                     Wt::Wt(f0__, f1__, f2__) => {
                         let ticket_978: u64 = f0__;
@@ -1134,31 +1135,25 @@ pub fn admit(
                         let share_980: Shr = f2__;
                         if adm_881 {
                             if room_882 {
-                                let __t4 = Rc::new(List::Con(
+                                let c0__: Rc<List<Hd>> = Rc::new(List::Con(
                                     Hd::Hd(ticket_978, cls_979, share_980, now_877),
-                                    hs_878.clone(),
+                                    hs_878,
                                 ));
+                                let __t0 = tail_974;
                                 let __t5 = nat_add(m_879, 1u64);
                                 let __t6 = __ro_snoc_f(&*fx_880, Fx::FxGrant(ticket_978));
-                                let __t7 = __ro_head_adm(c_875, &*tail_974);
-                                let __t8 = __ro_head_room(
-                                    &*(Rc::new(List::Con(
-                                        Hd::Hd(ticket_978, cls_979, share_980, now_877),
-                                        hs_878,
-                                    ))),
-                                    &*tail_974,
-                                    cap_876,
-                                );
-                                let __t0 = tail_974;
-                                hs_878 = __t4;
+                                let __t7 = __ro_head_adm(c_875, &**tail_974);
+                                let __t8 = __ro_head_room(&*c0__, &**tail_974, cap_876);
+                                let __t4 = c0__;
+                                ws_874 = __t0;
                                 m_879 = __t5;
                                 fx_880 = __t6;
                                 adm_881 = __t7;
                                 room_882 = __t8;
-                                ws_874 = __t0;
+                                hs_878 = __t4;
                                 continue;
                             } else {
-                                let mut __list_2 = ws_874;
+                                let mut __list_2 = ws_874.clone();
                                 while let Some(__h) = __trmc_h_2.pop() {
                                     __list_2 = Rc::new(List::Con(__h, __list_2));
                                 }
@@ -1166,12 +1161,12 @@ pub fn admit(
                             }
                         } else {
                             __trmc_h_2.push(head_973);
-                            let __t7 = __ro_head_adm(c_875, &*tail_974);
-                            let __t8 = __ro_head_room(&*hs_878, &*tail_974, cap_876);
                             let __t0 = tail_974;
+                            let __t7 = __ro_head_adm(c_875, &**tail_974);
+                            let __t8 = __ro_head_room(&*hs_878, &**tail_974, cap_876);
+                            ws_874 = __t0;
                             adm_881 = __t7;
                             room_882 = __t8;
-                            ws_874 = __t0;
                             continue;
                         }
                     }

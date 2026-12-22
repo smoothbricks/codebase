@@ -65,6 +65,11 @@ export type FlightJoinAction =
   | { readonly $: 'JoinAsFollower' }
   | { readonly $: 'JoinCacheHitReader' }
   | { readonly $: 'JoinCacheHitFailed' };
+const __C_FlightJoinAction_JoinRejectClosing: FlightJoinAction = { $: 'JoinRejectClosing' };
+const __C_FlightJoinAction_JoinAsLeader: FlightJoinAction = { $: 'JoinAsLeader' };
+const __C_FlightJoinAction_JoinAsFollower: FlightJoinAction = { $: 'JoinAsFollower' };
+const __C_FlightJoinAction_JoinCacheHitReader: FlightJoinAction = { $: 'JoinCacheHitReader' };
+const __C_FlightJoinAction_JoinCacheHitFailed: FlightJoinAction = { $: 'JoinCacheHitFailed' };
 
 export function flight_release_reader_step(state_138: PoolLifecycleState): PoolLifecycleState {
   const closing_158: boolean = state_138.closing;
@@ -146,7 +151,7 @@ export function flight_join_step(state_5: PoolLifecycleState, phase_6: FlightPha
         runningFlights: runningFlights_207,
         activeReaders: activeReaders_208,
       },
-      action: { $: 'JoinRejectClosing' },
+      action: __C_FlightJoinAction_JoinRejectClosing,
     };
   } else {
     switch (phase_6.$) {
@@ -159,7 +164,7 @@ export function flight_join_step(state_5: PoolLifecycleState, phase_6: FlightPha
             runningFlights: nat_add(runningFlights_207, 1),
             activeReaders: activeReaders_208,
           },
-          action: { $: 'JoinAsLeader' },
+          action: __C_FlightJoinAction_JoinAsLeader,
         };
       }
       case 'FlightRunning': {
@@ -171,7 +176,7 @@ export function flight_join_step(state_5: PoolLifecycleState, phase_6: FlightPha
             runningFlights: runningFlights_207,
             activeReaders: activeReaders_208,
           },
-          action: { $: 'JoinAsFollower' },
+          action: __C_FlightJoinAction_JoinAsFollower,
         };
       }
       case 'FlightSucceeded': {
@@ -183,7 +188,7 @@ export function flight_join_step(state_5: PoolLifecycleState, phase_6: FlightPha
             runningFlights: runningFlights_207,
             activeReaders: nat_add(activeReaders_208, 1),
           },
-          action: { $: 'JoinCacheHitReader' },
+          action: __C_FlightJoinAction_JoinCacheHitReader,
         };
       }
       case 'FlightFailed': {
@@ -195,7 +200,7 @@ export function flight_join_step(state_5: PoolLifecycleState, phase_6: FlightPha
             runningFlights: runningFlights_207,
             activeReaders: activeReaders_208,
           },
-          action: { $: 'JoinCacheHitFailed' },
+          action: __C_FlightJoinAction_JoinCacheHitFailed,
         };
       }
     }

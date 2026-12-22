@@ -37,6 +37,11 @@ export type ChildExpansionDecision =
   { readonly $: 'AdmitChildren' } | { readonly $: 'DiscardRecycled' } | { readonly $: 'RecordUnresolvedGap' };
 export type ParentBirthStatus =
   { readonly $: 'BirthUnchanged' } | { readonly $: 'BirthRecycled' } | { readonly $: 'BirthDisappeared' };
+const __C_RetirementVerdict_TaintLocks: RetirementVerdict = { $: 'TaintLocks' };
+const __C_RetirementVerdict_ClearOwner: RetirementVerdict = { $: 'ClearOwner' };
+const __C_ChildExpansionDecision_AdmitChildren: ChildExpansionDecision = { $: 'AdmitChildren' };
+const __C_ChildExpansionDecision_DiscardRecycled: ChildExpansionDecision = { $: 'DiscardRecycled' };
+const __C_ChildExpansionDecision_RecordUnresolvedGap: ChildExpansionDecision = { $: 'RecordUnresolvedGap' };
 
 export function decide_lock_retirement(
   inGroupSurvivors_45: number,
@@ -49,26 +54,26 @@ export function decide_lock_retirement(
     if (outsideGroupSurvivors_46 === 0) {
       if (observationGap_47) {
         if (supervisorProved_48) {
-          return { $: 'ClearOwner' };
+          return __C_RetirementVerdict_ClearOwner;
         } else {
-          return { $: 'TaintLocks' };
+          return __C_RetirementVerdict_TaintLocks;
         }
       } else {
         if (supervisorProved_48) {
-          return { $: 'ClearOwner' };
+          return __C_RetirementVerdict_ClearOwner;
         } else {
           if (guardAcknowledged_49) {
-            return { $: 'ClearOwner' };
+            return __C_RetirementVerdict_ClearOwner;
           } else {
-            return { $: 'TaintLocks' };
+            return __C_RetirementVerdict_TaintLocks;
           }
         }
       }
     } else {
-      return { $: 'TaintLocks' };
+      return __C_RetirementVerdict_TaintLocks;
     }
   } else {
-    return { $: 'TaintLocks' };
+    return __C_RetirementVerdict_TaintLocks;
   }
 }
 
@@ -103,20 +108,20 @@ export function evaluate_parent_expansion(
   if (preBirthOk_5) {
     switch (postBirth_6.$) {
       case 'BirthUnchanged': {
-        return { $: 'AdmitChildren' };
+        return __C_ChildExpansionDecision_AdmitChildren;
       }
       case 'BirthRecycled': {
-        return { $: 'DiscardRecycled' };
+        return __C_ChildExpansionDecision_DiscardRecycled;
       }
       case 'BirthDisappeared': {
         if (hasChildren_7) {
-          return { $: 'RecordUnresolvedGap' };
+          return __C_ChildExpansionDecision_RecordUnresolvedGap;
         } else {
-          return { $: 'DiscardRecycled' };
+          return __C_ChildExpansionDecision_DiscardRecycled;
         }
       }
     }
   } else {
-    return { $: 'DiscardRecycled' };
+    return __C_ChildExpansionDecision_DiscardRecycled;
   }
 }

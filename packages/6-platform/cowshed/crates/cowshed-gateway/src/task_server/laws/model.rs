@@ -1925,9 +1925,27 @@ pub fn gf_p(p_216: Pick, q_217: Rc<List<U>>, h_218: Hold, now_219: u64, bound_22
         Pick::PNone => return true,
         Pick::PSome(f0__) => {
             let u_432: U = f0__;
-            return ((u_aged(now_219, bound_220, u_432) || u_land(u_432))
-                || (u_gate(u_432)
-                    || (!__ro_free_in(q_217, h_218, now_219, bound_220, Sel::SFreshGate))));
+            match u_432 {
+                U::U(_f0__, f1__, _f2__, _f3__, _f4__, _f5__, _f6__, _f7__) => {
+                    let __rp_2_1: Cls = f1__;
+                    if (u_aged(now_219, bound_220, u_432) || u_land(u_432)) {
+                        return true;
+                    } else {
+                        match __rp_2_1 {
+                            Cls::CGate => return true,
+                            _ => {
+                                return (!__ro_free_in(
+                                    q_217,
+                                    h_218,
+                                    now_219,
+                                    bound_220,
+                                    Sel::SFreshGate,
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 }
@@ -1945,15 +1963,27 @@ fn __ro_gate_first_b<'a>(s_20: &'a St) -> bool {
                 Pick::PNone => return true,
                 Pick::PSome(f0__) => {
                     let u_432_m1: U = f0__;
-                    return ((u_aged(now_207, bound_208, u_432_m1) || u_land(u_432_m1))
-                        || (u_gate(u_432_m1)
-                            || (!__ro_free_in(
-                                &**q_204,
-                                hold_206,
-                                now_207,
-                                bound_208,
-                                Sel::SFreshGate,
-                            ))));
+                    match u_432_m1 {
+                        U::U(_f0__, f1__, _f2__, _f3__, _f4__, _f5__, _f6__, _f7__) => {
+                            let __rp_4_1: Cls = f1__;
+                            if (u_aged(now_207, bound_208, u_432_m1) || u_land(u_432_m1)) {
+                                return true;
+                            } else {
+                                match __rp_4_1 {
+                                    Cls::CGate => return true,
+                                    _ => {
+                                        return (!__ro_free_in(
+                                            &**q_204,
+                                            hold_206,
+                                            now_207,
+                                            bound_208,
+                                            Sel::SFreshGate,
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }

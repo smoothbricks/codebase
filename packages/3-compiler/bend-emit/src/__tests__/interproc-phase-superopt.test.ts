@@ -861,7 +861,7 @@ def list_nonempty(xs: +List<Nat>) -> Bool:
   match xs:
     case []:
       False{}
-    case _<>_:
+    case +_<>+_:
       True{}
 
 def list_len(xs: +List<Nat>) -> Nat:
@@ -994,6 +994,197 @@ fn main() {
 `,
       );
       const binFile = join(dir, 'wave27_bin');
+      const rc = spawnSync(rustc, ['--edition', '2024', '-D', 'warnings', rsFile, '-o', binFile], {
+        encoding: 'utf8',
+      });
+      if (rc.status !== 0) throw new Error(`rustc -D warnings failed:\n${rc.stderr}`);
+      const run = spawnSync(binFile, [], { encoding: 'utf8' });
+      expect(run.status).toBe(0);
+    }
+  });
+});
+
+test('Wave 29: cons heap-allocation CSE, paired list projector fusion with &List::Nil, STS/TS zero-field ADT singletons, and Rust &Rc<List<T>> TCO loop cursor', async () => {
+  await withTempDir(async (dir) => {
+    const bendPath = join(dir, 'wave29.bend');
+    writeFileSync(
+      bendPath,
+      `import Base
+
+type Tag is Data:
+  TNone{}
+  TSome{+val: Nat}
+
+def head_or_none(ts: +List<Tag>) -> Tag:
+  match ts:
+    case []:
+      TNone{}
+    case +h<>+_:
+      h
+
+def tail_or_nil(ts: +List<Tag>) -> +List<Tag>:
+  match ts:
+    case []:
+      []
+    case +_<>t:
+      t
+
+def tag_val(+t: Tag) -> Nat:
+  match t:
+    case TNone{}:
+      0n
+    case TSome{val}:
+      val
+
+def zip_sum(xs: +List<Nat>, +ts: +List<Tag>) -> +List<Nat>:
+  match xs:
+    case []:
+      []
+    case +x<>xt:
+      (tag_val(head_or_none(ts)) + x : Nat)<>zip_sum(xt, tail_or_nil(ts))
+
+def not_b(+b: Bool) -> Bool:
+  match b:
+    case True{}:
+      False{}
+    case False{}:
+      True{}
+
+def has_at_least_two(xs: +List<Nat>) -> Bool:
+  match xs:
+    case []:
+      False{}
+    case +_<>t1:
+      match t1:
+        case []:
+          False{}
+        case _<>_:
+          True{}
+
+def push_while_short(+n: Nat, +acc: +List<Nat>, +ok: Bool) -> +List<Nat>:
+  match n:
+    case 0n:
+      acc
+    case 1n+p:
+      match ok:
+        case False{}:
+          acc
+        case True{}:
+          push_while_short(p, p<>acc, not_b(has_at_least_two(p<>acc)))
+
+def nat_gt(+a: Nat, +b: Nat) -> Bool:
+  match a:
+    case 0n:
+      False{}
+    case 1n+ap:
+      match b:
+        case 0n:
+          True{}
+        case 1n+bp:
+          nat_gt(ap, bp)
+
+def insert_asc_if(+gt: Bool, +y: Nat, +h: Nat, xs: +List<Nat>, rec: +List<Nat>) -> +List<Nat>:
+  match gt:
+    case True{}:
+      y<>xs
+    case False{}:
+      h<>rec
+
+def insert_asc(xs: +List<Nat>, +y: Nat) -> +List<Nat>:
+  match xs:
+    case []:
+      [y]
+    case +h<>+t:
+      insert_asc_if(nat_gt(h, y), y, h, h<>t, insert_asc(t, y))
+
+def default_tags() -> +List<Tag>:
+  [TNone{}, TNone{}]
+
+law zip_empty_tags_law:
+  for +x: Nat
+  {zip_sum([x], default_tags()) == [x] : +List<Nat>}
+
+def zip_empty_tags_law(x):
+  {==}
+
+law insert_asc_head_law:
+  for +x: Nat
+  {insert_asc([], x) == [x] : +List<Nat>}
+
+def insert_asc_head_law(x):
+  {==}
+
+law push_zero_law:
+  for +acc: +List<Nat>
+  {push_while_short(0n, acc, True{}) == acc : +List<Nat>}
+
+def push_zero_law(acc):
+  {==}
+`,
+    );
+
+    const book = await checkBendFile(bendPath);
+    const fns = ['zip_sum', 'push_while_short', 'insert_asc', 'default_tags'] as const;
+    const laws = ['zip_empty_tags_law', 'insert_asc_head_law', 'push_zero_law'] as const;
+    const tsEm = book.emit({
+      target: { kind: 'ts-module', modelName: 'wave29.bend', flags: ['--ts-module'] },
+      functions: fns,
+      claimMode: 'code-only',
+    });
+    const rsEm = book.emit({
+      target: { kind: 'rust-module', modelName: 'wave29.bend', flags: ['--rust-module'] },
+      functions: fns,
+      laws,
+      claimMode: 'claimed',
+    });
+    if (tsEm.kind !== 'module' || rsEm.kind !== 'module') throw new Error('expected module emissions');
+
+    // 1. TS module hoists 0-field TNone{} and closed constant [TNone{}, TNone{}] to module singletons
+    expect(tsEm.source).toContain('const __C_Tag_TNone: Tag = { $: "TNone" };');
+    expect(tsEm.source).toContain('const __L');
+    const tsDefaultTags = tsEm.source.split('export function default_tags(')[1]?.split('\n}\n')[0] ?? '';
+    expect(tsDefaultTags).not.toContain('{ $: "Con"');
+
+    // 2. Paired list projectors fuse in zip_sum, lowering ts to &'a List<Tag> with &List::Nil step
+    expect(rsEm.source).toContain("fn __ro_zip_sum<'a>(");
+    const rsZip = rsEm.source.split('fn __ro_zip_sum<')[1]?.split('\npub fn zip_sum(')[0] ?? '';
+    expect(rsZip).toContain("&'a List<Tag>");
+    expect(rsZip).toContain('&List::Nil');
+    expect(rsZip).not.toContain('.clone()');
+
+    // 3. Canonical cons CSE shares (p <> acc) in push_while_short with 0 .clone()
+    const rsPush = rsEm.source.split('pub fn push_while_short(')[1]?.split('\n}\n')[0] ?? '';
+    expect(rsPush).not.toContain('.clone()');
+
+    // 4. Read-Until-Exit &Rc<List<u64>> TCO cursor in insert_asc has 0 .clone() on the continue branch
+    const rsIns = rsEm.source.split('pub fn insert_asc(')[1]?.split('\n}\n')[0] ?? '';
+    expect(rsIns).toContain('&Rc<List<u64>> = &');
+    expect(rsIns).not.toMatch(/tail_\d+\.clone\(\)/);
+
+    const rustc = findTool('rustc');
+    if (rustc !== null) {
+      const rsFile = join(dir, 'wave29.rs');
+      writeFileSync(
+        rsFile,
+        `${rsEm.source}
+fn main() {
+  assert!(check_zip_empty_tags_law_definedness().passed());
+  assert!(check_insert_asc_head_law_definedness().passed());
+  assert!(check_push_zero_law_definedness().passed());
+  let mut s = Rc::new(List::Nil);
+  s = insert_asc(s, 30);
+  s = insert_asc(s, 10);
+  s = insert_asc(s, 20);
+  s = insert_asc(s, 40);
+  let tags = default_tags();
+  let z = zip_sum(s, tags);
+  assert!(matches!(&*z, List::Con(10, _)));
+  let p = push_while_short(5, Rc::new(List::Nil), true);
+  assert!(matches!(&*p, List::Con(_, _)));
+}
+`,
+      );
+      const binFile = join(dir, 'wave29_bin');
       const rc = spawnSync(rustc, ['--edition', '2024', '-D', 'warnings', rsFile, '-o', binFile], {
         encoding: 'utf8',
       });

@@ -92,7 +92,7 @@ function rsVarValidAsBorrowedInStmtWith(
       const arg = selfArgs[i];
       if (arg === undefined) continue;
       if (selfRoSlots.has(i)) {
-        if (arg.k !== 'var' && exprReadsVar(arg, targetVar)) return false;
+        if (arg.k !== 'var' && arg.k !== 'nil' && exprReadsVar(arg, targetVar)) return false;
       } else if (!checkOwnedExpr(arg)) {
         return false;
       }
@@ -335,8 +335,9 @@ export function computeBorrowedParams(
           const kind = kinds.get(slotIdx);
           const ok =
             arg !== undefined &&
-            arg.k === 'var' &&
-            (kind === 'list' ? slices.has(arg.n) || extListRefs.has(arg.n) : extAdtRefs.has(arg.n));
+            ((kind === 'list' && arg.k === 'nil') ||
+              (arg.k === 'var' &&
+                (kind === 'list' ? slices.has(arg.n) || extListRefs.has(arg.n) : extAdtRefs.has(arg.n))));
           if (!ok) {
             slots.delete(slotIdx);
             kinds.delete(slotIdx);

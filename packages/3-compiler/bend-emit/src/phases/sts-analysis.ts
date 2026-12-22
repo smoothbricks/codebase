@@ -45,6 +45,11 @@ export interface StsUsedHelpers {
   modNz: boolean;
   readonly appendEls: Map<string, Ty>;
   usesMaxSafeNat: boolean;
+  readonly zeroCtorSingletons?: Map<
+    string,
+    { readonly constName: string; readonly adtName: string; readonly ctorName: string }
+  >;
+  readonly constListSingletons?: Map<string, { readonly constName: string; readonly elTy: Ty; readonly rhs: string }>;
 }
 
 export interface StsEmitCtx {
