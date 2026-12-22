@@ -1,5 +1,5 @@
 import { type ChildProcess, spawn } from 'node:child_process';
-import { closeSync, openSync, writeSync } from 'node:fs';
+import { closeSync, existsSync, openSync, writeSync } from 'node:fs';
 import { access, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { isAbsolute, join, relative } from 'node:path';
 import { stripVTControlCharacters } from 'node:util';
@@ -59,10 +59,26 @@ export interface BinariesMetadata {
 }
 
 function field(value: unknown, key: string): unknown {
-  return typeof value === 'object' && value !== null && key in value ? Reflect.get(value, key) : undefined;
+  return typeof value === 'object' && value !== null ? Reflect.get(value, key) : undefined;
 }
 
-function within(targetDirectory: string, id: string, path: string): TestBinary {
+function isCleanSubpath(rel: string): boolean {
+  const c0 = rel.charCodeAt(0);
+  if (c0 === 47 || c0 === 46) return false;
+  return !rel.includes('/.') && !rel.includes('//');
+}
+
+function within(targetDirectory: string, targetPrefix: string, id: string, path: string): TestBinary {
+  if (path.charCodeAt(0) !== 47) {
+    if (path.length > 0 && path.charCodeAt(0) !== 46 && !isAbsolute(path)) {
+      return { id, relativePath: path };
+    }
+  } else if (path.startsWith(targetPrefix)) {
+    const fastRel = path.slice(targetPrefix.length);
+    if (fastRel.length > 0 && isCleanSubpath(fastRel)) {
+      return { id, relativePath: fastRel };
+    }
+  }
   const relativePath = isAbsolute(path) ? relative(targetDirectory, path) : path;
   if (relativePath === '' || relativePath.startsWith('..') || isAbsolute(relativePath)) {
     throw new Error(`the binaries metadata puts ${id} at ${path}, outside its target directory ${targetDirectory}`);
@@ -77,27 +93,28 @@ export function readBinariesMetadata(text: string): BinariesMetadata {
   const targetDirectory = field(build, 'target-directory');
   const binaries = field(parsed, 'rust-binaries');
   const nonTest = field(build, 'non-test-binaries') ?? {};
-  if (
-    typeof targetDirectory !== 'string' ||
-    typeof binaries !== 'object' ||
-    binaries === null ||
-    typeof nonTest !== 'object' ||
-    nonTest === null
-  ) {
+  if (typeof targetDirectory !== 'string' || !binaries || !nonTest) {
     throw new Error('the binaries metadata names no rust-build-meta target-directory or rust-binaries');
   }
-  const tests = Object.values(binaries).map((binary: unknown) => {
+  const binValues = Object.values(binaries);
+  const nonTestGroups = Object.values(nonTest);
+  const targetPrefix = targetDirectory.endsWith('/') ? targetDirectory : `${targetDirectory}/`;
+  const out: TestBinary[] = [];
+
+  for (let i = 0; i < binValues.length; i++) {
+    const binary: unknown = binValues[i];
     const id = field(binary, 'binary-id');
     const path = field(binary, 'binary-path');
     if (typeof id !== 'string' || typeof path !== 'string') {
       throw new Error(`the binaries metadata has a binary with no binary-id or binary-path: ${JSON.stringify(binary)}`);
     }
-    return within(targetDirectory, id, path);
-  });
-  // Relative to the target directory, grouped by the package that built them.
-  const others = Object.values(nonTest).flatMap((entries: unknown) => {
+    out.push(within(targetDirectory, targetPrefix, id, path));
+  }
+  for (let g = 0; g < nonTestGroups.length; g++) {
+    const entries: unknown = nonTestGroups[g];
     if (!Array.isArray(entries)) throw new Error('the binaries metadata has a non-test-binaries entry that is no list');
-    return entries.map((entry: unknown) => {
+    for (let j = 0; j < entries.length; j++) {
+      const entry: unknown = entries[j];
       const name = field(entry, 'name');
       const kind = field(entry, 'kind');
       const path = field(entry, 'path');
@@ -106,16 +123,19 @@ export function readBinariesMetadata(text: string): BinariesMetadata {
           `the binaries metadata has a non-test binary with no name, kind or path: ${JSON.stringify(entry)}`,
         );
       }
-      return within(targetDirectory, `${name} (${kind})`, path);
-    });
-  });
-  return { targetDirectory, binaries: [...tests, ...others] };
+      out.push(within(targetDirectory, targetPrefix, `${name} (${kind})`, path));
+    }
+  }
+  return { targetDirectory, binaries: out };
 }
 
 /** The binaries of `metadata` that `targetDirectory` does not hold. */
 export async function missingBinaries(metadata: BinariesMetadata, targetDirectory: string): Promise<TestBinary[]> {
+  const list = metadata.binaries;
+  const len = list.length;
+  if (len === 0) return [];
   const present = await Promise.all(
-    metadata.binaries.map((binary) =>
+    list.map((binary) =>
       access(join(targetDirectory, binary.relativePath)).then(
         () => true,
         (error: unknown) => {
@@ -125,7 +145,14 @@ export async function missingBinaries(metadata: BinariesMetadata, targetDirector
       ),
     ),
   );
-  return metadata.binaries.filter((_binary, index) => !present[index]);
+  const missing: TestBinary[] = [];
+  for (let i = 0; i < len; i++) {
+    if (!present[i]) {
+      const b = list[i];
+      if (b !== undefined) missing.push(b);
+    }
+  }
+  return missing;
 }
 
 /** The exit `child` reports on `event`, or its spawn error when it cannot be started at all. */
@@ -174,12 +201,68 @@ export interface Materialization {
   readonly crates: readonly string[];
 }
 
+function isAsciiSpace(code: number): boolean {
+  return code === 32 || (code >= 9 && code <= 13);
+}
+
+function stripLineVt(line: string): string {
+  return line.includes('\u001b') ? stripVTControlCharacters(line) : line;
+}
+
+function parseMissesCount(mbxLine: string): number {
+  const tagIdx = mbxLine.indexOf(' misses');
+  if (tagIdx <= 0) return 0;
+  let start = tagIdx;
+  while (start > 0) {
+    const c = mbxLine.charCodeAt(start - 1);
+    if (c < 48 || c > 57) break;
+    start--;
+  }
+  if (start === tagIdx) return 0;
+  return Number(mbxLine.slice(start, tagIdx));
+}
+
 /** Reads the materializing build's stderr: mbx's cache summary and the crates cargo named. */
 export function readMaterialization(stderr: string, elapsedMs: number): Materialization {
-  const plain = stripVTControlCharacters(stderr);
-  const mbx = /mbx\[cache\]: [^\n]*/.exec(plain)?.[0] ?? null;
-  const misses = Number(/(\d+) misses/.exec(mbx ?? '')?.[1] ?? '0');
-  const crates = [...plain.matchAll(/^\s*Compiling (\S+) v/gm)].map((match) => match[1] ?? '');
+  let mbx: string | null = null;
+  let misses = 0;
+  const mbxHit = stderr.indexOf('mbx[cache]:');
+  if (mbxHit !== -1) {
+    const lineEnd = stderr.indexOf('\n', mbxHit);
+    const rawMbx = lineEnd === -1 ? stderr.slice(mbxHit) : stderr.slice(mbxHit, lineEnd);
+    const cleanMbx = stripLineVt(rawMbx);
+    const cleanStart = cleanMbx.indexOf('mbx[cache]: ');
+    if (cleanStart !== -1) {
+      mbx = cleanMbx.slice(cleanStart);
+      misses = parseMissesCount(mbx);
+    }
+  }
+
+  const crates: string[] = [];
+  const len = stderr.length;
+  let searchPos = 0;
+  while (searchPos < len) {
+    const hit = stderr.indexOf('Compiling', searchPos);
+    if (hit === -1) break;
+    const prevNl = hit === 0 ? -1 : stderr.lastIndexOf('\n', hit - 1);
+    const lineStart = prevNl + 1;
+    const nextNl = stderr.indexOf('\n', hit + 9);
+    const lineEnd = nextNl === -1 ? len : nextNl;
+    const clean = stripLineVt(stderr.slice(lineStart, lineEnd));
+    let p = 0;
+    const cLen = clean.length;
+    while (p < cLen && isAsciiSpace(clean.charCodeAt(p))) p++;
+    if (clean.startsWith('Compiling ', p)) {
+      const nameStart = p + 10;
+      let nameEnd = nameStart;
+      while (nameEnd < cLen && !isAsciiSpace(clean.charCodeAt(nameEnd))) nameEnd++;
+      if (nameEnd > nameStart && clean.charCodeAt(nameEnd) === 32 && clean.charCodeAt(nameEnd + 1) === 118) {
+        crates.push(clean.slice(nameStart, nameEnd));
+      }
+    }
+    searchPos = lineEnd + 1;
+  }
+
   return { elapsedMs, mbx, misses, crates };
 }
 
@@ -300,14 +383,29 @@ export async function ensureNextestBinaries(
   materialize: () => Promise<Materialization>,
   targetDirectory: (cwd: string) => Promise<string> = cargoTargetDirectory,
 ): Promise<BinariesReadiness> {
-  const metadata = readBinariesMetadata(await readFile(metadataFile, 'utf8'));
-  const key = await readKey(keyFile);
+  const [rawMetadata, key] = await Promise.all([readFile(metadataFile, 'utf8'), readKey(keyFile)]);
+  const metadata = readBinariesMetadata(rawMetadata);
   if (key === null) throw new Error(`${keyFile} names no build: run the test build, whose task writes it`);
   const target = await targetDirectory(cwd);
   const count = metadata.binaries.length;
+  const targetKeyPath = join(target, TARGET_BUILD_KEY);
+  const targetLockPath = join(target, TARGET_BUILD_LOCK);
+
+  // Lock-free warm fast path: recordBuildKey atomically renames TARGET_BUILD_KEY only after
+  // every binary is materialized and verified, so when TARGET_BUILD_KEY matches `key`, no lock
+  // is active, and all binaries exist, parallel shards avoid serializing on openSync('wx') / 200ms sleeps.
+  if (!existsSync(targetLockPath)) {
+    const preHeld = await readKey(targetKeyPath);
+    if (preHeld === key && !existsSync(targetLockPath)) {
+      const preAbsent = await missingBinaries(metadata, target);
+      if (preAbsent.length === 0 && !existsSync(targetLockPath)) {
+        return { kind: 'present', key, count, targetDirectory: target };
+      }
+    }
+  }
+
   return withTargetLock(target, async () => {
-    const held = await readKey(join(target, TARGET_BUILD_KEY));
-    const absent = await missingBinaries(metadata, target);
+    const [held, absent] = await Promise.all([readKey(targetKeyPath), missingBinaries(metadata, target)]);
     if (held === key && absent.length === 0) return { kind: 'present', key, count, targetDirectory: target };
     const build = await materialize();
     const still = await missingBinaries(metadata, target);

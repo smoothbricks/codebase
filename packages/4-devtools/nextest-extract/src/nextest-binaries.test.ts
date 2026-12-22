@@ -53,6 +53,19 @@ describe('readBinariesMetadata', () => {
     expect(() => readBinariesMetadata(metadata('/a/target', { probe: '/elsewhere/probe-1f' }))).toThrow(
       'outside its target directory /a/target',
     );
+    expect(() => readBinariesMetadata(metadata('/a/target', { probe: '/a/target/../elsewhere/probe-1f' }))).toThrow(
+      'outside its target directory /a/target',
+    );
+  });
+
+  it('normalizes dot segments inside target-prefixed paths while fast-slicing clean prefixes', () => {
+    const read = readBinariesMetadata(
+      metadata('/a/target/', { probe: '/a/target/./debug/deps/probe-1f' }, { tool: 'debug/tool' }),
+    );
+    expect(read.binaries).toEqual([
+      { id: 'probe', relativePath: 'debug/deps/probe-1f' },
+      { id: 'tool (bin-exe)', relativePath: 'debug/tool' },
+    ]);
   });
 });
 
@@ -72,6 +85,19 @@ describe('readMaterialization', () => {
 
   it('reports no misses when the build ran without mbx', () => {
     expect(readMaterialization('   Compiling probe v0.1.0\n', 10)).toMatchObject({ mbx: null, misses: 0 });
+  });
+
+  it('ignores mid-line Compiling mentions and handles trailing lines without newline', () => {
+    const stderr =
+      'note: finished Compiling docs for workspace\n' +
+      '    Compiling alpha-core v1.4.2 (/w/alpha)\n' +
+      '\u001b[1m\u001b[36mmbx[cache]:\u001b[0m 19 hits, 14 misses, 0 skipped';
+    expect(readMaterialization(stderr, 420)).toEqual({
+      elapsedMs: 420,
+      mbx: 'mbx[cache]: 19 hits, 14 misses, 0 skipped',
+      misses: 14,
+      crates: ['alpha-core'],
+    });
   });
 });
 
@@ -120,6 +146,35 @@ describe('ensureNextestBinaries', () => {
       );
       expect(builds).toBe(0);
       expect(readiness).toEqual({ kind: 'present', key: 'task-2', count: 2, targetDirectory: target });
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('serves 16 concurrent warm shards lock-free without serializing on the target lock', async () => {
+    const { root, file, key, target } = await checkout();
+    try {
+      await place(target);
+      await recordBuildKey(target, 'task-2');
+      let builds = 0;
+      const results = await Promise.all(
+        Array.from({ length: 16 }, () =>
+          ensureNextestBinaries(
+            file,
+            key,
+            root,
+            async () => {
+              builds += 1;
+              return NO_BUILD;
+            },
+            async () => target,
+          ),
+        ),
+      );
+      expect(builds).toBe(0);
+      for (const r of results) {
+        expect(r).toEqual({ kind: 'present', key: 'task-2', count: 2, targetDirectory: target });
+      }
     } finally {
       await rm(root, { recursive: true, force: true });
     }
