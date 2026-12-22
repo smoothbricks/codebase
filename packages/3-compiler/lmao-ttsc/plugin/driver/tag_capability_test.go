@@ -115,3 +115,34 @@ defineOp('bailed-chain', (ctx) => {
 		}
 	}
 }
+
+func TestWidenedTagWriterUnknownFieldBailsOut(t *testing.T) {
+	output := transformTemplateFixture(t, `
+interface WidenedTagWriter {
+  with(attrs: Record<string, unknown>): WidenedTagWriter;
+  [field: string]: ((value: unknown) => WidenedTagWriter) | ((attrs: Record<string, unknown>) => WidenedTagWriter);
+}
+type TagWriter<T> = WidenedTagWriter & { readonly _schema?: T };
+declare function getTag(): TagWriter<Record<string, unknown>>;
+declare function value(label: string): string;
+defineOp('widened-tag', (ctx) => {
+  const tag = getTag();
+  tag.phase(value('reduce'));
+  return ctx.ok(null);
+});
+defineOp('widened-ctx-tag', (ctx) => {
+  const widened = ctx as unknown as { tag: TagWriter<Record<string, unknown>> };
+  widened.tag.phase(value('query'));
+  return ctx.ok(null);
+});
+`)
+
+	for _, forbidden := range []string{"phase_values[0]", "phase_nulls[0]"} {
+		if strings.Contains(output, forbidden) {
+			t.Errorf("widened TagWriter unknown field must bail out instead of emitting %q\n%s", forbidden, output)
+		}
+	}
+	if !strings.Contains(output, ".tag.phase(value('query'))") {
+		t.Errorf("expected runtime widened tag.phase call to remain intact\n%s", output)
+	}
+}

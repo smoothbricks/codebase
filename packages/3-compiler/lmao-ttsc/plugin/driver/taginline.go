@@ -124,7 +124,7 @@ func (t *fileTransformer) findTagChain(call *shimast.CallExpression) (ctxExpr *s
 			writes = append(writes, props...)
 		}
 		for _, write := range writes {
-			currentField := schema[write.field]
+			currentField, known := schema[write.field]
 			if values := finiteStringLiteralUnion(t.checker, t.checker.GetContextualType(write.arg, 0)); len(values) > 0 {
 				schema[write.field] = schemaField{kind: fieldEnum, enumValues: values, eager: currentField.eager}
 				continue
@@ -133,7 +133,11 @@ func (t *fileTransformer) findTagChain(call *shimast.CallExpression) (ctxExpr *s
 				if resolvedField, resolved := schemaFieldFromSetterCall(t.checker, write.node); resolved {
 					resolvedField.eager = currentField.eager
 					schema[write.field] = resolvedField
+					continue
 				}
+			}
+			if !known {
+				return nil, nil, nil, false // field storage lane not proven (e.g. widened LogSchema): bail, never miscompile enum/bool into direct write
 			}
 		}
 		if len(writes) == 0 {
