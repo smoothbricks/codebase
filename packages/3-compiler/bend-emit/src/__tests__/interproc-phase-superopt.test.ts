@@ -1194,3 +1194,193 @@ fn main() {
     }
   });
 });
+
+test('Wave 32: topological parallel-move TCO scheduling, minimum cycle-breaker swap temp, stack &List::Con borrow, and Copy-only un-eta guard', async () => {
+  await withTempDir(async (dir) => {
+    const bendPath = join(dir, 'wave32.bend');
+    writeFileSync(
+      bendPath,
+      `import Base
+
+type Rec is Data:
+  Rec{+key: Nat, +flag: Bool, +payload: +List<Nat>}
+
+def nat_eq(+a: Nat, +b: Nat) -> Bool:
+  match a:
+    case 0n:
+      match b:
+        case 0n:
+          True{}
+        case 1n+_:
+          False{}
+    case 1n+ap:
+      match b:
+        case 0n:
+          False{}
+        case 1n+bp:
+          nat_eq(ap, bp)
+
+def bump_rec(+steps: Nat, r: Rec) -> Rec:
+  match steps:
+    case 0n:
+      r
+    case 1n+sp:
+      match r:
+        case Rec{k, fl, pl}:
+          bump_rec(sp, Rec{1n+k, fl, pl})
+
+def edit_rec_if(+hit: Bool, +steps: Nat, +h: Rec, t: +List<Rec>, rec: +List<Rec>) -> +List<Rec>:
+  match hit:
+    case True{}:
+      bump_rec(steps, h)<>t
+    case False{}:
+      h<>rec
+
+def edit_rec(+target: Nat, +steps: Nat, xs: +List<Rec>) -> +List<Rec>:
+  match xs:
+    case []:
+      []
+    case +h<>+t:
+      match h:
+        case Rec{+k, fl, pl}:
+          edit_rec_if(nat_eq(target, k), steps, Rec{k, fl, pl}, t, edit_rec(target, steps, t))
+
+def len_list(xs: +List<Nat>) -> Nat:
+  match xs:
+    case []:
+      0n
+    case _<>t:
+      1n+len_list(t)
+
+def probe_cons_borrow(+x: Nat, xs: +List<Nat>) -> Nat:
+  len_list(x<>xs)
+
+def swap_countdown(+fuel: Nat, +a: U32, +b: U32) -> U32:
+  match fuel:
+    case 0n:
+      a
+    case 1n+p:
+      swap_countdown(p, b, a)
+
+law swap_zero:
+  for +a: U32
+  for +b: U32
+  {swap_countdown(0n, a, b) == a : U32}
+
+def swap_zero(a, b):
+  {==}
+
+law edit_nil:
+  for +target: Nat
+  {edit_rec(target, 2n, []) == [] : +List<Rec>}
+
+def edit_nil(target):
+  {==}
+
+law probe_nil:
+  for +x: Nat
+  {probe_cons_borrow(x, []) == 1n : Nat}
+
+def probe_nil(x):
+  {==}
+`,
+    );
+
+    const book = await checkBendFile(bendPath);
+    const fns = ['edit_rec', 'probe_cons_borrow', 'swap_countdown'];
+    const laws = ['swap_zero', 'edit_nil', 'probe_nil'];
+
+    const stsEm = book.emit({
+      target: { kind: 'sts-module', modelName: 'wave32.bend', flags: ['--sts-module'] },
+      functions: fns,
+      claimMode: 'code-only',
+    });
+    const tsEm = book.emit({
+      target: { kind: 'ts-module', modelName: 'wave32.bend', flags: ['--ts-module'] },
+      functions: fns,
+      claimMode: 'code-only',
+    });
+    const cEm = book.emit({
+      target: { kind: 'c-module', modelName: 'wave32.bend', flags: ['--c-module'], prefix: 'w32' },
+      functions: ['swap_countdown'],
+      claimMode: 'code-only',
+    });
+    const rsEm = book.emit({
+      target: { kind: 'rust-module', modelName: 'wave32.bend', flags: ['--rust-module'] },
+      functions: fns,
+      laws,
+      claimMode: 'claimed',
+    });
+    if (stsEm.kind !== 'module' || tsEm.kind !== 'module' || cEm.kind !== 'c-module' || rsEm.kind !== 'module') {
+      throw new Error('expected module emissions');
+    }
+
+    // 1. Acyclic TRMC update in edit_rec emits 0 __t temporaries in TS, STS, and Rust
+    const stsEdit = stsEm.source.split('export function edit_rec(')[1]?.split('\n}\n')[0] ?? '';
+    const tsEdit = tsEm.source.split('export function edit_rec(')[1]?.split('\n}\n')[0] ?? '';
+    const rsEdit = rsEm.source.split('fn __ro_edit_rec<')[1]?.split('\npub fn edit_rec(')[0] ?? '';
+    expect(stsEdit).not.toContain('__t0');
+    expect(stsEdit).not.toContain('__t1');
+    expect(tsEdit).not.toContain('__t0');
+    expect(tsEdit).not.toContain('__t1');
+    expect(rsEdit).not.toContain('__t0');
+    expect(rsEdit).not.toContain('__t1');
+
+    // 2. Copy-only un-eta guard preserves `match &h` in edit_rec instead of unpacking unused payload field
+    expect(rsEdit).toMatch(/match &head_\d+/);
+    expect(rsEdit).toMatch(/Rec::Rec\(f0__, _f1__, _f2__\)/);
+    expect(rsEdit).not.toContain('f2__.clone()');
+
+    // 3. Cyclic 2-var swap (a, b) := (b, a) uses minimum 1 temp (__t1 / tco_1) and 0 __t2 / tco_2
+    const stsSwap = stsEm.source.split('export function swap_countdown(')[1]?.split('\n}\n')[0] ?? '';
+    const tsSwap = tsEm.source.split('export function swap_countdown(')[1]?.split('\n}\n')[0] ?? '';
+    const cSwap = cEm.source.split('w32_swap_countdown(').pop() ?? '';
+    const rsSwap = rsEm.source.split('pub fn swap_countdown(')[1]?.split('\n}\n')[0] ?? '';
+    expect(stsSwap).not.toContain('__t0');
+    expect(stsSwap).toContain('__t1');
+    expect(stsSwap).not.toContain('__t2');
+    expect(tsSwap).not.toContain('__t0');
+    expect(tsSwap).toContain('__t1');
+    expect(tsSwap).not.toContain('__t2');
+    expect(cSwap).not.toContain('tco_0');
+    expect(cSwap).toContain('tco_1');
+    expect(cSwap).not.toContain('tco_2');
+    expect(rsSwap).not.toContain('__t0');
+
+    // 4. Borrowed 'list' call on constructed cons emits stack &List::Con(...) with 0 Rc::new
+    const rsProbe = rsEm.source.split('pub fn probe_cons_borrow(')[1]?.split('\n}\n')[0] ?? '';
+    expect(rsProbe).toContain('&List::Con(');
+    expect(rsProbe).not.toContain('Rc::new(List::Con');
+
+    const tsFile = join(dir, 'wave32_mod.ts');
+    writeFileSync(tsFile, tsEm.source);
+    const tsMod = await import(tsFile);
+    expect(tsMod.swap_countdown(3, 11, 77)).toBe(77);
+    expect(tsMod.swap_countdown(4, 11, 77)).toBe(11);
+
+    const rustc = findTool('rustc');
+    if (rustc !== null) {
+      const rsFile = join(dir, 'wave32.rs');
+      writeFileSync(
+        rsFile,
+        `${rsEm.source}
+fn main() {
+  assert!(check_swap_zero_definedness().passed());
+  assert!(check_edit_nil_definedness().passed());
+  assert!(check_probe_nil_definedness().passed());
+  assert_eq!(swap_countdown(3, 11, 77), 77);
+  assert_eq!(swap_countdown(4, 11, 77), 11);
+  assert_eq!(probe_cons_borrow(5, Rc::new(List::Con(7, Rc::new(List::Nil)))), 2);
+}
+`,
+      );
+      const binFile = join(dir, 'wave32_bin');
+      const rc = spawnSync(rustc, ['--edition', '2024', '-D', 'warnings', rsFile, '-o', binFile], {
+        encoding: 'utf8',
+      });
+      if (rc.status !== 0) throw new Error(`rustc -D warnings failed:\n${rc.stderr}`);
+      const run = spawnSync(binFile, [], { encoding: 'utf8' });
+      expect(run.status).toBe(0);
+    }
+  });
+});

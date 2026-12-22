@@ -702,19 +702,80 @@ ${initLines}
     switch (s.k) {
       case 'ret':
         if (tco !== null && s.e.k === 'call' && s.e.f === tco.name) {
-          let temps = '';
-          let assigns = '';
-          s.e.args.forEach((a, i) => {
-            const p = tco.params[i];
-            if (p === undefined) {
-              refuse('tail call arity');
-              return;
+          const callArgs = s.e.args;
+          const cExprReads = (ex: CExpr, target: string): boolean => {
+            switch (ex.k) {
+              case 'var':
+                return ex.n === target;
+              case 'nat':
+              case 'u32':
+              case 'bool':
+              case 'nil':
+                return false;
+              case 'natun':
+              case 'u32un':
+              case 'u32tonat':
+              case 'u32fromnat':
+              case 'booltonat':
+                return cExprReads(ex.a, target);
+              case 'natbin':
+              case 'u32bin':
+              case 'u32shift':
+              case 'cmp':
+              case 'append':
+                return cExprReads(ex.a, target) || cExprReads(ex.b, target);
+              case 'cons':
+                return cExprReads(ex.h, target) || cExprReads(ex.t, target);
+              case 'ctor':
+              case 'call':
+                return ex.args.some((ch) => cExprReads(ch, target));
             }
-            if (a.k === 'var' && a.n === p.name) return;
-            temps += `${ind}  ${cTy(p.ty)} tco_${i} = ${cExpr(a)};\n`;
-            assigns += `${ind}  ${cVar(p.name)} = tco_${i};\n`;
-          });
-          return `${ind}{\n${temps}${assigns}${ind}  continue;\n${ind}}\n`;
+          };
+          type CActiveItem = { readonly slot: number; readonly param: CParam; readonly expr: CExpr };
+          const active: CActiveItem[] = [];
+          for (let i = 0; i < callArgs.length; i++) {
+            const a = callArgs[i];
+            const p = tco.params[i];
+            if (a === undefined || p === undefined) {
+              refuse('tail call arity');
+              return '';
+            }
+            if (a.k === 'var' && a.n === p.name) continue;
+            active.push({ slot: i, param: p, expr: a });
+          }
+          let bodyLines = '';
+          let deferred = '';
+          let hasTemp = false;
+          while (active.length > 0) {
+            let picked = -1;
+            for (let pos = 0; pos < active.length; pos++) {
+              const cand = active[pos];
+              if (cand === undefined) continue;
+              const readLater = active.some((other, opos) => opos !== pos && cExprReads(other.expr, cand.param.name));
+              if (!readLater) {
+                picked = pos;
+                break;
+              }
+            }
+            if (picked >= 0) {
+              const item = active[picked];
+              active.splice(picked, 1);
+              if (item !== undefined) {
+                bodyLines += `__IND__${cVar(item.param.name)} = ${cExpr(item.expr)};\n`;
+              }
+            } else {
+              const item = active.shift();
+              if (item !== undefined) {
+                hasTemp = true;
+                bodyLines += `__IND__${cTy(item.param.ty)} tco_${item.slot} = ${cExpr(item.expr)};\n`;
+                deferred += `__IND__${cVar(item.param.name)} = tco_${item.slot};\n`;
+              }
+            }
+          }
+          if (!hasTemp) {
+            return `${(bodyLines + deferred).replaceAll('__IND__', ind)}${ind}continue;\n`;
+          }
+          return `${ind}{\n${(bodyLines + deferred).replaceAll('__IND__', `${ind}  `)}${ind}  continue;\n${ind}}\n`;
         }
         return `${ind}return ${cExpr(s.e)};\n`;
       case 'let': {

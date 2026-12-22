@@ -197,17 +197,13 @@ fn __ro_blockers_q<'a>(mut ts_33: &'a List<RT>, rest_34: Rc<List<u64>>) -> Rc<Li
                 let head_36: RT = *h__;
                 let tail_37: &'a List<RT> = &**t__;
                 match head_36 {
-                    RT::RT(f0__, f1__) => {
-                        let num_40: u64 = f0__;
-                        let fenced_41: bool = f1__;
+                    RT::RT(num_40, fenced_41) => {
                         if fenced_41 {
-                            let __t0 = tail_37;
-                            ts_33 = __t0;
+                            ts_33 = tail_37;
                             continue;
                         } else {
                             __trmc_acc.push(num_40);
-                            let __t0 = tail_37;
-                            ts_33 = __t0;
+                            ts_33 = tail_37;
                             continue;
                         }
                     }
@@ -236,8 +232,7 @@ fn __ro_blockers<'a>(mut qs_5: &'a List<RQ>) -> Rc<List<u64>> {
                 let head_25: &'a RQ = h__;
                 let tail_26: &'a List<RQ> = &**t__;
                 match head_25 {
-                    RQ::RQ(_f0__, f1__) => {
-                        let tickets_30: &'a Rc<List<RT>> = f1__;
+                    RQ::RQ(_f0__, tickets_30) => {
                         {
                             let __src = __ro_blockers_q(&**tickets_30, Rc::new(List::Nil));
                             let mut __c: &List<u64> = &*__src;
@@ -246,8 +241,7 @@ fn __ro_blockers<'a>(mut qs_5: &'a List<RQ>) -> Rc<List<u64>> {
                                 __c = &**__t;
                             }
                         }
-                        let __t0 = tail_26;
-                        qs_5 = __t0;
+                        qs_5 = tail_26;
                         continue;
                     }
                 }
@@ -322,15 +316,13 @@ pub fn law_a_held_turn_refuses(
     t_2: Rc<List<RT>>,
     qs_3: Rc<List<RQ>>,
 ) -> (bool, String) {
-    let a = __ro_blockers(
-        &*(Rc::new(List::Con(
-            RQ::RQ(r_0, Rc::new(List::Con(RT::RT(n_1, false), t_2.clone()))),
-            qs_3.clone(),
-        ))),
-    );
+    let a = __ro_blockers(&List::Con(
+        RQ::RQ(r_0, Rc::new(List::Con(RT::RT(n_1, false), t_2.clone()))),
+        qs_3.clone(),
+    ));
     let b = Rc::new(List::Con(
         n_1,
-        __ro_blockers(&*(Rc::new(List::Con(RQ::RQ(r_0, t_2), qs_3)))),
+        __ro_blockers(&List::Con(RQ::RQ(r_0, t_2), qs_3)),
     ));
     let sa = show_ListNat(&a);
     (sa == show_ListNat(&b), sa)
@@ -342,13 +334,11 @@ pub fn law_a_fenced_turn_does_not_refuse(
     t_15: Rc<List<RT>>,
     qs_16: Rc<List<RQ>>,
 ) -> (bool, String) {
-    let a = __ro_blockers(
-        &*(Rc::new(List::Con(
-            RQ::RQ(r_13, Rc::new(List::Con(RT::RT(n_14, true), t_15.clone()))),
-            qs_16.clone(),
-        ))),
-    );
-    let b = __ro_blockers(&*(Rc::new(List::Con(RQ::RQ(r_13, t_15), qs_16))));
+    let a = __ro_blockers(&List::Con(
+        RQ::RQ(r_13, Rc::new(List::Con(RT::RT(n_14, true), t_15.clone()))),
+        qs_16.clone(),
+    ));
+    let b = __ro_blockers(&List::Con(RQ::RQ(r_13, t_15), qs_16));
     let sa = show_ListNat(&a);
     (sa == show_ListNat(&b), sa)
 }

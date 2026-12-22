@@ -417,10 +417,8 @@ fn __ro_eq_names<'a>(mut xs_61: &'a List<u64>, mut ys_62: &'a List<u64>) -> bool
                         let head_141: u64 = *h__;
                         let tail_142: &'a List<u64> = &**t__;
                         if (head_139 == head_141) {
-                            let __t0 = tail_140;
-                            let __t1 = tail_142;
-                            xs_61 = __t0;
-                            ys_62 = __t1;
+                            xs_61 = tail_140;
+                            ys_62 = tail_142;
                             continue;
                         } else {
                             return false;
@@ -443,9 +441,8 @@ pub fn cat(xs_157: Rc<List<u64>>, ys_158: Rc<List<u64>>) -> Rc<List<u64>> {
 pub fn root_names(r_64: R) -> Rc<List<u64>> {
     let r_64: &R = &r_64;
     match r_64 {
-        R::R(f0__, f1__) => {
+        R::R(f0__, parents_154) => {
             let pool_153: u64 = *f0__;
-            let parents_154: &Rc<List<u64>> = f1__;
             return Rc::new(List::Con(
                 pool_153,
                 list_append(&**parents_154, Rc::new(List::Con(0u64, Rc::new(List::Nil)))),
@@ -459,37 +456,32 @@ pub fn differ_from(x_38: R, d_39: Named) -> bool {
     let d_39: &Named = &d_39;
     match d_39 {
         Named::Unnamed => return false,
-        Named::Name(f0__) => {
-            let root_86: &R = f0__;
-            match x_38 {
-                R::R(f0__, f1__) => {
-                    let __rp_1_0: u64 = *f0__;
-                    let __rp_1_1: &Rc<List<u64>> = f1__;
-                    match root_86 {
-                        R::R(f0__, f1__) => {
-                            let __rp_0_0: u64 = *f0__;
-                            let __rp_0_1: &Rc<List<u64>> = f1__;
-                            return (!__ro_eq_names(
-                                &*(Rc::new(List::Con(
-                                    __rp_1_0,
-                                    list_append(
-                                        &**__rp_1_1,
-                                        Rc::new(List::Con(0u64, Rc::new(List::Nil))),
-                                    ),
-                                ))),
-                                &*(Rc::new(List::Con(
-                                    __rp_0_0,
-                                    list_append(
-                                        &**__rp_0_1,
-                                        Rc::new(List::Con(0u64, Rc::new(List::Nil))),
-                                    ),
-                                ))),
-                            ));
-                        }
+        Named::Name(root_86) => match x_38 {
+            R::R(f0__, __rp_1_1) => {
+                let __rp_1_0: u64 = *f0__;
+                match root_86 {
+                    R::R(f0__, __rp_0_1) => {
+                        let __rp_0_0: u64 = *f0__;
+                        return (!__ro_eq_names(
+                            &List::Con(
+                                __rp_1_0,
+                                list_append(
+                                    &**__rp_1_1,
+                                    Rc::new(List::Con(0u64, Rc::new(List::Nil))),
+                                ),
+                            ),
+                            &List::Con(
+                                __rp_0_0,
+                                list_append(
+                                    &**__rp_0_1,
+                                    Rc::new(List::Con(0u64, Rc::new(List::Nil))),
+                                ),
+                            ),
+                        ));
                     }
                 }
             }
-        }
+        },
     }
 }
 
@@ -497,43 +489,35 @@ pub fn differ_from(x_38: R, d_39: Named) -> bool {
 fn __ro_differ<'a>(c_32: &'a Named, d_33: &'a Named) -> bool {
     match c_32 {
         Named::Unnamed => return false,
-        Named::Name(f0__) => {
-            let root_35: &'a R = f0__;
-            match d_33 {
-                Named::Unnamed => return false,
-                Named::Name(f0__) => {
-                    let root_86_m0: &'a R = f0__;
-                    match root_35 {
-                        R::R(f0__, f1__) => {
-                            let __rp_2_0: u64 = *f0__;
-                            let __rp_2_1: &'a Rc<List<u64>> = f1__;
-                            match root_86_m0 {
-                                R::R(f0__, f1__) => {
-                                    let __rp_1_0: u64 = *f0__;
-                                    let __rp_1_1: &'a Rc<List<u64>> = f1__;
-                                    return (!__ro_eq_names(
-                                        &*(Rc::new(List::Con(
-                                            __rp_2_0,
-                                            list_append(
-                                                &**__rp_2_1,
-                                                Rc::new(List::Con(0u64, Rc::new(List::Nil))),
-                                            ),
-                                        ))),
-                                        &*(Rc::new(List::Con(
-                                            __rp_1_0,
-                                            list_append(
-                                                &**__rp_1_1,
-                                                Rc::new(List::Con(0u64, Rc::new(List::Nil))),
-                                            ),
-                                        ))),
-                                    ));
-                                }
-                            }
+        Named::Name(root_35) => match d_33 {
+            Named::Unnamed => return false,
+            Named::Name(root_86_m0) => match root_35 {
+                R::R(f0__, __rp_2_1) => {
+                    let __rp_2_0: u64 = *f0__;
+                    match root_86_m0 {
+                        R::R(f0__, __rp_1_1) => {
+                            let __rp_1_0: u64 = *f0__;
+                            return (!__ro_eq_names(
+                                &List::Con(
+                                    __rp_2_0,
+                                    list_append(
+                                        &**__rp_2_1,
+                                        Rc::new(List::Con(0u64, Rc::new(List::Nil))),
+                                    ),
+                                ),
+                                &List::Con(
+                                    __rp_1_0,
+                                    list_append(
+                                        &**__rp_1_1,
+                                        Rc::new(List::Con(0u64, Rc::new(List::Nil))),
+                                    ),
+                                ),
+                            ));
                         }
                     }
                 }
-            }
-        }
+            },
+        },
     }
 }
 pub fn differ(c_32: Named, d_33: Named) -> bool {
@@ -558,52 +542,38 @@ pub fn agree_if(b_56: bool, x_57: R, y_58: R) -> Parent {
 pub fn parent(c_28: Named, d_29: Named) -> Parent {
     match c_28 {
         Named::Unnamed => return Parent::Agreed(d_29),
-        Named::Name(f0__) => {
-            let root_48: R = f0__;
-            match d_29 {
-                Named::Unnamed => return Parent::Agreed(Named::Name(root_48)),
-                Named::Name(f0__) => {
-                    let root_52: R = f0__;
-                    match root_48 {
-                        R::R(f0__, f1__) => {
-                            let __rp_2_0: u64 = f0__;
-                            let __rp_2_1: Rc<List<u64>> = f1__;
-                            match root_52 {
-                                R::R(f0__, f1__) => {
-                                    let __rp_1_0: u64 = f0__;
-                                    let __rp_1_1: Rc<List<u64>> = f1__;
-                                    if __ro_eq_names(
-                                        &*(Rc::new(List::Con(
-                                            __rp_2_0,
-                                            list_append(
-                                                &*__rp_2_1,
-                                                Rc::new(List::Con(0u64, Rc::new(List::Nil))),
-                                            ),
-                                        ))),
-                                        &*(Rc::new(List::Con(
-                                            __rp_1_0,
-                                            list_append(
-                                                &*__rp_1_1,
-                                                Rc::new(List::Con(0u64, Rc::new(List::Nil))),
-                                            ),
-                                        ))),
-                                    ) {
-                                        return Parent::Agreed(Named::Name(R::R(
-                                            __rp_2_0, __rp_2_1,
-                                        )));
-                                    } else {
-                                        return Parent::Disagree(
-                                            R::R(__rp_2_0, __rp_2_1),
-                                            R::R(__rp_1_0, __rp_1_1),
-                                        );
-                                    }
-                                }
-                            }
+        Named::Name(root_48) => match d_29 {
+            Named::Unnamed => return Parent::Agreed(Named::Name(root_48)),
+            Named::Name(root_52) => match root_48 {
+                R::R(__rp_2_0, __rp_2_1) => match root_52 {
+                    R::R(__rp_1_0, __rp_1_1) => {
+                        if __ro_eq_names(
+                            &List::Con(
+                                __rp_2_0,
+                                list_append(
+                                    &*__rp_2_1,
+                                    Rc::new(List::Con(0u64, Rc::new(List::Nil))),
+                                ),
+                            ),
+                            &List::Con(
+                                __rp_1_0,
+                                list_append(
+                                    &*__rp_1_1,
+                                    Rc::new(List::Con(0u64, Rc::new(List::Nil))),
+                                ),
+                            ),
+                        ) {
+                            return Parent::Agreed(Named::Name(R::R(__rp_2_0, __rp_2_1)));
+                        } else {
+                            return Parent::Disagree(
+                                R::R(__rp_2_0, __rp_2_1),
+                                R::R(__rp_1_0, __rp_1_1),
+                            );
                         }
                     }
-                }
-            }
-        }
+                },
+            },
+        },
     }
 }
 
@@ -625,8 +595,7 @@ fn __ro_creates_none<'a>(mut ss_67: &'a List<Step>) -> bool {
                 if matches!(head_109, Step::SCreate(..)) {
                     return false;
                 } else {
-                    let __t0 = tail_110;
-                    ss_67 = __t0;
+                    ss_67 = tail_110;
                     continue;
                 }
             }
@@ -640,10 +609,7 @@ pub fn creates_none(ss_67: Rc<List<Step>>) -> bool {
 #[inline]
 fn __ro_only_made<'a>(r_105: &'a List<u64>, s_106: &'a Step) -> bool {
     match s_106 {
-        Step::SCreate(f0__, _f1__) => {
-            let root_161: &'a Rc<List<u64>> = f0__;
-            return __ro_eq_names(&**root_161, r_105);
-        }
+        Step::SCreate(root_161, _f1__) => return __ro_eq_names(&**root_161, r_105),
         _ => return true,
     }
 }
@@ -660,8 +626,7 @@ fn __ro_creates_only<'a>(r_72: &'a List<u64>, mut ss_73: &'a List<Step>) -> bool
                 let head_97: &'a Step = h__;
                 let tail_98: &'a List<Step> = &**t__;
                 if __ro_only_made(r_72, head_97) {
-                    let __t1 = tail_98;
-                    ss_73 = __t1;
+                    ss_73 = tail_98;
                     continue;
                 } else {
                     return false;
@@ -678,22 +643,18 @@ pub fn creates_only(r_72: Rc<List<u64>>, ss_73: Rc<List<Step>>) -> bool {
 fn __ro_created_ok<'a>(n_8: &'a Named, ss_9: &'a List<Step>) -> bool {
     match n_8 {
         Named::Unnamed => return __ro_creates_none(ss_9),
-        Named::Name(f0__) => {
-            let root_69: &'a R = f0__;
-            match root_69 {
-                R::R(f0__, f1__) => {
-                    let __rp_0_0: u64 = *f0__;
-                    let __rp_0_1: &'a Rc<List<u64>> = f1__;
-                    return __ro_creates_only(
-                        &*(Rc::new(List::Con(
-                            __rp_0_0,
-                            list_append(&**__rp_0_1, Rc::new(List::Con(0u64, Rc::new(List::Nil)))),
-                        ))),
-                        ss_9,
-                    );
-                }
+        Named::Name(root_69) => match root_69 {
+            R::R(f0__, __rp_0_1) => {
+                let __rp_0_0: u64 = *f0__;
+                return __ro_creates_only(
+                    &List::Con(
+                        __rp_0_0,
+                        list_append(&**__rp_0_1, Rc::new(List::Con(0u64, Rc::new(List::Nil)))),
+                    ),
+                    ss_9,
+                );
             }
-        }
+        },
     }
 }
 pub fn created_ok(n_8: Named, ss_9: Rc<List<Step>>) -> bool {
@@ -702,24 +663,18 @@ pub fn created_ok(n_8: Named, ss_9: Rc<List<Step>>) -> bool {
 
 pub fn orphan_fix(r_255: R) -> Fix {
     match r_255 {
-        R::R(f0__, f1__) => {
-            let pool_318: u64 = f0__;
-            let parents_319: Rc<List<u64>> = f1__;
-            match &*parents_319 {
-                List::Nil => return Fix::Import(pool_318),
-                List::Con(_h__, _t__) => {
-                    return Fix::MakeParent(Rc::new(List::Con(pool_318, parents_319)));
-                }
+        R::R(pool_318, parents_319) => match &*parents_319 {
+            List::Nil => return Fix::Import(pool_318),
+            List::Con(_h__, _t__) => {
+                return Fix::MakeParent(Rc::new(List::Con(pool_318, parents_319)));
             }
-        }
+        },
     }
 }
 
 pub fn orphan(r_173: R) -> Step {
     match r_173 {
-        R::R(f0__, f1__) => {
-            let __rp_0_0: u64 = f0__;
-            let __rp_0_1: Rc<List<u64>> = f1__;
+        R::R(__rp_0_0, __rp_0_1) => {
             return Step::SOrphan(
                 Rc::new(List::Con(
                     __rp_0_0,
@@ -749,12 +704,7 @@ pub fn or(a_288: bool, b_289: bool) -> bool {
 
 pub fn any(w_229: Wrong) -> bool {
     match w_229 {
-        Wrong::W(f0__, f1__, f2__, f3__, f4__) => {
-            let owner_281: bool = f0__;
-            let devdisk_282: bool = f1__;
-            let browse_283: bool = f2__;
-            let mimic_284: bool = f3__;
-            let ignoreowner_285: bool = f4__;
+        Wrong::W(owner_281, devdisk_282, browse_283, mimic_284, ignoreowner_285) => {
             return (owner_281 || (devdisk_282 || (browse_283 || (mimic_284 || ignoreowner_285))));
         }
     }
@@ -763,22 +713,14 @@ pub fn any(w_229: Wrong) -> bool {
 pub fn names(o_304: Owner, c_305: u64) -> bool {
     match o_304 {
         Owner::Unread => return false,
-        Owner::Read(f0__, f1__) => {
-            let value_353: u64 = f0__;
-            let local_354: bool = f1__;
-            return (local_354 && (value_353 == c_305));
-        }
+        Owner::Read(value_353, local_354) => return (local_354 && (value_353 == c_305)),
     }
 }
 
 pub fn off(p_350: Owner) -> bool {
     match p_350 {
         Owner::Unread => return false,
-        Owner::Read(f0__, f1__) => {
-            let value_361: u64 = f0__;
-            let local_362: bool = f1__;
-            return (local_362 && (value_361 == 0u64));
-        }
+        Owner::Read(value_361, local_362) => return (local_362 && (value_361 == 0u64)),
     }
 }
 
@@ -820,12 +762,7 @@ pub fn judge(
 ) -> Step {
     let c0__: Wrong = wrong(o_193, dk_194, bw_195, mc_196, io_197, u_198, a_199);
     match c0__ {
-        Wrong::W(f0__, f1__, f2__, f3__, f4__) => {
-            let __rp_1_0: bool = f0__;
-            let __rp_1_1: bool = f1__;
-            let __rp_1_2: bool = f2__;
-            let __rp_1_3: bool = f3__;
-            let __rp_1_4: bool = f4__;
+        Wrong::W(__rp_1_0, __rp_1_1, __rp_1_2, __rp_1_3, __rp_1_4) => {
             if (__rp_1_0 || (__rp_1_1 || (__rp_1_2 || (__rp_1_3 || __rp_1_4)))) {
                 return Step::SRefuse(r_192, c0__);
             } else {
@@ -838,9 +775,7 @@ pub fn judge(
 pub fn served_step(r_262: R, e_263: Ev, u_264: u64, a_265: bool) -> Step {
     match e_263 {
         Ev::Absent => match r_262 {
-            R::R(f0__, f1__) => {
-                let __rp_0_0: u64 = f0__;
-                let __rp_0_1: Rc<List<u64>> = f1__;
+            R::R(__rp_0_0, __rp_0_1) => {
                 return Step::SGone(Rc::new(List::Con(
                     __rp_0_0,
                     list_append(&*__rp_0_1, Rc::new(List::Con(0u64, Rc::new(List::Nil)))),
@@ -848,9 +783,7 @@ pub fn served_step(r_262: R, e_263: Ev, u_264: u64, a_265: bool) -> Step {
             }
         },
         Ev::Orphan => match r_262 {
-            R::R(f0__, f1__) => {
-                let __rp_2_0: u64 = f0__;
-                let __rp_2_1: Rc<List<u64>> = f1__;
+            R::R(__rp_2_0, __rp_2_1) => {
                 return Step::SOrphan(
                     Rc::new(List::Con(
                         __rp_2_0,
@@ -860,16 +793,9 @@ pub fn served_step(r_262: R, e_263: Ev, u_264: u64, a_265: bool) -> Step {
                 );
             }
         },
-        Ev::Present(f0__, f1__, f2__, f3__, f4__) => {
-            let owner_334: Owner = f0__;
-            let devdisk_335: Owner = f1__;
-            let browse_336: Owner = f2__;
-            let mimic_337: Owner = f3__;
-            let ignoreowner_338: Owner = f4__;
+        Ev::Present(owner_334, devdisk_335, browse_336, mimic_337, ignoreowner_338) => {
             match r_262 {
-                R::R(f0__, f1__) => {
-                    let __rp_1_0: u64 = f0__;
-                    let __rp_1_1: Rc<List<u64>> = f1__;
+                R::R(__rp_1_0, __rp_1_1) => {
                     return judge(
                         Rc::new(List::Con(
                             __rp_1_0,
@@ -936,9 +862,8 @@ fn __ro_served_steps<'a>(
                 let tail_257: &'a List<R> = &**t__;
                 match es_210 {
                     List::Nil => match head_256 {
-                        R::R(f0__, f1__) => {
+                        R::R(f0__, __rp_0_1) => {
                             let __rp_0_0: u64 = *f0__;
-                            let __rp_0_1: &'a Rc<List<u64>> = f1__;
                             __trmc_acc.push(Step::SGone(Rc::new(List::Con(
                                 __rp_0_0,
                                 list_append(
@@ -946,10 +871,8 @@ fn __ro_served_steps<'a>(
                                     Rc::new(List::Con(0u64, Rc::new(List::Nil))),
                                 ),
                             ))));
-                            let __t0 = tail_257;
-                            let __t1: &List<Ev> = &List::Nil;
-                            rs_209 = __t0;
-                            es_210 = __t1;
+                            rs_209 = tail_257;
+                            es_210 = &List::Nil;
                             continue;
                         }
                     },
@@ -957,10 +880,8 @@ fn __ro_served_steps<'a>(
                         let __ph_0: Ev = *h__;
                         let __pt_1: &'a List<Ev> = &**t__;
                         __trmc_acc.push(served_step(head_256.clone(), __ph_0, u_211, a_212));
-                        let __t0 = tail_257;
-                        let __t1 = __pt_1;
-                        rs_209 = __t0;
-                        es_210 = __t1;
+                        rs_209 = tail_257;
+                        es_210 = __pt_1;
                         continue;
                     }
                 }
@@ -994,9 +915,7 @@ pub fn unnamed_steps(
 pub fn named_step(r_131: R, e_132: Ev, u_133: u64, a_134: bool) -> Step {
     match e_132 {
         Ev::Absent => match r_131 {
-            R::R(f0__, f1__) => {
-                let __rp_0_0: u64 = f0__;
-                let __rp_0_1: Rc<List<u64>> = f1__;
+            R::R(__rp_0_0, __rp_0_1) => {
                 return Step::SCreate(
                     Rc::new(List::Con(
                         __rp_0_0,
@@ -1007,9 +926,7 @@ pub fn named_step(r_131: R, e_132: Ev, u_133: u64, a_134: bool) -> Step {
             }
         },
         Ev::Orphan => match r_131 {
-            R::R(f0__, f1__) => {
-                let __rp_2_0: u64 = f0__;
-                let __rp_2_1: Rc<List<u64>> = f1__;
+            R::R(__rp_2_0, __rp_2_1) => {
                 return Step::SOrphan(
                     Rc::new(List::Con(
                         __rp_2_0,
@@ -1019,16 +936,9 @@ pub fn named_step(r_131: R, e_132: Ev, u_133: u64, a_134: bool) -> Step {
                 );
             }
         },
-        Ev::Present(f0__, f1__, f2__, f3__, f4__) => {
-            let owner_179: Owner = f0__;
-            let devdisk_180: Owner = f1__;
-            let browse_181: Owner = f2__;
-            let mimic_182: Owner = f3__;
-            let ignoreowner_183: Owner = f4__;
+        Ev::Present(owner_179, devdisk_180, browse_181, mimic_182, ignoreowner_183) => {
             match r_131 {
-                R::R(f0__, f1__) => {
-                    let __rp_1_0: u64 = f0__;
-                    let __rp_1_1: Rc<List<u64>> = f1__;
+                R::R(__rp_1_0, __rp_1_1) => {
                     return judge(
                         Rc::new(List::Con(
                             __rp_1_0,
@@ -1062,8 +972,7 @@ pub fn zfs_steps(
             List::Nil => return Rc::new(List::Con(Step::SNameAPool, Rc::new(List::Nil))),
             List::Con(_h__, _t__) => return __ro_served_steps(s_81, es_82, u_83, a_84),
         },
-        Named::Name(f0__) => {
-            let root_126: R = f0__;
+        Named::Name(root_126) => {
             return Rc::new(List::Con(
                 named_step(root_126, __ro_first(es_82), u_83, a_84),
                 Rc::new(List::Nil),
@@ -1087,8 +996,7 @@ fn __ro_root_steps<'a>(
                 List::Nil => return Rc::new(List::Con(Step::SNameAPool, Rc::new(List::Nil))),
                 List::Con(_h__, _t__) => return __ro_served_steps(s_18, es_21, u_19, a_20),
             },
-            Named::Name(f0__) => {
-                let root_126_m2: R = f0__;
+            Named::Name(root_126_m2) => {
                 return Rc::new(List::Con(
                     named_step(root_126_m2, __ro_first(es_21), u_19, a_20),
                     Rc::new(List::Nil),
@@ -1126,15 +1034,13 @@ fn __ro_all_names<'a>(mut rs_375: &'a List<R>) -> Rc<List<Rc<List<u64>>>> {
                 let head_379: &'a R = h__;
                 let tail_380: &'a List<R> = &**t__;
                 match head_379 {
-                    R::R(f0__, f1__) => {
+                    R::R(f0__, __rp_0_1) => {
                         let __rp_0_0: u64 = *f0__;
-                        let __rp_0_1: &'a Rc<List<u64>> = f1__;
                         __trmc_acc.push(Rc::new(List::Con(
                             __rp_0_0,
                             list_append(&**__rp_0_1, Rc::new(List::Con(0u64, Rc::new(List::Nil)))),
                         )));
-                        let __t0 = tail_380;
-                        rs_375 = __t0;
+                        rs_375 = tail_380;
                         continue;
                     }
                 }
@@ -1151,22 +1057,18 @@ pub fn named_reads(n_372: Named, s_373: Rc<List<R>>) -> Rc<List<Rc<List<u64>>>> 
     let s_373: &List<R> = &*s_373;
     match n_372 {
         Named::Unnamed => return __ro_all_names(s_373),
-        Named::Name(f0__) => {
-            let root_377: &R = f0__;
-            match root_377 {
-                R::R(f0__, f1__) => {
-                    let __rp_0_0: u64 = *f0__;
-                    let __rp_0_1: &Rc<List<u64>> = f1__;
-                    return Rc::new(List::Con(
-                        Rc::new(List::Con(
-                            __rp_0_0,
-                            list_append(&**__rp_0_1, Rc::new(List::Con(0u64, Rc::new(List::Nil)))),
-                        )),
-                        Rc::new(List::Nil),
-                    ));
-                }
+        Named::Name(root_377) => match root_377 {
+            R::R(f0__, __rp_0_1) => {
+                let __rp_0_0: u64 = *f0__;
+                return Rc::new(List::Con(
+                    Rc::new(List::Con(
+                        __rp_0_0,
+                        list_append(&**__rp_0_1, Rc::new(List::Con(0u64, Rc::new(List::Nil)))),
+                    )),
+                    Rc::new(List::Nil),
+                ));
             }
-        }
+        },
     }
 }
 
@@ -1176,25 +1078,18 @@ pub fn reads(z_367: bool, n_368: Named, s_369: Rc<List<R>>) -> Rc<List<Rc<List<u
     if z_367 {
         match n_368 {
             Named::Unnamed => return __ro_all_names(s_369),
-            Named::Name(f0__) => {
-                let root_377_m0: &R = f0__;
-                match root_377_m0 {
-                    R::R(f0__, f1__) => {
-                        let __rp_1_0: u64 = *f0__;
-                        let __rp_1_1: &Rc<List<u64>> = f1__;
-                        return Rc::new(List::Con(
-                            Rc::new(List::Con(
-                                __rp_1_0,
-                                list_append(
-                                    &**__rp_1_1,
-                                    Rc::new(List::Con(0u64, Rc::new(List::Nil))),
-                                ),
-                            )),
-                            Rc::new(List::Nil),
-                        ));
-                    }
+            Named::Name(root_377_m0) => match root_377_m0 {
+                R::R(f0__, __rp_1_1) => {
+                    let __rp_1_0: u64 = *f0__;
+                    return Rc::new(List::Con(
+                        Rc::new(List::Con(
+                            __rp_1_0,
+                            list_append(&**__rp_1_1, Rc::new(List::Con(0u64, Rc::new(List::Nil)))),
+                        )),
+                        Rc::new(List::Nil),
+                    ));
                 }
-            }
+            },
         }
     } else {
         return Rc::new(List::Nil);

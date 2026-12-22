@@ -24,6 +24,7 @@ import {
   type RecordTrmcSpec,
   refuse,
   rtId,
+  scheduleIrTcoMoves,
   seedOf,
   showVal,
   type Stmt,
@@ -449,19 +450,18 @@ function tsEmitRecordTrmcStep(step: MatchedRecordTrmcStep, spec: RecordTrmcSpec,
 }
 
 function tsEmitSelfStepAssigns(args: readonly Expr[], tco: TcoCtx, ind: string): string {
-  let temps = '';
-  let assigns = '';
-  args.forEach((a, i) => {
-    const p = tco.params[i];
-    if (p === undefined) {
-      refuse('tail call arity');
-      return;
+  let out = '';
+  for (const op of scheduleIrTcoMoves(tco.params, args)) {
+    const p = op.param;
+    if (op.k === 'direct') {
+      out += `${ind}${p.name} = ${tsExpr(op.expr)};\n`;
+    } else if (op.k === 'save_temp') {
+      out += `${ind}const __t${op.slot}: ${tsTy(p.ty)} = ${tsExpr(op.expr)};\n`;
+    } else {
+      out += `${ind}${p.name} = __t${op.slot};\n`;
     }
-    if (a.k === 'var' && a.n === p.name) return;
-    temps += `${ind}const __t${i}: ${tsTy(p.ty)} = ${tsExpr(a)};\n`;
-    assigns += `${ind}${p.name} = __t${i};\n`;
-  });
-  return `${temps}${assigns}`;
+  }
+  return out;
 }
 
 function tsStmt(s: Stmt, ind: string, tco: TcoCtx | null): string {

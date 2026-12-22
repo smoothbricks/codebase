@@ -1107,17 +1107,17 @@ def wave6_loop_sanity():
     const cSrc = readFileSync(cPath, 'utf8');
 
     const stsFind = stsSrc.split('export function find_or_fallback(')[1]?.split('\n}\n')[0] ?? '';
-    expect(stsFind).toContain('__t0');
+    expect(stsFind).not.toContain('__t0');
     expect(stsFind).not.toContain('__t1');
     expect(stsFind).not.toContain('__t2');
     expect(stsFind).not.toContain('__t3');
 
     const tsKeep = tsSrc.split('export function keep_matching(')[1]?.split('\n}\n')[0] ?? '';
-    expect(tsKeep).toContain('__t0');
+    expect(tsKeep).not.toContain('__t0');
     expect(tsKeep).not.toContain('__t1');
 
     const cFind = cSrc.split('find_or_fallback(').pop() ?? '';
-    expect(cFind).toContain('tco_0');
+    expect(cFind).not.toContain('tco_0');
     expect(cFind).not.toContain('tco_1');
     expect(cFind).not.toContain('tco_2');
     expect(cFind).not.toContain('tco_3');

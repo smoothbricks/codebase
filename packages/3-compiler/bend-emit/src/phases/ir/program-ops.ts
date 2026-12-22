@@ -1,4 +1,4 @@
-import { children, stmtReadsVar } from './ast-queries.js';
+import { children, exprReadsVar, stmtReadsVar } from './ast-queries.js';
 import { exprStructEq } from './subst-calls.js';
 import {
   type AdtTy,
@@ -11,6 +11,7 @@ import {
   type NatUnOp,
   type OptionTrmcSpec,
   type RecordTrmcSpec,
+  refuse,
   type RightFoldSpec,
   sameTy,
   type Stmt,
@@ -336,4 +337,76 @@ export function analyzeAdtMatchCollapse<TCtor extends { readonly name: string }>
     majorityStmt: best.stmt,
     majorityCount: best.ctors.length,
   };
+}
+
+export type ParallelTcoMoveOp<TExpr = Expr, TParam = { readonly name: string }> =
+  | { readonly k: 'direct'; readonly slot: number; readonly param: TParam; readonly expr: TExpr }
+  | { readonly k: 'save_temp'; readonly slot: number; readonly param: TParam; readonly expr: TExpr }
+  | { readonly k: 'commit_temp'; readonly slot: number; readonly param: TParam };
+
+/**
+ * Topologically schedules parallel TCO parameter updates `(p_0, ..., p_{n-1}) := (e_0, ..., e_{n-1})`
+ * with zero temporaries on acyclic dependency chains (e.g. `(i - 1, acc + i)` emits `acc = acc + i; i = i - 1;`)
+ * and minimum cycle-breaking temporaries on permutation cycles (e.g. `(b, a)` uses 1 temp instead of 2).
+ */
+export function scheduleParallelTcoMoves<
+  TExpr extends { readonly k: string; readonly n?: string },
+  TParam extends { readonly name: string },
+>(
+  params: readonly TParam[],
+  args: readonly TExpr[],
+  readsVar: (expr: TExpr, varName: string) => boolean,
+): ParallelTcoMoveOp<TExpr, TParam>[] {
+  type ActiveItem = { readonly slot: number; readonly param: TParam; readonly expr: TExpr };
+  const active: ActiveItem[] = [];
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    const p = params[i];
+    if (a === undefined || p === undefined) return refuse('tail call arity');
+    if (a.k === 'var' && a.n === p.name) continue;
+    active.push({ slot: i, param: p, expr: a });
+  }
+  if (active.length === 0) return [];
+  const ops: ParallelTcoMoveOp<TExpr, TParam>[] = [];
+  const deferredCommits: ParallelTcoMoveOp<TExpr, TParam>[] = [];
+  while (active.length > 0) {
+    let pickedPos = -1;
+    for (let pos = 0; pos < active.length; pos++) {
+      const cand = active[pos];
+      if (cand === undefined) continue;
+      let readByOther = false;
+      for (let otherPos = 0; otherPos < active.length; otherPos++) {
+        if (otherPos === pos) continue;
+        const other = active[otherPos];
+        if (other !== undefined && readsVar(other.expr, cand.param.name)) {
+          readByOther = true;
+          break;
+        }
+      }
+      if (!readByOther) {
+        pickedPos = pos;
+        break;
+      }
+    }
+    if (pickedPos >= 0) {
+      const item = active[pickedPos];
+      active.splice(pickedPos, 1);
+      if (item !== undefined) ops.push({ k: 'direct', slot: item.slot, param: item.param, expr: item.expr });
+    } else {
+      const item = active.shift();
+      if (item !== undefined) {
+        ops.push({ k: 'save_temp', slot: item.slot, param: item.param, expr: item.expr });
+        deferredCommits.push({ k: 'commit_temp', slot: item.slot, param: item.param });
+      }
+    }
+  }
+  for (const c of deferredCommits) ops.push(c);
+  return ops;
+}
+
+export function scheduleIrTcoMoves<TParam extends { readonly name: string }>(
+  params: readonly TParam[],
+  args: readonly Expr[],
+): ParallelTcoMoveOp<Expr, TParam>[] {
+  return scheduleParallelTcoMoves(params, args, exprReadsVar);
 }

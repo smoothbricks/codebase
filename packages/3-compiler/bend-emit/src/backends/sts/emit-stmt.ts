@@ -10,6 +10,7 @@ import {
   type RecordTrmcSpec,
   refuse,
   rtId,
+  scheduleIrTcoMoves,
   type Stmt,
   stmtReadsVar,
   type TcoCtx,
@@ -65,19 +66,18 @@ function stsEmitRecordTrmcStep(
 }
 
 function stsEmitSelfStepAssigns(args: readonly Expr[], tco: TcoCtx, ind: string, ctx: StsEmitCtx): string {
-  let temps = '';
-  let assigns = '';
-  args.forEach((a, i) => {
-    const p = tco.params[i];
-    if (p === undefined) {
-      refuse('tail call arity');
-      return;
+  let out = '';
+  for (const op of scheduleIrTcoMoves(tco.params, args)) {
+    const p = op.param;
+    if (op.k === 'direct') {
+      out += `${ind}${p.name} = ${stsExpr(op.expr, ctx)};\n`;
+    } else if (op.k === 'save_temp') {
+      out += `${ind}const __t${op.slot}: ${stsTy(p.ty, ctx)} = ${stsExpr(op.expr, ctx)};\n`;
+    } else {
+      out += `${ind}${p.name} = __t${op.slot};\n`;
     }
-    if (a.k === 'var' && a.n === p.name) return;
-    temps += `${ind}const __t${i}: ${stsTy(p.ty, ctx)} = ${stsExpr(a, ctx)};\n`;
-    assigns += `${ind}${p.name} = __t${i};\n`;
-  });
-  return `${temps}${assigns}`;
+  }
+  return out;
 }
 
 export function stsStmt(s: Stmt, ind: string, tco: TcoCtx | null, ctx: StsEmitCtx): string {

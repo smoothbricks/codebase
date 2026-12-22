@@ -206,10 +206,8 @@ function list_last(xs_1212: List<number>, def_val_1213: number): number {
       case 'Con': {
         const head_1576: number = xs_1212.head;
         const tail_1577: List<number> = xs_1212.tail;
-        const __t0: List<number> = tail_1577;
-        const __t1: number = head_1576;
-        xs_1212 = __t0;
-        def_val_1213 = __t1;
+        xs_1212 = tail_1577;
+        def_val_1213 = head_1576;
         continue tail;
       }
     }
@@ -247,8 +245,7 @@ function insert_asc(x_1588: number, xs_1589: List<number>): List<number> {
             __trmc_head = __node;
           }
           __trmc_last = __node;
-          const __t1: List<number> = tail_1996;
-          xs_1589 = __t1;
+          xs_1589 = tail_1996;
           continue tail;
         }
       }
@@ -272,10 +269,8 @@ function lpt_free_after(walls_desc_1216: List<number>, free_asc_1217: List<numbe
           case 'Con': {
             const head_1582: number = free_asc_1217.head;
             const tail_1583: List<number> = free_asc_1217.tail;
-            const __t0: List<number> = tail_1581;
-            const __t1: List<number> = insert_asc(nat_add(head_1582, head_1580), tail_1583);
-            walls_desc_1216 = __t0;
-            free_asc_1217 = __t1;
+            walls_desc_1216 = tail_1581;
+            free_asc_1217 = insert_asc(nat_add(head_1582, head_1580), tail_1583);
             continue tail;
           }
         }
@@ -305,10 +300,8 @@ function nat_list_len(xs_722: List<number>): number {
       }
       case 'Con': {
         const tail_1602: List<number> = xs_722.tail;
-        const __t0: List<number> = tail_1602;
-        const __t1: number = nat_add(__acc__, 1);
-        xs_722 = __t0;
-        __acc__ = __t1;
+        xs_722 = tail_1602;
+        __acc__ = nat_add(__acc__, 1);
         continue tail;
       }
     }
@@ -347,12 +340,9 @@ function keeps_finishing_desc_go(
         const head_1975: number = rest_1616.head;
         const tail_1976: List<number> = rest_1616.tail;
         if (ok_1617) {
-          const __t0: List<number> = tail_1976;
-          const __t1: boolean = (hi_1618 > head_1975 ? hi_1618 - head_1975 : 0) <= idle_ms_1619;
-          const __t2: number = head_1975;
-          rest_1616 = __t0;
-          ok_1617 = __t1;
-          hi_1618 = __t2;
+          rest_1616 = tail_1976;
+          ok_1617 = (hi_1618 > head_1975 ? hi_1618 - head_1975 : 0) <= idle_ms_1619;
+          hi_1618 = head_1975;
           continue tail;
         } else {
           return false;
@@ -406,8 +396,7 @@ function insert_desc(x_1631: number, xs_1632: List<number>): List<number> {
             __trmc_head = __node;
           }
           __trmc_last = __node;
-          const __t1: List<number> = tail_1982;
-          xs_1632 = __t1;
+          xs_1632 = tail_1982;
           continue tail;
         }
       }
@@ -435,12 +424,9 @@ function lpt_ends_desc(
           case 'Con': {
             const head_1622: number = free_asc_789.head;
             const tail_1623: List<number> = free_asc_789.tail;
-            const __t0: List<number> = tail_1621;
-            const __t1: List<number> = insert_asc(nat_add(head_1622, head_1620), tail_1623);
-            const __t2: List<number> = insert_desc(nat_add(head_1622, head_1620), acc_desc_790);
-            walls_desc_788 = __t0;
-            free_asc_789 = __t1;
-            acc_desc_790 = __t2;
+            walls_desc_788 = tail_1621;
+            free_asc_789 = insert_asc(nat_add(head_1622, head_1620), tail_1623);
+            acc_desc_790 = insert_desc(nat_add(head_1622, head_1620), acc_desc_790);
             continue tail;
           }
         }
@@ -465,15 +451,12 @@ function find_liveness_go(
         return cur_776;
       } else {
         const __v0: number = nat_add(cur_776, 1);
-        const __t0: number = pred_1288;
-        const __t1: boolean = keeps_finishing_desc(
+        remaining_772 = pred_1288;
+        done_773 = keeps_finishing_desc(
           lpt_ends_desc(walls_desc_774, replicate_zero(__v0 > 1 ? __v0 : 1), NIL),
           idle_ms_775,
         );
-        const __t4: number = nat_add(cur_776, 1);
-        remaining_772 = __t0;
-        done_773 = __t1;
-        cur_776 = __t4;
+        cur_776 = nat_add(cur_776, 1);
         continue tail;
       }
     }
@@ -558,14 +541,10 @@ function find_within_go(
     } else {
       const pred_1244: number = steps_751 - 1;
       if (phase_752) {
-        const __t0: number = pred_1244;
-        const __t1: boolean = false;
-        const __t2: boolean = false;
-        const __t6: number = lpt_makespan(walls_desc_754, cur_756);
-        steps_751 = __t0;
-        phase_752 = __t1;
-        hit_753 = __t2;
-        wall_757 = __t6;
+        steps_751 = pred_1244;
+        phase_752 = false;
+        hit_753 = false;
+        wall_757 = lpt_makespan(walls_desc_754, cur_756);
         continue tail;
       } else {
         if (hit_753) {
@@ -573,20 +552,13 @@ function find_within_go(
         } else {
           const c0__: boolean = !has_best_760;
           const c1__: boolean = c0__ || wall_757 < best_w_759;
-          const __t0: number = pred_1244;
-          const __t1: boolean = wall_757 > target_ms_755;
-          const __t2: boolean = wall_757 <= target_ms_755;
-          const __t5: number = wall_757 <= target_ms_755 ? cur_756 : nat_add(cur_756, 1);
-          const __t7: number = find_within_next_t(c1__, cur_756, best_t_758);
-          const __t8: number = find_within_next_w(c1__, wall_757, best_w_759);
-          const __t9: boolean = true;
-          steps_751 = __t0;
-          phase_752 = __t1;
-          hit_753 = __t2;
-          cur_756 = __t5;
-          best_t_758 = __t7;
-          best_w_759 = __t8;
-          has_best_760 = __t9;
+          steps_751 = pred_1244;
+          phase_752 = wall_757 > target_ms_755;
+          hit_753 = wall_757 <= target_ms_755;
+          best_t_758 = find_within_next_t(c1__, cur_756, best_t_758);
+          cur_756 = wall_757 <= target_ms_755 ? cur_756 : nat_add(cur_756, 1);
+          best_w_759 = find_within_next_w(c1__, wall_757, best_w_759);
+          has_best_760 = true;
           continue tail;
         }
       }
@@ -729,10 +701,8 @@ function place_alone(queue_837: List<Ask>): number {
         const tail_1359: List<Ask> = queue_837.tail;
         const alone_1374: boolean = head_1358.alone;
         if (alone_1374) {
-          const __t0: List<Ask> = tail_1359;
-          const __t1: number = nat_add(__acc__, 1);
-          queue_837 = __t0;
-          __acc__ = __t1;
+          queue_837 = tail_1359;
+          __acc__ = nat_add(__acc__, 1);
           continue tail;
         } else {
           return __acc__;
@@ -756,10 +726,8 @@ function place_leaf(queue_839: List<Ask>): number {
         if (lend_1353) {
           return __acc__;
         } else {
-          const __t0: List<Ask> = tail_1336;
-          const __t1: number = nat_add(__acc__, 1);
-          queue_839 = __t0;
-          __acc__ = __t1;
+          queue_839 = tail_1336;
+          __acc__ = nat_add(__acc__, 1);
           continue tail;
         }
       }
@@ -782,10 +750,8 @@ function place_lend(queue_842: List<Ask>, new_left_843: number): number {
         if (lend_1325 && left_1326 < new_left_843) {
           return __acc__;
         } else {
-          const __t0: List<Ask> = tail_1308;
-          const __t2: number = nat_add(__acc__, 1);
-          queue_842 = __t0;
-          __acc__ = __t2;
+          queue_842 = tail_1308;
+          __acc__ = nat_add(__acc__, 1);
           continue tail;
         }
       }
@@ -905,20 +871,16 @@ function stage_after(
               __trmc_head_0 = __node_0;
             }
             __trmc_last_0 = __node_0;
-            const __t0: List<StageAsk> = tail_1404;
-            const __t1: StageStep = stage_step(
+            rest_881 = tail_1404;
+            st_882 = stage_step(
               head_1403,
               free_slots_883 > slots_1417 ? free_slots_883 - slots_1417 : 0,
               has_mem_884,
               cap_kib_885,
               nat_add(held_kib_886, mem_kib_1418),
             );
-            const __t2: number = free_slots_883 > slots_1417 ? free_slots_883 - slots_1417 : 0;
-            const __t5: number = nat_add(held_kib_886, mem_kib_1418);
-            rest_881 = __t0;
-            st_882 = __t1;
-            free_slots_883 = __t2;
-            held_kib_886 = __t5;
+            free_slots_883 = free_slots_883 > slots_1417 ? free_slots_883 - slots_1417 : 0;
+            held_kib_886 = nat_add(held_kib_886, mem_kib_1418);
             continue tail;
           }
         }
@@ -999,8 +961,7 @@ export function release_holder(
             __trmc_head_3 = __node_3;
           }
           __trmc_last_3 = __node_3;
-          const __t3: List<Holder> = tail_953;
-          hs_511 = __t3;
+          hs_511 = tail_953;
           continue tail;
         }
       }
@@ -1020,8 +981,7 @@ function nat_in(x_1470: number, xs_1471: List<number>): boolean {
         if (x_1470 === head_1691) {
           return true;
         } else {
-          const __t1: List<number> = tail_1692;
-          xs_1471 = __t1;
+          xs_1471 = tail_1692;
           continue tail;
         }
       }
@@ -1041,8 +1001,7 @@ function locks_disjoint(a_238: List<number>, b_239: List<number>): boolean {
         if (nat_in(head_1463, b_239)) {
           return false;
         } else {
-          const __t0: List<number> = tail_1464;
-          a_238 = __t0;
+          a_238 = tail_1464;
           continue tail;
         }
       }
@@ -1344,8 +1303,8 @@ function admit_after(
               }
               case 'WaitMemory': {
                 if (allow_backfill_1532) {
-                  const __t0: List<Ask> = tail_1777;
-                  const __t1: Step = admit_step(
+                  rest_1523 = tail_1777;
+                  st_1524 = admit_step(
                     head_1776,
                     free_1525,
                     has_mem_1526,
@@ -1355,14 +1314,9 @@ function admit_after(
                     active_locks_1530,
                     false,
                   );
-                  const __t8: boolean = false;
-                  const __t9: boolean = true;
-                  const __t10: WaitReason = first_wait(wait_acc_1533, __C_WaitReason_WaitMemory);
-                  rest_1523 = __t0;
-                  st_1524 = __t1;
-                  lendable_1531 = __t8;
-                  allow_backfill_1532 = __t9;
-                  wait_acc_1533 = __t10;
+                  lendable_1531 = false;
+                  allow_backfill_1532 = true;
+                  wait_acc_1533 = first_wait(wait_acc_1533, __C_WaitReason_WaitMemory);
                   continue tail;
                 } else {
                   return {
@@ -1411,8 +1365,8 @@ function admit_after(
             const reason_1780: WaitReason = st_1524.reason;
             const is_lend_1781: boolean = st_1524.is_lend;
             const c0__: boolean = lendable_1531 && is_lend_1781;
-            const __t0: List<Ask> = tail_1777;
-            const __t1: Step = admit_step(
+            rest_1523 = tail_1777;
+            st_1524 = admit_step(
               head_1776,
               free_1525,
               has_mem_1526,
@@ -1422,12 +1376,8 @@ function admit_after(
               active_locks_1530,
               c0__,
             );
-            const __t8: boolean = c0__;
-            const __t10: WaitReason = first_wait(wait_acc_1533, reason_1780);
-            rest_1523 = __t0;
-            st_1524 = __t1;
-            lendable_1531 = __t8;
-            wait_acc_1533 = __t10;
+            lendable_1531 = c0__;
+            wait_acc_1533 = first_wait(wait_acc_1533, reason_1780);
             continue tail;
           }
           case 'Take': {
@@ -1459,8 +1409,8 @@ function admit_after(
                 __trmc_head_0 = __node_0;
               }
               __trmc_last_0 = __node_0;
-              const __t0: List<Ask> = tail_1777;
-              const __t1: Step = admit_step(
+              rest_1523 = tail_1777;
+              st_1524 = admit_step(
                 head_1776,
                 free_1525 > tokens_1884 ? free_1525 - tokens_1884 : 0,
                 has_mem_1526,
@@ -1470,16 +1420,10 @@ function admit_after(
                 list_append_Nat(locks_1887, active_locks_1530),
                 lendable_1531,
               );
-              const __t2: number = free_1525 > tokens_1884 ? free_1525 - tokens_1884 : 0;
-              const __t5: number = nat_add(held_kib_1528, charge_kib_1885);
-              const __t6: number = nat_add(holders_1529, 1);
-              const __t7: List<number> = list_append_Nat(locks_1887, active_locks_1530);
-              rest_1523 = __t0;
-              st_1524 = __t1;
-              free_1525 = __t2;
-              held_kib_1528 = __t5;
-              holders_1529 = __t6;
-              active_locks_1530 = __t7;
+              free_1525 = free_1525 > tokens_1884 ? free_1525 - tokens_1884 : 0;
+              held_kib_1528 = nat_add(held_kib_1528, charge_kib_1885);
+              holders_1529 = nat_add(holders_1529, 1);
+              active_locks_1530 = list_append_Nat(locks_1887, active_locks_1530);
               continue tail;
             }
           }

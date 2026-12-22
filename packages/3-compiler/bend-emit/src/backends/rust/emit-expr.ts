@@ -31,6 +31,15 @@ function rsFormatBorrowedArg(
     return `&(${rsExpr(arg, moveSet, remMoves, scope)})`;
   }
   if (arg.k === 'nil') return '&List::Nil';
+  if (arg.k === 'cons') {
+    const pair = [arg.h, arg.t];
+    const plan = rsTupleEvalOrder(pair, scope.refRoots);
+    if (!plan.reordered) {
+      const h = rsExpr(arg.h, moveSet, remMoves, scope);
+      const t = rsExpr(arg.t, moveSet, remMoves, scope);
+      return `&List::Con(${h}, ${t})`;
+    }
+  }
   if (arg.k === 'var') {
     if (scope.sliceVars.has(arg.n)) return arg.n;
     if (scope.refVars.has(arg.n)) return `&**${arg.n}`;
@@ -105,7 +114,7 @@ export function rsExpr(
         const b = rsExpr(e.b, moveSet, remMoves, scope);
         return `${rtId('list_append')}(${aRef}, ${b})`;
       }
-      const a = e.a.k === 'nil' ? '&List::Nil' : `&*(${rsExpr(e.a, moveSet, remMoves, scope)})`;
+      const a = rsFormatBorrowedArg(e.a, 'list', false, moveSet, remMoves, scope);
       const b = rsExpr(e.b, moveSet, remMoves, scope);
       return `${rtId('list_append')}(${a}, ${b})`;
     }

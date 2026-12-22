@@ -509,10 +509,7 @@ pub fn cls_same(a_161: Cls, b_162: Cls) -> bool {
 
 pub fn hd_cls(h_164: Hd) -> Cls {
     match h_164 {
-        Hd::Hd(_f0__, f1__, _f2__, _f3__) => {
-            let cls_327: Cls = f1__;
-            return cls_327;
-        }
+        Hd::Hd(_f0__, cls_327, _f2__, _f3__) => return cls_327,
     }
 }
 
@@ -525,11 +522,9 @@ fn __ro_cls_all_b<'a>(c_63: Cls, mut hs_64: &'a List<Hd>) -> bool {
                 let head_155: Hd = *h__;
                 let tail_156: &'a List<Hd> = &**t__;
                 match head_155 {
-                    Hd::Hd(_f0__, f1__, _f2__, _f3__) => {
-                        let __rp_1_1: Cls = f1__;
+                    Hd::Hd(_f0__, __rp_1_1, _f2__, _f3__) => {
                         if (c_63 == __rp_1_1) {
-                            let __t1 = tail_156;
-                            hs_64 = __t1;
+                            hs_64 = tail_156;
                             continue;
                         } else {
                             return false;
@@ -557,10 +552,7 @@ pub fn places(s_316: Shr, cap_317: u64) -> u64 {
 
 pub fn hd_share(h_319: Hd) -> Shr {
     match h_319 {
-        Hd::Hd(_f0__, _f1__, f2__, _f3__) => {
-            let share_483: Shr = f2__;
-            return share_483;
-        }
+        Hd::Hd(_f0__, _f1__, share_483, _f3__) => return share_483,
     }
 }
 
@@ -574,12 +566,9 @@ fn __ro_taken<'a>(mut hs_153: &'a List<Hd>, cap_154: u64) -> u64 {
                 let head_312: Hd = *h__;
                 let tail_313: &'a List<Hd> = &**t__;
                 match head_312 {
-                    Hd::Hd(_f0__, _f1__, f2__, _f3__) => {
-                        let __rp_0_2: Shr = f2__;
-                        let __t0 = tail_313;
-                        let __t2 = nat_add(__acc__, places(__rp_0_2, cap_154));
-                        hs_153 = __t0;
-                        __acc__ = __t2;
+                    Hd::Hd(_f0__, _f1__, __rp_0_2, _f3__) => {
+                        hs_153 = tail_313;
+                        __acc__ = nat_add(__acc__, places(__rp_0_2, cap_154));
                         continue;
                     }
                 }
@@ -603,9 +592,8 @@ pub fn excl_ph(ph_25: Ph, cap_26: u64) -> bool {
     let ph_25: &Ph = &ph_25;
     match ph_25 {
         Ph::PhIdle => return true,
-        Ph::PhRun(f0__, _f1__, f2__) => {
+        Ph::PhRun(f0__, _f1__, holders_56) => {
             let cls_54: Cls = *f0__;
-            let holders_56: &Rc<List<Hd>> = f2__;
             return (__ro_cls_all_b(cls_54, &**holders_56) && __ro_fits_b(&**holders_56, cap_26));
         }
     }
@@ -614,14 +602,12 @@ pub fn excl_ph(ph_25: Ph, cap_26: u64) -> bool {
 #[inline]
 fn __ro_excl_b<'a>(l_4: &'a Lg) -> bool {
     match l_4 {
-        Lg::Lg(f0__, _f1__, f2__, _f3__) => {
+        Lg::Lg(f0__, _f1__, phase_21, _f3__) => {
             let cap_19: u64 = *f0__;
-            let phase_21: &'a Ph = f2__;
             match phase_21 {
                 Ph::PhIdle => return true,
-                Ph::PhRun(f0__, _f1__, f2__) => {
+                Ph::PhRun(f0__, _f1__, holders_56_m2) => {
                     let cls_54_m0: Cls = *f0__;
-                    let holders_56_m2: &'a Rc<List<Hd>> = f2__;
                     return (__ro_cls_all_b(cls_54_m0, &**holders_56_m2)
                         && __ro_fits_b(&**holders_56_m2, cap_19));
                 }
@@ -635,38 +621,25 @@ pub fn excl_b(l_4: Lg) -> bool {
 
 pub fn lg(s_6: St) -> Lg {
     match s_6 {
-        St::St(f0__, _f1__, _f2__, _f3__) => {
-            let lg_31: Lg = f0__;
-            return lg_31;
-        }
+        St::St(lg_31, _f1__, _f2__, _f3__) => return lg_31,
     }
 }
 
 pub fn lg_of(o_244: Out) -> Lg {
     match o_244 {
-        Out::Out(f0__, _f1__) => {
-            let lg_420: Lg = f0__;
-            return lg_420;
-        }
+        Out::Out(lg_420, _f1__) => return lg_420,
     }
 }
 
 pub fn fx_of(o_246: Out) -> Rc<List<Fx>> {
     match o_246 {
-        Out::Out(_f0__, f1__) => {
-            let fx_417: Rc<List<Fx>> = f1__;
-            return fx_417;
-        }
+        Out::Out(_f0__, fx_417) => return fx_417,
     }
 }
 
 pub fn step_out(o_84: Out, last_85: u64, now_86: u64) -> St {
     match o_84 {
-        Out::Out(f0__, f1__) => {
-            let __rp_0_0: Lg = f0__;
-            let __rp_0_1: Rc<List<Fx>> = f1__;
-            return St::St(__rp_0_0, last_85, now_86, __rp_0_1);
-        }
+        Out::Out(__rp_0_0, __rp_0_1) => return St::St(__rp_0_0, last_85, now_86, __rp_0_1),
     }
 }
 
@@ -748,8 +721,7 @@ fn __ro_snoc_w<'a>(mut q_472: &'a List<Wt>, x_473: Wt) -> Rc<List<Wt>> {
                 let head_593: Wt = *h__;
                 let tail_594: &'a List<Wt> = &**t__;
                 __trmc_acc.push(head_593);
-                let __t0 = tail_594;
-                q_472 = __t0;
+                q_472 = tail_594;
                 continue;
             }
         }
@@ -830,112 +802,93 @@ pub fn ask_run(
 
 pub fn ask(l_92: Lg, now_93: u64, t_94: u64, c_95: Cls, s_96: Shr) -> Out {
     match l_92 {
-        Lg::Lg(f0__, f1__, f2__, f3__) => {
-            let cap_251: u64 = f0__;
-            let bound_252: u64 = f1__;
-            let phase_253: Ph = f2__;
-            let waiting_254: Rc<List<Wt>> = f3__;
-            match phase_253 {
-                Ph::PhIdle => {
-                    return Out::Out(
-                        Lg::Lg(
-                            cap_251,
-                            bound_252,
-                            Ph::PhRun(
-                                c_95,
-                                Mt::Mt(now_93, 1u64, 0u64),
-                                Rc::new(List::Con(
-                                    Hd::Hd(t_94, c_95, s_96, now_93),
-                                    Rc::new(List::Nil),
-                                )),
-                            ),
-                            waiting_254,
+        Lg::Lg(cap_251, bound_252, phase_253, waiting_254) => match phase_253 {
+            Ph::PhIdle => {
+                return Out::Out(
+                    Lg::Lg(
+                        cap_251,
+                        bound_252,
+                        Ph::PhRun(
+                            c_95,
+                            Mt::Mt(now_93, 1u64, 0u64),
+                            Rc::new(List::Con(
+                                Hd::Hd(t_94, c_95, s_96, now_93),
+                                Rc::new(List::Nil),
+                            )),
                         ),
-                        Rc::new(List::Con(Fx::FxGrant(t_94), Rc::new(List::Nil))),
-                    );
-                }
-                Ph::PhRun(f0__, f1__, f2__) => {
-                    let cls_275: Cls = f0__;
-                    let meta_276: Mt = f1__;
-                    let holders_277: Rc<List<Hd>> = f2__;
-                    match meta_276 {
-                        Mt::Mt(f0__, f1__, f2__) => {
-                            let started_281: u64 = f0__;
-                            let members_282: u64 = f1__;
-                            let evicted_283: u64 = f2__;
-                            match &*waiting_254 {
-                                List::Nil => {
-                                    if (cls_275 == c_95) {
-                                        if __ro_has_room(&*holders_277, s_96, cap_251) {
-                                            return Out::Out(
-                                                Lg::Lg(
-                                                    cap_251,
-                                                    bound_252,
-                                                    Ph::PhRun(
-                                                        cls_275,
-                                                        Mt::Mt(
-                                                            started_281,
-                                                            nat_add(members_282, 1u64),
-                                                            evicted_283,
-                                                        ),
-                                                        Rc::new(List::Con(
-                                                            Hd::Hd(t_94, c_95, s_96, now_93),
-                                                            holders_277,
-                                                        )),
-                                                    ),
-                                                    Rc::new(List::Nil),
-                                                ),
-                                                Rc::new(List::Con(
-                                                    Fx::FxGrant(t_94),
-                                                    Rc::new(List::Nil),
-                                                )),
-                                            );
-                                        } else {
-                                            return Out::Out(
-                                                Lg::Lg(
-                                                    cap_251,
-                                                    bound_252,
-                                                    Ph::PhRun(cls_275, meta_276, holders_277),
-                                                    Rc::new(List::Con(
-                                                        Wt::Wt(t_94, c_95, s_96),
-                                                        Rc::new(List::Nil),
-                                                    )),
-                                                ),
-                                                Rc::new(List::Nil),
-                                            );
-                                        }
-                                    } else {
-                                        return Out::Out(
-                                            Lg::Lg(
-                                                cap_251,
-                                                bound_252,
-                                                Ph::PhRun(cls_275, meta_276, holders_277),
-                                                Rc::new(List::Con(
-                                                    Wt::Wt(t_94, c_95, s_96),
-                                                    Rc::new(List::Nil),
-                                                )),
+                        waiting_254,
+                    ),
+                    Rc::new(List::Con(Fx::FxGrant(t_94), Rc::new(List::Nil))),
+                );
+            }
+            Ph::PhRun(cls_275, meta_276, holders_277) => match meta_276 {
+                Mt::Mt(started_281, members_282, evicted_283) => match &*waiting_254 {
+                    List::Nil => {
+                        if (cls_275 == c_95) {
+                            if __ro_has_room(&*holders_277, s_96, cap_251) {
+                                return Out::Out(
+                                    Lg::Lg(
+                                        cap_251,
+                                        bound_252,
+                                        Ph::PhRun(
+                                            cls_275,
+                                            Mt::Mt(
+                                                started_281,
+                                                nat_add(members_282, 1u64),
+                                                evicted_283,
                                             ),
-                                            Rc::new(List::Nil),
-                                        );
-                                    }
-                                }
-                                List::Con(_h__, _t__) => {
-                                    return Out::Out(
-                                        Lg::Lg(
-                                            cap_251,
-                                            bound_252,
-                                            Ph::PhRun(cls_275, meta_276, holders_277),
-                                            __ro_snoc_w(&*waiting_254, Wt::Wt(t_94, c_95, s_96)),
+                                            Rc::new(List::Con(
+                                                Hd::Hd(t_94, c_95, s_96, now_93),
+                                                holders_277,
+                                            )),
                                         ),
                                         Rc::new(List::Nil),
-                                    );
-                                }
+                                    ),
+                                    Rc::new(List::Con(Fx::FxGrant(t_94), Rc::new(List::Nil))),
+                                );
+                            } else {
+                                return Out::Out(
+                                    Lg::Lg(
+                                        cap_251,
+                                        bound_252,
+                                        Ph::PhRun(cls_275, meta_276, holders_277),
+                                        Rc::new(List::Con(
+                                            Wt::Wt(t_94, c_95, s_96),
+                                            Rc::new(List::Nil),
+                                        )),
+                                    ),
+                                    Rc::new(List::Nil),
+                                );
                             }
+                        } else {
+                            return Out::Out(
+                                Lg::Lg(
+                                    cap_251,
+                                    bound_252,
+                                    Ph::PhRun(cls_275, meta_276, holders_277),
+                                    Rc::new(List::Con(
+                                        Wt::Wt(t_94, c_95, s_96),
+                                        Rc::new(List::Nil),
+                                    )),
+                                ),
+                                Rc::new(List::Nil),
+                            );
                         }
                     }
-                }
-            }
-        }
+                    List::Con(_h__, _t__) => {
+                        return Out::Out(
+                            Lg::Lg(
+                                cap_251,
+                                bound_252,
+                                Ph::PhRun(cls_275, meta_276, holders_277),
+                                __ro_snoc_w(&*waiting_254, Wt::Wt(t_94, c_95, s_96)),
+                            ),
+                            Rc::new(List::Nil),
+                        );
+                    }
+                },
+            },
+        },
     }
 }
 
@@ -951,28 +904,19 @@ pub fn adm_members(a_962: Adm) -> u64 {
 
 pub fn adm_holders(a_964: Adm) -> Rc<List<Hd>> {
     match a_964 {
-        Adm::Adm(f0__, _f1__, _f2__, _f3__) => {
-            let holders_1074: Rc<List<Hd>> = f0__;
-            return holders_1074;
-        }
+        Adm::Adm(holders_1074, _f1__, _f2__, _f3__) => return holders_1074,
     }
 }
 
 pub fn adm_rest(a_966: Adm) -> Rc<List<Wt>> {
     match a_966 {
-        Adm::Adm(_f0__, _f1__, f2__, _f3__) => {
-            let rest_1068: Rc<List<Wt>> = f2__;
-            return rest_1068;
-        }
+        Adm::Adm(_f0__, _f1__, rest_1068, _f3__) => return rest_1068,
     }
 }
 
 pub fn adm_fx(a_968: Adm) -> Rc<List<Fx>> {
     match a_968 {
-        Adm::Adm(_f0__, _f1__, _f2__, f3__) => {
-            let fx_1061: Rc<List<Fx>> = f3__;
-            return fx_1061;
-        }
+        Adm::Adm(_f0__, _f1__, _f2__, fx_1061) => return fx_1061,
     }
 }
 
@@ -985,11 +929,7 @@ pub fn admit_out(
     a_864: Adm,
 ) -> Out {
     match a_864 {
-        Adm::Adm(f0__, f1__, f2__, f3__) => {
-            let __rp_0_0: Rc<List<Hd>> = f0__;
-            let __rp_0_1: u64 = f1__;
-            let __rp_0_2: Rc<List<Wt>> = f2__;
-            let __rp_0_3: Rc<List<Fx>> = f3__;
+        Adm::Adm(__rp_0_0, __rp_0_1, __rp_0_2, __rp_0_3) => {
             return Out::Out(
                 Lg::Lg(
                     cap_859,
@@ -1005,11 +945,7 @@ pub fn admit_out(
 
 pub fn admit_skip(w_983: Wt, a_984: Adm) -> Adm {
     match a_984 {
-        Adm::Adm(f0__, f1__, f2__, f3__) => {
-            let __rp_0_0: Rc<List<Hd>> = f0__;
-            let __rp_0_1: u64 = f1__;
-            let __rp_0_2: Rc<List<Wt>> = f2__;
-            let __rp_0_3: Rc<List<Fx>> = f3__;
+        Adm::Adm(__rp_0_0, __rp_0_1, __rp_0_2, __rp_0_3) => {
             return Adm::Adm(
                 __rp_0_0,
                 __rp_0_1,
@@ -1022,10 +958,7 @@ pub fn admit_skip(w_983: Wt, a_984: Adm) -> Adm {
 
 pub fn wt_cls(w_373: Wt) -> Cls {
     match w_373 {
-        Wt::Wt(_f0__, f1__, _f2__) => {
-            let cls_542: Cls = f1__;
-            return cls_542;
-        }
+        Wt::Wt(_f0__, cls_542, _f2__) => return cls_542,
     }
 }
 
@@ -1036,10 +969,7 @@ fn __ro_head_adm<'a>(c_885: Cls, ws_886: &'a List<Wt>) -> bool {
         List::Con(h__, _t__) => {
             let head_1101: Wt = *h__;
             match head_1101 {
-                Wt::Wt(_f0__, f1__, _f2__) => {
-                    let __rp_0_1: Cls = f1__;
-                    return (c_885 == __rp_0_1);
-                }
+                Wt::Wt(_f0__, __rp_0_1, _f2__) => return (c_885 == __rp_0_1),
             }
         }
     }
@@ -1050,10 +980,7 @@ pub fn head_adm(c_885: Cls, ws_886: Rc<List<Wt>>) -> bool {
 
 pub fn wt_share(w_1100: Wt) -> Shr {
     match w_1100 {
-        Wt::Wt(_f0__, _f1__, f2__) => {
-            let share_1111: Shr = f2__;
-            return share_1111;
-        }
+        Wt::Wt(_f0__, _f1__, share_1111) => return share_1111,
     }
 }
 
@@ -1064,10 +991,7 @@ fn __ro_head_room<'a>(hs_890: &'a List<Hd>, ws_891: &'a List<Wt>, cap_892: u64) 
         List::Con(h__, _t__) => {
             let head_1094: Wt = *h__;
             match head_1094 {
-                Wt::Wt(_f0__, _f1__, f2__) => {
-                    let __rp_0_2: Shr = f2__;
-                    return __ro_has_room(hs_890, __rp_0_2, cap_892);
-                }
+                Wt::Wt(_f0__, _f1__, __rp_0_2) => return __ro_has_room(hs_890, __rp_0_2, cap_892),
             }
         }
     }
@@ -1092,8 +1016,7 @@ fn __ro_snoc_f<'a>(mut q_784: &'a List<Fx>, x_785: Fx) -> Rc<List<Fx>> {
                 let head_920: Fx = *h__;
                 let tail_921: &'a List<Fx> = &**t__;
                 __trmc_acc.push(head_920);
-                let __t0 = tail_921;
-                q_784 = __t0;
+                q_784 = tail_921;
                 continue;
             }
         }
@@ -1129,10 +1052,7 @@ pub fn admit(
                 let head_973: Wt = *h__;
                 let tail_974: &Rc<List<Wt>> = t__;
                 match head_973 {
-                    Wt::Wt(f0__, f1__, f2__) => {
-                        let ticket_978: u64 = f0__;
-                        let cls_979: Cls = f1__;
-                        let share_980: Shr = f2__;
+                    Wt::Wt(ticket_978, cls_979, share_980) => {
                         if adm_881 {
                             if room_882 {
                                 let c0__: Rc<List<Hd>> = Rc::new(List::Con(
@@ -1140,17 +1060,12 @@ pub fn admit(
                                     hs_878,
                                 ));
                                 let __t0 = tail_974;
-                                let __t5 = nat_add(m_879, 1u64);
-                                let __t6 = __ro_snoc_f(&*fx_880, Fx::FxGrant(ticket_978));
-                                let __t7 = __ro_head_adm(c_875, &**tail_974);
-                                let __t8 = __ro_head_room(&*c0__, &**tail_974, cap_876);
-                                let __t4 = c0__;
+                                m_879 = nat_add(m_879, 1u64);
+                                fx_880 = __ro_snoc_f(&*fx_880, Fx::FxGrant(ticket_978));
+                                adm_881 = __ro_head_adm(c_875, &**tail_974);
+                                room_882 = __ro_head_room(&*c0__, &**tail_974, cap_876);
+                                hs_878 = c0__;
                                 ws_874 = __t0;
-                                m_879 = __t5;
-                                fx_880 = __t6;
-                                adm_881 = __t7;
-                                room_882 = __t8;
-                                hs_878 = __t4;
                                 continue;
                             } else {
                                 let mut __list_2 = ws_874.clone();
@@ -1162,11 +1077,9 @@ pub fn admit(
                         } else {
                             __trmc_h_2.push(head_973);
                             let __t0 = tail_974;
-                            let __t7 = __ro_head_adm(c_875, &**tail_974);
-                            let __t8 = __ro_head_room(&*hs_878, &**tail_974, cap_876);
+                            adm_881 = __ro_head_adm(c_875, &**tail_974);
+                            room_882 = __ro_head_room(&*hs_878, &**tail_974, cap_876);
                             ws_874 = __t0;
-                            adm_881 = __t7;
-                            room_882 = __t8;
                             continue;
                         }
                     }
@@ -1247,10 +1160,7 @@ pub fn monus(a_118: u64, b_119: u64) -> u64 {
 
 pub fn end_fx(c_789: Cls, mt_790: Mt, now_791: u64) -> Fx {
     match mt_790 {
-        Mt::Mt(f0__, f1__, f2__) => {
-            let started_927: u64 = f0__;
-            let members_928: u64 = f1__;
-            let evicted_929: u64 = f2__;
+        Mt::Mt(started_927, members_928, evicted_929) => {
             return Fx::FxEnd(
                 c_789,
                 nat_sub(now_791, started_927),
@@ -1273,10 +1183,7 @@ pub fn settle_live(
     other_waits_811: bool,
 ) -> Out {
     match mt_806 {
-        Mt::Mt(f0__, f1__, f2__) => {
-            let started_838: u64 = f0__;
-            let members_839: u64 = f1__;
-            let evicted_840: u64 = f2__;
+        Mt::Mt(started_838, members_839, evicted_840) => {
             if other_waits_811 {
                 return Out::Out(
                     Lg::Lg(
@@ -1328,10 +1235,7 @@ pub fn settle_run(
 ) -> Out {
     match &*hs_683 {
         List::Nil => match mt_682 {
-            Mt::Mt(f0__, f1__, f2__) => {
-                let __rp_6_0: u64 = f0__;
-                let __rp_6_1: u64 = f1__;
-                let __rp_6_2: u64 = f2__;
+            Mt::Mt(__rp_6_0, __rp_6_1, __rp_6_2) => {
                 let __it_0: Rc<List<Fx>> = __ro_snoc_f(
                     &*fx_686,
                     Fx::FxEnd(pc_681, nat_sub(now_685, __rp_6_0), __rp_6_1, __rp_6_2),
@@ -1363,10 +1267,7 @@ pub fn settle_run(
             }
         },
         List::Con(_h__, _t__) => match mt_682 {
-            Mt::Mt(f0__, f1__, f2__) => {
-                let started_838_m3: u64 = f0__;
-                let members_839_m4: u64 = f1__;
-                let evicted_840_m5: u64 = f2__;
+            Mt::Mt(started_838_m3, members_839_m4, evicted_840_m5) => {
                 if other_waits_687 {
                     return Out::Out(
                         Lg::Lg(
@@ -1430,13 +1331,11 @@ fn __ro_any_cls<'a>(c_205: Cls, mut ws_206: &'a List<Wt>) -> bool {
                 let head_364: Wt = *h__;
                 let tail_365: &'a List<Wt> = &**t__;
                 match head_364 {
-                    Wt::Wt(_f0__, f1__, _f2__) => {
-                        let __rp_1_1: Cls = f1__;
+                    Wt::Wt(_f0__, __rp_1_1, _f2__) => {
                         if (c_205 == __rp_1_1) {
                             return true;
                         } else {
-                            let __t1 = tail_365;
-                            ws_206 = __t1;
+                            ws_206 = tail_365;
                             continue;
                         }
                     }
@@ -1451,128 +1350,100 @@ pub fn any_cls(c_205: Cls, ws_206: Rc<List<Wt>>) -> bool {
 
 pub fn settle(l_379: Lg, now_380: u64, fx_381: Rc<List<Fx>>) -> Out {
     match l_379 {
-        Lg::Lg(f0__, f1__, f2__, f3__) => {
-            let cap_654: u64 = f0__;
-            let bound_655: u64 = f1__;
-            let phase_656: Ph = f2__;
-            let waiting_657: Rc<List<Wt>> = f3__;
-            match phase_656 {
-                Ph::PhIdle => {
-                    return Out::Out(Lg::Lg(cap_654, bound_655, Ph::PhIdle, waiting_657), fx_381);
-                }
-                Ph::PhRun(f0__, f1__, f2__) => {
-                    let cls_667: Cls = f0__;
-                    let meta_668: Mt = f1__;
-                    let holders_669: Rc<List<Hd>> = f2__;
-                    let c0__: Cls = other(cls_667);
-                    let __it_0: bool = __ro_any_cls(c0__, &*waiting_657);
-                    match &*holders_669 {
-                        List::Nil => match meta_668 {
-                            Mt::Mt(f0__, f1__, f2__) => {
-                                let __rp_9_0: u64 = f0__;
-                                let __rp_9_1: u64 = f1__;
-                                let __rp_9_2: u64 = f2__;
-                                let __it_0_m1: Rc<List<Fx>> = __ro_snoc_f(
-                                    &*fx_381,
-                                    Fx::FxEnd(
-                                        cls_667,
-                                        nat_sub(now_380, __rp_9_0),
-                                        __rp_9_1,
-                                        __rp_9_2,
-                                    ),
-                                );
-                                match &*waiting_657 {
-                                    List::Nil => {
-                                        return Out::Out(
-                                            Lg::Lg(
-                                                cap_654,
-                                                bound_655,
-                                                Ph::PhIdle,
-                                                Rc::new(List::Nil),
-                                            ),
+        Lg::Lg(cap_654, bound_655, phase_656, waiting_657) => match phase_656 {
+            Ph::PhIdle => {
+                return Out::Out(Lg::Lg(cap_654, bound_655, Ph::PhIdle, waiting_657), fx_381);
+            }
+            Ph::PhRun(cls_667, meta_668, holders_669) => {
+                let c0__: Cls = other(cls_667);
+                let __it_0: bool = __ro_any_cls(c0__, &*waiting_657);
+                match &*holders_669 {
+                    List::Nil => match meta_668 {
+                        Mt::Mt(__rp_9_0, __rp_9_1, __rp_9_2) => {
+                            let __it_0_m1: Rc<List<Fx>> = __ro_snoc_f(
+                                &*fx_381,
+                                Fx::FxEnd(cls_667, nat_sub(now_380, __rp_9_0), __rp_9_1, __rp_9_2),
+                            );
+                            match &*waiting_657 {
+                                List::Nil => {
+                                    return Out::Out(
+                                        Lg::Lg(cap_654, bound_655, Ph::PhIdle, Rc::new(List::Nil)),
+                                        __it_0_m1,
+                                    );
+                                }
+                                List::Con(_h__, _t__) => {
+                                    if __it_0 {
+                                        return settle_start(
+                                            cap_654,
+                                            bound_655,
+                                            c0__,
+                                            waiting_657,
+                                            now_380,
+                                            __it_0_m1,
+                                        );
+                                    } else {
+                                        return settle_start(
+                                            cap_654,
+                                            bound_655,
+                                            cls_667,
+                                            waiting_657,
+                                            now_380,
                                             __it_0_m1,
                                         );
                                     }
-                                    List::Con(_h__, _t__) => {
-                                        if __it_0 {
-                                            return settle_start(
-                                                cap_654,
-                                                bound_655,
-                                                c0__,
-                                                waiting_657,
-                                                now_380,
-                                                __it_0_m1,
-                                            );
-                                        } else {
-                                            return settle_start(
-                                                cap_654,
-                                                bound_655,
-                                                cls_667,
-                                                waiting_657,
-                                                now_380,
-                                                __it_0_m1,
-                                            );
-                                        }
-                                    }
                                 }
                             }
-                        },
-                        List::Con(_h__, _t__) => match meta_668 {
-                            Mt::Mt(f0__, f1__, f2__) => {
-                                let started_838_m3_m6: u64 = f0__;
-                                let members_839_m4_m7: u64 = f1__;
-                                let evicted_840_m5_m8: u64 = f2__;
-                                if __it_0 {
-                                    return Out::Out(
-                                        Lg::Lg(
-                                            cap_654,
-                                            bound_655,
-                                            Ph::PhRun(cls_667, meta_668, holders_669),
-                                            waiting_657,
-                                        ),
-                                        fx_381,
-                                    );
-                                } else {
-                                    return admit_out(
+                        }
+                    },
+                    List::Con(_h__, _t__) => match meta_668 {
+                        Mt::Mt(started_838_m3_m6, members_839_m4_m7, evicted_840_m5_m8) => {
+                            if __it_0 {
+                                return Out::Out(
+                                    Lg::Lg(
                                         cap_654,
                                         bound_655,
-                                        cls_667,
-                                        started_838_m3_m6,
-                                        evicted_840_m5_m8,
-                                        {
-                                            let __hoist_1__ = cls_667;
-                                            let __hoist_2__ = cap_654;
-                                            let __hoist_3__ = now_380;
-                                            let __hoist_5__ = members_839_m4_m7;
-                                            let __hoist_6__ = fx_381;
-                                            let __hoist_7__ = __ro_head_adm(cls_667, &*waiting_657);
-                                            let __hoist_8__ = __ro_head_room(
-                                                &*holders_669,
-                                                &*waiting_657,
-                                                cap_654,
-                                            );
-                                            let __hoist_0__ = waiting_657;
-                                            let __hoist_4__ = holders_669;
-                                            admit(
-                                                __hoist_0__,
-                                                __hoist_1__,
-                                                __hoist_2__,
-                                                __hoist_3__,
-                                                __hoist_4__,
-                                                __hoist_5__,
-                                                __hoist_6__,
-                                                __hoist_7__,
-                                                __hoist_8__,
-                                            )
-                                        },
-                                    );
-                                }
+                                        Ph::PhRun(cls_667, meta_668, holders_669),
+                                        waiting_657,
+                                    ),
+                                    fx_381,
+                                );
+                            } else {
+                                return admit_out(
+                                    cap_654,
+                                    bound_655,
+                                    cls_667,
+                                    started_838_m3_m6,
+                                    evicted_840_m5_m8,
+                                    {
+                                        let __hoist_1__ = cls_667;
+                                        let __hoist_2__ = cap_654;
+                                        let __hoist_3__ = now_380;
+                                        let __hoist_5__ = members_839_m4_m7;
+                                        let __hoist_6__ = fx_381;
+                                        let __hoist_7__ = __ro_head_adm(cls_667, &*waiting_657);
+                                        let __hoist_8__ =
+                                            __ro_head_room(&*holders_669, &*waiting_657, cap_654);
+                                        let __hoist_0__ = waiting_657;
+                                        let __hoist_4__ = holders_669;
+                                        admit(
+                                            __hoist_0__,
+                                            __hoist_1__,
+                                            __hoist_2__,
+                                            __hoist_3__,
+                                            __hoist_4__,
+                                            __hoist_5__,
+                                            __hoist_6__,
+                                            __hoist_7__,
+                                            __hoist_8__,
+                                        )
+                                    },
+                                );
                             }
-                        },
-                    }
+                        }
+                    },
                 }
             }
-        }
+        },
     }
 }
 
@@ -1590,10 +1461,7 @@ pub fn same(a_408: u64, b_409: u64) -> bool {
 
 pub fn wt_ticket(w_411: Wt) -> u64 {
     match w_411 {
-        Wt::Wt(f0__, _f1__, _f2__) => {
-            let ticket_765: u64 = f0__;
-            return ticket_765;
-        }
+        Wt::Wt(ticket_765, _f1__, _f2__) => return ticket_765,
     }
 }
 
@@ -1613,8 +1481,7 @@ fn __ro_rm_w<'a>(t_388: u64, mut ws_389: &'a List<Wt>) -> Rc<List<Wt>> {
                 let head_578: Wt = *h__;
                 let tail_579: &'a Rc<List<Wt>> = t__;
                 match head_578 {
-                    Wt::Wt(f0__, _f1__, _f2__) => {
-                        let __rp_1_0: u64 = f0__;
+                    Wt::Wt(__rp_1_0, _f1__, _f2__) => {
                         if (t_388 == __rp_1_0) {
                             let mut __res: Rc<List<Wt>> = tail_579.clone();
                             while let Some(__h) = __trmc_acc.pop() {
@@ -1623,8 +1490,7 @@ fn __ro_rm_w<'a>(t_388: u64, mut ws_389: &'a List<Wt>) -> Rc<List<Wt>> {
                             return __res;
                         } else {
                             __trmc_acc.push(head_578);
-                            let __t1 = &**tail_579;
-                            ws_389 = __t1;
+                            ws_389 = &**tail_579;
                             continue;
                         }
                     }
@@ -1647,10 +1513,7 @@ pub fn rm_h_if(h_826: Hd, r_827: Rc<List<Hd>>, rec_828: Rc<List<Hd>>, b_829: boo
 
 pub fn hd_ticket(h_719: Hd) -> u64 {
     match h_719 {
-        Hd::Hd(f0__, _f1__, _f2__, _f3__) => {
-            let ticket_945: u64 = f0__;
-            return ticket_945;
-        }
+        Hd::Hd(ticket_945, _f1__, _f2__, _f3__) => return ticket_945,
     }
 }
 
@@ -1670,8 +1533,7 @@ fn __ro_rm_h<'a>(t_742: u64, mut hs_743: &'a List<Hd>) -> Rc<List<Hd>> {
                 let head_820: Hd = *h__;
                 let tail_821: &'a Rc<List<Hd>> = t__;
                 match head_820 {
-                    Hd::Hd(f0__, _f1__, _f2__, _f3__) => {
-                        let __rp_1_0: u64 = f0__;
+                    Hd::Hd(__rp_1_0, _f1__, _f2__, _f3__) => {
                         if (t_742 == __rp_1_0) {
                             let mut __res: Rc<List<Hd>> = tail_821.clone();
                             while let Some(__h) = __trmc_acc.pop() {
@@ -1680,8 +1542,7 @@ fn __ro_rm_h<'a>(t_742: u64, mut hs_743: &'a List<Hd>) -> Rc<List<Hd>> {
                             return __res;
                         } else {
                             __trmc_acc.push(head_820);
-                            let __t1 = &**tail_821;
-                            hs_743 = __t1;
+                            hs_743 = &**tail_821;
                             continue;
                         }
                     }
@@ -1738,13 +1599,11 @@ fn __ro_has_h<'a>(t_576: u64, mut hs_577: &'a List<Hd>) -> bool {
                 let head_753: Hd = *h__;
                 let tail_754: &'a List<Hd> = &**t__;
                 match head_753 {
-                    Hd::Hd(f0__, _f1__, _f2__, _f3__) => {
-                        let __rp_1_0: u64 = f0__;
+                    Hd::Hd(__rp_1_0, _f1__, _f2__, _f3__) => {
                         if (t_576 == __rp_1_0) {
                             return true;
                         } else {
-                            let __t1 = tail_754;
-                            hs_577 = __t1;
+                            hs_577 = tail_754;
                             continue;
                         }
                     }
@@ -1772,10 +1631,7 @@ pub fn leave_h(
                 Rc::new(List::Nil),
             );
         }
-        Ph::PhRun(f0__, f1__, f2__) => {
-            let cls_553: Cls = f0__;
-            let meta_554: Mt = f1__;
-            let holders_555: Rc<List<Hd>> = f2__;
+        Ph::PhRun(cls_553, meta_554, holders_555) => {
             if __ro_has_h(t_401, &*holders_555) {
                 return settle(
                     Lg::Lg(
@@ -1825,10 +1681,7 @@ pub fn leave_w(
                     Rc::new(List::Nil),
                 );
             }
-            Ph::PhRun(f0__, f1__, f2__) => {
-                let cls_553_m0: Cls = f0__;
-                let meta_554_m1: Mt = f1__;
-                let holders_555_m2: Rc<List<Hd>> = f2__;
+            Ph::PhRun(cls_553_m0, meta_554_m1, holders_555_m2) => {
                 if __ro_has_h(t_229, &*holders_555_m2) {
                     return settle(
                         Lg::Lg(
@@ -1865,13 +1718,11 @@ fn __ro_has_w<'a>(t_233: u64, mut ws_234: &'a List<Wt>) -> bool {
                 let head_402: Wt = *h__;
                 let tail_403: &'a List<Wt> = &**t__;
                 match head_402 {
-                    Wt::Wt(f0__, _f1__, _f2__) => {
-                        let __rp_1_0: u64 = f0__;
+                    Wt::Wt(__rp_1_0, _f1__, _f2__) => {
                         if (t_233 == __rp_1_0) {
                             return true;
                         } else {
-                            let __t1 = tail_403;
-                            ws_234 = __t1;
+                            ws_234 = tail_403;
                             continue;
                         }
                     }
@@ -1886,11 +1737,7 @@ pub fn has_w(t_233: u64, ws_234: Rc<List<Wt>>) -> bool {
 
 pub fn leave(l_113: Lg, now_114: u64, t_115: u64) -> Out {
     match l_113 {
-        Lg::Lg(f0__, f1__, f2__, f3__) => {
-            let cap_213: u64 = f0__;
-            let bound_214: u64 = f1__;
-            let phase_215: Ph = f2__;
-            let waiting_216: Rc<List<Wt>> = f3__;
+        Lg::Lg(cap_213, bound_214, phase_215, waiting_216) => {
             if __ro_has_w(t_115, &*waiting_216) {
                 return settle(
                     Lg::Lg(
@@ -1910,10 +1757,7 @@ pub fn leave(l_113: Lg, now_114: u64, t_115: u64) -> Out {
                             Rc::new(List::Nil),
                         );
                     }
-                    Ph::PhRun(f0__, f1__, f2__) => {
-                        let cls_553_m0_m1: Cls = f0__;
-                        let meta_554_m1_m2: Mt = f1__;
-                        let holders_555_m2_m3: Rc<List<Hd>> = f2__;
+                    Ph::PhRun(cls_553_m0_m1, meta_554_m1_m2, holders_555_m2_m3) => {
                         if __ro_has_h(t_115, &*holders_555_m2_m3) {
                             return settle(
                                 Lg::Lg(
@@ -1959,19 +1803,13 @@ pub fn ev_count(e_505: Ev) -> u64 {
 
 pub fn ev_keep(e_507: Ev) -> Rc<List<Hd>> {
     match e_507 {
-        Ev::Ev(f0__, _f1__, _f2__) => {
-            let keep_700: Rc<List<Hd>> = f0__;
-            return keep_700;
-        }
+        Ev::Ev(keep_700, _f1__, _f2__) => return keep_700,
     }
 }
 
 pub fn ev_fx(e_509: Ev) -> Rc<List<Fx>> {
     match e_509 {
-        Ev::Ev(_f0__, _f1__, f2__) => {
-            let fx_696: Rc<List<Fx>> = f2__;
-            return fx_696;
-        }
+        Ev::Ev(_f0__, _f1__, fx_696) => return fx_696,
     }
 }
 
@@ -1985,73 +1823,52 @@ pub fn expire_go(
     e_352: Ev,
 ) -> Out {
     match mt_349 {
-        Mt::Mt(f0__, f1__, f2__) => {
-            let started_488: u64 = f0__;
-            let members_489: u64 = f1__;
-            let evicted_490: u64 = f2__;
-            match e_352 {
-                Ev::Ev(f0__, f1__, f2__) => {
-                    let __rp_0_0: Rc<List<Hd>> = f0__;
-                    let __rp_0_1: u64 = f1__;
-                    let __rp_0_2: Rc<List<Fx>> = f2__;
-                    return settle(
-                        Lg::Lg(
-                            cap_346,
-                            bound_347,
-                            Ph::PhRun(
-                                pc_348,
-                                Mt::Mt(started_488, members_489, nat_add(evicted_490, __rp_0_1)),
-                                __rp_0_0,
-                            ),
-                            ws_350,
+        Mt::Mt(started_488, members_489, evicted_490) => match e_352 {
+            Ev::Ev(__rp_0_0, __rp_0_1, __rp_0_2) => {
+                return settle(
+                    Lg::Lg(
+                        cap_346,
+                        bound_347,
+                        Ph::PhRun(
+                            pc_348,
+                            Mt::Mt(started_488, members_489, nat_add(evicted_490, __rp_0_1)),
+                            __rp_0_0,
                         ),
-                        now_351,
-                        __rp_0_2,
-                    );
-                }
+                        ws_350,
+                    ),
+                    now_351,
+                    __rp_0_2,
+                );
             }
-        }
+        },
     }
 }
 
 pub fn hd_granted(h_537: Hd) -> u64 {
     match h_537 {
-        Hd::Hd(_f0__, _f1__, _f2__, f3__) => {
-            let granted_819: u64 = f3__;
-            return granted_819;
-        }
+        Hd::Hd(_f0__, _f1__, _f2__, granted_819) => return granted_819,
     }
 }
 
 pub fn evict_if(h_521: Hd, c_522: Cls, o_523: Cls, now_524: u64, r_525: Ev, b_526: bool) -> Ev {
     if b_526 {
         match r_525 {
-            Ev::Ev(f0__, f1__, f2__) => {
-                let __rp_1_0: Rc<List<Hd>> = f0__;
-                let __rp_1_1: u64 = f1__;
-                let __rp_1_2: Rc<List<Fx>> = f2__;
-                match h_521 {
-                    Hd::Hd(f0__, _f1__, _f2__, f3__) => {
-                        let __rp_0_0: u64 = f0__;
-                        let __rp_0_3: u64 = f3__;
-                        return Ev::Ev(
-                            __rp_1_0,
-                            nat_add(__rp_1_1, 1u64),
-                            Rc::new(List::Con(
-                                Fx::FxEvict(__rp_0_0, c_522, nat_sub(now_524, __rp_0_3), o_523),
-                                __rp_1_2,
-                            )),
-                        );
-                    }
+            Ev::Ev(__rp_1_0, __rp_1_1, __rp_1_2) => match h_521 {
+                Hd::Hd(__rp_0_0, _f1__, _f2__, __rp_0_3) => {
+                    return Ev::Ev(
+                        __rp_1_0,
+                        nat_add(__rp_1_1, 1u64),
+                        Rc::new(List::Con(
+                            Fx::FxEvict(__rp_0_0, c_522, nat_sub(now_524, __rp_0_3), o_523),
+                            __rp_1_2,
+                        )),
+                    );
                 }
-            }
+            },
         }
     } else {
         match r_525 {
-            Ev::Ev(f0__, f1__, f2__) => {
-                let __rp_2_0: Rc<List<Hd>> = f0__;
-                let __rp_2_1: u64 = f1__;
-                let __rp_2_2: Rc<List<Fx>> = f2__;
+            Ev::Ev(__rp_2_0, __rp_2_1, __rp_2_2) => {
                 return Ev::Ev(Rc::new(List::Con(h_521, __rp_2_0)), __rp_2_1, __rp_2_2);
             }
         }
@@ -2086,9 +1903,7 @@ fn __ro_evict<'a>(
                 let head_513: Hd = *h__;
                 let tail_514: &'a List<Hd> = &**t__;
                 match head_513 {
-                    Hd::Hd(f0__, _f1__, _f2__, f3__) => {
-                        let __rp_3_0: u64 = f0__;
-                        let __rp_3_3: u64 = f3__;
+                    Hd::Hd(__rp_3_0, _f1__, _f2__, __rp_3_3) => {
                         if (bound_361 <= nat_sub(now_362, __rp_3_3)) {
                             __trmc_h_2.push(Fx::FxEvict(
                                 __rp_3_0,
@@ -2097,13 +1912,11 @@ fn __ro_evict<'a>(
                                 o_360,
                             ));
                             __trmc_a_1 = nat_add(__trmc_a_1, 1u64);
-                            let __t0 = tail_514;
-                            hs_358 = __t0;
+                            hs_358 = tail_514;
                             continue;
                         } else {
                             __trmc_h_0.push(head_513);
-                            let __t0 = tail_514;
-                            hs_358 = __t0;
+                            hs_358 = tail_514;
                             continue;
                         }
                     }
@@ -2129,36 +1942,28 @@ pub fn expire_run(
     if waits_202 {
         let __it_0: Ev = __ro_evict(&*hs_199, pc_197, other(pc_197), bound_196, now_201);
         match mt_198 {
-            Mt::Mt(f0__, f1__, f2__) => {
-                let started_488_m1: u64 = f0__;
-                let members_489_m2: u64 = f1__;
-                let evicted_490_m3: u64 = f2__;
-                match __it_0 {
-                    Ev::Ev(f0__, f1__, f2__) => {
-                        let __rp_4_0: Rc<List<Hd>> = f0__;
-                        let __rp_4_1: u64 = f1__;
-                        let __rp_4_2: Rc<List<Fx>> = f2__;
-                        return settle(
-                            Lg::Lg(
-                                cap_195,
-                                bound_196,
-                                Ph::PhRun(
-                                    pc_197,
-                                    Mt::Mt(
-                                        started_488_m1,
-                                        members_489_m2,
-                                        nat_add(evicted_490_m3, __rp_4_1),
-                                    ),
-                                    __rp_4_0,
+            Mt::Mt(started_488_m1, members_489_m2, evicted_490_m3) => match __it_0 {
+                Ev::Ev(__rp_4_0, __rp_4_1, __rp_4_2) => {
+                    return settle(
+                        Lg::Lg(
+                            cap_195,
+                            bound_196,
+                            Ph::PhRun(
+                                pc_197,
+                                Mt::Mt(
+                                    started_488_m1,
+                                    members_489_m2,
+                                    nat_add(evicted_490_m3, __rp_4_1),
                                 ),
-                                ws_200,
+                                __rp_4_0,
                             ),
-                            now_201,
-                            __rp_4_2,
-                        );
-                    }
+                            ws_200,
+                        ),
+                        now_201,
+                        __rp_4_2,
+                    );
                 }
-            }
+            },
         }
     } else {
         return Out::Out(
@@ -2175,121 +1980,87 @@ pub fn expire_run(
 
 pub fn expire(l_133: Lg, now_134: u64) -> Out {
     match l_133 {
-        Lg::Lg(f0__, f1__, f2__, f3__) => {
-            let cap_171: u64 = f0__;
-            let bound_172: u64 = f1__;
-            let phase_173: Ph = f2__;
-            let waiting_174: Rc<List<Wt>> = f3__;
-            match phase_173 {
-                Ph::PhIdle => {
-                    return Out::Out(
-                        Lg::Lg(cap_171, bound_172, Ph::PhIdle, waiting_174),
-                        Rc::new(List::Nil),
-                    );
-                }
-                Ph::PhRun(f0__, f1__, f2__) => {
-                    let cls_184: Cls = f0__;
-                    let meta_185: Mt = f1__;
-                    let holders_186: Rc<List<Hd>> = f2__;
-                    let c0__: Cls = other(cls_184);
-                    if __ro_any_cls(c0__, &*waiting_174) {
-                        let __it_0_m1: Ev =
-                            __ro_evict(&*holders_186, cls_184, c0__, bound_172, now_134);
-                        match meta_185 {
-                            Mt::Mt(f0__, f1__, f2__) => {
-                                let started_488_m1_m2: u64 = f0__;
-                                let members_489_m2_m3: u64 = f1__;
-                                let evicted_490_m3_m4: u64 = f2__;
-                                match __it_0_m1 {
-                                    Ev::Ev(f0__, f1__, f2__) => {
-                                        let __rp_5_0: Rc<List<Hd>> = f0__;
-                                        let __rp_5_1: u64 = f1__;
-                                        let __rp_5_2: Rc<List<Fx>> = f2__;
-                                        return settle(
-                                            Lg::Lg(
-                                                cap_171,
-                                                bound_172,
-                                                Ph::PhRun(
-                                                    cls_184,
-                                                    Mt::Mt(
-                                                        started_488_m1_m2,
-                                                        members_489_m2_m3,
-                                                        nat_add(evicted_490_m3_m4, __rp_5_1),
-                                                    ),
-                                                    __rp_5_0,
+        Lg::Lg(cap_171, bound_172, phase_173, waiting_174) => match phase_173 {
+            Ph::PhIdle => {
+                return Out::Out(
+                    Lg::Lg(cap_171, bound_172, Ph::PhIdle, waiting_174),
+                    Rc::new(List::Nil),
+                );
+            }
+            Ph::PhRun(cls_184, meta_185, holders_186) => {
+                let c0__: Cls = other(cls_184);
+                if __ro_any_cls(c0__, &*waiting_174) {
+                    let __it_0_m1: Ev =
+                        __ro_evict(&*holders_186, cls_184, c0__, bound_172, now_134);
+                    match meta_185 {
+                        Mt::Mt(started_488_m1_m2, members_489_m2_m3, evicted_490_m3_m4) => {
+                            match __it_0_m1 {
+                                Ev::Ev(__rp_5_0, __rp_5_1, __rp_5_2) => {
+                                    return settle(
+                                        Lg::Lg(
+                                            cap_171,
+                                            bound_172,
+                                            Ph::PhRun(
+                                                cls_184,
+                                                Mt::Mt(
+                                                    started_488_m1_m2,
+                                                    members_489_m2_m3,
+                                                    nat_add(evicted_490_m3_m4, __rp_5_1),
                                                 ),
-                                                waiting_174,
+                                                __rp_5_0,
                                             ),
-                                            now_134,
-                                            __rp_5_2,
-                                        );
-                                    }
+                                            waiting_174,
+                                        ),
+                                        now_134,
+                                        __rp_5_2,
+                                    );
                                 }
                             }
                         }
-                    } else {
-                        return Out::Out(
-                            Lg::Lg(
-                                cap_171,
-                                bound_172,
-                                Ph::PhRun(cls_184, meta_185, holders_186),
-                                waiting_174,
-                            ),
-                            Rc::new(List::Nil),
-                        );
                     }
+                } else {
+                    return Out::Out(
+                        Lg::Lg(
+                            cap_171,
+                            bound_172,
+                            Ph::PhRun(cls_184, meta_185, holders_186),
+                            waiting_174,
+                        ),
+                        Rc::new(List::Nil),
+                    );
                 }
             }
-        }
+        },
     }
 }
 
 pub fn step(o_41: Op, s_42: St) -> St {
     match o_41 {
-        Op::DAsk(f0__, f1__) => {
-            let cls_71: Cls = f0__;
-            let share_72: Shr = f1__;
-            match s_42 {
-                St::St(f0__, f1__, f2__, _f3__) => {
-                    let lg_77: Lg = f0__;
-                    let last_78: u64 = f1__;
-                    let now_79: u64 = f2__;
-                    return step_out(
-                        ask(lg_77, now_79, nat_add(last_78, 1u64), cls_71, share_72),
-                        nat_add(last_78, 1u64),
-                        now_79,
-                    );
-                }
+        Op::DAsk(cls_71, share_72) => match s_42 {
+            St::St(lg_77, last_78, now_79, _f3__) => {
+                return step_out(
+                    ask(lg_77, now_79, nat_add(last_78, 1u64), cls_71, share_72),
+                    nat_add(last_78, 1u64),
+                    now_79,
+                );
             }
-        }
-        Op::DLeave(f0__) => {
-            let back_98: u64 = f0__;
-            match s_42 {
-                St::St(f0__, f1__, f2__, _f3__) => {
-                    let lg_103: Lg = f0__;
-                    let last_104: u64 = f1__;
-                    let now_105: u64 = f2__;
-                    return step_out(
-                        leave(lg_103, now_105, nat_sub(last_104, back_98)),
-                        last_104,
-                        now_105,
-                    );
-                }
+        },
+        Op::DLeave(back_98) => match s_42 {
+            St::St(lg_103, last_104, now_105, _f3__) => {
+                return step_out(
+                    leave(lg_103, now_105, nat_sub(last_104, back_98)),
+                    last_104,
+                    now_105,
+                );
             }
-        }
+        },
         Op::DExpire => match s_42 {
-            St::St(f0__, f1__, f2__, _f3__) => {
-                let lg_124: Lg = f0__;
-                let last_125: u64 = f1__;
-                let now_126: u64 = f2__;
+            St::St(lg_124, last_125, now_126, _f3__) => {
                 return step_out(expire(lg_124, now_126), last_125, now_126);
             }
         },
         Op::DTick => match s_42 {
-            St::St(f0__, f1__, f2__, _f3__) => {
-                let lg_139: Lg = f0__;
-                let last_140: u64 = f1__;
-                let now_141: u64 = f2__;
+            St::St(lg_139, last_140, now_141, _f3__) => {
                 return St::St(lg_139, last_140, nat_add(now_141, 1u64), Rc::new(List::Nil));
             }
         },
@@ -2304,10 +2075,8 @@ fn __ro_run<'a>(mut os_9: &'a List<Op>, mut s_10: St) -> St {
             List::Con(h__, t__) => {
                 let head_35: Op = *h__;
                 let tail_36: &'a List<Op> = &**t__;
-                let __t0 = tail_36;
-                let __t1 = step(head_35, s_10);
-                os_9 = __t0;
-                s_10 = __t1;
+                os_9 = tail_36;
+                s_10 = step(head_35, s_10);
                 continue;
             }
         }
@@ -2354,8 +2123,7 @@ fn __ro_mem_n<'a>(x_1147: u64, mut xs_1148: &'a List<u64>) -> bool {
                 if (x_1147 == head_1175) {
                     return true;
                 } else {
-                    let __t1 = tail_1176;
-                    xs_1148 = __t1;
+                    xs_1148 = tail_1176;
                     continue;
                 }
             }
@@ -2379,14 +2147,11 @@ fn __ro_gate_wait_b<'a>(
                 let head_1152: Wt = *h__;
                 let tail_1153: &'a List<Wt> = &**t__;
                 match head_1152 {
-                    Wt::Wt(f0__, _f1__, _f2__) => {
-                        let __rp_1_0: u64 = f0__;
+                    Wt::Wt(__rp_1_0, _f1__, _f2__) => {
                         let c0__: bool = __ro_mem_n(__rp_1_0, gates_1126);
                         if imp(c0__, clear_1127) {
-                            let __t0 = tail_1153;
-                            let __t2 = (clear_1127 && c0__);
-                            ws_1125 = __t0;
-                            clear_1127 = __t2;
+                            ws_1125 = tail_1153;
+                            clear_1127 = (clear_1127 && c0__);
                             continue;
                         } else {
                             return false;
@@ -2410,11 +2175,9 @@ fn __ro_gates_hold_b<'a>(mut hs_1139: &'a List<Hd>, gates_1140: &'a List<u64>) -
                 let head_1141: Hd = *h__;
                 let tail_1142: &'a List<Hd> = &**t__;
                 match head_1141 {
-                    Hd::Hd(f0__, _f1__, _f2__, _f3__) => {
-                        let __rp_1_0: u64 = f0__;
+                    Hd::Hd(__rp_1_0, _f1__, _f2__, _f3__) => {
                         if __ro_mem_n(__rp_1_0, gates_1140) {
-                            let __t0 = tail_1142;
-                            hs_1139 = __t0;
+                            hs_1139 = tail_1142;
                             continue;
                         } else {
                             return false;
@@ -2433,21 +2196,16 @@ pub fn gate_ok_b(l_1112: Lg, gates_1113: Rc<List<u64>>) -> bool {
     let l_1112: &Lg = &l_1112;
     let gates_1113: &List<u64> = &*gates_1113;
     match l_1112 {
-        Lg::Lg(_f0__, _f1__, f2__, f3__) => {
-            let phase_1120: &Ph = f2__;
-            let waiting_1121: &Rc<List<Wt>> = f3__;
-            match phase_1120 {
-                Ph::PhIdle => return __ro_gate_wait_b(&**waiting_1121, gates_1113, true),
-                Ph::PhRun(_f0__, _f1__, f2__) => {
-                    let holders_1133: &Rc<List<Hd>> = f2__;
-                    return __ro_gate_wait_b(
-                        &**waiting_1121,
-                        gates_1113,
-                        __ro_gates_hold_b(&**holders_1133, gates_1113),
-                    );
-                }
+        Lg::Lg(_f0__, _f1__, phase_1120, waiting_1121) => match phase_1120 {
+            Ph::PhIdle => return __ro_gate_wait_b(&**waiting_1121, gates_1113, true),
+            Ph::PhRun(_f0__, _f1__, holders_1133) => {
+                return __ro_gate_wait_b(
+                    &**waiting_1121,
+                    gates_1113,
+                    __ro_gates_hold_b(&**holders_1133, gates_1113),
+                );
             }
-        }
+        },
     }
 }
 
@@ -2460,11 +2218,9 @@ fn __ro_young_b<'a>(bound_1207: u64, now_1208: u64, mut hs_1209: &'a List<Hd>) -
                 let head_1210: Hd = *h__;
                 let tail_1211: &'a List<Hd> = &**t__;
                 match head_1210 {
-                    Hd::Hd(_f0__, _f1__, _f2__, f3__) => {
-                        let __rp_1_3: u64 = f3__;
+                    Hd::Hd(_f0__, _f1__, _f2__, __rp_1_3) => {
                         if (bound_1207 > nat_sub(now_1208, __rp_1_3)) {
-                            let __t2 = tail_1211;
-                            hs_1209 = __t2;
+                            hs_1209 = tail_1211;
                             continue;
                         } else {
                             return false;
@@ -2482,15 +2238,12 @@ pub fn young_b(bound_1207: u64, now_1208: u64, hs_1209: Rc<List<Hd>>) -> bool {
 pub fn young_after(l_1183: Lg, now_1184: u64) -> bool {
     let l_1183: &Lg = &l_1183;
     match l_1183 {
-        Lg::Lg(_f0__, f1__, f2__, f3__) => {
+        Lg::Lg(_f0__, f1__, phase_1191, waiting_1192) => {
             let bound_1190: u64 = *f1__;
-            let phase_1191: &Ph = f2__;
-            let waiting_1192: &Rc<List<Wt>> = f3__;
             match phase_1191 {
                 Ph::PhIdle => return true,
-                Ph::PhRun(f0__, _f1__, f2__) => {
+                Ph::PhRun(f0__, _f1__, holders_1198) => {
                     let cls_1196: Cls = *f0__;
-                    let holders_1198: &Rc<List<Hd>> = f2__;
                     return imp(
                         __ro_any_cls(other(cls_1196), &**waiting_1192),
                         __ro_young_b(bound_1190, now_1184, &**holders_1198),
@@ -2504,28 +2257,22 @@ pub fn young_after(l_1183: Lg, now_1184: u64) -> bool {
 pub fn starve_after(pc_1249: Cls, st_1250: u64, m_1251: u64, b_1252: Lg) -> bool {
     let b_1252: &Lg = &b_1252;
     match b_1252 {
-        Lg::Lg(_f0__, _f1__, f2__, f3__) => {
-            let phase_1259: &Ph = f2__;
-            let waiting_1260: &Rc<List<Wt>> = f3__;
-            match phase_1259 {
-                Ph::PhIdle => return true,
-                Ph::PhRun(f0__, f1__, _f2__) => {
-                    let cls_1264: Cls = *f0__;
-                    let meta_1265: Mt = *f1__;
-                    match meta_1265 {
-                        Mt::Mt(f0__, f1__, _f2__) => {
-                            let started_1270: u64 = f0__;
-                            let members_1271: u64 = f1__;
-                            return imp(
-                                (((pc_1249 == cls_1264) && (st_1250 == started_1270))
-                                    && __ro_any_cls(other(cls_1264), &**waiting_1260)),
-                                (m_1251 == members_1271),
-                            );
-                        }
+        Lg::Lg(_f0__, _f1__, phase_1259, waiting_1260) => match phase_1259 {
+            Ph::PhIdle => return true,
+            Ph::PhRun(f0__, f1__, _f2__) => {
+                let cls_1264: Cls = *f0__;
+                let meta_1265: Mt = *f1__;
+                match meta_1265 {
+                    Mt::Mt(started_1270, members_1271, _f2__) => {
+                        return imp(
+                            (((pc_1249 == cls_1264) && (st_1250 == started_1270))
+                                && __ro_any_cls(other(cls_1264), &**waiting_1260)),
+                            (m_1251 == members_1271),
+                        );
                     }
                 }
             }
-        }
+        },
     }
 }
 
@@ -2533,50 +2280,38 @@ pub fn starve_b(a_1223: Lg, b_1224: Lg) -> bool {
     let a_1223: &Lg = &a_1223;
     let b_1224: &Lg = &b_1224;
     match a_1223 {
-        Lg::Lg(_f0__, _f1__, f2__, _f3__) => {
-            let phase_1231: &Ph = f2__;
-            match phase_1231 {
-                Ph::PhIdle => return true,
-                Ph::PhRun(f0__, f1__, _f2__) => {
-                    let cls_1236: Cls = *f0__;
-                    let meta_1237: Mt = *f1__;
-                    match meta_1237 {
-                        Mt::Mt(f0__, f1__, _f2__) => {
-                            let started_1242: u64 = f0__;
-                            let members_1243: u64 = f1__;
-                            match b_1224 {
-                                Lg::Lg(_f0__, _f1__, f2__, f3__) => {
-                                    let phase_1259_m2: &Ph = f2__;
-                                    let waiting_1260_m3: &Rc<List<Wt>> = f3__;
-                                    match phase_1259_m2 {
-                                        Ph::PhIdle => return true,
-                                        Ph::PhRun(f0__, f1__, _f2__) => {
-                                            let cls_1264_m4: Cls = *f0__;
-                                            let meta_1265_m5: Mt = *f1__;
-                                            match meta_1265_m5 {
-                                                Mt::Mt(f0__, f1__, _f2__) => {
-                                                    let started_1270_m7: u64 = f0__;
-                                                    let members_1271_m8: u64 = f1__;
-                                                    return imp(
-                                                        (((cls_1236 == cls_1264_m4)
-                                                            && (started_1242 == started_1270_m7))
-                                                            && __ro_any_cls(
-                                                                other(cls_1264_m4),
-                                                                &**waiting_1260_m3,
-                                                            )),
-                                                        (members_1243 == members_1271_m8),
-                                                    );
-                                                }
-                                            }
-                                        }
+        Lg::Lg(_f0__, _f1__, phase_1231, _f3__) => match phase_1231 {
+            Ph::PhIdle => return true,
+            Ph::PhRun(f0__, f1__, _f2__) => {
+                let cls_1236: Cls = *f0__;
+                let meta_1237: Mt = *f1__;
+                match meta_1237 {
+                    Mt::Mt(started_1242, members_1243, _f2__) => match b_1224 {
+                        Lg::Lg(_f0__, _f1__, phase_1259_m2, waiting_1260_m3) => match phase_1259_m2
+                        {
+                            Ph::PhIdle => return true,
+                            Ph::PhRun(f0__, f1__, _f2__) => {
+                                let cls_1264_m4: Cls = *f0__;
+                                let meta_1265_m5: Mt = *f1__;
+                                match meta_1265_m5 {
+                                    Mt::Mt(started_1270_m7, members_1271_m8, _f2__) => {
+                                        return imp(
+                                            (((cls_1236 == cls_1264_m4)
+                                                && (started_1242 == started_1270_m7))
+                                                && __ro_any_cls(
+                                                    other(cls_1264_m4),
+                                                    &**waiting_1260_m3,
+                                                )),
+                                            (members_1243 == members_1271_m8),
+                                        );
                                     }
                                 }
                             }
-                        }
-                    }
+                        },
+                    },
                 }
             }
-        }
+        },
     }
 }
 
@@ -2589,12 +2324,9 @@ fn __ro_allgt_b<'a>(k_1333: Cls, m_1334: u64, mut ws_1335: &'a List<Wt>) -> bool
                 let head_1340: Wt = *h__;
                 let tail_1341: &'a List<Wt> = &**t__;
                 match head_1340 {
-                    Wt::Wt(f0__, f1__, _f2__) => {
-                        let __rp_1_0: u64 = f0__;
-                        let __rp_1_1: Cls = f1__;
+                    Wt::Wt(__rp_1_0, __rp_1_1, _f2__) => {
                         if imp((k_1333 == __rp_1_1), (nat_add(m_1334, 1u64) <= __rp_1_0)) {
-                            let __t2 = tail_1341;
-                            ws_1335 = __t2;
+                            ws_1335 = tail_1341;
                             continue;
                         } else {
                             return false;
@@ -2612,8 +2344,7 @@ pub fn allgt_b(k_1333: Cls, m_1334: u64, ws_1335: Rc<List<Wt>>) -> bool {
 pub fn hp(c_1320: Cls, last_1321: u64, ws_1322: Rc<List<Wt>>, h_1323: Hd) -> bool {
     let ws_1322: &List<Wt> = &*ws_1322;
     match h_1323 {
-        Hd::Hd(f0__, _f1__, _f2__, _f3__) => {
-            let __rp_0_0: u64 = f0__;
+        Hd::Hd(__rp_0_0, _f1__, _f2__, _f3__) => {
             return (__ro_allgt_b(c_1320, __rp_0_0, ws_1322) && (__rp_0_0 <= last_1321));
         }
     }
@@ -2633,11 +2364,9 @@ fn __ro_hok_b<'a>(
                 let head_1312: Hd = *h__;
                 let tail_1313: &'a List<Hd> = &**t__;
                 match head_1312 {
-                    Hd::Hd(f0__, _f1__, _f2__, _f3__) => {
-                        let __rp_1_0: u64 = f0__;
+                    Hd::Hd(__rp_1_0, _f1__, _f2__, _f3__) => {
                         if (__ro_allgt_b(c_1308, __rp_1_0, ws_1310) && (__rp_1_0 <= last_1309)) {
-                            let __t3 = tail_1313;
-                            hs_1311 = __t3;
+                            hs_1311 = tail_1313;
                             continue;
                         } else {
                             return false;
@@ -2655,18 +2384,13 @@ pub fn hok_b(c_1308: Cls, last_1309: u64, ws_1310: Rc<List<Wt>>, hs_1311: Rc<Lis
 pub fn hok_ph(l_1288: Lg, last_1289: u64) -> bool {
     let l_1288: &Lg = &l_1288;
     match l_1288 {
-        Lg::Lg(_f0__, _f1__, f2__, f3__) => {
-            let phase_1296: &Ph = f2__;
-            let waiting_1297: &Rc<List<Wt>> = f3__;
-            match phase_1296 {
-                Ph::PhIdle => return true,
-                Ph::PhRun(f0__, _f1__, f2__) => {
-                    let cls_1301: Cls = *f0__;
-                    let holders_1303: &Rc<List<Hd>> = f2__;
-                    return __ro_hok_b(cls_1301, last_1289, &**waiting_1297, &**holders_1303);
-                }
+        Lg::Lg(_f0__, _f1__, phase_1296, waiting_1297) => match phase_1296 {
+            Ph::PhIdle => return true,
+            Ph::PhRun(f0__, _f1__, holders_1303) => {
+                let cls_1301: Cls = *f0__;
+                return __ro_hok_b(cls_1301, last_1289, &**waiting_1297, &**holders_1303);
             }
-        }
+        },
     }
 }
 
@@ -2679,13 +2403,10 @@ pub fn chain_b(ws_1355: Rc<List<Wt>>, mut lo_1356: u64, top_1357: u64) -> bool {
                 let head_1360: Wt = *h__;
                 let tail_1361: &List<Wt> = &**t__;
                 match head_1360 {
-                    Wt::Wt(f0__, _f1__, _f2__) => {
-                        let __rp_1_0: u64 = f0__;
+                    Wt::Wt(__rp_1_0, _f1__, _f2__) => {
                         if (nat_add(lo_1356, 1u64) <= __rp_1_0) {
-                            let __t0 = tail_1361;
-                            let __t1 = __rp_1_0;
-                            ws_1355 = __t0;
-                            lo_1356 = __t1;
+                            ws_1355 = tail_1361;
+                            lo_1356 = __rp_1_0;
                             continue;
                         } else {
                             return false;
@@ -2709,32 +2430,23 @@ pub fn live_ph(ph_1381: Ph) -> bool {
     let ph_1381: &Ph = &ph_1381;
     match ph_1381 {
         Ph::PhIdle => return true,
-        Ph::PhRun(_f0__, _f1__, f2__) => {
-            let holders_1387: &Rc<List<Hd>> = f2__;
-            match &**holders_1387 {
-                List::Nil => return false,
-                List::Con(_h__, _t__) => return true,
-            }
-        }
+        Ph::PhRun(_f0__, _f1__, holders_1387) => match &**holders_1387 {
+            List::Nil => return false,
+            List::Con(_h__, _t__) => return true,
+        },
     }
 }
 
 pub fn live_b(l_1371: Lg) -> bool {
     let l_1371: &Lg = &l_1371;
     match l_1371 {
-        Lg::Lg(_f0__, _f1__, f2__, _f3__) => {
-            let phase_1378: &Ph = f2__;
-            match phase_1378 {
-                Ph::PhIdle => return true,
-                Ph::PhRun(_f0__, _f1__, f2__) => {
-                    let holders_1387_m2: &Rc<List<Hd>> = f2__;
-                    match &**holders_1387_m2 {
-                        List::Nil => return false,
-                        List::Con(_h__, _t__) => return true,
-                    }
-                }
-            }
-        }
+        Lg::Lg(_f0__, _f1__, phase_1378, _f3__) => match phase_1378 {
+            Ph::PhIdle => return true,
+            Ph::PhRun(_f0__, _f1__, holders_1387_m2) => match &**holders_1387_m2 {
+                List::Nil => return false,
+                List::Con(_h__, _t__) => return true,
+            },
+        },
     }
 }
 
@@ -2761,17 +2473,13 @@ pub fn nowait_ph(ph_1403: Ph, ws_1404: Rc<List<Wt>>) -> bool {
 pub fn nowait_b(l_1392: Lg) -> bool {
     let l_1392: &Lg = &l_1392;
     match l_1392 {
-        Lg::Lg(_f0__, _f1__, f2__, f3__) => {
-            let phase_1399: &Ph = f2__;
-            let waiting_1400: &Rc<List<Wt>> = f3__;
-            match phase_1399 {
-                Ph::PhIdle => match &**waiting_1400 {
-                    List::Nil => return true,
-                    List::Con(_h__, _t__) => return false,
-                },
-                Ph::PhRun(_f0__, _f1__, _f2__) => return true,
-            }
-        }
+        Lg::Lg(_f0__, _f1__, phase_1399, waiting_1400) => match phase_1399 {
+            Ph::PhIdle => match &**waiting_1400 {
+                List::Nil => return true,
+                List::Con(_h__, _t__) => return false,
+            },
+            Ph::PhRun(_f0__, _f1__, _f2__) => return true,
+        },
     }
 }
 
@@ -2792,10 +2500,7 @@ pub fn pos_b(l_1415: Lg) -> bool {
 
 pub fn waiting_of(l_1430: Lg) -> Rc<List<Wt>> {
     match l_1430 {
-        Lg::Lg(_f0__, _f1__, _f2__, f3__) => {
-            let waiting_1438: Rc<List<Wt>> = f3__;
-            return waiting_1438;
-        }
+        Lg::Lg(_f0__, _f1__, _f2__, waiting_1438) => return waiting_1438,
     }
 }
 
@@ -2820,12 +2525,9 @@ fn __ro_min_g<'a>(mut hs_1468: &'a List<Hd>, mut cur_1469: u64) -> u64 {
                 let head_1471: Hd = *h__;
                 let tail_1472: &'a List<Hd> = &**t__;
                 match head_1471 {
-                    Hd::Hd(_f0__, _f1__, _f2__, f3__) => {
-                        let __rp_0_3: u64 = f3__;
-                        let __t0 = tail_1472;
-                        let __t1 = __bend_nat_min(cur_1469, __rp_0_3);
-                        hs_1468 = __t0;
-                        cur_1469 = __t1;
+                    Hd::Hd(_f0__, _f1__, _f2__, __rp_0_3) => {
+                        hs_1468 = tail_1472;
+                        cur_1469 = __bend_nat_min(cur_1469, __rp_0_3);
                         continue;
                     }
                 }
@@ -2846,8 +2548,7 @@ pub fn deadline_run(bound_1457: u64, hs_1458: Rc<List<Hd>>, waits_1459: bool) ->
             let tail_1464: &List<Hd> = &**t__;
             if waits_1459 {
                 match head_1463 {
-                    Hd::Hd(_f0__, _f1__, _f2__, f3__) => {
-                        let __rp_0_3: u64 = f3__;
+                    Hd::Hd(_f0__, _f1__, _f2__, __rp_0_3) => {
                         return Dl::DlAt(nat_add(__ro_min_g(tail_1464, __rp_0_3), bound_1457));
                     }
                 }
@@ -2861,15 +2562,12 @@ pub fn deadline_run(bound_1457: u64, hs_1458: Rc<List<Hd>>, waits_1459: bool) ->
 pub fn deadline(l_1439: Lg) -> Dl {
     let l_1439: &Lg = &l_1439;
     match l_1439 {
-        Lg::Lg(_f0__, f1__, f2__, f3__) => {
+        Lg::Lg(_f0__, f1__, phase_1446, waiting_1447) => {
             let bound_1445: u64 = *f1__;
-            let phase_1446: &Ph = f2__;
-            let waiting_1447: &Rc<List<Wt>> = f3__;
             match phase_1446 {
                 Ph::PhIdle => return Dl::DlNone,
-                Ph::PhRun(f0__, _f1__, f2__) => {
+                Ph::PhRun(f0__, _f1__, holders_1453) => {
                     let cls_1451: Cls = *f0__;
-                    let holders_1453: &Rc<List<Hd>> = f2__;
                     match &**holders_1453 {
                         List::Nil => return Dl::DlNone,
                         List::Con(h__, t__) => {
@@ -2877,8 +2575,7 @@ pub fn deadline(l_1439: Lg) -> Dl {
                             let tail_1464_m1: &List<Hd> = &**t__;
                             if __ro_any_cls(other(cls_1451), &**waiting_1447) {
                                 match head_1463_m0 {
-                                    Hd::Hd(_f0__, _f1__, _f2__, f3__) => {
-                                        let __rp_3_3: u64 = f3__;
+                                    Hd::Hd(_f0__, _f1__, _f2__, __rp_3_3) => {
                                         return Dl::DlAt(nat_add(
                                             __ro_min_g(tail_1464_m1, __rp_3_3),
                                             bound_1445,
@@ -2898,10 +2595,7 @@ pub fn deadline(l_1439: Lg) -> Dl {
 
 pub fn fx(s_1488: St) -> Rc<List<Fx>> {
     match s_1488 {
-        St::St(_f0__, _f1__, _f2__, f3__) => {
-            let fx_1496: Rc<List<Fx>> = f3__;
-            return fx_1496;
-        }
+        St::St(_f0__, _f1__, _f2__, fx_1496) => return fx_1496,
     }
 }
 

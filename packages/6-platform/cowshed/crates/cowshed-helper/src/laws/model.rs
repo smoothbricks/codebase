@@ -282,11 +282,7 @@ pub fn same(a_44: u64, b_45: u64) -> bool {
 pub fn names(o_34: Owner, c_35: u64) -> bool {
     match o_34 {
         Owner::Unread => return false,
-        Owner::Read(f0__, f1__) => {
-            let value_38: u64 = f0__;
-            let local_39: bool = f1__;
-            return (local_39 && (value_38 == c_35));
-        }
+        Owner::Read(value_38, local_39) => return (local_39 && (value_38 == c_35)),
     }
 }
 
@@ -322,10 +318,8 @@ fn __ro_below<'a>(mut root_60: &'a List<u64>, mut d_61: &'a List<u64>) -> bool {
                         let head_102: u64 = *h__;
                         let tail_103: &'a List<u64> = &**t__;
                         if (head_100 == head_102) {
-                            let __t0 = tail_101;
-                            let __t1 = tail_103;
-                            root_60 = __t0;
-                            d_61 = __t1;
+                            root_60 = tail_101;
+                            d_61 = tail_103;
                             continue;
                         } else {
                             return false;
@@ -349,8 +343,7 @@ fn __ro_all_below<'a>(root_4: &'a List<u64>, mut ds_5: &'a List<Rc<List<u64>>>) 
                 let head_54: &'a Rc<List<u64>> = h__;
                 let tail_55: &'a List<Rc<List<u64>>> = &**t__;
                 if __ro_below(root_4, &**head_54) {
-                    let __t1 = tail_55;
-                    ds_5 = __t1;
+                    ds_5 = tail_55;
                     continue;
                 } else {
                     return false;
@@ -371,9 +364,8 @@ pub fn cat(xs_72: Rc<List<u64>>, ys_73: Rc<List<u64>>) -> Rc<List<u64>> {
 #[inline]
 fn __ro_root_names<'a>(r_7: &'a R) -> Rc<List<u64>> {
     match r_7 {
-        R::R(f0__, f1__) => {
+        R::R(f0__, parents_69) => {
             let pool_68: u64 = *f0__;
-            let parents_69: &'a Rc<List<u64>> = f1__;
             return Rc::new(List::Con(
                 pool_68,
                 list_append(&**parents_69, Rc::new(List::Con(0u64, Rc::new(List::Nil)))),
@@ -388,61 +380,34 @@ pub fn root_names(r_7: R) -> Rc<List<u64>> {
 pub fn args(v_91: Verb) -> Rc<List<Rc<List<u64>>>> {
     match v_91 {
         Verb::VCheck => return Rc::new(List::Nil),
-        Verb::VCreate(f0__) => {
-            let d_122: Rc<List<u64>> = f0__;
-            return Rc::new(List::Con(d_122, Rc::new(List::Nil)));
-        }
-        Verb::VClone(f0__, _f1__, f2__) => {
-            let origin_126: Rc<List<u64>> = f0__;
-            let d_128: Rc<List<u64>> = f2__;
+        Verb::VCreate(d_122) => return Rc::new(List::Con(d_122, Rc::new(List::Nil))),
+        Verb::VClone(origin_126, _f1__, d_128) => {
             return Rc::new(List::Con(
                 origin_126,
                 Rc::new(List::Con(d_128, Rc::new(List::Nil))),
             ));
         }
-        Verb::VSnapshot(f0__, _f1__) => {
-            let d_131: Rc<List<u64>> = f0__;
-            return Rc::new(List::Con(d_131, Rc::new(List::Nil)));
-        }
-        Verb::VDestroy(f0__) => {
-            let d_134: Rc<List<u64>> = f0__;
-            return Rc::new(List::Con(d_134, Rc::new(List::Nil)));
-        }
-        Verb::VDestroySnap(f0__, _f1__, _f2__) => {
-            let d_138: Rc<List<u64>> = f0__;
+        Verb::VSnapshot(d_131, _f1__) => return Rc::new(List::Con(d_131, Rc::new(List::Nil))),
+        Verb::VDestroy(d_134) => return Rc::new(List::Con(d_134, Rc::new(List::Nil))),
+        Verb::VDestroySnap(d_138, _f1__, _f2__) => {
             return Rc::new(List::Con(d_138, Rc::new(List::Nil)));
         }
-        Verb::VRename(f0__, f1__) => {
-            let src_143: Rc<List<u64>> = f0__;
-            let dst_144: Rc<List<u64>> = f1__;
+        Verb::VRename(src_143, dst_144) => {
             return Rc::new(List::Con(
                 src_143,
                 Rc::new(List::Con(dst_144, Rc::new(List::Nil))),
             ));
         }
-        Verb::VRenameSnap(f0__, _f1__, _f2__) => {
-            let d_148: Rc<List<u64>> = f0__;
+        Verb::VRenameSnap(d_148, _f1__, _f2__) => {
             return Rc::new(List::Con(
                 d_148.clone(),
                 Rc::new(List::Con(d_148, Rc::new(List::Nil))),
             ));
         }
-        Verb::VPromote(f0__) => {
-            let d_152: Rc<List<u64>> = f0__;
-            return Rc::new(List::Con(d_152, Rc::new(List::Nil)));
-        }
-        Verb::VMount(f0__) => {
-            let d_154: Rc<List<u64>> = f0__;
-            return Rc::new(List::Con(d_154, Rc::new(List::Nil)));
-        }
-        Verb::VUnmount(f0__, _f1__) => {
-            let d_157: Rc<List<u64>> = f0__;
-            return Rc::new(List::Con(d_157, Rc::new(List::Nil)));
-        }
-        Verb::VSet(f0__) => {
-            let d_160: Rc<List<u64>> = f0__;
-            return Rc::new(List::Con(d_160, Rc::new(List::Nil)));
-        }
+        Verb::VPromote(d_152) => return Rc::new(List::Con(d_152, Rc::new(List::Nil))),
+        Verb::VMount(d_154) => return Rc::new(List::Con(d_154, Rc::new(List::Nil))),
+        Verb::VUnmount(d_157, _f1__) => return Rc::new(List::Con(d_157, Rc::new(List::Nil))),
+        Verb::VSet(d_160) => return Rc::new(List::Con(d_160, Rc::new(List::Nil))),
     }
 }
 
@@ -508,10 +473,8 @@ fn __ro_build_at<'a>(mut root_119: &'a List<u64>, mut d_120: &'a List<u64>) -> b
                         let head_165: u64 = *h__;
                         let tail_166: &'a List<u64> = &**t__;
                         if (head_163 == head_165) {
-                            let __t0 = tail_164;
-                            let __t1 = tail_166;
-                            root_119 = __t0;
-                            d_120 = __t1;
+                            root_119 = tail_164;
+                            d_120 = tail_166;
                             continue;
                         } else {
                             return false;
@@ -529,10 +492,7 @@ pub fn build_at(root_119: Rc<List<u64>>, d_120: Rc<List<u64>>) -> bool {
 #[inline]
 fn __ro_shape<'a>(root_94: &'a List<u64>, v_95: &'a Verb) -> bool {
     match v_95 {
-        Verb::VPromote(f0__) => {
-            let d_116: &'a Rc<List<u64>> = f0__;
-            return __ro_build_at(root_94, &**d_116);
-        }
+        Verb::VPromote(d_116) => return __ro_build_at(root_94, &**d_116),
         _ => return true,
     }
 }
@@ -543,9 +503,8 @@ pub fn shape(root_94: Rc<List<u64>>, v_95: Verb) -> bool {
 #[inline]
 fn __ro_plan<'a>(root_12: &'a R, v_13: Verb) -> Plan {
     match root_12 {
-        R::R(f0__, f1__) => {
+        R::R(f0__, __rp_1_1) => {
             let __rp_1_0: u64 = *f0__;
-            let __rp_1_1: &'a Rc<List<u64>> = f1__;
             let c0__: Rc<List<u64>> = Rc::new(List::Con(
                 __rp_1_0,
                 list_append(&**__rp_1_1, Rc::new(List::Con(0u64, Rc::new(List::Nil)))),
@@ -586,10 +545,7 @@ pub fn admits(root_26: R, o_27: Owner, c_28: u64, v_29: Verb) -> bool {
 pub fn named(p_9: Plan) -> Rc<List<Rc<List<u64>>>> {
     match p_9 {
         Plan::Refused => return Rc::new(List::Nil),
-        Plan::Runs(f0__) => {
-            let names_65: Rc<List<Rc<List<u64>>>> = f0__;
-            return names_65;
-        }
+        Plan::Runs(names_65) => return names_65,
     }
 }
 
