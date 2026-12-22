@@ -3496,51 +3496,81 @@ impl GitRepository {
         );
         let git_prep = async {
             let retry = format!("remove or rename cowshed/{name}, then retry: cowshed fork {name}");
-            let (branch, branch_ready) = self
-                .workspace_branch_for_initialization(name, "the cloned workspace", retry, resuming)
-                .await?;
-
             // The `.git` directory arrived by CoW carrying every remote its source had, network
             // URLs included. Every one goes except cowshed's own `main` already naming main's
             // mount: from a workspace source its tracking refs are main's branches as that source
             // last saw them, and a replay finds the refs an earlier pass recorded there.
-            let kept_owned_main = timed_async("fork", "remotes", async {
-                let mut kept = false;
-                for remote in self.remote_names().await? {
-                    if remote == MAIN_REMOTE && self.is_owned_main_remote(main_mount).await? {
-                        kept = true;
-                        continue;
+            // Remote setup touches only `.git/config` and `refs/remotes/*`, so reading
+            // `refs/heads/*` and `HEAD` runs concurrently with it.
+            let setup_main_remote = async {
+                let kept_owned_main = timed_async("fork", "remotes", async {
+                    let mut kept = false;
+                    for remote in self.remote_names().await? {
+                        if remote == MAIN_REMOTE && self.is_owned_main_remote(main_mount).await? {
+                            kept = true;
+                            continue;
+                        }
+                        let output = self.run(["remote", "remove", remote.as_str()]).await?;
+                        ensure_git_success("remove inherited remote", output)?;
                     }
-                    let output = self.run(["remote", "remove", remote.as_str()]).await?;
-                    ensure_git_success("remove inherited remote", output)?;
-                }
-                Ok::<_, CowshedError>(kept)
-            })
-            .await?;
-            let main_remote = timed_async("fork", "main-remote", async {
-                if kept_owned_main {
-                    self.configure_main_remote(main_mount).await
-                } else {
-                    self.set_owned_remote(MAIN_REMOTE, main_mount).await?;
-                    Ok(MainRemote::Canonical)
-                }
-            })
-            .await?;
-            // A clone of main carries main's branches as captured; the prune below removes them,
-            // so they are recorded first as the remote's, where main's branches belong.
-            let carried_heads = if source == main_mount {
-                Some(
-                    timed_async(
-                        "fork",
-                        "main-branches",
-                        self.track_carried_main_branches(name, main_remote.remote_name()),
-                    )
-                    .await?,
-                )
-            } else {
-                None
+                    Ok::<_, CowshedError>(kept)
+                })
+                .await?;
+                timed_async("fork", "main-remote", async {
+                    if kept_owned_main {
+                        self.configure_main_remote(main_mount).await
+                    } else {
+                        self.add_owned_remote(MAIN_REMOTE, main_mount).await?;
+                        Ok(MainRemote::Canonical)
+                    }
+                })
+                .await
             };
-            Ok::<_, CowshedError>((branch, branch_ready, main_remote, carried_heads))
+            if source == main_mount {
+                let (branch, branch_ref) = workspace_branch(name);
+                // The full ref, not `--short`: once `<remote>/HEAD` exists, git shortens
+                // `refs/heads/main` to `heads/main`, which names no tracking ref.
+                let read_refs = async {
+                    tokio::try_join!(
+                        self.ref_tips(&["refs/heads"]),
+                        self.run(["symbolic-ref", "--quiet", "HEAD"]),
+                    )
+                };
+                let (main_remote, (heads, head)) = tokio::try_join!(setup_main_remote, read_refs)?;
+                let branch_exists = heads.contains_key(branch_ref.as_bytes());
+                if !resuming && branch_exists {
+                    return Err(CowshedError::conflict(
+                        format!("branch {branch} already exists in the cloned workspace"),
+                        retry,
+                    ));
+                }
+                let branch_ready = resuming && branch_exists;
+                // A clone of main carries main's branches as captured; the prune below removes
+                // them, so they are recorded first as the remote's, where main's branches belong.
+                let carried_heads = timed_async(
+                    "fork",
+                    "main-branches",
+                    self.track_carried_main_branches_with_snapshot(
+                        name,
+                        main_remote.remote_name(),
+                        heads,
+                        head,
+                    ),
+                )
+                .await?;
+                Ok::<_, CowshedError>((branch, branch_ready, main_remote, Some(carried_heads)))
+            } else {
+                let ((branch, branch_ready), main_remote) = tokio::try_join!(
+                    self.workspace_branch_for_initialization(
+                        name,
+                        "the cloned workspace",
+                        retry,
+                        resuming,
+                    ),
+                    setup_main_remote,
+                )?;
+                Ok::<_, CowshedError>((branch, branch_ready, main_remote, None))
+            }
         };
         let (_, (branch, branch_ready, main_remote, carried_heads)) =
             tokio::try_join!(links, git_prep)?;
@@ -3580,18 +3610,14 @@ impl GitRepository {
     /// clone itself moves no objects and reads nothing outside the workspace; automatic
     /// maintenance stays off, as for every fetch cowshed runs. A replay rewrites the same captured
     /// tips and leaves out the workspace's own branch, and HEAD names that branch once switched.
-    async fn track_carried_main_branches(
+    async fn track_carried_main_branches_with_snapshot(
         &self,
         name: &str,
         remote: &str,
+        heads: std::collections::BTreeMap<Vec<u8>, Vec<u8>>,
+        head: Output,
     ) -> Result<std::collections::BTreeMap<Vec<u8>, Vec<u8>>> {
         let (_, own_ref) = workspace_branch(name);
-        // The full ref, not `--short`: once `<remote>/HEAD` exists, git shortens `refs/heads/main`
-        // to `heads/main`, which names no tracking ref.
-        let (heads, head) = tokio::try_join!(
-            self.ref_tips(&["refs/heads"]),
-            self.run(["symbolic-ref", "--quiet", "HEAD"]),
-        )?;
         let mut updates = Vec::new();
         for (ref_name, tip) in &heads {
             if ref_name.as_slice() == own_ref.as_bytes() {
@@ -3609,21 +3635,35 @@ impl GitRepository {
             updates.push(0);
             updates.push(0);
         }
-        if !updates.is_empty() {
-            let output = self
-                .run_input(["update-ref", "--stdin", "-z"], updates)
-                .await?;
-            ensure_git_success("record main's branches as the main remote's", output)?;
-        }
-        let head = match head.status.code() {
-            Some(0) => parse_one_string(&head.stdout, "main's checked-out branch")?,
-            Some(1) => return Ok(heads),
+        let symref_update = match head.status.code() {
+            Some(0) => {
+                let head = parse_one_string(&head.stdout, "main's checked-out branch")?;
+                match head.strip_prefix("refs/heads/") {
+                    Some(branch) if head != own_ref && heads.contains_key(head.as_bytes()) => {
+                        Some((
+                            format!("refs/remotes/{remote}/HEAD"),
+                            format!("refs/remotes/{remote}/{branch}"),
+                        ))
+                    }
+                    _ => None,
+                }
+            }
+            Some(1) => None,
             _ => return Err(git_internal("read main's checked-out branch", &head)),
         };
-        match head.strip_prefix("refs/heads/") {
-            Some(branch) if head != own_ref && heads.contains_key(head.as_bytes()) => {
-                let symref = format!("refs/remotes/{remote}/HEAD");
-                let target = format!("refs/remotes/{remote}/{branch}");
+        // `update-ref` locks only the branch refs under `refs/remotes/<remote>/<branch>`, while
+        // `symbolic-ref` locks `refs/remotes/<remote>/HEAD`, so both writes run concurrently.
+        let write_refs = async {
+            if !updates.is_empty() {
+                let output = self
+                    .run_input(["update-ref", "--stdin", "-z"], updates)
+                    .await?;
+                ensure_git_success("record main's branches as the main remote's", output)?;
+            }
+            Ok::<_, CowshedError>(())
+        };
+        let write_head = async {
+            if let Some((symref, target)) = symref_update {
                 let output = self
                     .run(["symbolic-ref", symref.as_str(), target.as_str()])
                     .await?;
@@ -3631,10 +3671,11 @@ impl GitRepository {
                     "name main's checked-out branch as the main remote's HEAD",
                     output,
                 )?;
-                Ok(heads)
             }
-            _ => Ok(heads),
-        }
+            Ok::<_, CowshedError>(())
+        };
+        tokio::try_join!(write_refs, write_head)?;
+        Ok(heads)
     }
 
     /// Delete every local branch this clone carried, keeping only its own `cowshed/<name>`: a
@@ -3867,6 +3908,28 @@ impl GitRepository {
     /// its own record from an edit somebody made after it.
     async fn set_owned_remote(&self, name: &str, url: &Path) -> Result<()> {
         self.set_remote(name, url).await?;
+        let output = self
+            .run([
+                OsStr::new("config"),
+                OsStr::new(&format!("remote.{name}.{REMOTE_OWNER_KEY}")),
+                url.as_os_str(),
+            ])
+            .await?;
+        ensure_git_success("record remote ownership", output)
+    }
+
+    /// Add a brand-new remote pointing at `url` and record ownership, skipping the existence
+    /// lookup when the caller just removed every inherited remote.
+    async fn add_owned_remote(&self, name: &str, url: &Path) -> Result<()> {
+        let output = self
+            .run([
+                OsStr::new("remote"),
+                OsStr::new("add"),
+                OsStr::new(name),
+                url.as_os_str(),
+            ])
+            .await?;
+        ensure_git_success("configure remote", output)?;
         let output = self
             .run([
                 OsStr::new("config"),

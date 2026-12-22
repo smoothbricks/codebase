@@ -1782,7 +1782,7 @@ pub struct StreamInfo {
 }
 
 impl StreamInfo {
-    pub fn validate(&self) -> Result<(), DtoError> {
+    pub(crate) fn validate_metadata(&self) -> Result<(), DtoError> {
         if self.summary.version == 0 {
             return Err(DtoError::InvalidStreamProjection(
                 "summary version must be non-zero",
@@ -1793,6 +1793,11 @@ impl StreamInfo {
                 "summary text exceeds the bounded DTO limit",
             ));
         }
+        Ok(())
+    }
+
+    pub fn validate(&self) -> Result<(), DtoError> {
+        self.validate_metadata()?;
         if let Some(ProtectedOutput::Inline { data }) = self.storage.artifact() {
             if self.bytes != data.as_bytes().len() as u64 {
                 return Err(DtoError::InvalidStreamProjection(

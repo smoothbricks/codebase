@@ -831,6 +831,10 @@ impl JobArtifactRecord {
     }
 
     pub fn validate(&self) -> Result<(), ArtifactError> {
+        self.validate_with_inline(false)
+    }
+
+    fn validate_with_inline(&self, inline_already_verified: bool) -> Result<(), ArtifactError> {
         self.command.validate()?;
         if self.failure.is_some() && self.state != JobState::Failed {
             return Err(integrity(0, "only a failed job record names a failure"));
@@ -910,8 +914,13 @@ impl JobArtifactRecord {
                 "output limit crossing must exceed its configured limit",
             ));
         }
-        self.stdout.validate()?;
-        self.stderr.validate()?;
+        if inline_already_verified {
+            self.stdout.validate_metadata()?;
+            self.stderr.validate_metadata()?;
+        } else {
+            self.stdout.validate()?;
+            self.stderr.validate()?;
+        }
         validate_protected_path(self.job_id, StreamKind::Stdout, &self.stdout)?;
         validate_protected_path(self.job_id, StreamKind::Stderr, &self.stderr)?;
         Ok(())
@@ -3107,7 +3116,7 @@ fn index_records(
     known: Option<&BTreeMap<JobId, CommittedJob>>,
 ) -> Result<(RecordIndex, ReadEnd), ArtifactError> {
     let mut index = RecordIndex::new();
-    let end = read_records_under_lock(lock, &mut |frame| {
+    let end = read_records_under_lock(lock, false, &mut |frame| {
         let batch_sha256 = frame.batch_sha256;
         let staged = index.stage(scope, frame.record, batch_sha256, |record| {
             match known.and_then(|known| known.get(&record.job_id)) {
@@ -3476,7 +3485,7 @@ pub fn recorded_historical_incarnations(
     let path = records_path(workspace_root);
     let lock = RecordsLock::acquire(census, &path, CONTROL)?;
     let mut origins = BTreeSet::new();
-    let end = read_records_under_lock(&lock, &mut |frame| {
+    let end = read_records_under_lock(&lock, false, &mut |frame| {
         if frame.record.origin_incarnation() != current {
             origins.insert(frame.record.workspace_incarnation);
         }
@@ -3818,7 +3827,7 @@ fn recover_records_with_budget_under_lock(
     }
     let mut frames = Vec::new();
     let mut retained = 0_usize;
-    let end = read_records_under_lock(lock, &mut |frame| {
+    let end = read_records_under_lock(lock, true, &mut |frame| {
         let required = retained.saturating_add(frame.len);
         if required > retained_budget_bytes {
             return Err(ArtifactError::RecoveryBudgetExceeded {
@@ -3880,6 +3889,7 @@ struct ReadEnd {
 /// what `visit` was handed before belongs to the store set aside.
 fn read_records_under_lock(
     lock: &RecordsLock<'_>,
+    retain_inline_bytes: bool,
     visit: &mut dyn FnMut(ReadFrame) -> Result<(), ArtifactError>,
 ) -> Result<ReadEnd, ArtifactError> {
     let path = lock.records;
@@ -4042,9 +4052,9 @@ fn read_records_under_lock(
                     record: None,
                 }
             } else {
-                let record = batch_to_protected_record(&batch)
+                let record = batch_to_protected_record_with_inline(&batch, retain_inline_bytes)
                     .and_then(|record| {
-                        record.validate()?;
+                        record.validate_with_inline(!retain_inline_bytes)?;
                         Ok(Box::new(record))
                     })
                     .map_err(|error| error.to_string());
@@ -5079,7 +5089,10 @@ fn decode_exit(batch: &RecordBatch, first: usize) -> Result<Option<ExitStatus>, 
     }
 }
 
-fn batch_to_job_record(batch: &RecordBatch) -> Result<JobArtifactRecord, ArtifactError> {
+fn batch_to_job_record_with_inline(
+    batch: &RecordBatch,
+    retain_inline_bytes: bool,
+) -> Result<JobArtifactRecord, ArtifactError> {
     if batch.num_rows() != 1 {
         return Err(ArtifactError::Arrow(
             "protected job batch must contain one row".into(),
@@ -5103,8 +5116,8 @@ fn batch_to_job_record(batch: &RecordBatch) -> Result<JobArtifactRecord, Artifac
     let sequence = uint64(batch, 5)?.value(0);
     let state = parse_state(string(batch, 6)?.value(0))?;
     let grant_revision = uint64(batch, 7)?.value(0);
-    let stdout = decode_stream(batch, 8)?;
-    let stderr = decode_stream(batch, 17)?;
+    let stdout = decode_stream_with_inline(batch, 8, retain_inline_bytes)?;
+    let stderr = decode_stream_with_inline(batch, 17, retain_inline_bytes)?;
     let output_limit = match (batch.column(30).is_null(0), batch.column(31).is_null(0)) {
         (true, true) => None,
         (false, false) => Some(OutputLimitInfo {
@@ -5728,6 +5741,13 @@ fn is_retired_manifest(batch: &RecordBatch) -> bool {
 }
 
 fn batch_to_protected_record(batch: &RecordBatch) -> Result<JobArtifactRecord, ArtifactError> {
+    batch_to_protected_record_with_inline(batch, true)
+}
+
+fn batch_to_protected_record_with_inline(
+    batch: &RecordBatch,
+    retain_inline_bytes: bool,
+) -> Result<JobArtifactRecord, ArtifactError> {
     if batch.num_rows() != 1 {
         return Err(ArtifactError::Arrow(format!(
             "a protected batch holds exactly one record, this one {} rows",
@@ -5741,7 +5761,7 @@ fn batch_to_protected_record(batch: &RecordBatch) -> Result<JobArtifactRecord, A
         )));
     }
     match string(batch, 0)?.value(0) {
-        "job" => batch_to_job_record(batch),
+        "job" => batch_to_job_record_with_inline(batch, retain_inline_bytes),
         RETIRED_MANIFEST_KIND => Err(ArtifactError::Arrow(
             "retired protected record kind \"checkpointManifest\" cannot be read".into(),
         )),
@@ -5751,7 +5771,11 @@ fn batch_to_protected_record(batch: &RecordBatch) -> Result<JobArtifactRecord, A
     }
 }
 
-fn decode_stream(batch: &RecordBatch, offset: usize) -> Result<StreamInfo, ArtifactError> {
+fn decode_stream_with_inline(
+    batch: &RecordBatch,
+    offset: usize,
+    retain_inline_bytes: bool,
+) -> Result<StreamInfo, ArtifactError> {
     let kind = string(batch, offset)?.value(0);
     let source_array = string(batch, offset + 1)?;
     let inline_array = binary(batch, offset + 2)?;
@@ -5759,9 +5783,17 @@ fn decode_stream(batch: &RecordBatch, offset: usize) -> Result<StreamInfo, Artif
     let source = (!source_array.is_null(0))
         .then(|| WorkspacePath::new(source_array.value(0)))
         .transpose()?;
-    let inline = (!inline_array.is_null(0))
-        .then(|| BinaryData::new(inline_array.value(0).to_vec()))
-        .transpose()?;
+    let inline_slice = (!inline_array.is_null(0)).then(|| inline_array.value(0));
+    let inline = match inline_slice {
+        Some(bytes) if retain_inline_bytes => Some(BinaryData::new(bytes.to_vec())?),
+        Some(bytes) => {
+            if bytes.len() > MAX_INLINE_OUTPUT_BYTES {
+                return Err(DtoError::InlineOutputTooLarge.into());
+            }
+            Some(BinaryData::new(Vec::new())?)
+        }
+        None => None,
+    };
     let protected = (!protected_array.is_null(0))
         .then(|| WorkspacePath::new(protected_array.value(0)))
         .transpose()?;
@@ -5783,17 +5815,31 @@ fn decode_stream(batch: &RecordBatch, offset: usize) -> Result<StreamInfo, Artif
             ));
         }
     };
+    let bytes = uint64(batch, offset + 4)?.value(0);
     let digest_bytes = binary(batch, offset + 5)?.value(0);
     let digest: [u8; 32] = digest_bytes
         .try_into()
         .map_err(|_| ArtifactError::Arrow("SHA-256 column is not 32 bytes".into()))?;
+    let sha256 = Sha256Digest::from_bytes(digest);
+    if !retain_inline_bytes && let Some(inline_bytes) = inline_slice {
+        if bytes != inline_bytes.len() as u64 {
+            return Err(
+                DtoError::InvalidStreamProjection("inline byte count does not match data").into(),
+            );
+        }
+        if sha256 != Sha256Digest::compute(inline_bytes) {
+            return Err(
+                DtoError::InvalidStreamProjection("inline SHA-256 does not match data").into(),
+            );
+        }
+    }
     let summary_version = uint64(batch, offset + 6)?.value(0);
     let summary_version = u16::try_from(summary_version)
         .map_err(|_| ArtifactError::Arrow("summary version does not fit u16".into()))?;
     Ok(StreamInfo {
         storage,
-        bytes: uint64(batch, offset + 4)?.value(0),
-        sha256: Sha256Digest::from_bytes(digest),
+        bytes,
+        sha256,
         summary: OutputSummary {
             version: summary_version,
             text: string(batch, offset + 7)?.value(0).to_owned(),
@@ -6552,7 +6598,7 @@ pub fn repair_workspace_record_sequences(
     // Each frame's digest authenticates its exact serialized bytes. Rewriting sequences changes that
     // identity, while recomputing the in-file digest would let the rewrite attest to itself.
     // Holding the append lock makes the diagnosis stable; preserving identity requires refusal.
-    match read_records_under_lock(&lock, &mut |_| Ok(())) {
+    match read_records_under_lock(&lock, false, &mut |_| Ok(())) {
         Ok(_) => Ok(()),
         Err(ArtifactError::SequenceOrdering {
             offset,
