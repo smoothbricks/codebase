@@ -31,9 +31,6 @@ import { TraceTopology } from './traceTopology.js';
 import type { AnySpanBuffer } from './types.js';
 import { performanceWallNanos, WallClock } from './wallClock.js';
 
-/** Shared TextEncoder for trace_id encoding (stateless, reusable) */
-const textEncoder = new TextEncoder();
-
 //#region smoo/lmao!n/trace-root-timestamps #node
 /**
  * Fresh stamp: one clock read, the monotonic guard, and it seeds the row cache
@@ -129,11 +126,8 @@ export class TraceRoot<T extends LogSchema = LogSchema> implements ITraceRoot<T>
   readonly _writeSpanStart = writeSpanStartPrimitive;
   readonly _writeSpanEnd = writeSpanEndPrimitive;
 
-  /**
-   * Cached TypedArray views for fast JS access.
-   */
-  private readonly _epochView: BigInt64Array;
-  private readonly _perfView: Float64Array;
+  private readonly _anchorEpochNanos: bigint;
+  private readonly _anchorPerfNow: number;
 
   /** Epoch offset makes each exact timestamp one clock read plus one BigInt addition. */
   readonly _epochHrtimeOffset: bigint;
@@ -150,42 +144,40 @@ export class TraceRoot<T extends LogSchema = LogSchema> implements ITraceRoot<T>
     tracer: TracerLifecycleHooks<T>,
     remoteParent?: RemoteParent,
   ) {
-    // Allocate buffer: 17 bytes header + trace_id length
-    // trace_id is validated to be ASCII (1 byte per char) so length === byte length
-    this._system = new ArrayBuffer(TRACE_ROOT_TRACE_ID_OFFSET + trace_id.length);
-    this._traceIdBytes = new Uint8Array(this._system, TRACE_ROOT_TRACE_ID_OFFSET, trace_id.length);
+    const traceIdLen = trace_id.length;
+    const system = new ArrayBuffer(TRACE_ROOT_TRACE_ID_OFFSET + traceIdLen);
+    const traceIdBytes = new Uint8Array(system, TRACE_ROOT_TRACE_ID_OFFSET, traceIdLen);
+    this._system = system;
+    this._traceIdBytes = traceIdBytes;
     this.trace_id = trace_id;
     this.remoteParent = remoteParent;
     this.tracer = tracer;
     this._topology = new TraceTopology();
-
-    // Create cached views (one-time allocation)
-    this._epochView = new BigInt64Array(this._system, TRACE_ROOT_ANCHOR_EPOCH_OFFSET, 1);
-    this._perfView = new Float64Array(this._system, TRACE_ROOT_ANCHOR_PERF_OFFSET, 1);
-
-    // Write anchor data directly
-    this._epochView[0] = anchorEpochNanos;
-    this._perfView[0] = anchorPerfNow;
-
+    this._anchorEpochNanos = anchorEpochNanos;
+    this._anchorPerfNow = anchorPerfNow;
     this._epochHrtimeOffset = anchorEpochNanos - anchorHrtimeBigInt;
 
-    // Encode once into the canonical trace-owned view used by root span identities.
-    const { written } = textEncoder.encodeInto(trace_id, this._traceIdBytes);
-    new Uint8Array(this._system, TRACE_ROOT_TRACE_ID_LEN_OFFSET, 1)[0] = written;
+    const headerView = new DataView(system, 0, TRACE_ROOT_TRACE_ID_OFFSET);
+    headerView.setBigInt64(TRACE_ROOT_ANCHOR_EPOCH_OFFSET, anchorEpochNanos, true);
+    headerView.setFloat64(TRACE_ROOT_ANCHOR_PERF_OFFSET, anchorPerfNow, true);
+    headerView.setUint8(TRACE_ROOT_TRACE_ID_LEN_OFFSET, traceIdLen);
+    for (let i = 0; i < traceIdLen; i++) {
+      traceIdBytes[i] = trace_id.charCodeAt(i);
+    }
   }
 
   /**
    * Epoch time in nanoseconds when trace was created.
    */
   get anchorEpochNanos(): bigint {
-    return this._epochView[0];
+    return this._anchorEpochNanos;
   }
 
   /**
    * High-resolution timer anchor when trace was created.
    */
   get anchorPerfNow(): number {
-    return this._perfView[0];
+    return this._anchorPerfNow;
   }
 
   /**

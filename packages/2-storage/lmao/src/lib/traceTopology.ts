@@ -3,14 +3,14 @@ import type { LogSchema } from './schema/LogSchema.js';
 import type { AnySpanBuffer, SpanBuffer } from './types.js';
 
 export const NO_NODE = 0xffff_ffff;
-const INITIAL_CAPACITY = 8;
+const INITIAL_CAPACITY = 16;
 const MAX_NODE_COUNT = NO_NODE;
 
 export type SpanTreeVisitor = (buffer: AnySpanBuffer, remapDescriptor: RemapDescriptor | undefined) => void;
 
 /** Trace-owned O(1) span topology arena. Overflow segments share their logical node. */
 export class TraceTopology {
-  buffers: Array<AnySpanBuffer | undefined> = new Array(INITIAL_CAPACITY);
+  buffers: Array<AnySpanBuffer | undefined> = [];
   firstChild = new Uint32Array(INITIAL_CAPACITY);
   lastChild = new Uint32Array(INITIAL_CAPACITY);
   nextSibling = new Uint32Array(INITIAL_CAPACITY);
@@ -22,6 +22,7 @@ export class TraceTopology {
   private pendingRelease: (() => void) | undefined;
 
   constructor() {
+    this.buffers.length = INITIAL_CAPACITY;
     this.firstChild.fill(NO_NODE);
     this.lastChild.fill(NO_NODE);
     this.nextSibling.fill(NO_NODE);
@@ -135,12 +136,12 @@ export class TraceTopology {
     const firstChild = new Uint32Array(next);
     const lastChild = new Uint32Array(next);
     const nextSibling = new Uint32Array(next);
-    firstChild.fill(NO_NODE);
-    lastChild.fill(NO_NODE);
-    nextSibling.fill(NO_NODE);
     firstChild.set(this.firstChild);
     lastChild.set(this.lastChild);
     nextSibling.set(this.nextSibling);
+    firstChild.fill(NO_NODE, current);
+    lastChild.fill(NO_NODE, current);
+    nextSibling.fill(NO_NODE, current);
     this.firstChild = firstChild;
     this.lastChild = lastChild;
     this.nextSibling = nextSibling;

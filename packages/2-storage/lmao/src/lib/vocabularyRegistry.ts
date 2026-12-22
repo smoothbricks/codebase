@@ -359,7 +359,7 @@ function appendGeneration(
 
 function registerVocabulary(fragment: VocabularyFragment): VocabularyBinding {
   validateFragmentStructure(fragment);
-  const state = globalState();
+  const state = cachedVocabularyState;
   const sameHash = state.fragmentsByHash.get(fragment.contentHash);
   if (sameHash !== undefined) {
     if (!samePayload(sameHash, fragment)) fail('LMAO_VOCABULARY_CONTENT_HASH_COLLISION', fragment.contentHash);
@@ -432,8 +432,10 @@ function installVocabularyRegistration(): RegisterVocabulary {
   return registerVocabulary;
 }
 
+const cachedVocabularyState = globalState();
+
 export const registerVocabularyFragment = installVocabularyRegistration();
 
 export function getVocabularyGeneration(): VocabularyGeneration {
-  return globalState().current;
+  return cachedVocabularyState.current;
 }
