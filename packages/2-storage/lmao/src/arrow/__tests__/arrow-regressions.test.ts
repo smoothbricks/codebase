@@ -1372,3 +1372,120 @@ describe('Wave 38: prefix-identity tail-drop compaction, generation cache cohere
     }
   });
 });
+
+describe('Wave 39: dense & sparse (>262k) span_id parent linking and out-of-order startNs sort fallback', () => {
+  test('links dense and sparse (>262,144) span_ids and sorts out-of-order startNs spans accurately', () => {
+    const schema = {
+      fields: [
+        { name: 'timestamp', nullable: false, type: { kind: 'timestamp', unit: 'ns' } },
+        {
+          name: 'trace_id',
+          nullable: false,
+          type: { kind: 'dictionary', id: 0, indexType: 'uint8', valueType: 'utf8' },
+        },
+        { name: 'thread_id', nullable: false, type: { kind: 'uint64' } },
+        { name: 'span_id', nullable: false, type: { kind: 'uint32' } },
+        { name: 'parent_thread_id', nullable: true, type: { kind: 'uint64' } },
+        { name: 'parent_span_id', nullable: true, type: { kind: 'uint32' } },
+        {
+          name: 'entry_type',
+          nullable: false,
+          type: { kind: 'dictionary', id: 1, indexType: 'uint8', valueType: 'utf8' },
+        },
+        { name: 'message', nullable: true, type: { kind: 'dictionary', id: 2, indexType: 'uint8', valueType: 'utf8' } },
+      ],
+    } as const;
+    const enc = new TextEncoder();
+    const mkDict = (words: readonly string[]) => {
+      const offsets = new Int32Array(words.length + 1);
+      const parts = words.map((w) => enc.encode(w));
+      let pos = 0;
+      parts.forEach((p, i) => {
+        pos += p.byteLength;
+        offsets[i + 1] = pos;
+      });
+      const dataBytes = new Uint8Array(pos);
+      parts.forEach((p, i) => dataBytes.set(p, offsets[i] ?? 0));
+      return { offsets, dataBytes, length: words.length };
+    };
+    const traceDict = mkDict(['t-sparse']);
+    const entryDict = mkDict(['span-start', 'span-ok']);
+    const msgDict = mkDict(['late-sparse-child', 'early-sparse-root']);
+
+    // Emit child start row FIRST (later startNs=500n, spanId=300001 -> parent=300000), then root start row (startNs=100n, spanId=300000)
+    const batch = {
+      schema,
+      numRows: 4,
+      columns: [
+        {
+          field: schema.fields[0],
+          length: 4,
+          nullCount: 0,
+          validity: null,
+          values: new BigInt64Array([500n, 100n, 600n, 900n]),
+        },
+        {
+          field: schema.fields[1],
+          length: 4,
+          nullCount: 0,
+          validity: null,
+          values: new Uint8Array([0, 0, 0, 0]),
+          dictionary: traceDict,
+        },
+        {
+          field: schema.fields[2],
+          length: 4,
+          nullCount: 0,
+          validity: null,
+          values: new BigUint64Array([7n, 7n, 7n, 7n]),
+        },
+        {
+          field: schema.fields[3],
+          length: 4,
+          nullCount: 0,
+          validity: null,
+          values: new Uint32Array([300_001, 300_000, 300_001, 300_000]),
+        },
+        {
+          field: schema.fields[4],
+          length: 4,
+          nullCount: 3,
+          validity: new Uint8Array([0b0001]),
+          values: new BigUint64Array([7n, 0n, 0n, 0n]),
+        },
+        {
+          field: schema.fields[5],
+          length: 4,
+          nullCount: 3,
+          validity: new Uint8Array([0b0001]),
+          values: new Uint32Array([300_000, 0, 0, 0]),
+        },
+        {
+          field: schema.fields[6],
+          length: 4,
+          nullCount: 0,
+          validity: null,
+          values: new Uint8Array([0, 0, 1, 1]),
+          dictionary: entryDict,
+        },
+        {
+          field: schema.fields[7],
+          length: 4,
+          nullCount: 2,
+          validity: new Uint8Array([0b0011]),
+          values: new Uint8Array([0, 1, 0, 0]),
+          dictionary: msgDict,
+        },
+      ],
+    };
+    const bytes = encodeRecordBatchesToIpcStream(schema, [batch]);
+    const tr = queryTrace([bytes], 't-sparse');
+    expect(tr.ok).toBe(true);
+    if (!tr.ok) throw new Error(tr.error.message);
+    expect(tr.value.nodes.length).toBe(2);
+    expect(tr.value.nodes[0]?.depth).toBe(0);
+    expect(tr.value.nodes[0]?.span.name).toBe('early-sparse-root');
+    expect(tr.value.nodes[1]?.depth).toBe(1);
+    expect(tr.value.nodes[1]?.span.name).toBe('late-sparse-child');
+  });
+});
