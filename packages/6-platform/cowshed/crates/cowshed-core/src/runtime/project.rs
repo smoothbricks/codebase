@@ -15870,9 +15870,10 @@ impl<H: RuntimeStorageHost> ProjectRuntimeHost for StorageProjectRuntimeHost<H> 
                     .await
                 }
             };
+            let destination_for_finish = destination.clone();
             let receipt = self
                 .substrate
-                .execute_create_staged(
+                .execute_create_staged_with_finish(
                     plan,
                     crate::storage::apfs::Beside {
                         capture,
@@ -15902,7 +15903,7 @@ impl<H: RuntimeStorageHost> ProjectRuntimeHost for StorageProjectRuntimeHost<H> 
                             abandoning.abandon_fork(prepared).await;
                         },
                     },
-                    move |stage, prepared| async move {
+                    move |stage| async move {
                         // Before any Git runs in the clone: a lock a source writer held when the
                         // image was cloned is held by nobody here, and would refuse every write to
                         // the file it guards.
@@ -15959,19 +15960,6 @@ impl<H: RuntimeStorageHost> ProjectRuntimeHost for StorageProjectRuntimeHost<H> 
                             ))
                             .await?;
                         }
-                        timed_async(
-                            "fork",
-                            "build-volume-seed",
-                            build_volumes.finish_fork(
-                                prepared?,
-                                super::build_volumes::Owner {
-                                    name: destination.clone(),
-                                    incarnation: stage.workspace.incarnation().clone(),
-                                },
-                                stage.mount_point.clone(),
-                            ),
-                        )
-                        .await?;
                         crate::git::GitRepository::from_root(store_root, &stage.mount_point)
                             .mint_workspace(
                                 &destination.to_string(),
@@ -15985,6 +15973,22 @@ impl<H: RuntimeStorageHost> ProjectRuntimeHost for StorageProjectRuntimeHost<H> 
                                 stage.resuming,
                             )
                             .await
+                    },
+                    move |stage, prepared| async move {
+                        timed_async(
+                            "fork",
+                            "build-volume-seed",
+                            build_volumes.finish_fork(
+                                prepared?,
+                                super::build_volumes::Owner {
+                                    name: destination_for_finish,
+                                    incarnation: stage.workspace.incarnation().clone(),
+                                },
+                                stage.mount_point,
+                            ),
+                        )
+                        .await?;
+                        Ok(())
                     },
                 )
                 .await;
@@ -16342,9 +16346,10 @@ impl<H: RuntimeStorageHost> ProjectRuntimeHost for StorageProjectRuntimeHost<H> 
                         .await
                     }
                 };
+                let forked_for_finish = forked.clone();
                 let receipt = self
                     .substrate
-                    .execute_fork_staged(
+                    .execute_fork_staged_with_finish(
                         plan,
                         crate::storage::apfs::Beside {
                             capture,
@@ -16374,7 +16379,7 @@ impl<H: RuntimeStorageHost> ProjectRuntimeHost for StorageProjectRuntimeHost<H> 
                                 abandoning.abandon_fork(prepared).await;
                             },
                         },
-                        move |stage, prepared| async move {
+                        move |stage| async move {
                             crate::inherited_git_locks::discard_in(&stage.mount_point).await?;
                             crate::inherited_daemons::discard_in(
                                 &stage.mount_point,
@@ -16393,16 +16398,6 @@ impl<H: RuntimeStorageHost> ProjectRuntimeHost for StorageProjectRuntimeHost<H> 
                                 ))
                                 .await?;
                             }
-                            build_volumes
-                                .finish_fork(
-                                    prepared?,
-                                    super::build_volumes::Owner {
-                                        name: forked.clone(),
-                                        incarnation: stage.workspace.incarnation().clone(),
-                                    },
-                                    stage.mount_point.clone(),
-                                )
-                                .await?;
                             let repository =
                                 crate::git::GitRepository::from_root(store_root, &stage.mount_point);
                             repository.restore_inherited_links(&source_mount).await?;
@@ -16434,6 +16429,19 @@ impl<H: RuntimeStorageHost> ProjectRuntimeHost for StorageProjectRuntimeHost<H> 
                                 }
                             }
                             Ok::<_, CowshedError>(())
+                        },
+                        move |stage, prepared| async move {
+                            build_volumes
+                                .finish_fork(
+                                    prepared?,
+                                    super::build_volumes::Owner {
+                                        name: forked_for_finish,
+                                        incarnation: stage.workspace.incarnation().clone(),
+                                    },
+                                    stage.mount_point,
+                                )
+                                .await?;
+                            Ok(())
                         },
                     )
                     .await;

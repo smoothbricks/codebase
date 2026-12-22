@@ -189,11 +189,18 @@ impl NativeSessionInventory {
         Vec<PortCollision>,
         Vec<HeldWorkspace>,
     )> {
-        let AttachedInventory { attached, held } = self
-            .inventory
-            .all_attached()
-            .await
-            .map_err(inventory_error)?;
+        let AttachedInventory { attached, held } = match reporting {
+            Some(repo_id) => self
+                .inventory
+                .all_attached_for_project(repo_id)
+                .await
+                .map_err(inventory_error)?,
+            None => self
+                .inventory
+                .all_attached()
+                .await
+                .map_err(inventory_error)?,
+        };
         let (served, refused) = served_sessions(attached);
         for collision in refused
             .iter()
@@ -233,19 +240,13 @@ impl SessionInventory for NativeSessionInventory {
     /// One project's sessions, less each one an older workspace of any project holds a port of:
     /// which member of a collision is served is a host-wide answer.
     async fn project_sessions(&self, repo_id: &RepoId) -> Result<InventorySessions> {
-        let project = self
-            .inventory
-            .project_attached(repo_id)
-            .await
-            .map_err(inventory_error)?;
-        let (_, refused, _) = self.served(Some(repo_id)).await?;
+        let (served, _, held) = self.served(Some(repo_id)).await?;
         Ok(InventorySessions {
-            serve: sessions_from_facts(project.attached.into_iter().filter(|fact| {
-                !refused
-                    .iter()
-                    .any(|collision| collision.claims(&fact.repo_id, &fact.workspace))
-            }))?,
-            held: project.held,
+            serve: sessions_from_facts(served.into_iter().filter(|fact| fact.repo_id == *repo_id))?,
+            held: held
+                .into_iter()
+                .filter(|item| item.repo_id == *repo_id)
+                .collect(),
         })
     }
 

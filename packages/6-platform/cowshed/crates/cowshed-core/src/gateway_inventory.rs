@@ -1343,6 +1343,21 @@ impl NativeGatewayInventory {
         .map_err(|error| GatewayInventoryError::Blocking(error.to_string()))?
     }
 
+    /// Every attached session across all projects on the host, while validating `repo_id` and
+    /// propagating errors from reading `repo_id` (matching [`Self::project_attached`]).
+    pub async fn all_attached_for_project(
+        &self,
+        repo_id: &RepoId,
+    ) -> Result<AttachedInventory, GatewayInventoryError> {
+        let inventory = self.clone();
+        let repo_id = repo_id.clone();
+        crate::storage::lifecycle::dispatch_blocking(move || {
+            inventory.all_attached_for_project_blocking(&repo_id)
+        })
+        .await
+        .map_err(|error| GatewayInventoryError::Blocking(error.to_string()))?
+    }
+
     /// Read only the selected workspace, including its exact detached grant and mount identity.
     pub async fn workspace_attached(
         &self,
@@ -2192,6 +2207,48 @@ impl NativeGatewayInventory {
         inventory
             .attached
             .sort_by(|left, right| left.workspace.cmp(&right.workspace));
+        Ok(inventory)
+    }
+
+    fn all_attached_for_project_blocking(
+        &self,
+        repo_id: &RepoId,
+    ) -> Result<AttachedInventory, GatewayInventoryError> {
+        if !validate_requested_repository(self.storage.store(), repo_id)? {
+            return Ok(AttachedInventory::default());
+        }
+        let repositories = discover_repositories(self.storage.store())?;
+        let mut inventory = AttachedInventory::default();
+        for repo in repositories {
+            if repo == *repo_id {
+                let mut project = self.load_project(&repo)?;
+                project
+                    .attached
+                    .sort_by(|left, right| left.workspace.cmp(&right.workspace));
+                inventory.attached.extend(project.attached);
+                inventory.held.extend(project.held);
+                continue;
+            }
+            match self.load_project(&repo) {
+                Ok(project) => {
+                    inventory.attached.extend(project.attached);
+                    inventory.held.extend(project.held);
+                }
+                Err(error) => {
+                    if matches!(
+                        error,
+                        GatewayInventoryError::DuplicateRepository(_)
+                            | GatewayInventoryError::AmbiguousProjectRoot(_)
+                            | GatewayInventoryError::ForeignBinding { .. }
+                    ) {
+                        return Err(error);
+                    }
+                    cowshed_os::eprintln!(
+                        "cowshed: skipping {repo}: its workspace records could not be read: {error}"
+                    );
+                }
+            }
+        }
         Ok(inventory)
     }
 

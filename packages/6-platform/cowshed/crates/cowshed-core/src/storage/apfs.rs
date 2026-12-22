@@ -1639,6 +1639,86 @@ where
             .await
     }
 
+    pub async fn execute_create_staged_with_finish<
+        C,
+        R,
+        RF,
+        AC,
+        ACF,
+        AR,
+        ARF,
+        F,
+        Fut,
+        Fin,
+        FinFut,
+        E,
+    >(
+        &self,
+        plan: CreatePlan,
+        beside: Beside<C, R, AC, AR>,
+        initialize: F,
+        finish: Fin,
+    ) -> Result<LifecycleReceipt, CreateExecutionError<E>>
+    where
+        C: Future + Send,
+        C::Output: Send,
+        R: FnOnce(C::Output, WorkspaceIncarnation) -> RF + Send,
+        RF: Future + Send,
+        RF::Output: Send,
+        AC: FnOnce(C::Output) -> ACF + Send,
+        ACF: Future<Output = ()> + Send,
+        AR: FnOnce(RF::Output) -> ARF + Send,
+        ARF: Future<Output = ()> + Send,
+        F: FnOnce(CreateStage) -> Fut + Send,
+        Fut: Future<Output = Result<(), E>> + Send,
+        Fin: FnOnce(CreateStage, RF::Output) -> FinFut + Send,
+        FinFut: Future<Output = Result<(), E>> + Send,
+        E: Send + std::fmt::Display,
+    {
+        self.execute_clone_staged_with_finish(plan, CloneKind::Create, beside, initialize, finish)
+            .await
+    }
+
+    pub async fn execute_fork_staged_with_finish<
+        C,
+        R,
+        RF,
+        AC,
+        ACF,
+        AR,
+        ARF,
+        F,
+        Fut,
+        Fin,
+        FinFut,
+        E,
+    >(
+        &self,
+        plan: ForkPlan,
+        beside: Beside<C, R, AC, AR>,
+        initialize: F,
+        finish: Fin,
+    ) -> Result<LifecycleReceipt, ForkExecutionError<E>>
+    where
+        C: Future + Send,
+        C::Output: Send,
+        R: FnOnce(C::Output, WorkspaceIncarnation) -> RF + Send,
+        RF: Future + Send,
+        RF::Output: Send,
+        AC: FnOnce(C::Output) -> ACF + Send,
+        ACF: Future<Output = ()> + Send,
+        AR: FnOnce(RF::Output) -> ARF + Send,
+        ARF: Future<Output = ()> + Send,
+        F: FnOnce(ForkStage) -> Fut + Send,
+        Fut: Future<Output = Result<(), E>> + Send,
+        Fin: FnOnce(ForkStage, RF::Output) -> FinFut + Send,
+        FinFut: Future<Output = Result<(), E>> + Send,
+        E: Send + std::fmt::Display,
+    {
+        self.execute_clone_staged_with_finish(plan, CloneKind::Fork, beside, initialize, finish)
+            .await
+    }
+
     /// A create or fork (02_workspaces.md, "`cowshed fork`"; 16_build_volumes.md, "Fork"). Its
     /// image locks are taken one at a time in path order, as one acquisition takes a set, so the
     /// source's can be let go alone: it is held while the source's image and `beside.capture`'s
@@ -1813,6 +1893,229 @@ where
             // needs: it was never published, and its source still holds every byte it copied.
             // Kept, every retry would resume this copy of the state that refused it; reclaimed,
             // the retry clones the source as it is then.
+            let host = Arc::clone(&self.host);
+            let reclaimed = self
+                .lane
+                .dispatch(move || {
+                    let PreparedClone {
+                        attachment, image, ..
+                    } = prepared;
+                    detach_and_reclaim(host.as_ref(), attachment, &image, "refused clone detach")
+                })
+                .await;
+            return Err(match reclaimed {
+                Ok(()) => StagedExecutionError::InitializerReclaimed(initializer),
+                Err(cleanup) => StagedExecutionError::InitializerCleanup {
+                    initializer,
+                    cleanup,
+                },
+            });
+        }
+        let prepared = prepared.into_prepared();
+        let host = Arc::clone(&self.host);
+        let config = Arc::clone(&self.config);
+        let applied = self
+            .lane
+            .dispatch(move || commit_prepared_clone(host.as_ref(), &config, prepared))
+            .await?;
+        match applied {
+            Applied::Lifecycle(receipt) => Ok(receipt),
+            _ => Err(ApfsStorageError::UnexpectedResult.into()),
+        }
+    }
+
+    /// Like [`Self::execute_clone_staged`], but overlaps `beside.ready` with both clone staging
+    /// and `initialize`, then hands `beside.ready`'s output to `finish` once both succeed.
+    async fn execute_clone_staged_with_finish<
+        P,
+        C,
+        R,
+        RF,
+        AC,
+        ACF,
+        AR,
+        ARF,
+        F,
+        Fut,
+        Fin,
+        FinFut,
+        E,
+    >(
+        &self,
+        plan: P,
+        kind: CloneKind,
+        beside: Beside<C, R, AC, AR>,
+        initialize: F,
+        finish: Fin,
+    ) -> Result<LifecycleReceipt, StagedExecutionError<E>>
+    where
+        P: ImmutablePlan,
+        C: Future + Send,
+        C::Output: Send,
+        R: FnOnce(C::Output, WorkspaceIncarnation) -> RF + Send,
+        RF: Future + Send,
+        RF::Output: Send,
+        AC: FnOnce(C::Output) -> ACF + Send,
+        ACF: Future<Output = ()> + Send,
+        AR: FnOnce(RF::Output) -> ARF + Send,
+        ARF: Future<Output = ()> + Send,
+        F: FnOnce(WorkspaceStage) -> Fut + Send,
+        Fut: Future<Output = Result<(), E>> + Send,
+        Fin: FnOnce(WorkspaceStage, RF::Output) -> FinFut + Send,
+        FinFut: Future<Output = Result<(), E>> + Send,
+        E: Send + std::fmt::Display,
+    {
+        let (source, destination, identity) = match plan.operation() {
+            Operation::Create {
+                source,
+                destination,
+                identity,
+            } if kind == CloneKind::Create => (source, destination, identity),
+            Operation::Fork {
+                source,
+                destination,
+                identity,
+            } if kind == CloneKind::Fork => (source, destination, identity),
+            Operation::Create { .. } | Operation::Fork { .. } => {
+                return Err(ApfsStorageError::InvalidPlan(
+                    "staged clone executor operation kind mismatch",
+                )
+                .into());
+            }
+            _ => {
+                return Err(ApfsStorageError::InvalidPlan(
+                    "staged clone executor requires a create or fork operation",
+                )
+                .into());
+            }
+        };
+        let (source, destination, identity) =
+            (source.clone(), destination.clone(), identity.clone());
+        let reaches_main = identity.git_worktree;
+        let source_lock =
+            workspace_lock_path(&self.config, expected_repo(plan.expected())?, &source)?;
+        let paths = operation_lock_paths(&self.config, plan.expected(), plan.operation())?;
+        let holding = operation_holding(plan.operation());
+        let mode = self.image_lock_mode;
+        let (mut locks, actual) = {
+            let host = Arc::clone(&self.host);
+            let config = Arc::clone(&self.config);
+            let expected = plan.expected().to_vec();
+            self.lane
+                .dispatch(move || {
+                    let mut locks = Vec::with_capacity(paths.len());
+                    for path in &paths {
+                        let guard = lock_images_in(
+                            host.as_ref(),
+                            std::slice::from_ref(path),
+                            mode,
+                            &holding,
+                        )?;
+                        locks.push((path.clone(), guard));
+                    }
+                    host.recover_pending(&config, &paths)?;
+                    let actual = host.observe(&expected)?;
+                    Ok((locks, actual))
+                })
+                .await?
+        };
+        let locked_at = std::time::Instant::now();
+        revalidate(plan.expected(), &actual).map_err(ApfsStorageError::from)?;
+
+        let capturing = {
+            let host = Arc::clone(&self.host);
+            let config = Arc::clone(&self.config);
+            let incarnations = Arc::clone(&self.incarnations);
+            let expected = plan.expected().to_vec();
+            self.lane.dispatch(move || {
+                capture_clone_stage(
+                    host.as_ref(),
+                    &config,
+                    &expected,
+                    CloneExecution {
+                        source: &source,
+                        destination: &destination,
+                        fork: kind == CloneKind::Fork,
+                        identity: &identity,
+                    },
+                    incarnations.as_ref(),
+                )
+            })
+        };
+        let Beside {
+            capture,
+            ready,
+            abandon_captured,
+            abandon_ready,
+        } = beside;
+        let (captured, beside_captured) = tokio::join!(capturing, capture);
+        let captured = match captured {
+            Ok(captured) => captured,
+            Err(error) => {
+                abandon_captured(beside_captured).await;
+                return Err(error.into());
+            }
+        };
+        if !reaches_main {
+            locks.retain(|(path, _)| *path != source_lock);
+            cowshed_os::timing::attribute(
+                "apfs",
+                format_args!("source-lock"),
+                "held",
+                format_args!("{:?}", locked_at.elapsed()),
+            );
+        }
+        let incarnation = captured.clone.workspace.incarnation().clone();
+        let staging = {
+            let host = Arc::clone(&self.host);
+            let config = Arc::clone(&self.config);
+            self.lane
+                .dispatch(move || stage_captured_clone(host.as_ref(), &config, captured))
+        };
+        enum StageInit<G, E> {
+            Stage(ApfsStorageError),
+            Init(G, Result<(), E>),
+        }
+        let stage_and_init = async {
+            let prepared = match staging.await {
+                Ok(prepared) => prepared,
+                Err(error) => return StageInit::Stage(error),
+            };
+            let prepared = StagedCallbackGuard::new(
+                Arc::clone(&self.host),
+                prepared,
+                preserve_prepared_clone::<H>,
+            );
+            let initialized = timed_async(
+                "apfs",
+                "canonical/init",
+                initialize(prepared.get().stage.clone()),
+            )
+            .await;
+            StageInit::Init(prepared, initialized)
+        };
+        let (stage_and_init, beside) =
+            tokio::join!(stage_and_init, ready(beside_captured, incarnation));
+        let (prepared, initialized) = match stage_and_init {
+            StageInit::Stage(error) => {
+                abandon_ready(beside).await;
+                return Err(error.into());
+            }
+            StageInit::Init(prepared, Ok(())) => {
+                let finished = finish(prepared.get().stage.clone(), beside).await;
+                (prepared, finished)
+            }
+            StageInit::Init(prepared, Err(initializer)) => {
+                abandon_ready(beside).await;
+                (prepared, Err(initializer))
+            }
+        };
+        if let Err(initializer) = initialized {
+            let prepared = prepared.into_prepared();
+            if prepared.stage.resuming || reaches_main {
+                drop(prepared);
+                return Err(StagedExecutionError::Initializer(initializer));
+            }
             let host = Arc::clone(&self.host);
             let reclaimed = self
                 .lane
