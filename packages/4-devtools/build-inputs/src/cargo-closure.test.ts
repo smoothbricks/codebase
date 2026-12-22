@@ -6,6 +6,7 @@ import {
   localPackagesUnder,
   lockClosure,
   parseCargoMetadata,
+  parseCargoMetadataWithTarget,
 } from './cargo-closure.js';
 
 const REGISTRY = 'registry+https://github.com/rust-lang/crates.io-index';
@@ -108,5 +109,30 @@ describe('lockClosure', () => {
       [`serde 1.0.219 (${REGISTRY})`]: [`syn 2.0.100 (${REGISTRY})`],
       [`syn 2.0.100 (${REGISTRY})`]: [],
     });
+  });
+});
+
+describe('parseCargoMetadataWithTarget', () => {
+  it('extracts target_directory alongside CargoMetadata in one pass and refuses documents without it', () => {
+    const raw = JSON.stringify({
+      packages: [],
+      resolve: null,
+      workspace_members: [],
+      workspace_root: '/w',
+      target_directory: '/w/target',
+    });
+    const parsed = parseCargoMetadataWithTarget(raw);
+    expect(parsed.targetDirectory).toBe('/w/target');
+    expect(parsed.metadata).toEqual({
+      packages: [],
+      resolve: null,
+      workspace_members: [],
+      workspace_root: '/w',
+    });
+    expect(() =>
+      parseCargoMetadataWithTarget(
+        JSON.stringify({ packages: [], resolve: null, workspace_members: [], workspace_root: '/w' }),
+      ),
+    ).toThrow('cargo metadata names no target_directory');
   });
 });

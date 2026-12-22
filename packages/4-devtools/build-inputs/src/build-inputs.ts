@@ -263,6 +263,23 @@ export function globPathspec(workspaceRelativeGlob: string, exclude = false): st
 
 /** `path` relative to `workspaceRoot` in the record's spelling (forward slashes). */
 export function workspacePath(workspaceRoot: string, path: string): string {
+  if (sep === '/' && workspaceRoot.startsWith('/') && !workspaceRoot.includes('/.') && !workspaceRoot.includes('//')) {
+    if (path === workspaceRoot) return '.';
+    const prefix = workspaceRoot.endsWith('/') ? workspaceRoot : `${workspaceRoot}/`;
+    if (path.startsWith(prefix)) {
+      const sub = path.slice(prefix.length);
+      const needsNorm =
+        sub.length === 0 ||
+        sub === '.' ||
+        sub === '..' ||
+        sub.includes('//') ||
+        sub.includes('/.') ||
+        sub.startsWith('./') ||
+        sub.startsWith('../') ||
+        (sub.length > 1 && sub.endsWith('/'));
+      return needsNorm ? normalizePosix(sub) : sub;
+    }
+  }
   return normalizePosix(relative(workspaceRoot, path).split(sep).join('/'));
 }
 
@@ -331,19 +348,24 @@ export function cargoBuildInputs(
       }
     }
   }
-  const crates = cargo.local.filter((pkg) => manifests.has(workspacePath(workspaceRoot, pkg.manifest)));
-  if (crates.length === 0)
+  const localManifestPaths: string[] = [];
+  const crateIds: string[] = [];
+  for (let i = 0; i < cargo.local.length; i += 1) {
+    const pkg = cargo.local[i];
+    if (pkg === undefined) continue;
+    const relManifest = workspacePath(workspaceRoot, pkg.manifest);
+    localManifestPaths.push(relManifest);
+    if (manifests.has(relManifest)) crateIds.push(pkg.id);
+  }
+  if (crateIds.length === 0)
     throw new Error(
       `the Cargo resolve of ${cargo.root} holds no package for the crates the dep-info names (${[...manifests].sort().join(', ')})`,
     );
-  const closure = buildClosure(
-    cargo,
-    [],
-    crates.map((pkg) => pkg.id),
-  );
-  for (const pkg of cargo.local) {
-    if (!closure.has(pkg.id)) continue;
-    const manifest = workspacePath(workspaceRoot, pkg.manifest);
+  const closure = buildClosure(cargo, [], crateIds);
+  for (let i = 0; i < cargo.local.length; i += 1) {
+    const pkg = cargo.local[i];
+    const manifest = localManifestPaths[i];
+    if (pkg === undefined || manifest === undefined || !closure.has(pkg.id)) continue;
     if (hasTracked(manifest)) manifests.add(manifest);
   }
   const workspaceManifest = workspacePath(workspaceRoot, join(cargo.root, 'Cargo.toml'));

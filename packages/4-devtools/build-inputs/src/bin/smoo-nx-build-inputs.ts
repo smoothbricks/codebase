@@ -40,7 +40,7 @@ import {
   type CargoLockResolve,
   cargoLockResolve,
   localPackagesUnder,
-  parseCargoMetadata,
+  parseCargoMetadataWithTarget,
 } from '../cargo-closure.js';
 
 const USAGE = [
@@ -104,11 +104,7 @@ const producer = buildInputProducer(process.env);
  */
 function cargoResolve(manifestPath: string): { readonly cargo: CargoLockResolve; readonly targetDirectory: string } {
   const stdout = cargoMetadata(manifestPath);
-  const document: unknown = JSON.parse(stdout);
-  const targetDirectory =
-    typeof document === 'object' && document !== null ? Reflect.get(document, 'target_directory') : undefined;
-  if (typeof targetDirectory !== 'string') fail('cargo metadata names no target_directory');
-  const metadata = parseCargoMetadata(stdout);
+  const { metadata, targetDirectory } = orFail(() => parseCargoMetadataWithTarget(stdout));
   metadata.workspace_root = realpathSync(metadata.workspace_root);
   for (const pkg of metadata.packages) if (pkg.source === null) pkg.manifest_path = realpathSync(pkg.manifest_path);
   return { cargo: cargoLockResolve(metadata), targetDirectory };
