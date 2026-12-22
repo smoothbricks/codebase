@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'bun:test';
 import { createTestOpMetadata, createTestSchema, createTestTraceRoot } from '../../__tests__/test-helpers.js';
+import { decodeVocabularyMessage } from '../../resolveMessage.js';
 import { S } from '../../schema/builder.js';
+import { getVocabularyGeneration } from '../../vocabularyRegistry.js';
 import { createThreadSpanView, type ThreadSpanBufferBinding, ThreadSpanCells } from '../threadSpanView.js';
 
 describe('ThreadSpanView boolean bit-packed lane writes', () => {
@@ -51,5 +53,45 @@ describe('ThreadSpanView boolean bit-packed lane writes', () => {
     const u32 = new Uint32Array(cellBytes.buffer);
     expect(u32[cells.word(flagField.index, 0) * 2]).toBe(1);
     expect(u32[cells.word(flagField.index, 2) * 2]).toBe(0);
+  });
+
+  it('decodes numeric dense vocabulary span names in openSpan', () => {
+    const gen = getVocabularyGeneration();
+    if (gen.ids.length === 0) return;
+    const expectedLabel = decodeVocabularyMessage(gen, 0);
+    const interned: string[] = [];
+    const schema = createTestSchema({ flag: S.boolean() });
+    const cellBytes = new Uint8Array(1024);
+    const binding: ThreadSpanBufferBinding = {
+      capacity: 8,
+      rowGeneration: 1,
+      intern: (text: string) => {
+        interned.push(text);
+        return interned.length;
+      },
+      openSpan: () => (1n << 32n) | 0n,
+      end: () => 0,
+      setCompletionMessage: () => 0,
+      appendLog: () => (1n << 32n) | 2n,
+      appendLogStatic: () => (1n << 32n) | 2n,
+      setScope: () => 0,
+      spanStartRow: () => 0,
+      attributeCells: () => cellBytes,
+    };
+    const cells = new ThreadSpanCells(binding);
+    const traceRoot = createTestTraceRoot('vocab-span-trace');
+    const opMetadata = createTestOpMetadata({ name: 'vocab-span', line: 1 });
+    const view = createThreadSpanView({
+      provider: undefined as never,
+      cells,
+      schema,
+      traceRoot,
+      opMetadata,
+      callsiteMetadata: opMetadata,
+      stats: { spansCreated: 0 },
+    });
+    view.openSpan(0);
+    expect(interned[0]).toBe(expectedLabel);
+    expect(interned[0]).not.toBe('0');
   });
 });

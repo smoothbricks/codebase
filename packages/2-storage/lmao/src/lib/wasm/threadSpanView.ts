@@ -11,6 +11,7 @@ import { Nanoseconds } from '@smoothbricks/arrow-builder';
 import type { PhysicalAppenders } from '../lifecycleAppenders.js';
 import type { RemapDescriptor } from '../logBinding.js';
 import type { OpMetadata } from '../opContext/opTypes.js';
+import { decodeVocabularyMessage } from '../resolveMessage.js';
 import type { LogSchema } from '../schema/LogSchema.js';
 import { THREAD_ATTRIBUTE_KINDS } from '../schema/systemSchema.js';
 import { getEnumValues, storageLaneOf } from '../schema/typeGuards.js';
@@ -590,7 +591,13 @@ export class ThreadSpanView {
       return;
     }
     const timestamp = this.boundaryTimestamp();
-    const label = typeof name === 'string' ? name : String(name);
+    const label =
+      typeof name === 'string'
+        ? name
+        : decodeVocabularyMessage(
+            name < this._vocabularyGeneration.ids.length ? this._vocabularyGeneration : getVocabularyGeneration(),
+            name,
+          );
     const nameId = this.binding.intern(label);
     const packed = this.binding.openSpan(
       this._traceRoot.trace_id,
