@@ -181,9 +181,14 @@ export class FlatBufferBuilder {
     return this.endVector();
   }
 
-  createOffsetVector(offsets: readonly number[]): number {
-    this.startVector(4, offsets.length, 4);
-    for (let i = offsets.length - 1; i >= 0; i -= 1) {
+  createEmptyOffsetVector(): number {
+    this.startVector(4, 0, 4);
+    return this.endVector();
+  }
+
+  createOffsetVectorCount(offsets: Int32Array, count: number): number {
+    this.startVector(4, count, 4);
+    for (let i = count - 1; i >= 0; i -= 1) {
       this.addOffset(offsets[i] ?? 0);
     }
     return this.endVector();
@@ -272,10 +277,10 @@ export class FlatBufferBuilder {
     return vtableLoc;
   }
 
-  finish(rootTable: number): Uint8Array {
+  finishView(rootTable: number): Uint8Array {
     this.prep(this.minAlign, 4);
     this.addOffset(rootTable);
-    return this.buf.slice(this.space);
+    return this.buf.subarray(this.space);
   }
 }
 

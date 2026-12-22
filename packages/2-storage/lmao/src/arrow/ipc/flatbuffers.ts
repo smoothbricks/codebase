@@ -2,8 +2,9 @@
 export { FlatBufferBuilder, FlatBufferReader } from './flatbuffers/codec.js';
 export * from './flatbuffers/model.js';
 export {
-  buildFooterBytes,
-  buildMessageBytes,
-  buildRecordBatchTable,
+  buildFooterView,
+  buildMessageView,
+  buildRecordBatchTablePacked,
   buildSchemaTable,
+  buildSingleDictionaryRecordBatchTable,
 } from './flatbuffers/schema-builders.js';

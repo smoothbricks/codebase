@@ -1,14 +1,11 @@
-// FlatBuffers Arrow Schema, RecordBatch, Message, and File Footer encoders (BigInt-free struct vectors).
+// FlatBuffers Arrow Schema, RecordBatch, Message, and File Footer encoders (BigInt-free, zero-object struct vectors).
 // Zero `node:*` imports.
 
 import type { FlatBufferBuilder } from './codec.js';
-import { FlatBufferBuilder as BuilderCtor } from './codec.js';
 import {
   type ArrowDataType,
   type ArrowIntIndexKind,
   type ArrowSchema,
-  type EncodedBufferDesc,
-  type EncodedFieldNode,
   FB_PRECISION_DOUBLE,
   FB_PRECISION_SINGLE,
   FB_TIME_UNIT_MICROSECOND,
@@ -23,9 +20,10 @@ import {
   FB_TYPE_LARGE_UTF8,
   FB_TYPE_TIMESTAMP,
   FB_TYPE_UTF8,
-  type FileBlockEntry,
   METADATA_VERSION_V5,
 } from './model.js';
+
+let schemaFieldOffsetsScratch = new Int32Array(64);
 
 function buildIntTable(fb: FlatBufferBuilder, bitWidth: number, isSigned: boolean): number {
   fb.startObject(2);
@@ -34,20 +32,20 @@ function buildIntTable(fb: FlatBufferBuilder, bitWidth: number, isSigned: boolea
   return fb.endObject();
 }
 
-function intKindSpec(kind: ArrowIntIndexKind): { readonly bitWidth: number; readonly isSigned: boolean } {
+function buildIndexIntTable(fb: FlatBufferBuilder, kind: ArrowIntIndexKind): number {
   switch (kind) {
     case 'int8':
-      return { bitWidth: 8, isSigned: true };
+      return buildIntTable(fb, 8, true);
     case 'int16':
-      return { bitWidth: 16, isSigned: true };
+      return buildIntTable(fb, 16, true);
     case 'int32':
-      return { bitWidth: 32, isSigned: true };
+      return buildIntTable(fb, 32, true);
     case 'uint8':
-      return { bitWidth: 8, isSigned: false };
+      return buildIntTable(fb, 8, false);
     case 'uint16':
-      return { bitWidth: 16, isSigned: false };
+      return buildIntTable(fb, 16, false);
     case 'uint32':
-      return { bitWidth: 32, isSigned: false };
+      return buildIntTable(fb, 32, false);
   }
 }
 
@@ -121,10 +119,13 @@ function buildArrowDataType(
     case 'dictionary': {
       fb.startObject(0);
       const valUtf8Off = fb.endObject();
-      const idxSpec = intKindSpec(dt.indexType);
-      const idxIntOff = buildIntTable(fb, idxSpec.bitWidth, idxSpec.isSigned);
+      const idxIntOff = buildIndexIntTable(fb, dt.indexType);
       fb.startObject(4);
-      fb.addFieldSafeUint64(0, dt.id, 0);
+      if (dt.id >= 0) {
+        fb.addFieldSafeUint64(0, dt.id, 0);
+      } else {
+        fb.addFieldInt64(0, BigInt(dt.id), 0n);
+      }
       fb.addFieldOffset(1, idxIntOff);
       fb.addFieldBool(2, false, false);
       fb.addFieldInt16(3, 0, 0);
@@ -135,13 +136,19 @@ function buildArrowDataType(
 }
 
 export function buildSchemaTable(fb: FlatBufferBuilder, schema: ArrowSchema): number {
-  const fieldOffsets: number[] = [];
-  for (let i = 0; i < schema.fields.length; i += 1) {
-    const f = schema.fields[i];
+  const fields = schema.fields;
+  const fieldCount = fields.length;
+  if (schemaFieldOffsetsScratch.length < fieldCount) {
+    schemaFieldOffsetsScratch = new Int32Array(Math.max(fieldCount, schemaFieldOffsetsScratch.length * 2));
+  }
+  const scratch = schemaFieldOffsetsScratch;
+  let written = 0;
+  for (let i = 0; i < fieldCount; i += 1) {
+    const f = fields[i];
     if (f === undefined) continue;
     const nameOff = fb.createString(f.name);
     const { typeTag, typeOff, dictOff } = buildArrowDataType(fb, f.type);
-    const childrenOff = fb.createOffsetVector([]);
+    const childrenOff = fb.createEmptyOffsetVector();
     fb.startObject(7);
     fb.addFieldOffset(0, nameOff);
     fb.addFieldBool(1, f.nullable, false);
@@ -149,38 +156,71 @@ export function buildSchemaTable(fb: FlatBufferBuilder, schema: ArrowSchema): nu
     fb.addFieldOffset(3, typeOff);
     fb.addFieldOffset(4, dictOff);
     fb.addFieldOffset(5, childrenOff);
-    fieldOffsets.push(fb.endObject());
+    scratch[written] = fb.endObject();
+    written += 1;
   }
-  const fieldsVecOff = fb.createOffsetVector(fieldOffsets);
+  const fieldsVecOff = fb.createOffsetVectorCount(scratch, written);
   fb.startObject(4);
   fb.addFieldInt16(0, 0, 0);
   fb.addFieldOffset(1, fieldsVecOff);
   return fb.endObject();
 }
 
-export function buildRecordBatchTable(
+export function buildSingleDictionaryRecordBatchTable(
+  fb: FlatBufferBuilder,
+  length: number,
+  offsetsByteLen: number,
+  offAligned: number,
+  dataByteLen: number,
+): number {
+  fb.startVector(16, 1, 8);
+  fb.prep(8, 16);
+  fb.writeSafeUint64(0);
+  fb.writeSafeUint64(length);
+  const nodesOff = fb.endVector();
+
+  fb.startVector(16, 3, 8);
+  fb.prep(8, 16);
+  fb.writeSafeUint64(dataByteLen);
+  fb.writeSafeUint64(offAligned);
+  fb.prep(8, 16);
+  fb.writeSafeUint64(offsetsByteLen);
+  fb.writeSafeUint64(0);
+  fb.prep(8, 16);
+  fb.writeSafeUint64(0);
+  fb.writeSafeUint64(0);
+  const buffersOff = fb.endVector();
+
+  fb.startObject(5);
+  fb.addFieldSafeUint64(0, length, 0);
+  fb.addFieldOffset(1, nodesOff);
+  fb.addFieldOffset(2, buffersOff);
+  return fb.endObject();
+}
+
+export function buildRecordBatchTablePacked(
   fb: FlatBufferBuilder,
   numRows: number,
-  nodes: readonly EncodedFieldNode[],
-  buffers: readonly EncodedBufferDesc[],
+  nodeCount: number,
+  nodeLengths: Float64Array,
+  nodeNullCounts: Float64Array,
+  bufCount: number,
+  bufOffsets: Float64Array,
+  bufLengths: Float64Array,
 ): number {
-  fb.startVector(16, nodes.length, 8);
-  for (let i = nodes.length - 1; i >= 0; i -= 1) {
-    const n = nodes[i];
-    if (n === undefined) continue;
+  fb.startVector(16, nodeCount, 8);
+  for (let i = nodeCount - 1; i >= 0; i -= 1) {
     fb.prep(8, 16);
-    fb.writeSafeUint64(n.nullCount);
-    fb.writeSafeUint64(n.length);
+    fb.writeSafeUint64(nodeNullCounts[i] ?? 0);
+    fb.writeSafeUint64(nodeLengths[i] ?? 0);
   }
   const nodesOff = fb.endVector();
 
-  fb.startVector(16, buffers.length, 8);
-  for (let i = buffers.length - 1; i >= 0; i -= 1) {
-    const b = buffers[i];
-    if (b === undefined) continue;
+  fb.startVector(16, bufCount, 8);
+  for (let i = bufCount - 1; i >= 0; i -= 1) {
     fb.prep(8, 16);
-    fb.writeSafeUint64(b.length);
-    fb.writeSafeUint64(b.offset);
+    fb.writeSafeUint64(bufLengths[i] ?? 0);
+    fb.writeSafeUint64(bufOffsets[i] ?? 0);
   }
   const buffersOff = fb.endVector();
 
@@ -191,7 +231,7 @@ export function buildRecordBatchTable(
   return fb.endObject();
 }
 
-export function buildMessageBytes(
+export function buildMessageView(
   headerType: number,
   headerOff: number,
   fb: FlatBufferBuilder,
@@ -203,40 +243,41 @@ export function buildMessageBytes(
   fb.addFieldOffset(2, headerOff);
   fb.addFieldSafeUint64(3, bodyLength, 0);
   const msgOff = fb.endObject();
-  return fb.finish(msgOff);
+  return fb.finishView(msgOff);
 }
 
-export function buildFooterBytes(
+export function buildFooterView(
   schema: ArrowSchema,
-  dictionaries: readonly FileBlockEntry[],
-  recordBatches: readonly FileBlockEntry[],
-  sharedFb?: FlatBufferBuilder,
+  dictCount: number,
+  dictOffsets: Float64Array,
+  dictMetaLens: Int32Array,
+  dictBodyLens: Float64Array,
+  rbCount: number,
+  rbOffsets: Float64Array,
+  rbMetaLens: Int32Array,
+  rbBodyLens: Float64Array,
+  fb: FlatBufferBuilder,
 ): Uint8Array {
-  const fb = sharedFb ?? new BuilderCtor(512);
-  if (sharedFb !== undefined) fb.reset();
+  fb.reset();
   const schemaOff = buildSchemaTable(fb, schema);
 
-  fb.startVector(24, dictionaries.length, 8);
-  for (let i = dictionaries.length - 1; i >= 0; i -= 1) {
-    const b = dictionaries[i];
-    if (b === undefined) continue;
+  fb.startVector(24, dictCount, 8);
+  for (let i = dictCount - 1; i >= 0; i -= 1) {
     fb.prep(8, 24);
-    fb.writeSafeUint64(b.bodyLength);
+    fb.writeSafeUint64(dictBodyLens[i] ?? 0);
     fb.writeInt32(0);
-    fb.writeInt32(b.metaDataLength);
-    fb.writeSafeUint64(b.offset);
+    fb.writeInt32(dictMetaLens[i] ?? 0);
+    fb.writeSafeUint64(dictOffsets[i] ?? 0);
   }
   const dictBlocksOff = fb.endVector();
 
-  fb.startVector(24, recordBatches.length, 8);
-  for (let i = recordBatches.length - 1; i >= 0; i -= 1) {
-    const b = recordBatches[i];
-    if (b === undefined) continue;
+  fb.startVector(24, rbCount, 8);
+  for (let i = rbCount - 1; i >= 0; i -= 1) {
     fb.prep(8, 24);
-    fb.writeSafeUint64(b.bodyLength);
+    fb.writeSafeUint64(rbBodyLens[i] ?? 0);
     fb.writeInt32(0);
-    fb.writeInt32(b.metaDataLength);
-    fb.writeSafeUint64(b.offset);
+    fb.writeInt32(rbMetaLens[i] ?? 0);
+    fb.writeSafeUint64(rbOffsets[i] ?? 0);
   }
   const rbBlocksOff = fb.endVector();
 
@@ -246,5 +287,5 @@ export function buildFooterBytes(
   fb.addFieldOffset(2, dictBlocksOff);
   fb.addFieldOffset(3, rbBlocksOff);
   const footerOff = fb.endObject();
-  return fb.finish(footerOff);
+  return fb.finishView(footerOff);
 }

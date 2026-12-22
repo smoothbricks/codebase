@@ -125,16 +125,6 @@ export interface ArrowDecodeResult {
   readonly tailError?: ArrowIpcError;
 }
 
-export interface EncodedBufferDesc {
-  readonly offset: number;
-  readonly length: number;
-}
-
-export interface EncodedFieldNode {
-  readonly length: number;
-  readonly nullCount: number;
-}
-
 export interface FileBlockEntry {
   readonly offset: number;
   readonly metaDataLength: number;
