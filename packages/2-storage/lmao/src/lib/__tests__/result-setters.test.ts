@@ -3,7 +3,15 @@ import { type MaterializerMode, setMaterializerModeOverride } from '@smoothbrick
 import type { ErrResult, OkResult } from '../../index.js';
 import { getResultWriterClass } from '../codegen/fixedPositionWriterGenerator.js';
 import { defineOpContext } from '../defineOpContext.js';
-import { Err, getResultClasses, Ok, type Result, SPAN_COMPLETION_OWNER_ERROR } from '../result.js';
+import {
+  defineCodeError,
+  Err,
+  errorCodeOf,
+  getResultClasses,
+  Ok,
+  type Result,
+  SPAN_COMPLETION_OWNER_ERROR,
+} from '../result.js';
 import type { MessageLayoutFamily, MessagePhysicalLayout } from '../runtimeHint.js';
 import { S } from '../schema/builder.js';
 import { defineLogSchema } from '../schema/defineLogSchema.js';
@@ -131,6 +139,7 @@ describe('schema-bound result setters', () => {
       success: S.boolean(),
       value: S.text(),
       map: S.text(),
+      // oxlint-disable-next-line unicorn/no-thenable -- intentional test that raw schema field named 'then' is rejected
       then: S.text(),
     });
     const buffer = createSpanBuffer(raw, createTestTraceRoot(), createTestOpMetadata(), 8);
@@ -168,5 +177,28 @@ describe('schema-bound result setters', () => {
     });
     if (!parent.success) throw new Error('Expected successful parent');
     expect(parent.value).toBe('3');
+  });
+});
+
+describe('Wave 52: BackingCodeError callable/new parity, single-lookup errorCodeOf, and Err.isErr discrimination', () => {
+  it('preserves instanceof, own fields, and errorCodeOf precedence across callable CodeError, tagged errors, and predicates', () => {
+    const NOT_FOUND = defineCodeError('NOT_FOUND')<{ userId: string }>();
+    const CONFLICT = defineCodeError('CONFLICT')<{ key: string }>();
+    const inst = NOT_FOUND({ userId: 'u99' });
+    expect(inst instanceof NOT_FOUND).toBe(true);
+    expect(inst instanceof CONFLICT).toBe(false);
+    expect(inst.code).toBe('NOT_FOUND');
+    expect(inst.userId).toBe('u99');
+    expect(errorCodeOf(inst)).toBe('NOT_FOUND');
+    expect(errorCodeOf({ _tag: 'Blocked' })).toBe('Blocked');
+    expect(errorCodeOf({ code: 'PRIMARY', _tag: 'FALLBACK' })).toBe('PRIMARY');
+    expect(errorCodeOf(null)).toBeUndefined();
+    expect(errorCodeOf('str')).toBeUndefined();
+
+    const errRes = new Err(inst);
+    expect(errRes.isErr()).toBe(true);
+    expect(errRes.isErr(NOT_FOUND)).toBe(true);
+    expect(errRes.isErr(CONFLICT)).toBe(false);
+    expect(errRes.isErr((e: { userId: string }) => e.userId === 'u99')).toBe(true);
   });
 });
