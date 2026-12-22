@@ -10,6 +10,7 @@
  */
 
 import { Err, Ok, type Result, SPAN_COMPLETION_OWNER_ERROR } from '../result.js';
+import { ENTRY_TYPE_SPAN_OK } from '../schema/systemSchema.js';
 import { type SpanEndTargetBuffer, writeSpanEndBuffer } from '../span-context/lifecycle.js';
 
 export interface RootExecContext<TBuf> {
@@ -30,6 +31,20 @@ export function isThenableValue<V>(value: V): boolean {
   return 'then' in value && typeof Reflect.get(value, 'then') === 'function';
 }
 
+function handleRootThrow<TBuf extends SpanEndTargetBuffer, TCtx extends RootExecContext<TBuf>, TErr>(
+  host: RootTraceExecHost<TBuf>,
+  ctx: TCtx,
+  buffer: TBuf,
+  error: TErr,
+): never {
+  try {
+    ctx._spanException(buffer, error);
+  } finally {
+    host.onTraceEnd(buffer);
+  }
+  throw error;
+}
+
 function finishResultAsync<TBuf extends SpanEndTargetBuffer, TCtx extends RootExecContext<TBuf>, S, E>(
   host: RootTraceExecHost<TBuf>,
   ctx: TCtx,
@@ -39,27 +54,22 @@ function finishResultAsync<TBuf extends SpanEndTargetBuffer, TCtx extends RootEx
   return promiseResult.then(
     (resolved) => {
       try {
-        if (!(resolved instanceof Ok) && !(resolved instanceof Err)) {
+        if (resolved instanceof Ok) {
+          resolved._assertOwner(ctx);
+          buffer._appenders.writeSpanEnd(buffer, ENTRY_TYPE_SPAN_OK);
+        } else if (resolved instanceof Err) {
+          resolved._assertOwner(ctx);
+          writeSpanEndBuffer(buffer, resolved);
+        } else {
           throw new TypeError(SPAN_COMPLETION_OWNER_ERROR);
         }
-        resolved._assertOwner(ctx);
-        writeSpanEndBuffer(buffer, resolved);
-        return resolved;
       } catch (error) {
-        ctx._spanException(buffer, error);
-        throw error;
-      } finally {
-        host.onTraceEnd(buffer);
+        handleRootThrow(host, ctx, buffer, error);
       }
+      host.onTraceEnd(buffer);
+      return resolved;
     },
-    <TErr>(error: TErr): never => {
-      try {
-        ctx._spanException(buffer, error);
-      } finally {
-        host.onTraceEnd(buffer);
-      }
-      throw error;
-    },
+    <TErr>(error: TErr): never => handleRootThrow(host, ctx, buffer, error),
   );
 }
 
@@ -69,17 +79,25 @@ function completeRootResult<TBuf extends SpanEndTargetBuffer, TCtx extends RootE
   buffer: TBuf,
   result: Result<S, E> | Promise<Result<S, E>>,
 ): Result<S, E> | Promise<Result<S, E>> {
-  if (result instanceof Ok || result instanceof Err) {
+  if (result instanceof Ok) {
+    try {
+      result._assertOwner(ctx);
+      buffer._appenders.writeSpanEnd(buffer, ENTRY_TYPE_SPAN_OK);
+    } catch (error) {
+      handleRootThrow(host, ctx, buffer, error);
+    }
+    host.onTraceEnd(buffer);
+    return result;
+  }
+  if (result instanceof Err) {
     try {
       result._assertOwner(ctx);
       writeSpanEndBuffer(buffer, result);
-      return result;
     } catch (error) {
-      ctx._spanException(buffer, error);
-      throw error;
-    } finally {
-      host.onTraceEnd(buffer);
+      handleRootThrow(host, ctx, buffer, error);
     }
+    host.onTraceEnd(buffer);
+    return result;
   }
 
   if (result instanceof Promise) {
