@@ -67,7 +67,8 @@ import { CompositeTracer } from '../tracers/CompositeTracer.js';
 import { SQLiteTracer } from '../tracers/SQLiteTracer.js';
 import { StdioTracer } from '../tracers/StdioTracer.js';
 import { TestTracer as InMemoryTestTracer } from '../tracers/TestTracer.js';
-import type { AnySpanBuffer } from '../types.js';
+import { formatTestName, traceTests, trackDescribes } from './bun-harness/callbacks.js';
+import { wrapBunRegistration } from './bun-harness/registration.js';
 import { defaultTraceDbPath, traceDbPath } from './consumer-package.js';
 
 // Preloads wire `sqlite.dbPath` from here rather than spelling the sink path, which is only safe under a directory
@@ -75,49 +76,11 @@ import { defaultTraceDbPath, traceDbPath } from './consumer-package.js';
 export { TRACE_DB_DIRECTORY, TRACE_DB_FILENAME } from '../sqlite/trace-db-path.js';
 export { defaultTraceDbPath, traceDbPath } from './consumer-package.js';
 
-/** bun:test expect() errors start with 'expect(received).' — distinguishes assertion failures from other throws */
-function isExpectError(error: unknown): boolean {
-  return error instanceof Error && error.message.startsWith('expect(');
-}
-
-function writeDescribeTag(tag: unknown, describePath: string | null): void {
-  if (!describePath || typeof tag !== 'object' || tag === null) {
-    return;
-  }
-
-  const describeWriter = Reflect.get(tag, 'describe');
-  if (typeof describeWriter === 'function') {
-    describeWriter.call(tag, describePath);
-    return;
-  }
-
-  const batchWriter = Reflect.get(tag, 'with');
-  if (typeof batchWriter === 'function') {
-    batchWriter.call(tag, { describe: describePath });
-  }
-}
-
-function formatTestName(ctx: { readonly buffer: AnySpanBuffer; readonly spanName: string }): string {
-  const describeNulls = ctx.buffer.getNullsIfAllocated('describe');
-  const describeValues =
-    describeNulls === undefined || ((describeNulls[0] ?? 0) & 1) !== 0
-      ? ctx.buffer.getColumnIfAllocated('describe')
-      : undefined;
-  const describePath =
-    Array.isArray(describeValues) && typeof describeValues[0] === 'string' && describeValues[0].length > 0
-      ? describeValues[0]
-      : undefined;
-  return describePath !== undefined ? `${describePath} > ${ctx.spanName}` : ctx.spanName;
-}
-
 type HarnessSpanContext<B extends OpContextBinding> = SpanContext<OpContextOf<B>>;
 type BunTestHarnessBuiltins = { describe: ReturnType<typeof S.category> };
 type HarnessSchema<TExt extends SchemaFields> = BunTestHarnessBuiltins & TExt;
 type BunDescribe = typeof _describe;
 type BunIt = typeof _it;
-
-const ciOnlyDisabledMessage =
-  '.only is disabled in CI environments to prevent accidentally skipping tests. To override, set the environment variable CI=false.';
 
 export interface BunTestModuleShape {
   describe: BunDescribe;
@@ -756,189 +719,6 @@ export function getTracer(): Tracer<OpContextBinding> {
   }
 
   return ensureGlobalRun('Call initTraceTestRun() in preload before tests').tracer;
-}
-
-/** Runs one registered callback, given the values Bun passed, the callback's declared parameter count, and the call. */
-type CallbackRun = (values: unknown[], arity: number, call: (args: unknown[]) => unknown) => unknown;
-
-/**
- * Wraps a bun:test registration (`describe`, `it`/`test`, or any member chain of them) so every callback it registers
- * runs through `wrapCallback(label)`, the vitest harness's pattern (vitest-harness.ts `wrapVitestRegistration`). The
- * modifiers (`.only`, `.skip`, `.todo`, `.failing`, `.concurrent`, `.serial`) are wrapped the same way, and the
- * factories (`.each` and the `*If` forms) have the registration they return wrapped. Bun keeps its own argument checks
- * and title formatting, so an each row's label is its template. A function label is named by its `name`.
- */
-function wrapBunRegistration<F extends object>(
-  registration: F,
-  wrapCallback: (label: string) => CallbackRun,
-  thisArg?: object,
-): F {
-  return new Proxy(registration, {
-    apply(target, _receiver: unknown, args: unknown[]) {
-      if (typeof target !== 'function') throw new TypeError('bun:test registration is not callable');
-      // Bun takes `(label, fn, options?)` or the options-first `(label, options, fn)`; `describe(fn)` has no label.
-      const index = typeof args[1] === 'function' ? 1 : 2;
-      const callback = args[index];
-      if (typeof callback === 'function') {
-        const label = args[0];
-        const run = wrapCallback(typeof label === 'function' ? label.name : String(label));
-        // A plain function, not a Proxy: Bun's each refuses a Proxy ("test.each() expects a function as the second
-        // argument"). It declares no parameters, so Bun never passes `done`; settleTestCallback stands in for it.
-        args[index] = function (this: unknown, ...values: unknown[]): unknown {
-          return run(values, callback.length, (callArgs) => Reflect.apply(callback, this, callArgs));
-        };
-      }
-      return Reflect.apply(target, thisArg, args);
-    },
-    get(target, key) {
-      const member: unknown = Reflect.get(target, key);
-      if (typeof member !== 'function') return member;
-      switch (key) {
-        case 'only':
-          return process.env.CI ? disabledOnly : wrapBunRegistration(member, wrapCallback, target);
-        case 'skip':
-        case 'todo':
-        case 'failing':
-        case 'concurrent':
-        case 'serial':
-          return wrapBunRegistration(member, wrapCallback, target);
-        case 'each':
-        case 'if':
-        case 'skipIf':
-        case 'todoIf':
-        case 'failingIf':
-        case 'concurrentIf':
-        case 'serialIf':
-          return new Proxy(member, {
-            apply(factory, _factoryReceiver: unknown, factoryArgs: unknown[]) {
-              const chosen: unknown = Reflect.apply(factory, target, factoryArgs);
-              if (typeof chosen !== 'function') {
-                throw new TypeError(`bun:test ${key}() returned no registration function`);
-              }
-              return wrapBunRegistration(chosen, wrapCallback, target);
-            },
-          });
-        default:
-          return member;
-      }
-    },
-  });
-}
-
-/**
- * Runs each test callback in its own child span of `rootCtx()`, named by the label it registered, under the describe
- * path it registered in, and holds the span in `als` for useTestSpan(). An assertion failure records span-err and any
- * other failure span-exception; both still fail the test.
- */
-function traceTests<Ctx extends OpContext>(
-  describeStack: readonly string[],
-  rootCtx: () => SpanContext<Ctx>,
-  als: AsyncLocalStorage<SpanContext<Ctx>>,
-): (label: string) => CallbackRun {
-  return (label) => {
-    const describePath = describeStack.length > 0 ? describeStack.join(' > ') : null;
-    return (values, arity, call) =>
-      rootCtx().span(label, async (ctx) => {
-        writeDescribeTag(ctx.tag, describePath);
-        try {
-          await als.run(ctx, () => settleTestCallback(values, arity, call));
-          return ctx.ok(undefined); // pass → span-ok
-        } catch (error) {
-          if (isExpectError(error)) ctx.err(error); // assertion failure → span-err
-          throw error; // re-throw so bun:test sees the failure; any other throw → span-exception
-        }
-      });
-  };
-}
-
-/** Runs each describe callback with its registered ancestry on the describe stack, so its tests record the full path. */
-function trackDescribes(describeStack: string[]): (label: string) => CallbackRun {
-  return (label) => {
-    // Capture enclosing describes at registration: Bun may run a nested describe's callback after its parent returns.
-    const registeredPath = [...describeStack, label];
-    return (values, _arity, call) => {
-      const previous = describeStack.splice(0, describeStack.length, ...registeredPath);
-      try {
-        return call(values);
-      } finally {
-        describeStack.splice(0, describeStack.length, ...previous);
-      }
-    };
-  };
-}
-
-/**
- * Settles a test callback as plain Bun settles it (Bun 1.4.3 and 1.4.4, measured). Bun never passes `done` to the
- * harness's callback, which declares no parameters, so a callback that declares more parameters than the values Bun
- * passed gets the harness's `done`: `done()` and `done(null)` pass, and any other value fails the test with that value.
- * - A callback that returns no promise settles on its first `done` call; later calls change nothing.
- * - A callback that returns a promise settles on the promise, and a rejection fails the test whatever its reason,
- *   `undefined` included. `done()` changes nothing, and a `done(error)` before the promise resolves fails the test. A
- *   `done(error)` after it resolves throws, which Bun reports as an error between tests; Bun alone still fails the test
- *   when that call lands in the microtask drain right after the resolution.
- * Every rejection here settles the returned promise, so none goes unhandled.
- */
-function settleTestCallback(values: unknown[], arity: number, call: (args: unknown[]) => unknown): unknown {
-  if (arity <= values.length) return call(values);
-  const { promise, resolve, reject } = Promise.withResolvers<void>();
-  // `calling` until the callback returns, because whether it returns a promise decides what a done call means.
-  let phase: 'calling' | 'awaiting-done' | 'awaiting-promise' | 'resolved-by-promise' | 'settled' = 'calling';
-  let firstCall: { readonly error: unknown } | undefined;
-  let firstFailure: { readonly error: unknown } | undefined;
-  const settle = (error: unknown): void => {
-    phase = 'settled';
-    if (error === undefined || error === null) resolve();
-    else reject(error);
-  };
-  const result = call([
-    ...values,
-    (error?: unknown): void => {
-      const failed = error !== undefined && error !== null;
-      switch (phase) {
-        case 'calling':
-          firstCall ??= { error };
-          if (failed) firstFailure ??= { error };
-          return;
-        case 'awaiting-done':
-          settle(error);
-          return;
-        case 'awaiting-promise':
-          if (failed) settle(error);
-          return;
-        case 'resolved-by-promise':
-          if (failed) throw error;
-          return;
-        case 'settled':
-          return;
-      }
-    },
-  ]);
-  if (result instanceof Promise) {
-    phase = 'awaiting-promise';
-    result.then(
-      () => {
-        if (phase !== 'awaiting-promise') return;
-        phase = 'resolved-by-promise';
-        resolve();
-      },
-      (reason: unknown) => {
-        if (phase !== 'awaiting-promise') return;
-        // A rejection fails the test whatever its reason, `undefined` included; only done's value rule passes it.
-        phase = 'settled';
-        reject(reason);
-      },
-    );
-    if (firstFailure) settle(firstFailure.error);
-  } else if (firstCall) {
-    settle(firstCall.error);
-  } else {
-    phase = 'awaiting-done';
-  }
-  return promise;
-}
-
-function disabledOnly(): never {
-  throw new Error(ciOnlyDisabledMessage);
 }
 
 // =============================================================================

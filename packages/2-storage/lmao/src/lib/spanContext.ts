@@ -6,7 +6,8 @@
  * - Uses capability-specialized classes and frozen CallsitePlan dispatch
  * - Child spans inherit scoped attributes from parents
  *
- * Arity-specialized execution helpers live in `./span-context/`:
+ * Arity-specialized execution helpers and shared prototype base live in `./span-context/`:
+ * - `base-class.ts`: shared prototype `SpanContextBase` (`spanAuto0..8`, `spanSync0`, `span0..8`, getters)
  * - `lifecycle.ts`: fixed-row span-start / span-retry / span-end writers
  * - `retry.ts`: retry trigger classification and backoff calculation
  * - `auto-execution.ts`: sync-first `spanAuto0..spanAuto8` execution
@@ -20,11 +21,10 @@ import {
   type ScopeUpdate,
   type SpanLoggerImpl,
 } from './codegen/spanLoggerGenerator.js';
-import { Blocked, type BlockedConfig } from './errors/Blocked.js';
+import { Blocked } from './errors/Blocked.js';
 import { Op } from './op.js';
 import type { OpContext, SpanContext, SpanFn, SpanLogger, SpanSyncFn } from './opContext/types.js';
 import type { CallsitePlan, PhysicalLayoutPlan } from './physicalLayoutPlan.js';
-import { resolveMessage } from './resolveMessage.js';
 import type { ErrResult, OkResult, Result } from './result.js';
 import {
   RUNTIME_HINT_DEPS,
@@ -37,8 +37,7 @@ import {
   RUNTIME_HINT_TAG,
 } from './runtimeHint.js';
 import type { FeatureFlagEvaluator, FlagEvaluator, InferFeatureFlagsWithContext } from './schema/evaluator.js';
-import { ENTRY_TYPE_SPAN_EXCEPTION } from './schema/systemSchema.js';
-import type { InferSchema, LogSchema } from './schema/types.js';
+import type { LogSchema } from './schema/types.js';
 import {
   runSpan0,
   runSpan1,
@@ -51,28 +50,13 @@ import {
   runSpan8,
   runSpanSync0,
 } from './span-context/async-execution.js';
-import {
-  runSpanAuto0,
-  runSpanAuto1,
-  runSpanAuto2,
-  runSpanAuto3,
-  runSpanAuto4,
-  runSpanAuto5,
-  runSpanAuto6,
-  runSpanAuto7,
-  runSpanAuto8,
-} from './span-context/auto-execution.js';
-import { writeSpanEndBuffer, writeSpanEndEntry, writeSpanStartBuffer } from './span-context/lifecycle.js';
-import { thrownEvidence, thrownMessage } from './thrownValue.js';
+import { SPAN_CONTEXT_MARKER, SpanContextBase, type SpanContextExecutionMethods } from './span-context/base-class.js';
+import { writeSpanEndBuffer, writeSpanStartBuffer } from './span-context/lifecycle.js';
 import { extractSpanIdentity } from './traceId.js';
-import type { AnySpanBuffer, LogBinding, SpanBuffer } from './types.js';
+import type { LogBinding, SpanBuffer } from './types.js';
 import { isThreadSpanView } from './wasm/threadSpanView.js';
 
-// =============================================================================
-// SpanContext Symbol Marker
-// =============================================================================
-
-export const SPAN_CONTEXT_MARKER = Symbol.for('lmao.SpanContext');
+export { SPAN_CONTEXT_MARKER };
 
 // =============================================================================
 // Type Exports
@@ -91,10 +75,9 @@ type SpanDispatchFn<Ctx extends OpContext, Args extends unknown[] = unknown[], S
 ) => Result<S, E> | Promise<Result<S, E>>;
 
 function isOpLike(value: unknown): value is Op<OpContext, unknown[], unknown, unknown> {
+  if (typeof value !== 'object' || value === null) return false;
   if (value instanceof Op) return true;
   return (
-    typeof value === 'object' &&
-    value !== null &&
     'fn' in value &&
     typeof value.fn === 'function' &&
     'callsitePlan' in value &&
@@ -109,12 +92,13 @@ function isOpLike(value: unknown): value is Op<OpContext, unknown[], unknown, un
 function isOpInstance<Ctx extends OpContext, S = unknown, E = unknown>(
   value: unknown,
 ): value is Op<Ctx, unknown[], S, E> {
+  if (typeof value !== 'object' || value === null) return false;
   return value instanceof Op || isOpLike(value);
 }
 
 function isSpanDispatchFn<Ctx extends OpContext, S = unknown, E = unknown>(
   value: unknown,
-): value is SpanDispatchFn<Ctx, unknown[], S, E> {
+): value is (ctx: SpanContext<Ctx>, ...args: unknown[]) => Result<S, E> | Promise<Result<S, E>> {
   return typeof value === 'function';
 }
 
@@ -124,15 +108,14 @@ function isContextRecord(value: unknown): value is Record<string, unknown> {
 
 function ensureContextCarrier(value: unknown, self: object): object {
   if (value === self) return self;
-  if (!isContextRecord(value)) {
-    throw new TypeError('Callsite plan created an invalid child span context');
-  }
-  return value;
+  if (typeof value === 'object' && value !== null) return value;
+  if (value === undefined) return {};
+  throw new TypeError(`Child context builder expected object or undefined, got ${typeof value}`);
 }
 
 function requireStringArg(value: unknown, label: string): string {
   if (typeof value !== 'string') {
-    throw new TypeError(`${label} must be a string`);
+    throw new TypeError(`Expected ${label} to be string, got ${typeof value}`);
   }
   return value;
 }
@@ -153,22 +136,39 @@ function createBoundSpanFn<Ctx extends OpContext>(host: SpanContextInstance<Ctx>
     _arg11?: unknown,
   ): Promise<Result<unknown, unknown>> {
     const len = arguments.length;
-    // Fast register paths for the dominant 0..2-arg Op callsites (zero arguments[] indexing, zero escape)
-    if (typeof nameOrLine === 'string' && isOpInstance<Ctx>(_arg1)) {
-      const plan = _arg1.callsitePlan;
-      const rawCtx = plan.newCtx0(host);
-      const childCtx = rawCtx === host ? host : ensureContextCarrier(rawCtx, host);
-      if (len === 2) return runSpan0(host, 0, nameOrLine, childCtx, plan, _arg1.fn);
-      if (len === 3) return runSpan1(host, 0, nameOrLine, childCtx, plan, _arg1.fn, _arg2);
-      if (len === 4) return runSpan2(host, 0, nameOrLine, childCtx, plan, _arg1.fn, _arg2, _arg3);
-    }
-    if (typeof nameOrLine === 'number' && typeof _arg1 === 'string' && isOpInstance<Ctx>(_arg2)) {
-      const plan = _arg2.callsitePlan;
-      const rawCtx = plan.newCtx0(host);
-      const childCtx = rawCtx === host ? host : ensureContextCarrier(rawCtx, host);
-      if (len === 3) return runSpan0(host, nameOrLine, _arg1, childCtx, plan, _arg2.fn);
-      if (len === 4) return runSpan1(host, nameOrLine, _arg1, childCtx, plan, _arg2.fn, _arg3);
-      if (len === 5) return runSpan2(host, nameOrLine, _arg1, childCtx, plan, _arg2.fn, _arg3, _arg4);
+    // Fast register paths for the dominant 0..2-arg Op and inline-fn callsites (zero arguments[] indexing)
+    if (typeof nameOrLine === 'string') {
+      if (isOpInstance<Ctx>(_arg1)) {
+        const plan = _arg1.callsitePlan;
+        const rawCtx = plan.newCtx0(host);
+        const childCtx = rawCtx === host ? host : ensureContextCarrier(rawCtx, host);
+        if (len === 2) return runSpan0(host, 0, nameOrLine, childCtx, plan, _arg1.fn);
+        if (len === 3) return runSpan1(host, 0, nameOrLine, childCtx, plan, _arg1.fn, _arg2);
+        if (len === 4) return runSpan2(host, 0, nameOrLine, childCtx, plan, _arg1.fn, _arg2, _arg3);
+      } else if (isSpanDispatchFn<Ctx>(_arg1)) {
+        const plan = host._physicalLayoutPlan;
+        const rawCtx = plan.newCtx0(host);
+        const childCtx = rawCtx === host ? host : ensureContextCarrier(rawCtx, host);
+        if (len === 2) return runSpan0(host, 0, nameOrLine, childCtx, plan, _arg1);
+        if (len === 3) return runSpan1(host, 0, nameOrLine, childCtx, plan, _arg1, _arg2);
+        if (len === 4) return runSpan2(host, 0, nameOrLine, childCtx, plan, _arg1, _arg2, _arg3);
+      }
+    } else if (typeof nameOrLine === 'number' && typeof _arg1 === 'string') {
+      if (isOpInstance<Ctx>(_arg2)) {
+        const plan = _arg2.callsitePlan;
+        const rawCtx = plan.newCtx0(host);
+        const childCtx = rawCtx === host ? host : ensureContextCarrier(rawCtx, host);
+        if (len === 3) return runSpan0(host, nameOrLine, _arg1, childCtx, plan, _arg2.fn);
+        if (len === 4) return runSpan1(host, nameOrLine, _arg1, childCtx, plan, _arg2.fn, _arg3);
+        if (len === 5) return runSpan2(host, nameOrLine, _arg1, childCtx, plan, _arg2.fn, _arg3, _arg4);
+      } else if (isSpanDispatchFn<Ctx>(_arg2)) {
+        const plan = host._physicalLayoutPlan;
+        const rawCtx = plan.newCtx0(host);
+        const childCtx = rawCtx === host ? host : ensureContextCarrier(rawCtx, host);
+        if (len === 3) return runSpan0(host, nameOrLine, _arg1, childCtx, plan, _arg2);
+        if (len === 4) return runSpan1(host, nameOrLine, _arg1, childCtx, plan, _arg2, _arg3);
+        if (len === 5) return runSpan2(host, nameOrLine, _arg1, childCtx, plan, _arg2, _arg3, _arg4);
+      }
     }
     const hasLine = typeof nameOrLine === 'number';
     const spanLine = hasLine ? nameOrLine : 0;
@@ -364,7 +364,8 @@ export type SpanContextClass<Ctx extends OpContext = OpContext> = new (
 ) => SpanContextInstance<Ctx>;
 
 export type SpanContextInstance<Ctx extends OpContext> = SpanContext<Ctx> &
-  WriterState & {
+  WriterState &
+  SpanContextExecutionMethods<Ctx['logSchema'], SpanContext<Ctx>, CallsitePlan<Ctx['logSchema'], Ctx>> & {
     _spanBuffer: SpanBuffer<Ctx['logSchema']>;
     _schema: Ctx['logSchema'];
     _spanLogger: SpanLoggerImpl<Ctx['logSchema']>;
@@ -383,140 +384,6 @@ export type SpanContextInstance<Ctx extends OpContext> = SpanContext<Ctx> &
     _spanException(buffer: SpanBuffer<Ctx['logSchema']>, error: unknown): void;
     _onSpanStart(buffer: SpanBuffer<Ctx['logSchema']>): void;
     _onSpanEnd(buffer: SpanBuffer<Ctx['logSchema']>): void;
-
-    spanSync0<S, E>(
-      line: number,
-      name: string | number,
-      childCtx: object,
-      callsitePlan: CallsitePlan<Ctx['logSchema'], Ctx>,
-      fn: (ctx: SpanContext<Ctx>) => Result<S, E> | Promise<Result<S, E>>,
-    ): Result<S, E>;
-    span0<S, E>(
-      line: number,
-      name: string | number,
-      childCtx: object,
-      callsitePlan: CallsitePlan<Ctx['logSchema'], Ctx>,
-      fn: (ctx: SpanContext<Ctx>) => Result<S, E> | Promise<Result<S, E>>,
-    ): Promise<Result<S, E>>;
-    span1<S, E, A1>(
-      line: number,
-      name: string | number,
-      childCtx: object,
-      callsitePlan: CallsitePlan<Ctx['logSchema'], Ctx>,
-      fn: (ctx: SpanContext<Ctx>, a1: A1) => Result<S, E> | Promise<Result<S, E>>,
-      a1: A1,
-    ): Promise<Result<S, E>>;
-    span2<S, E, A1, A2>(
-      line: number,
-      name: string | number,
-      childCtx: object,
-      callsitePlan: CallsitePlan<Ctx['logSchema'], Ctx>,
-      fn: (ctx: SpanContext<Ctx>, a1: A1, a2: A2) => Result<S, E> | Promise<Result<S, E>>,
-      a1: A1,
-      a2: A2,
-    ): Promise<Result<S, E>>;
-    span3<S, E, A1, A2, A3>(
-      line: number,
-      name: string | number,
-      childCtx: object,
-      callsitePlan: CallsitePlan<Ctx['logSchema'], Ctx>,
-      fn: (ctx: SpanContext<Ctx>, a1: A1, a2: A2, a3: A3) => Result<S, E> | Promise<Result<S, E>>,
-      a1: A1,
-      a2: A2,
-      a3: A3,
-    ): Promise<Result<S, E>>;
-    span4<S, E, A1, A2, A3, A4>(
-      line: number,
-      name: string | number,
-      childCtx: object,
-      callsitePlan: CallsitePlan<Ctx['logSchema'], Ctx>,
-      fn: (ctx: SpanContext<Ctx>, a1: A1, a2: A2, a3: A3, a4: A4) => Result<S, E> | Promise<Result<S, E>>,
-      a1: A1,
-      a2: A2,
-      a3: A3,
-      a4: A4,
-    ): Promise<Result<S, E>>;
-    span5<S, E, A1, A2, A3, A4, A5>(
-      line: number,
-      name: string | number,
-      childCtx: object,
-      callsitePlan: CallsitePlan<Ctx['logSchema'], Ctx>,
-      fn: (ctx: SpanContext<Ctx>, a1: A1, a2: A2, a3: A3, a4: A4, a5: A5) => Result<S, E> | Promise<Result<S, E>>,
-      a1: A1,
-      a2: A2,
-      a3: A3,
-      a4: A4,
-      a5: A5,
-    ): Promise<Result<S, E>>;
-    span6<S, E, A1, A2, A3, A4, A5, A6>(
-      line: number,
-      name: string | number,
-      childCtx: object,
-      callsitePlan: CallsitePlan<Ctx['logSchema'], Ctx>,
-      fn: (
-        ctx: SpanContext<Ctx>,
-        a1: A1,
-        a2: A2,
-        a3: A3,
-        a4: A4,
-        a5: A5,
-        a6: A6,
-      ) => Result<S, E> | Promise<Result<S, E>>,
-      a1: A1,
-      a2: A2,
-      a3: A3,
-      a4: A4,
-      a5: A5,
-      a6: A6,
-    ): Promise<Result<S, E>>;
-    span7<S, E, A1, A2, A3, A4, A5, A6, A7>(
-      line: number,
-      name: string | number,
-      childCtx: object,
-      callsitePlan: CallsitePlan<Ctx['logSchema'], Ctx>,
-      fn: (
-        ctx: SpanContext<Ctx>,
-        a1: A1,
-        a2: A2,
-        a3: A3,
-        a4: A4,
-        a5: A5,
-        a6: A6,
-        a7: A7,
-      ) => Result<S, E> | Promise<Result<S, E>>,
-      a1: A1,
-      a2: A2,
-      a3: A3,
-      a4: A4,
-      a5: A5,
-      a6: A6,
-      a7: A7,
-    ): Promise<Result<S, E>>;
-    span8<S, E, A1, A2, A3, A4, A5, A6, A7, A8>(
-      line: number,
-      name: string | number,
-      childCtx: object,
-      callsitePlan: CallsitePlan<Ctx['logSchema'], Ctx>,
-      fn: (
-        ctx: SpanContext<Ctx>,
-        a1: A1,
-        a2: A2,
-        a3: A3,
-        a4: A4,
-        a5: A5,
-        a6: A6,
-        a7: A7,
-        a8: A8,
-      ) => Result<S, E, Ctx['logSchema']> | Promise<Result<S, E, Ctx['logSchema']>>,
-      a1: A1,
-      a2: A2,
-      a3: A3,
-      a4: A4,
-      a5: A5,
-      a6: A6,
-      a7: A7,
-      a8: A8,
-    ): Promise<Result<S, E, Ctx['logSchema']>>;
   };
 //#endregion smoo/lmao!n/spancontext-type
 
@@ -524,7 +391,16 @@ export type SpanContextInstance<Ctx extends OpContext> = SpanContext<Ctx> &
 // SpanContext Class Factory
 // =============================================================================
 
-const spanContextClassCaches = new WeakMap<LogBinding, Map<string, unknown>>();
+interface CachedSpanContextCtor {
+  readonly prototype: unknown;
+}
+
+interface SpanContextClassCacheEntry {
+  readonly byZeroKeyMask: Map<number, CachedSpanContextCtor>;
+  readonly byLayoutKey: Map<string, CachedSpanContextCtor>;
+}
+
+const spanContextClassCaches = new WeakMap<LogBinding, SpanContextClassCacheEntry>();
 
 function isSpanContextClass<Ctx extends OpContext>(value: unknown): value is SpanContextClass<Ctx> {
   return typeof value === 'function';
@@ -554,17 +430,24 @@ export function createSpanContextClass<Ctx extends OpContext>(
   capabilities = RUNTIME_HINT_FULL_CAPABILITIES,
   userContextKeys: readonly string[] = [],
 ): SpanContextClass<Ctx> {
-  const canonicalUserContextKeys = [...userContextKeys].sort();
-  const userKeyCount = canonicalUserContextKeys.length;
-  const layoutKey = canonicalUserContextKeys.join('\u0000');
-  const cacheKey = `${capabilities}:${layoutKey}`;
   let cache = spanContextClassCaches.get(logBinding);
-  if (!cache) {
-    cache = new Map();
+  if (cache === undefined) {
+    cache = { byZeroKeyMask: new Map(), byLayoutKey: new Map() };
     spanContextClassCaches.set(logBinding, cache);
   }
-  const cached = cache.get(cacheKey);
-  if (isSpanContextClass<Ctx>(cached)) return cached;
+  const userKeyCount = userContextKeys.length;
+  let canonicalUserContextKeys: readonly string[];
+  let cacheKey: string | undefined;
+  if (userKeyCount === 0) {
+    const cachedZero = cache.byZeroKeyMask.get(capabilities);
+    if (isSpanContextClass<Ctx>(cachedZero)) return cachedZero;
+    canonicalUserContextKeys = userContextKeys;
+  } else {
+    canonicalUserContextKeys = [...userContextKeys].sort();
+    cacheKey = `${capabilities}:${canonicalUserContextKeys.join('\u0000')}`;
+    const cached = cache.byLayoutKey.get(cacheKey);
+    if (isSpanContextClass<Ctx>(cached)) return cached;
+  }
 
   const hasTag = (capabilities & RUNTIME_HINT_TAG) !== 0;
   const hasLog = (capabilities & RUNTIME_HINT_LOG) !== 0;
@@ -575,15 +458,12 @@ export function createSpanContextClass<Ctx extends OpContext>(
   const hasDeps = (capabilities & RUNTIME_HINT_DEPS) !== 0;
   const needsLogger = hasLog || hasFf || hasScope;
 
-  class SpanContextImpl implements WriterState {
-    declare readonly _spanBuffer: SpanBuffer<Ctx['logSchema']>;
-    declare _buffer: AnySpanBuffer;
-    declare readonly _appendLogEntry: WriterState['_appendLogEntry'];
-    declare _schema: Ctx['logSchema'];
-    declare _spanLogger: SpanLoggerImpl<Ctx['logSchema']>;
-    declare _logBinding: LogBinding<Ctx['logSchema']>;
-    declare _physicalLayoutPlan: CallsitePlan<Ctx['logSchema'], Ctx>;
-
+  class SpanContextImpl extends SpanContextBase<
+    Ctx['logSchema'],
+    SpanContext<Ctx>,
+    SpanContextInstance<Ctx>,
+    CallsitePlan<Ctx['logSchema'], Ctx>
+  > {
     declare tag: TagWriter<Ctx['logSchema']>;
     declare log: SpanLogger<Ctx['logSchema']>;
     declare ff: FeatureFlagEvaluator<Ctx> & InferFeatureFlagsWithContext<Ctx>;
@@ -593,7 +473,6 @@ export function createSpanContextClass<Ctx extends OpContext>(
 
     declare setScope: (attributes: ScopeUpdate<Ctx['logSchema']> | null) => void;
     declare ok: <V>(value: V) => OkResult<V, Ctx['logSchema']>;
-    declare err: <E>(error: E) => ErrResult<E, Ctx['logSchema']>;
     declare span: SpanFn<Ctx>;
     declare spanSync: SpanSyncFn<Ctx>;
 
@@ -606,6 +485,7 @@ export function createSpanContextClass<Ctx extends OpContext>(
       deps?: Record<string, unknown>,
       ffSource?: FlagEvaluator<Ctx> | (FeatureFlagEvaluator<Ctx> & InferFeatureFlagsWithContext<Ctx>),
     ) {
+      super();
       //#region smoo/lmao!n/codegen-destructured-context
       this._spanBuffer = buffer;
       this._buffer = buffer;
@@ -680,63 +560,6 @@ export function createSpanContextClass<Ctx extends OpContext>(
       //#endregion smoo/lmao!n/context-flow-span-promise
     }
 
-    get [SPAN_CONTEXT_MARKER](): true {
-      return true;
-    }
-
-    get module(): import('./opContext/opTypes.js').OpMetadata {
-      return this._spanBuffer._opMetadata;
-    }
-
-    get callee_package(): string {
-      return this._spanBuffer._opMetadata.package_name;
-    }
-
-    get callee_file(): string {
-      return this._spanBuffer._opMetadata.package_file;
-    }
-
-    get callee_line(): number {
-      return this._spanBuffer.line_values[0];
-    }
-
-    get callee_git_sha(): string {
-      return this._spanBuffer._opMetadata.git_sha;
-    }
-
-    get buffer(): SpanBuffer<Ctx['logSchema']> {
-      return this._spanBuffer;
-    }
-
-    //#region smoo/lmao!n/op-context-tagged-errors.ctx-blocked
-    get spanName(): string {
-      const name = resolveMessage(this._spanBuffer, 0);
-      if (name === undefined) throw new TypeError('Span context has no span-start name at row 0');
-      return name;
-    }
-
-    get blocked(): (config?: BlockedConfig) => ErrResult<Blocked, Ctx['logSchema']> {
-      return (config) => this.err(Blocked.service(this.spanName, config));
-    }
-    //#endregion smoo/lmao!n/op-context-tagged-errors.ctx-blocked
-    //#region smoo/lmao!n/scope-attributes.read
-    get scope(): Readonly<Partial<InferSchema<Ctx['logSchema']>>> {
-      return this._spanBuffer._scopeValues;
-    }
-    //#endregion smoo/lmao!n/scope-attributes.read
-
-    _appendWriterEntry(entryType: number): number {
-      if (isThreadSpanView(this._buffer)) {
-        return this._buffer.beginLog(entryType);
-      }
-      if (this._buffer._writeIndex >= this._buffer._capacity) {
-        this._buffer = this._buffer.getOrCreateOverflow();
-        this._spanLogger._prefillScopedAttributesOn(this._buffer);
-      }
-      const traceRoot = this._buffer._traceRoot;
-      return this._appendLogEntry(traceRoot, this._buffer, entryType);
-    }
-
     _onSpanStart(buffer: SpanBuffer<Ctx['logSchema']>): void {
       buffer._traceRoot.tracer.onSpanStart(buffer);
     }
@@ -791,292 +614,18 @@ export function createSpanContextClass<Ctx extends OpContext>(
         childBuffer,
         childSchema,
         callsitePlan,
-        isContextRecord(childCtx) ? childCtx : undefined,
+        childCtx === this ? this : isContextRecord(childCtx) ? childCtx : undefined,
         undefined,
         this.deps,
         childFfSource,
       );
     }
     //#endregion smoo/lmao!n/context-flow-child-span
-
-    //#region smoo/lmao!n/lmao-entry-span-lifecycle-entry-types.exception
-    _spanException(childBuffer: SpanBuffer<Ctx['logSchema']>, error: unknown): void {
-      writeSpanEndEntry(childBuffer, ENTRY_TYPE_SPAN_EXCEPTION);
-      childBuffer.message(1, thrownMessage(error));
-      childBuffer.exception_stack(1, thrownEvidence(error));
-    }
-    //#endregion smoo/lmao!n/lmao-entry-span-lifecycle-entry-types.exception
-
-    spanAuto0<S, E>(line: number, name: string, op: Op<Ctx, [], S, E>): Result<S, E> | Promise<Result<S, E>> {
-      return runSpanAuto0(this, line, name, op);
-    }
-
-    spanAuto1<S, E, A1>(
-      line: number,
-      name: string,
-      op: Op<Ctx, [A1], S, E>,
-      a1: A1,
-    ): Result<S, E> | Promise<Result<S, E>> {
-      return runSpanAuto1(this, line, name, op, a1);
-    }
-
-    spanAuto2<S, E, A1, A2>(
-      line: number,
-      name: string,
-      op: Op<Ctx, [A1, A2], S, E>,
-      a1: A1,
-      a2: A2,
-    ): Result<S, E> | Promise<Result<S, E>> {
-      return runSpanAuto2(this, line, name, op, a1, a2);
-    }
-
-    spanAuto3<S, E, A1, A2, A3>(
-      line: number,
-      name: string,
-      op: Op<Ctx, [A1, A2, A3], S, E>,
-      a1: A1,
-      a2: A2,
-      a3: A3,
-    ): Result<S, E> | Promise<Result<S, E>> {
-      return runSpanAuto3(this, line, name, op, a1, a2, a3);
-    }
-
-    spanAuto4<S, E, A1, A2, A3, A4>(
-      line: number,
-      name: string,
-      op: Op<Ctx, [A1, A2, A3, A4], S, E>,
-      a1: A1,
-      a2: A2,
-      a3: A3,
-      a4: A4,
-    ): Result<S, E> | Promise<Result<S, E>> {
-      return runSpanAuto4(this, line, name, op, a1, a2, a3, a4);
-    }
-
-    spanAuto5<S, E, A1, A2, A3, A4, A5>(
-      line: number,
-      name: string,
-      op: Op<Ctx, [A1, A2, A3, A4, A5], S, E>,
-      a1: A1,
-      a2: A2,
-      a3: A3,
-      a4: A4,
-      a5: A5,
-    ): Result<S, E> | Promise<Result<S, E>> {
-      return runSpanAuto5(this, line, name, op, a1, a2, a3, a4, a5);
-    }
-
-    spanAuto6<S, E, A1, A2, A3, A4, A5, A6>(
-      line: number,
-      name: string,
-      op: Op<Ctx, [A1, A2, A3, A4, A5, A6], S, E>,
-      a1: A1,
-      a2: A2,
-      a3: A3,
-      a4: A4,
-      a5: A5,
-      a6: A6,
-    ): Result<S, E> | Promise<Result<S, E>> {
-      return runSpanAuto6(this, line, name, op, a1, a2, a3, a4, a5, a6);
-    }
-
-    spanAuto7<S, E, A1, A2, A3, A4, A5, A6, A7>(
-      line: number,
-      name: string,
-      op: Op<Ctx, [A1, A2, A3, A4, A5, A6, A7], S, E>,
-      a1: A1,
-      a2: A2,
-      a3: A3,
-      a4: A4,
-      a5: A5,
-      a6: A6,
-      a7: A7,
-    ): Result<S, E> | Promise<Result<S, E>> {
-      return runSpanAuto7(this, line, name, op, a1, a2, a3, a4, a5, a6, a7);
-    }
-
-    spanAuto8<S, E, A1, A2, A3, A4, A5, A6, A7, A8>(
-      line: number,
-      name: string,
-      op: Op<Ctx, [A1, A2, A3, A4, A5, A6, A7, A8], S, E>,
-      a1: A1,
-      a2: A2,
-      a3: A3,
-      a4: A4,
-      a5: A5,
-      a6: A6,
-      a7: A7,
-      a8: A8,
-    ): Result<S, E> | Promise<Result<S, E>> {
-      return runSpanAuto8(this, line, name, op, a1, a2, a3, a4, a5, a6, a7, a8);
-    }
-
-    spanSync0<S, E>(
-      line: number,
-      name: string | number,
-      childCtx: object,
-      callsitePlan: CallsitePlan<Ctx['logSchema'], Ctx>,
-      fn: (ctx: SpanContext<Ctx>) => Result<S, E> | Promise<Result<S, E>>,
-    ): Result<S, E> {
-      return runSpanSync0(this, line, name, childCtx, callsitePlan, fn);
-    }
-
-    span0<S, E>(
-      line: number,
-      name: string | number,
-      childCtx: object,
-      callsitePlan: CallsitePlan<Ctx['logSchema'], Ctx>,
-      fn: (ctx: SpanContext<Ctx>) => Result<S, E> | Promise<Result<S, E>>,
-    ): Promise<Result<S, E>> {
-      return runSpan0(this, line, name, childCtx, callsitePlan, fn);
-    }
-
-    span1<S, E, A1>(
-      line: number,
-      name: string | number,
-      childCtx: object,
-      callsitePlan: CallsitePlan<Ctx['logSchema'], Ctx>,
-      fn: (ctx: SpanContext<Ctx>, a1: A1) => Result<S, E> | Promise<Result<S, E>>,
-      a1: A1,
-    ): Promise<Result<S, E>> {
-      return runSpan1(this, line, name, childCtx, callsitePlan, fn, a1);
-    }
-
-    span2<S, E, A1, A2>(
-      line: number,
-      name: string | number,
-      childCtx: object,
-      callsitePlan: CallsitePlan<Ctx['logSchema'], Ctx>,
-      fn: (ctx: SpanContext<Ctx>, a1: A1, a2: A2) => Result<S, E> | Promise<Result<S, E>>,
-      a1: A1,
-      a2: A2,
-    ): Promise<Result<S, E>> {
-      return runSpan2(this, line, name, childCtx, callsitePlan, fn, a1, a2);
-    }
-
-    span3<S, E, A1, A2, A3>(
-      line: number,
-      name: string | number,
-      childCtx: object,
-      callsitePlan: CallsitePlan<Ctx['logSchema'], Ctx>,
-      fn: (ctx: SpanContext<Ctx>, a1: A1, a2: A2, a3: A3) => Result<S, E> | Promise<Result<S, E>>,
-      a1: A1,
-      a2: A2,
-      a3: A3,
-    ): Promise<Result<S, E>> {
-      return runSpan3(this, line, name, childCtx, callsitePlan, fn, a1, a2, a3);
-    }
-
-    span4<S, E, A1, A2, A3, A4>(
-      line: number,
-      name: string | number,
-      childCtx: object,
-      callsitePlan: CallsitePlan<Ctx['logSchema'], Ctx>,
-      fn: (ctx: SpanContext<Ctx>, a1: A1, a2: A2, a3: A3, a4: A4) => Result<S, E> | Promise<Result<S, E>>,
-      a1: A1,
-      a2: A2,
-      a3: A3,
-      a4: A4,
-    ): Promise<Result<S, E>> {
-      return runSpan4(this, line, name, childCtx, callsitePlan, fn, a1, a2, a3, a4);
-    }
-
-    span5<S, E, A1, A2, A3, A4, A5>(
-      line: number,
-      name: string | number,
-      childCtx: object,
-      callsitePlan: CallsitePlan<Ctx['logSchema'], Ctx>,
-      fn: (ctx: SpanContext<Ctx>, a1: A1, a2: A2, a3: A3, a4: A4, a5: A5) => Result<S, E> | Promise<Result<S, E>>,
-      a1: A1,
-      a2: A2,
-      a3: A3,
-      a4: A4,
-      a5: A5,
-    ): Promise<Result<S, E>> {
-      return runSpan5(this, line, name, childCtx, callsitePlan, fn, a1, a2, a3, a4, a5);
-    }
-
-    span6<S, E, A1, A2, A3, A4, A5, A6>(
-      line: number,
-      name: string | number,
-      childCtx: object,
-      callsitePlan: CallsitePlan<Ctx['logSchema'], Ctx>,
-      fn: (
-        ctx: SpanContext<Ctx>,
-        a1: A1,
-        a2: A2,
-        a3: A3,
-        a4: A4,
-        a5: A5,
-        a6: A6,
-      ) => Result<S, E> | Promise<Result<S, E>>,
-      a1: A1,
-      a2: A2,
-      a3: A3,
-      a4: A4,
-      a5: A5,
-      a6: A6,
-    ): Promise<Result<S, E>> {
-      return runSpan6(this, line, name, childCtx, callsitePlan, fn, a1, a2, a3, a4, a5, a6);
-    }
-
-    span7<S, E, A1, A2, A3, A4, A5, A6, A7>(
-      line: number,
-      name: string | number,
-      childCtx: object,
-      callsitePlan: CallsitePlan<Ctx['logSchema'], Ctx>,
-      fn: (
-        ctx: SpanContext<Ctx>,
-        a1: A1,
-        a2: A2,
-        a3: A3,
-        a4: A4,
-        a5: A5,
-        a6: A6,
-        a7: A7,
-      ) => Result<S, E> | Promise<Result<S, E>>,
-      a1: A1,
-      a2: A2,
-      a3: A3,
-      a4: A4,
-      a5: A5,
-      a6: A6,
-      a7: A7,
-    ): Promise<Result<S, E>> {
-      return runSpan7(this, line, name, childCtx, callsitePlan, fn, a1, a2, a3, a4, a5, a6, a7);
-    }
-
-    span8<S, E, A1, A2, A3, A4, A5, A6, A7, A8>(
-      line: number,
-      name: string | number,
-      childCtx: object,
-      callsitePlan: CallsitePlan<Ctx['logSchema'], Ctx>,
-      fn: (
-        ctx: SpanContext<Ctx>,
-        a1: A1,
-        a2: A2,
-        a3: A3,
-        a4: A4,
-        a5: A5,
-        a6: A6,
-        a7: A7,
-        a8: A8,
-      ) => Result<S, E, Ctx['logSchema']> | Promise<Result<S, E, Ctx['logSchema']>>,
-      a1: A1,
-      a2: A2,
-      a3: A3,
-      a4: A4,
-      a5: A5,
-      a6: A6,
-      a7: A7,
-      a8: A8,
-    ): Promise<Result<S, E, Ctx['logSchema']>> {
-      return runSpan8(this, line, name, childCtx, callsitePlan, fn, a1, a2, a3, a4, a5, a6, a7, a8);
-    }
   }
 
   const SpanContextCtor: SpanContextClass<Ctx> = SpanContextImpl;
-  cache.set(cacheKey, SpanContextCtor);
+  if (cacheKey === undefined) cache.byZeroKeyMask.set(capabilities, SpanContextCtor);
+  else cache.byLayoutKey.set(cacheKey, SpanContextCtor);
   return SpanContextCtor;
 }
 
