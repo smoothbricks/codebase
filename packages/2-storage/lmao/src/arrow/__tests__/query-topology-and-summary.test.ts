@@ -148,3 +148,95 @@ describe('Wave 48: zero-Date UTC timestamps, multi-trace dense parent collisions
     expect(orpRes.value.orphans[0]?.candidateParent?.name).toBe('worker.step');
   });
 });
+
+describe('Wave 49: zero-Map direct schema attributes, out-of-order start precedence, all-null column skip, and failed-end causes', () => {
+  it('preserves start-over-other schema attribute precedence across out-of-order batches, skips all-null columns, and isolates span-err endMessage', () => {
+    const attrsSpec = [
+      { name: 'stage', kind: 'dict_u32' },
+      { name: 'override_me', kind: 'utf8' },
+      { name: 'keep_other', kind: 'utf8' },
+      { name: 'always_null', kind: 'utf8' },
+      { name: 'retries', kind: 'u32' },
+      { name: 'ok_flag', kind: 'bool' },
+      { name: 'lat_ms', kind: 'f64' },
+    ] as const;
+
+    const arena = new SpanArena({ capacity: 32, threadId: 91n, attributes: attrsSpec });
+    const startRes = arena.openSpan({
+      traceId: 'trace-w49',
+      name: 'out.of.order',
+      timestampNs: 1_000_000_000n,
+    });
+    if (!startRes.ok) throw new Error(startRes.error.message);
+    const sid = startRes.value.spanId;
+    arena.setAttr(startRes.value.row, 'stage', 'link');
+    arena.setAttr(startRes.value.row, 'override_me', 'from-start');
+    arena.setAttr(startRes.value.row, 'retries', 3);
+    arena.setAttr(startRes.value.row, 'ok_flag', true);
+    arena.setAttr(startRes.value.row, 'lat_ms', 4.25);
+
+    const info1 = arena.appendRow({
+      spanId: sid,
+      kind: 'info',
+      message: 'early-note',
+      timestampNs: 1_001_000_000n,
+    });
+    if (!info1.ok) throw new Error(info1.error.message);
+    arena.setAttr(info1.value, 'override_me', 'from-other-1');
+    arena.setAttr(info1.value, 'keep_other', 'kept-from-other');
+
+    const info2 = arena.appendRow({
+      spanId: sid,
+      kind: 'info',
+      message: 'second-note',
+      timestampNs: 1_002_000_000n,
+    });
+    if (!info2.ok) throw new Error(info2.error.message);
+    arena.setAttr(info2.value, 'keep_other', 'ignored-second-other');
+
+    const endOk = arena.finishSpan({
+      spanId: sid,
+      outcome: 'span-ok',
+      message: 'ignored-ok-end-msg',
+      timestampNs: 1_005_000_000n,
+    });
+    if (!endOk.ok) throw new Error(endOk.error.message);
+
+    const errStart = arena.openSpan({
+      traceId: 'trace-w49',
+      name: 'failing.op',
+      parentSpanId: sid,
+      timestampNs: 1_002_500_000n,
+    });
+    if (!errStart.ok) throw new Error(errStart.error.message);
+    const endErr = arena.finishSpan({
+      spanId: errStart.value.spanId,
+      outcome: 'span-err',
+      message: 'fatal-link-timeout',
+      timestampNs: 1_004_000_000n,
+    });
+    if (!endErr.ok) throw new Error(endErr.error.message);
+
+    // Emit rows [1..4) (info + span-ok) BEFORE row [0..1) (span-start), followed by rows [4..6) (failing.op)
+    const batchOtherFirst = arenaSliceToRecordBatch(arena, 1, 4);
+    const batchStartSecond = arenaSliceToRecordBatch(arena, 0, 1);
+    const batchErrChild = arenaSliceToRecordBatch(arena, 4, 6);
+    const sources = [
+      encodeRecordBatchesToIpcStream(batchOtherFirst.schema, [batchOtherFirst, batchStartSecond, batchErrChild]),
+    ];
+
+    const tr = queryTrace(sources, 'trace-w49');
+    if (!tr.ok) throw new Error(tr.error.message);
+    expect(tr.value.nodes).toHaveLength(2);
+    const rootNode = tr.value.nodes[0]?.span;
+    const errNode = tr.value.nodes[1]?.span;
+    expect(rootNode?.attrs.override_me).toEqual(['from-start']);
+    expect(rootNode?.attrs.keep_other).toEqual(['kept-from-other']);
+    expect(rootNode?.attrs.always_null).toBeUndefined();
+    expect(rootNode?.attrs.retries).toEqual(['3']);
+    expect(rootNode?.attrs.ok_flag).toEqual(['true']);
+    expect(rootNode?.attrs.lat_ms).toEqual(['4.25']);
+    expect(rootNode?.cause).toBeNull();
+    expect(errNode?.cause).toBe('fatal-link-timeout');
+  });
+});
