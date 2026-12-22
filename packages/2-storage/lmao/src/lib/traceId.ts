@@ -2,22 +2,12 @@ import { encodeHexLower } from '@smoothbricks/aspects';
 /**
  * TraceId - Branded string type for trace identification
  *
- * A TraceId is a string that uniquely identifies a distributed trace.
- * It's validated to be non-empty and at most 128 characters (ASCII).
- *
- * Common formats:
- * - W3C Trace Context: 32 hex chars (e.g., "0af7651916cd43dd8448eb211c80319c")
- * - OpenTelemetry: same as W3C
- * - Custom: any string up to 128 chars
- *
  * @module traceId
  */
 
 //#region smoo/lmao!n/span-identity.trace-id
-/** Maximum length for a trace ID */
 export const MAX_TRACE_ID_LENGTH = 128;
 
-/** Branded type for validated trace IDs */
 export type TraceId = string & { readonly __brand: 'TraceId' };
 
 function brandTraceId<S extends string>(value: S): TraceId;
@@ -25,14 +15,14 @@ function brandTraceId<S extends string>(value: S): string {
   return value;
 }
 
-/** Precompiled regex for non-ASCII detection (2x faster than loop) */
 const NON_ASCII_REGEX = /[^\x20-\x7E]/;
 
-/**
- * Validate and create a TraceId from a string.
- * @throws Error if validation fails
- */
+/** 1-slot fast recognition for the most recently minted W3C trace ID. */
+let lastMintedTraceId: TraceId | undefined;
+
 export function createTraceId(value: string): TraceId {
+  const minted = lastMintedTraceId;
+  if (minted !== undefined && value === minted) return minted;
   if (typeof value !== 'string') {
     throw new Error('TraceId must be a string');
   }
@@ -48,120 +38,81 @@ export function createTraceId(value: string): TraceId {
   return brandTraceId(value);
 }
 
-/**
- * Check if a value is a valid TraceId without throwing.
- */
 export function isValidTraceId(value: unknown): value is TraceId {
+  const minted = lastMintedTraceId;
+  if (minted !== undefined && value === minted) return true;
   return (
     typeof value === 'string' && value.length > 0 && value.length <= MAX_TRACE_ID_LENGTH && !NON_ASCII_REGEX.test(value)
   );
 }
 
-/**
- * Byte → its two lowercase hex digits.
- *
- * `byte.toString(16).padStart(2, '0')` is a radix conversion plus a pad, run 16
- * times per trace id; the JSC sampling profile of the js-heap row path
- * (`benchmarks/_clockProfile.ts`) puts `generateTraceId` + `padStart` at 7.7% of
- * on-CPU even at 50 log rows per span, where the trace id is paid once per span.
- * Two hundred fifty-six interned two-character strings turn the loop into
- * sixteen array loads and one concatenation.
- *
- * Built from an explicit digit table rather than from `toString(16)` so the
- * parity check over all 256 bytes tests the table instead of restating it.
- */
-// Canonical 256-entry 16-byte unrolled lowercase hex encoder shared via @smoothbricks/aspects.
+const HEX_DIGITS = '0123456789abcdef';
+const HEX_PAIRS: readonly string[] = Array.from(
+  { length: 256 },
+  (_, i) => `${HEX_DIGITS.charAt(i >>> 4)}${HEX_DIGITS.charAt(i & 15)}`,
+);
 
-/**
- * Encode 16 already-chosen bytes as a W3C trace id.
- *
- * Split out from [`generateTraceId`] because the encoding and the byte source
- * are separate contracts: the table is verified over the whole 0x00-0xFF domain
- * in all sixteen positions, and reaching it through the generator meant
- * substituting `crypto.getRandomValues` on the host object. That descriptor is
- * not configurable on every engine — Bun on Linux refuses the redefinition with
- * `Attempting to change configurable attribute of unconfigurable property`, so
- * the parity check passed on one platform and threw on the other. It is also
- * the entry point for adopting an incoming distributed-trace id from bytes.
- */
-export function traceIdFromBytes(bytes: Uint8Array): TraceId {
-  const slice16 = bytes.byteLength === 16 ? bytes : bytes.subarray(0, 16);
-  return brandTraceId(encodeHexLower(slice16));
+function hexPairAt(bytes: Uint8Array, idx: number): string {
+  return HEX_PAIRS[bytes[idx] ?? 0] ?? '00';
 }
 
-/**
- * The byte source, bound ONCE at module load.
- *
- * `generateTraceId` runs once per root trace and the JSC sampling profile
- * already puts it at 7.7% of on-CPU, so re-deciding the implementation on every
- * call spent two `typeof` probes and a try/catch frame to reach the same
- * function every time. Every platform this package ships an entrypoint for —
- * `./node`, `./es`, `./wasm`, `./cloudflare` — has WebCrypto, so there is one
- * implementation to bind and no feature test to repeat.
- *
- * The arms this replaces could not run. The package is ESM-only, so
- * `require('node:crypto')` threw `ReferenceError` rather than loading Node's
- * crypto, and the catch then produced a `Math.random` trace id: 128 bits of
- * entropy traded away silently, on the identity every stored trace and every
- * external correlation keys on. A host without WebCrypto now fails loudly at
- * import instead.
- */
+function encode16BytesHexAt(bytes: Uint8Array, offset: number): TraceId {
+  const hex =
+    hexPairAt(bytes, offset) +
+    hexPairAt(bytes, offset + 1) +
+    hexPairAt(bytes, offset + 2) +
+    hexPairAt(bytes, offset + 3) +
+    hexPairAt(bytes, offset + 4) +
+    hexPairAt(bytes, offset + 5) +
+    hexPairAt(bytes, offset + 6) +
+    hexPairAt(bytes, offset + 7) +
+    hexPairAt(bytes, offset + 8) +
+    hexPairAt(bytes, offset + 9) +
+    hexPairAt(bytes, offset + 10) +
+    hexPairAt(bytes, offset + 11) +
+    hexPairAt(bytes, offset + 12) +
+    hexPairAt(bytes, offset + 13) +
+    hexPairAt(bytes, offset + 14) +
+    hexPairAt(bytes, offset + 15);
+  return brandTraceId(hex);
+}
+
+export function traceIdFromBytes(bytes: Uint8Array): TraceId {
+  if (bytes.byteLength >= 16) return encode16BytesHexAt(bytes, 0);
+  return brandTraceId(encodeHexLower(bytes));
+}
+
 const fillRandomBytes: (bytes: Uint8Array) => Uint8Array = crypto.getRandomValues.bind(crypto);
 
-/** Generate a new random TraceId (W3C format: 32 hex chars). */
+/**
+ * 4,096-byte (256-trace-ID) CSPRNG batch pool: amortizes WebCrypto FFI + OS
+ * CSPRNG lock overhead by 256x and eliminates per-trace `new Uint8Array(16)`
+ * and `.subarray()` heap allocations while preserving full 128-bit cryptographic entropy.
+ */
+const ENTROPY_POOL_BYTES = 4096;
+const ENTROPY_POOL = new Uint8Array(ENTROPY_POOL_BYTES);
+let entropyPoolOffset = ENTROPY_POOL_BYTES;
+
 export function generateTraceId(): TraceId {
-  return traceIdFromBytes(fillRandomBytes(new Uint8Array(16)));
+  let offset = entropyPoolOffset;
+  if (offset >= ENTROPY_POOL_BYTES) {
+    fillRandomBytes(ENTROPY_POOL);
+    offset = 0;
+  }
+  entropyPoolOffset = offset + 16;
+  const id = encode16BytesHexAt(ENTROPY_POOL, offset);
+  lastMintedTraceId = id;
+  return id;
 }
 //#endregion smoo/lmao!n/span-identity.trace-id
 
-// ============================================================================
-// SpanIdentity - Span identification for external systems
-// ============================================================================
 //#region smoo/lmao!n/span-identity.external-correlation
-
-/**
- * SpanIdentity - Identifies a specific span for external correlation.
- *
- * distributed tracing headers, error reporting). Contains the minimal fields needed
- * to uniquely identify a span within a trace.
- *
- * **Usage:**
- * ```typescript
- * // Extract from buffer
- * const identity: SpanIdentity = {
- *   trace_id: buffer.trace_id,
- *   span_id: buffer.span_id,
- *   thread_id: buffer.thread_id,
- * };
- *
- * // Use in signals/messages
- * signalReportDown({ service, reporter, span: identity });
- * ```
- *
- * **Fields:**
- * - `trace_id`: 128-bit UUID identifying the entire trace (branded string)
- * - `span_id`: 32-bit counter unique within the trace
- * - `thread_id`: 64-bit identifier for execution thread/context
- *
- * @see specs/lmao/01b4_span_identity.md for full identity design
- */
 export interface SpanIdentity {
-  /** Trace ID - 128-bit UUID identifying the entire trace */
   readonly trace_id: TraceId;
-
-  /** Span ID - 32-bit counter unique within this trace */
   readonly span_id: number;
-
-  /** Thread ID - 64-bit identifier for execution thread/context */
   readonly thread_id: bigint;
 }
 
-/**
- * Extract SpanIdentity from a span buffer.
- *
- * @param buffer - Any object with trace_id, span_id, thread_id properties
- * @returns SpanIdentity for external correlation
- */
 export function extractSpanIdentity(buffer: { trace_id: TraceId; span_id: number; thread_id: bigint }): SpanIdentity {
   return {
     trace_id: buffer.trace_id,

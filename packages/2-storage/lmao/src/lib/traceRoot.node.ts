@@ -107,12 +107,39 @@ const writeSpanEndPrimitive: SpanEndPrimitive = (traceRoot, buffer, entryType) =
   buffer._sealStatsChain();
 };
 
+function encodeAsciiBytes(str: TraceId): Uint8Array {
+  const len = str.length;
+  const out = new Uint8Array(len);
+  for (let i = 0; i < len; i++) {
+    out[i] = str.charCodeAt(i);
+  }
+  return out;
+}
+
+function materializeSystemBuffer(
+  traceId: TraceId,
+  anchorEpochNanos: bigint,
+  anchorPerfNow: number,
+  existingBytes: Uint8Array | undefined,
+): ArrayBuffer {
+  const traceIdLen = traceId.length;
+  const system = new ArrayBuffer(TRACE_ROOT_TRACE_ID_OFFSET + traceIdLen);
+  const headerView = new DataView(system, 0, TRACE_ROOT_TRACE_ID_OFFSET);
+  headerView.setBigInt64(TRACE_ROOT_ANCHOR_EPOCH_OFFSET, anchorEpochNanos, true);
+  headerView.setFloat64(TRACE_ROOT_ANCHOR_PERF_OFFSET, anchorPerfNow, true);
+  headerView.setUint8(TRACE_ROOT_TRACE_ID_LEN_OFFSET, traceIdLen);
+  const traceView = new Uint8Array(system, TRACE_ROOT_TRACE_ID_OFFSET, traceIdLen);
+  if (existingBytes !== undefined) {
+    traceView.set(existingBytes);
+  } else {
+    for (let i = 0; i < traceIdLen; i++) {
+      traceView[i] = traceId.charCodeAt(i);
+    }
+  }
+  return system;
+}
+
 export class TraceRoot<T extends LogSchema = LogSchema> implements ITraceRoot<T>, StampCache {
-  /**
-   * Raw backing buffer containing anchor timestamps and trace_id.
-   */
-  readonly _system: ArrayBuffer;
-  readonly _traceIdBytes: Uint8Array;
   readonly trace_id: TraceId;
   readonly remoteParent: RemoteParent | undefined;
 
@@ -128,6 +155,8 @@ export class TraceRoot<T extends LogSchema = LogSchema> implements ITraceRoot<T>
 
   private readonly _anchorEpochNanos: bigint;
   private readonly _anchorPerfNow: number;
+  private _cachedSystem: ArrayBuffer | undefined;
+  private _cachedTraceIdBytes: Uint8Array | undefined;
 
   /** Epoch offset makes each exact timestamp one clock read plus one BigInt addition. */
   readonly _epochHrtimeOffset: bigint;
@@ -144,11 +173,6 @@ export class TraceRoot<T extends LogSchema = LogSchema> implements ITraceRoot<T>
     tracer: TracerLifecycleHooks<T>,
     remoteParent?: RemoteParent,
   ) {
-    const traceIdLen = trace_id.length;
-    const system = new ArrayBuffer(TRACE_ROOT_TRACE_ID_OFFSET + traceIdLen);
-    const traceIdBytes = new Uint8Array(system, TRACE_ROOT_TRACE_ID_OFFSET, traceIdLen);
-    this._system = system;
-    this._traceIdBytes = traceIdBytes;
     this.trace_id = trace_id;
     this.remoteParent = remoteParent;
     this.tracer = tracer;
@@ -156,14 +180,32 @@ export class TraceRoot<T extends LogSchema = LogSchema> implements ITraceRoot<T>
     this._anchorEpochNanos = anchorEpochNanos;
     this._anchorPerfNow = anchorPerfNow;
     this._epochHrtimeOffset = anchorEpochNanos - anchorHrtimeBigInt;
+  }
 
-    const headerView = new DataView(system, 0, TRACE_ROOT_TRACE_ID_OFFSET);
-    headerView.setBigInt64(TRACE_ROOT_ANCHOR_EPOCH_OFFSET, anchorEpochNanos, true);
-    headerView.setFloat64(TRACE_ROOT_ANCHOR_PERF_OFFSET, anchorPerfNow, true);
-    headerView.setUint8(TRACE_ROOT_TRACE_ID_LEN_OFFSET, traceIdLen);
-    for (let i = 0; i < traceIdLen; i++) {
-      traceIdBytes[i] = trace_id.charCodeAt(i);
+  /**
+   * Raw backing buffer containing anchor timestamps and trace_id (lazily materialized on demand).
+   */
+  get _system(): ArrayBuffer {
+    let sys = this._cachedSystem;
+    if (sys === undefined) {
+      sys = materializeSystemBuffer(
+        this.trace_id,
+        this._anchorEpochNanos,
+        this._anchorPerfNow,
+        this._cachedTraceIdBytes,
+      );
+      this._cachedSystem = sys;
     }
+    return sys;
+  }
+
+  get _traceIdBytes(): Uint8Array {
+    let bytes = this._cachedTraceIdBytes;
+    if (bytes === undefined) {
+      bytes = encodeAsciiBytes(this.trace_id);
+      this._cachedTraceIdBytes = bytes;
+    }
+    return bytes;
   }
 
   /**

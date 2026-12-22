@@ -3,30 +3,29 @@ import type { LogSchema } from './schema/LogSchema.js';
 import type { AnySpanBuffer, SpanBuffer } from './types.js';
 
 export const NO_NODE = 0xffff_ffff;
-const INITIAL_CAPACITY = 16;
 const MAX_NODE_COUNT = NO_NODE;
+
+/**
+ * 4-element pre-filled template so `new Uint32Array(INITIAL_LINKS_TEMPLATE)`
+ * stays in JSC inline TypedArray vector storage (zero separate ArrayBuffer cell,
+ * zero `.fill()` loop).
+ */
+const INITIAL_LINKS_TEMPLATE = new Uint32Array([NO_NODE, NO_NODE, NO_NODE, NO_NODE]);
 
 export type SpanTreeVisitor = (buffer: AnySpanBuffer, remapDescriptor: RemapDescriptor | undefined) => void;
 
 /** Trace-owned O(1) span topology arena. Overflow segments share their logical node. */
 export class TraceTopology {
-  buffers: Array<AnySpanBuffer | undefined> = [];
-  firstChild = new Uint32Array(INITIAL_CAPACITY);
-  lastChild = new Uint32Array(INITIAL_CAPACITY);
-  nextSibling = new Uint32Array(INITIAL_CAPACITY);
+  buffers: Array<AnySpanBuffer | undefined> = [undefined, undefined, undefined, undefined];
+  firstChild = new Uint32Array(INITIAL_LINKS_TEMPLATE);
+  lastChild = new Uint32Array(INITIAL_LINKS_TEMPLATE);
+  nextSibling = new Uint32Array(INITIAL_LINKS_TEMPLATE);
   count = 0;
   root = NO_NODE;
   generation = 1;
   private activeLeases = 0;
   private releasePending = false;
   private pendingRelease: (() => void) | undefined;
-
-  constructor() {
-    this.buffers.length = INITIAL_CAPACITY;
-    this.firstChild.fill(NO_NODE);
-    this.lastChild.fill(NO_NODE);
-    this.nextSibling.fill(NO_NODE);
-  }
 
   registerRoot(buffer: AnySpanBuffer): number {
     if (this.count !== 0 || this.root !== NO_NODE) throw new Error('Trace topology root is already registered');
@@ -107,10 +106,13 @@ export class TraceTopology {
 
   private clearReleasedTopology(): void {
     this.releasePending = false;
-    for (let index = 0; index < this.count; index++) this.buffers[index] = undefined;
-    this.firstChild.fill(NO_NODE);
-    this.lastChild.fill(NO_NODE);
-    this.nextSibling.fill(NO_NODE);
+    const used = this.count;
+    for (let index = 0; index < used; index++) {
+      this.buffers[index] = undefined;
+      this.firstChild[index] = NO_NODE;
+      this.lastChild[index] = NO_NODE;
+      this.nextSibling[index] = NO_NODE;
+    }
     this.count = 0;
     this.root = NO_NODE;
     this.generation++;
