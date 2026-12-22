@@ -255,6 +255,9 @@ export function materializeWasmSpanBufferClass(
   const columnCount = columnMeta.length;
   const stringInits: StringColumnInit[] = [];
   const viewBinders: { readonly column: WasmColumnMeta; readonly bind: NumericViewBinder }[] = [];
+  const hasEagerNumeric = columnMeta.some(
+    (c) => c.name !== 'message' && c.sizeClass !== 'string' && (c.isSchemaEager || c.isPreallocated),
+  );
   const valueKeys = Array.from({ length: columnCount }, (): string | undefined => undefined);
   const nullKeys = Array.from({ length: columnCount }, (): string | undefined => undefined);
 
@@ -308,7 +311,7 @@ export function materializeWasmSpanBufferClass(
       this._vocabularyGeneration = opts._vocabularyGeneration;
       this._statsSealed = false;
       this._statsReservedRows = 2;
-      this._columnPtrs = new Int32Array(columnCount).fill(-1);
+      this._columnPtrs = columnCount === 0 ? new Int32Array(0) : new Int32Array(columnCount).fill(-1);
       if (messageLayoutFamily === 'static-only') {
         this._spanName = undefined;
         this._terminalMessage = undefined;
@@ -357,14 +360,14 @@ export function materializeWasmSpanBufferClass(
       if (allocationPtr === 0) throw new Error('WASM span superblock allocation failed');
 
       this._systemPtr = allocationPtr + superblock.systemOffset;
-      const familyPtrs: Record<WasmNumericFamily, number> = { u8: 0, u32: 0, f64: 0 };
-      for (const family of ['u8', 'u32', 'f64'] as const) {
-        const familyOffset = superblock.familyOffsets[family];
-        if (familyOffset !== 0) familyPtrs[family] = allocationPtr + familyOffset;
-      }
-      this._familyPtrs = Object.freeze(familyPtrs);
-      this._threadId = this._identitySource?.thread_id ?? opts.allocator.readThreadId();
-      this._spanId = this._identitySource?.span_id ?? opts.allocator.u32[(this._identityPtr + 4) >>> 2];
+      const familyOffsets = superblock.familyOffsets;
+      this._familyPtrs = {
+        u8: familyOffsets.u8 !== 0 ? allocationPtr + familyOffsets.u8 : 0,
+        u32: familyOffsets.u32 !== 0 ? allocationPtr + familyOffsets.u32 : 0,
+        f64: familyOffsets.f64 !== 0 ? allocationPtr + familyOffsets.f64 : 0,
+      };
+      this._threadId = this._identitySource?._threadId ?? opts._parent?._threadId ?? opts.allocator.readThreadId();
+      this._spanId = this._identitySource?._spanId ?? opts.allocator.u32[(this._identityPtr + 4) >>> 2];
       this._viewVersion = 0;
       this._spanStartedAtAllocation = this._identityOwner;
 
@@ -379,15 +382,17 @@ export function materializeWasmSpanBufferClass(
         familyPtrs: this._familyPtrs,
         identityPtr: this._identityPtr,
         ownsIdentity: this._identityOwner,
-        memoryVersion: 0,
+        memoryVersion: this._allocator.memoryVersion,
         parent: opts._parent?._descriptor,
       };
 
-      try {
-        this._refreshViews(this._allocator.refreshViews());
-      } catch (error) {
-        this.free();
-        throw error;
+      if (hasEagerNumeric) {
+        try {
+          this._refreshViews(this._allocator.refreshViews());
+        } catch (error) {
+          this.free();
+          throw error;
+        }
       }
     }
   }
@@ -402,14 +407,22 @@ export function materializeWasmSpanBufferClass(
       this._timestampView = new BigInt64Array(memory, this._systemPtr, this._capacity);
       const system = this._layout.system;
       if (messagePhysicalLayout === 'packed') {
-        this._rowHeaders = new Uint32Array(memory, this._systemPtr + (system.rowHeaderOffset ?? 0), this._capacity);
+        this.__rowHeadersView = new Uint32Array(
+          memory,
+          this._systemPtr + (system.rowHeaderOffset ?? 0),
+          this._capacity,
+        );
       } else {
         this._entryTypeView = new Uint8Array(memory, this._systemPtr + (system.entryTypeOffset ?? 0), this._capacity);
         if (messageLayoutFamily !== 'dynamic-only') {
           if (messagePhysicalLayout === 'current') {
-            this._messageIds = new Uint16Array(memory, this._systemPtr + (system.messageIdOffset ?? 0), this._capacity);
+            this.__messageIdsView = new Uint16Array(
+              memory,
+              this._systemPtr + (system.messageIdOffset ?? 0),
+              this._capacity,
+            );
           } else {
-            this._logHeaders = new Uint32Array(
+            this.__logHeadersView = new Uint32Array(
               memory,
               this._systemPtr + (system.messageDenseIndexOffset ?? 0),
               this._capacity,
@@ -418,14 +431,14 @@ export function materializeWasmSpanBufferClass(
         }
       }
       if (this._identityOwner) {
-        this._identityView = new Uint8Array(memory, this._identityPtr, 128);
-        this._identityData = new DataView(memory, this._identityPtr, 128);
+        this.__identityView = new Uint8Array(memory, this._identityPtr, 128);
+        this.__identityData = new DataView(memory, this._identityPtr, 128);
       } else {
         const identitySource = this._identitySource;
         if (!identitySource) throw new Error('Overflow buffer requires an identity owner');
         identitySource._ensureWasmViews();
-        this._identityView = identitySource._identityView;
-        this._identityData = identitySource._identityData;
+        this.__identityView = identitySource.__identityView;
+        this.__identityData = identitySource.__identityData;
       }
       for (let i = 0; i < viewBinders.length; i++) {
         const { column, bind } = viewBinders[i];

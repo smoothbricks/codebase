@@ -140,20 +140,23 @@ export class WasmBufferStrategy<T extends LogSchema = LogSchema> implements Buff
     const wasmParent = requireWasmSpanBuffer<T>(parentBuffer);
     const effectiveCapacity = capacity ?? wasmParent._capacity;
 
-    // Use provided schema (for cross-library calls) or parent's schema
     const childSchema = schema ?? parentBuffer._logSchema;
-    const messageLayoutFamily = plannedClass?.messageLayoutFamily ?? wasmParent._messageLayoutFamily;
-    const messagePhysicalLayout = plannedClass?.messagePhysicalLayout ?? wasmParent._messagePhysicalLayout;
 
     const child = createWasmChildSpanBuffer(
       wasmParent,
-      {
-        allocator: this.allocator,
-        capacity: effectiveCapacity,
-        schema: childSchema, // Pass schema for correct buffer class
-        messageLayoutFamily,
-        messagePhysicalLayout,
-      },
+      plannedClass === undefined
+        ? {
+            allocator: this.allocator,
+            capacity: effectiveCapacity,
+            schema: childSchema,
+          }
+        : {
+            allocator: this.allocator,
+            capacity: effectiveCapacity,
+            schema: childSchema,
+            messageLayoutFamily: plannedClass.messageLayoutFamily,
+            messagePhysicalLayout: plannedClass.messagePhysicalLayout,
+          },
       parentBuffer._traceRoot, // _traceRoot (inherit from parent)
       parentBuffer._scopeValues, // _scopeValues (inherit from parent)
       opMetadata, // _opMetadata

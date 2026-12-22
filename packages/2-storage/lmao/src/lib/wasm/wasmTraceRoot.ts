@@ -61,7 +61,9 @@ export interface WasmSpanBufferLike {
  * Type guard to check if a buffer is WASM-backed.
  */
 export function isWasmSpanBuffer(buffer: unknown): buffer is WasmSpanBufferLike {
-  return typeof buffer === 'object' && buffer !== null && typeof Reflect.get(buffer, '_systemPtr') === 'number';
+  if (typeof buffer !== 'object' || buffer === null) return false;
+  if ((buffer as { readonly _isWasmSpanBuffer?: boolean })._isWasmSpanBuffer === true) return true;
+  return typeof Reflect.get(buffer, '_systemPtr') === 'number';
 }
 
 // =============================================================================

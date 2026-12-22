@@ -288,6 +288,7 @@ function wrapWasmInstance(instance: WebAssembly.Instance, memory: WebAssembly.Me
   // The header is a static of the module, so its address is fixed for the
   // instance's lifetime; the thread id is two little-endian u32 words there.
   const threadIdLowWord = (exports.header_ptr() + HEADER_THREAD_ID_OFFSET) >>> 2;
+  let cachedThreadId: bigint | null = null;
 
   return {
     memory,
@@ -332,8 +333,14 @@ function wrapWasmInstance(instance: WebAssembly.Instance, memory: WebAssembly.Me
       return views.f64;
     },
 
-    init: exports.init,
-    reset: exports.reset,
+    init: () => {
+      cachedThreadId = null;
+      exports.init();
+    },
+    reset: () => {
+      cachedThreadId = null;
+      exports.reset();
+    },
     allocExact: exports.alloc_exact,
     freeExact: exports.free_exact,
     createAndStartSpan: (
@@ -385,12 +392,17 @@ function wrapWasmInstance(instance: WebAssembly.Instance, memory: WebAssembly.Me
     readColIsValid: exports.read_col_is_valid,
 
     // Thread ID management
-    setThreadId: exports.set_thread_id,
+    setThreadId: (high, low) => {
+      cachedThreadId = null;
+      exports.set_thread_id(high, low);
+    },
     getThreadIdHigh: exports.get_thread_id_high,
     getThreadIdLow: exports.get_thread_id_low,
     readThreadId() {
+      if (cachedThreadId !== null) return cachedThreadId;
       refreshViews();
-      return (BigInt(views.u32[threadIdLowWord + 1]) << 32n) | BigInt(views.u32[threadIdLowWord]);
+      cachedThreadId = (BigInt(views.u32[threadIdLowWord + 1]) << 32n) | BigInt(views.u32[threadIdLowWord]);
+      return cachedThreadId;
     },
     isThreadIdSet: exports.is_thread_id_set,
     getSpanIdCounter: exports.get_span_id_counter,
