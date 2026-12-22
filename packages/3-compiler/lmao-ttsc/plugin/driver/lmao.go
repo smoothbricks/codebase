@@ -1004,11 +1004,80 @@ func (t *fileTransformer) buildEntryLine(
 		innerExpr := propAccess(f, vPA.Expression, "_"+shimast.NodeText(vPA.Name())+"Template")
 		innerArgs := f.NewNodeList([]*shimast.Node{t.staticVocabularyOperand(f, state, templateID)})
 		inner = f.UpdateCallExpression(vCall, innerExpr, vCall.QuestionDotToken, vCall.TypeArguments, innerArgs, vCall.Flags)
+		if !hasLine {
+			inner = callExpr(f, propAccess(f, inner, "line"), []*shimast.Node{num(f, line)})
+			hasLine = true
+		}
+		if vCall.Arguments != nil && len(vCall.Arguments.Nodes) >= 2 {
+			inner = appendTemplateFieldsArg(f, inner, vCall.Arguments.Nodes[1])
+		}
 	}
 	if hasLine {
 		return inner
 	}
 	return callExpr(f, propAccess(f, inner, "line"), []*shimast.Node{num(f, line)})
+}
+
+// appendTemplateFieldsArg preserves the 2nd structured-fields argument when
+// lowering `log.<level>(template, fields)` to `log._<level>Template(id).line(n)`.
+// Closed object literals emit direct fluent setters in source order; any other
+// expression (identifier, spread, computed key) delegates to `.with(fields)`.
+func appendTemplateFieldsArg(f *shimast.NodeFactory, inner, fieldsArg *shimast.Node) *shimast.Node {
+	if fieldsArg == nil {
+		return inner
+	}
+	if fieldsArg.Kind == shimast.KindObjectLiteralExpression {
+		obj := fieldsArg.AsObjectLiteralExpression()
+		props := obj.Properties.Nodes
+		type setter struct {
+			name string
+			expr *shimast.Node
+		}
+		setters := make([]setter, 0, len(props))
+		allDirect := true
+		for _, prop := range props {
+			if prop == nil {
+				allDirect = false
+				break
+			}
+			switch prop.Kind {
+			case shimast.KindPropertyAssignment:
+				pa := prop.AsPropertyAssignment()
+				nameNode := pa.Name()
+				if nameNode == nil || pa.Initializer == nil {
+					allDirect = false
+					break
+				}
+				switch nameNode.Kind {
+				case shimast.KindIdentifier, shimast.KindStringLiteral, shimast.KindNoSubstitutionTemplateLiteral:
+					setters = append(setters, setter{name: shimast.NodeText(nameNode), expr: pa.Initializer})
+				default:
+					allDirect = false
+				}
+			case shimast.KindShorthandPropertyAssignment:
+				sp := prop.AsShorthandPropertyAssignment()
+				nameNode := sp.Name()
+				if nameNode == nil {
+					allDirect = false
+					break
+				}
+				name := shimast.NodeText(nameNode)
+				setters = append(setters, setter{name: name, expr: f.NewIdentifier(name)})
+			default:
+				allDirect = false
+			}
+			if !allDirect {
+				break
+			}
+		}
+		if allDirect {
+			for _, st := range setters {
+				inner = callExpr(f, propAccess(f, inner, st.name), []*shimast.Node{st.expr})
+			}
+			return inner
+		}
+	}
+	return callExpr(f, propAccess(f, inner, "with"), []*shimast.Node{fieldsArg})
 }
 
 // entryHasTrailingLine reports whether origCall already has a `.line(...)` call

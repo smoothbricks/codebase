@@ -433,6 +433,27 @@ defineOp('value-contexts', (ctx) => {
 	}
 }
 
+func TestNonInlinedTemplateLogsPreserveStructuredFields(t *testing.T) {
+	output := transformTemplateFixture(t, `
+declare const alpha: string;
+declare const beta: number;
+export function emitOutside(span: SpanContext): void {
+  span.log.error('{alpha}', { alpha });
+  span.log.warn('{alpha} {beta}', { alpha, beta: 2 });
+}
+`)
+
+	wantPatterns := []string{
+		`span\.log\._errorTemplate\([^)]+\)\.line\(\d+\)\.alpha\(alpha\)`,
+		`span\.log\._warnTemplate\([^)]+\)\.line\(\d+\)\.alpha\(alpha\)\.beta\(2\)`,
+	}
+	for _, pat := range wantPatterns {
+		if !regexp.MustCompile(pat).MatchString(output) {
+			t.Fatalf("missing expected lowered template call matching %s\n%s", pat, output)
+		}
+	}
+}
+
 func diagnosticCodes(err error) []string {
 	if err == nil {
 		return nil
