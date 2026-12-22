@@ -991,6 +991,7 @@ interface CargoCrateArchiveManifest {
   readonly lib?: {
     readonly name?: string;
     readonly path?: string;
+    readonly 'proc-macro'?: boolean;
   };
   readonly bin?: readonly {
     readonly name?: string;
@@ -1039,11 +1040,12 @@ export function cargoCrateArchiveSlices(
       }
     }
   }
-  const hasLib = parsed.lib !== undefined || existsSync(join(crateDir, 'src/lib.rs'));
+  const isProcMacro = parsed.lib?.['proc-macro'] === true;
+  const hasLib = !isProcMacro && (parsed.lib !== undefined || existsSync(join(crateDir, 'src/lib.rs')));
   const hasBins =
     (parsed.bin?.length ?? 0) > 0 ||
     (autobins && (existsSync(join(crateDir, 'src/main.rs')) || existsSync(join(crateDir, 'src/bin'))));
-  return planCargoArchiveSlices({ packageName, tests: [...integrationTests], hasLib, hasBins });
+  return planCargoArchiveSlices({ packageName, tests: [...integrationTests], hasLib, hasBins, isProcMacro });
 }
 
 /**

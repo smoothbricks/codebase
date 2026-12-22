@@ -3106,27 +3106,46 @@ export function planCargoArchiveSlices(facts: {
   readonly tests: readonly string[];
   readonly hasLib: boolean;
   readonly hasBins: boolean;
+  readonly isProcMacro?: boolean;
 }): CargoCrateArchiveSlice[] {
-  const { packageName, hasLib, hasBins } = facts;
+  const { packageName, hasBins } = facts;
+  const isProcMacro = facts.isProcMacro === true;
+  // Cargo always compiles a proc-macro crate's [lib] unit tests for the host triple,
+  // never `--target <triple>`, so archiving `--lib` (or bare `--package`) into a foreign
+  // target archive packs an unexecutable host binary.
+  const hasLib = !isProcMacro && facts.hasLib;
+  const sortedTests = [...facts.tests].sort();
+  if (isProcMacro) {
+    if (!hasBins && sortedTests.length === 0) return [];
+    if (sortedTests.length <= SPLIT_CRATE_INTEGRATION_TEST_THRESHOLD) {
+      return [{ id: packageName, lib: false, bins: hasBins, tests: sortedTests }];
+    }
+  }
   const wholeCrate: CargoCrateArchiveSlice = {
     id: packageName,
     lib: false,
     bins: false,
     tests: [],
   };
-  if (facts.tests.length <= SPLIT_CRATE_INTEGRATION_TEST_THRESHOLD) return [wholeCrate];
-  const sortedTests = [...facts.tests].sort();
+  if (sortedTests.length <= SPLIT_CRATE_INTEGRATION_TEST_THRESHOLD) return [wholeCrate];
   const slices: CargoCrateArchiveSlice[] = [];
+  // When a split crate also declares `[[bin]]` targets (e.g. `test = false` helper binaries
+  // spawned by unit tests), Cargo only builds non-test package binaries when at least one
+  // `--test <name>` target is selected; `--lib --bins` alone omits them from the archive.
+  let remainingTests = sortedTests;
   if (hasLib || hasBins) {
+    const firstTest = hasBins ? remainingTests[0] : undefined;
+    const pairedTests = firstTest !== undefined ? [firstTest] : [];
+    if (pairedTests.length > 0) remainingTests = remainingTests.slice(1);
     slices.push({
       id: `${packageName}-lib`,
       lib: hasLib,
       bins: hasBins,
-      tests: [],
+      tests: pairedTests,
     });
   }
-  for (let index = 0; index < sortedTests.length; index += MAX_INTEGRATION_TESTS_PER_ARCHIVE) {
-    const chunk = sortedTests.slice(index, index + MAX_INTEGRATION_TESTS_PER_ARCHIVE);
+  for (let index = 0; index < remainingTests.length; index += MAX_INTEGRATION_TESTS_PER_ARCHIVE) {
+    const chunk = remainingTests.slice(index, index + MAX_INTEGRATION_TESTS_PER_ARCHIVE);
     const part = Math.floor(index / MAX_INTEGRATION_TESTS_PER_ARCHIVE) + 1;
     slices.push({
       id: `${packageName}-tests${part}`,

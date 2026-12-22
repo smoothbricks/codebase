@@ -51,6 +51,7 @@ import {
   nativeOutputPlatform,
   normalizeDirectoryIdentity,
   packageExportsLiveTypeScript,
+  planCargoArchiveSlices,
   planProjectLintCommands,
   posixDirname,
   posixJoin,
@@ -2168,5 +2169,43 @@ describe('executedWorkspacePaths', () => {
     expect(executedWorkspacePaths('sh scripts/build.sh', 'packages/stsc')).toEqual([]);
     expect(executedWorkspacePaths('"${SMOO_TYPECHECK_TSC}" -p tsconfig.json', 'packages/a')).toEqual([]);
     expect(executedWorkspacePaths('cargo build --release && /usr/bin/env true', 'packages/a')).toEqual([]);
+  });
+});
+
+describe('planCargoArchiveSlices', () => {
+  it('pairs the first integration test with -lib when a split crate declares [[bin]] targets', () => {
+    const slices = planCargoArchiveSlices({
+      packageName: 'cowshed-core',
+      tests: ['e', 'b', 'a', 'd', 'c'],
+      hasLib: true,
+      hasBins: true,
+    });
+    expect(slices).toEqual([
+      { id: 'cowshed-core-lib', lib: true, bins: true, tests: ['a'] },
+      { id: 'cowshed-core-tests1', lib: false, bins: false, tests: ['b', 'c', 'd'] },
+      { id: 'cowshed-core-tests2', lib: false, bins: false, tests: ['e'] },
+    ]);
+  });
+
+  it('excludes host-compiled proc-macro [lib] unit tests from cross-target archive slices', () => {
+    expect(
+      planCargoArchiveSlices({
+        packageName: 'lmao-macros',
+        tests: ['trybuild', 'span'],
+        hasLib: true,
+        hasBins: false,
+        isProcMacro: true,
+      }),
+    ).toEqual([{ id: 'lmao-macros', lib: false, bins: false, tests: ['span', 'trybuild'] }]);
+
+    expect(
+      planCargoArchiveSlices({
+        packageName: 'only-macros',
+        tests: [],
+        hasLib: true,
+        hasBins: false,
+        isProcMacro: true,
+      }),
+    ).toEqual([]);
   });
 });

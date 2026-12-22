@@ -396,7 +396,38 @@ try {
       // ephemeral one restores it from the Actions cache). node_modules/.smoo-install is the one input that
       // goes with node_modules: without it a fresh checkout of the same lockfile found the task current,
       // installed nothing, and the shell's `ttsc` was not there.
-      const integrityError = stamp.record();
+      let integrityError = stamp.record();
+      const isolatedStore = path.join(projectRoot, 'node_modules', '.bun');
+      if (
+        integrityError !== undefined &&
+        integrityError.operation === 'read installed package manifest' &&
+        integrityError.expectedTarget.startsWith(`${isolatedStore}${path.sep}`)
+      ) {
+        // A poisoned global cache or isolated store entry on a persistent runner can leave a
+        // directory in node_modules/.bun without package.json even when `bun install --frozen-lockfile`
+        // exits 0. Clear the broken store entry and Bun's cache, then retry once with `--force`.
+        const storeEntry = path.relative(isolatedStore, integrityError.expectedTarget).split(path.sep)[0];
+        if (storeEntry !== undefined && storeEntry.length > 0 && storeEntry !== '..') {
+          rmSync(path.join(isolatedStore, storeEntry), { recursive: true, force: true });
+        }
+        console.error(
+          `! ${integrityError.message}\n! Clearing Bun cache and retrying once with --force to repair corrupted store entry.`,
+        );
+        try {
+          await runSetupCommand('bun pm cache rm', $`bun pm cache rm`, { quiet: false });
+          await keepDeveloperLinks(
+            projectRoot,
+            () =>
+              runSetupCommand('bun install --frozen-lockfile --force', $`bun install --frozen-lockfile --force`, {
+                quiet: false,
+              }),
+            { relink: ['nx'] },
+          );
+          integrityError = stamp.record();
+        } catch (retryError) {
+          reportSetupFailure(retryError);
+        }
+      }
       if (integrityError !== undefined) reportSetupFailure(integrityError);
       if (uv !== null) {
         const error = await uv.install({ quiet: false });
