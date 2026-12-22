@@ -216,6 +216,25 @@ export function rsCallEvalOrder(
   return { calleeRo, calleeRoKinds, directBorrowSlots, orderedEvalIdx, reordered };
 }
 
+export interface RsTupleEvalPlan {
+  readonly orderedIdx: readonly number[];
+  readonly reordered: boolean;
+}
+
+export function rsTupleEvalOrder(args: readonly Expr[], refRoots?: ReadonlyMap<string, string>): RsTupleEvalPlan {
+  if (args.length <= 1) return { orderedIdx: args.map((_, idx) => idx), reordered: false };
+  const items = args.map((expr, idx) => ({ idx, expr }));
+  const orderedIdx = rsOrderOwnedExprIndices(items, refRoots);
+  let reordered = false;
+  for (let i = 0; i < orderedIdx.length; i++) {
+    if (orderedIdx[i] !== i) {
+      reordered = true;
+      break;
+    }
+  }
+  return { orderedIdx, reordered };
+}
+
 export function rsHasBorrowAfterOwnedUse(
   exprs: readonly Expr[],
   target: string,
@@ -281,6 +300,23 @@ export function rsHasBorrowAfterOwnedUse(
       for (const idx of plan.directBorrowSlots) {
         const arg = e.args[idx];
         if (arg !== undefined && arg.k === 'var' && isBorrowOfTarget(arg.n) && sawOwned) return true;
+      }
+      return false;
+    }
+    if (e.k === 'ctor' && e.args.length >= 2) {
+      const plan = rsTupleEvalOrder(e.args, refRoots);
+      for (const idx of plan.orderedIdx) {
+        const arg = e.args[idx];
+        if (arg !== undefined && walk(arg)) return true;
+      }
+      return false;
+    }
+    if (e.k === 'cons') {
+      const pair = [e.h, e.t];
+      const plan = rsTupleEvalOrder(pair, refRoots);
+      for (const idx of plan.orderedIdx) {
+        const arg = pair[idx];
+        if (arg !== undefined && walk(arg)) return true;
       }
       return false;
     }
@@ -500,6 +536,39 @@ function rsReadsOwnedOnEveryPath(
   }
 }
 
+export function rsMaxOwnedPathUsesStmt(
+  s: Stmt | undefined,
+  target: string,
+  tco: TcoCtx | null,
+  selfRoSlots?: ReadonlySet<number>,
+): number {
+  if (s === undefined) return 0;
+  if (tco?.recordTrmc !== undefined) {
+    const recStep = matchRecordTrmcStmt(s, tco.name, tco.recordTrmc);
+    if (recStep !== null) return rsCountTotalOwnedStmt(s, target, tco, selfRoSlots);
+  }
+  switch (s.k) {
+    case 'unreachable':
+      return 0;
+    case 'ret':
+      return rsCountTotalOwnedStmt(s, target, tco, selfRoSlots);
+    case 'let':
+      return (
+        rsCountRawOwnedExpr(s.e, target) +
+        (s.n === target ? 0 : rsMaxOwnedPathUsesStmt(s.body, target, tco, selfRoSlots))
+      );
+    case 'match': {
+      let maxArm = s.dflt !== null ? rsMaxOwnedPathUsesStmt(s.dflt, target, tco, selfRoSlots) : 0;
+      for (const a of s.arms) {
+        if (a.binds.some((b) => b.n === target)) continue;
+        const u = rsMaxOwnedPathUsesStmt(a.body, target, tco, selfRoSlots);
+        if (u > maxArm) maxArm = u;
+      }
+      return maxArm;
+    }
+  }
+}
+
 export function rsCanBindAsRef(
   s: Stmt | undefined,
   target: string,
@@ -509,7 +578,8 @@ export function rsCanBindAsRef(
   if (!stmtReadsVar(s, target)) return false;
   const totalOwned = rsCountTotalOwnedStmt(s, target, tco, selfRoSlots);
   if (totalOwned === 0) return true;
-  return totalOwned === 1 && !rsReadsOwnedOnEveryPath(s, target, tco, selfRoSlots);
+  if (totalOwned > 1) return false;
+  return !rsReadsOwnedOnEveryPath(s, target, tco, selfRoSlots) || rsCountVarUsesStmt(s, target, tco, true) > 1;
 }
 
 export function rsHasLiveRefBorrow(s: Stmt, rootVar: string, refRoots: ReadonlyMap<string, string>): boolean {

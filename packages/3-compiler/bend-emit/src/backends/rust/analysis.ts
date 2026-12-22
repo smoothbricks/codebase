@@ -15,7 +15,10 @@ export {
   rsIsBorrowedAppendLhs,
   rsIsBorrowedCallArgWith,
   rsIsBorrowedNullaryEqArgs,
+  rsMaxOwnedPathUsesStmt,
   rsOrderOwnedExprIndices,
+  type RsTupleEvalPlan,
+  rsTupleEvalOrder,
 } from './liveness.js';
 export {
   activeRsRules,

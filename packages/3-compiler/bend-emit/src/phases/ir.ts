@@ -549,8 +549,12 @@ export function isTotalPureExpr(e: Expr): boolean {
     case 'u32un':
     case 'u32shift':
     case 'u32tonat':
+    case 'u32fromnat':
     case 'booltonat':
     case 'cmp':
+    case 'ctor':
+    case 'cons':
+    case 'append':
       return children(e).every(isTotalPureExpr);
     case 'natbin':
       return (
@@ -576,6 +580,83 @@ export function isTotalPureExpr(e: Expr): boolean {
           e.op === 'log2') &&
         isTotalPureExpr(e.a)
       );
+    default:
+      return false;
+  }
+}
+
+function stmtIsTotalPureWithFns(st: Stmt, fns: ReadonlyMap<string, Fn>, seen: ReadonlySet<string>): boolean {
+  switch (st.k) {
+    case 'unreachable':
+      return false;
+    case 'ret':
+      return isTotalPureExprWithFns(st.e, fns, seen);
+    case 'let':
+      return isTotalPureExprWithFns(st.e, fns, seen) && stmtIsTotalPureWithFns(st.body, fns, seen);
+    case 'match':
+      return (
+        st.arms.every((a) => stmtIsTotalPureWithFns(a.body, fns, seen)) &&
+        (st.dflt === null || stmtIsTotalPureWithFns(st.dflt, fns, seen))
+      );
+  }
+}
+
+export function isTotalPureExprWithFns(
+  e: Expr,
+  fns: ReadonlyMap<string, Fn> | undefined,
+  seen: ReadonlySet<string> = new Set(),
+): boolean {
+  if (isTotalPureExpr(e)) return true;
+  if (fns === undefined) return false;
+  switch (e.k) {
+    case 'u32bin':
+    case 'u32un':
+    case 'u32shift':
+    case 'u32tonat':
+    case 'u32fromnat':
+    case 'booltonat':
+    case 'cmp':
+    case 'ctor':
+    case 'cons':
+    case 'append':
+      return children(e).every((c) => isTotalPureExprWithFns(c, fns, seen));
+    case 'natbin':
+      return (
+        (e.op === 'sub' ||
+          e.op === 'div' ||
+          e.op === 'mod' ||
+          e.op === 'min' ||
+          e.op === 'max' ||
+          e.op === 'bit_and' ||
+          e.op === 'bit_or' ||
+          e.op === 'bit_xor' ||
+          e.op === 'shr') &&
+        isTotalPureExprWithFns(e.a, fns, seen) &&
+        isTotalPureExprWithFns(e.b, fns, seen)
+      );
+    case 'natun':
+      return (
+        (e.op === 'prefix_xor' ||
+          e.op === 'popcount' ||
+          e.op === 'ctz_z0' ||
+          e.op === 'ctz_z64' ||
+          e.op === 'bit_len' ||
+          e.op === 'log2') &&
+        isTotalPureExprWithFns(e.a, fns, seen)
+      );
+    case 'call': {
+      if (seen.size >= 8 || !e.args.every((a) => isTotalPureExprWithFns(a, fns, seen))) return false;
+      if (seen.has(e.f)) return true;
+      const callee = fns.get(e.f);
+      if (callee === undefined) return false;
+      if (callee.recursive) {
+        const hasStructuralParam = callee.params.some((p) => p.ty.k === 'list' || p.ty.k === 'nat' || p.ty.k === 'adt');
+        if (!hasStructuralParam || callee.body.k !== 'match') return false;
+      }
+      const nextSeen = new Set(seen);
+      nextSeen.add(e.f);
+      return stmtIsTotalPureWithFns(callee.body, fns, nextSeen);
+    }
     default:
       return false;
   }

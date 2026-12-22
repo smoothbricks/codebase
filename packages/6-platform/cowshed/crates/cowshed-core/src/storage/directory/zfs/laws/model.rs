@@ -27,14 +27,14 @@ fn nat_add(a: u64, b: u64) -> u64 {
     assert!(s < (1u64 << 48), "Nat past 2^48");
     s
 }
-fn list_append<T: Clone>(a: &List<T>, b: Rc<List<T>>) -> Rc<List<T>> {
+fn list_append<T: Copy>(a: &List<T>, b: Rc<List<T>>) -> Rc<List<T>> {
     if matches!(a, List::Nil) {
         return b;
     }
     let mut xs = Vec::new();
     let mut c: &List<T> = a;
     while let List::Con(h, t) = c {
-        xs.push(h.clone());
+        xs.push(*h);
         c = &**t;
     }
     let mut r = b;

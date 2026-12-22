@@ -817,3 +817,189 @@ fn main() {
     }
   });
 });
+
+test('Wave 27: guard-first demand sinking, post-Record-TRMC pure dead-let pruning, Copy list_append, ctor borrow-before-move hoisting, un-eta move-match, and borrow-aware law ordering', async () => {
+  await withTempDir(async (dir) => {
+    const modelPath = join(dir, 'wave27_superopt.bend');
+    writeFileSync(
+      modelPath,
+      `import Base
+
+type Plan is Data:
+  Refused{}
+  Runs{names: +List<Nat>}
+
+type Boxed is Data:
+  Boxed{items: +List<Nat>, +tag: Nat}
+
+type Ledger is Data:
+  Ledger{+cap: Nat, items: +List<Nat>, +extra: Nat}
+
+def and_b(+a: Bool, +b: Bool) -> Bool:
+  match a:
+    case True{}:
+      b
+    case False{}:
+      False{}
+
+def nat_eq(+a: Nat, +b: Nat) -> Bool:
+  match a:
+    case 0n:
+      match b:
+        case 0n:
+          True{}
+        case 1n+_:
+          False{}
+    case 1n+ap:
+      match b:
+        case 0n:
+          False{}
+        case 1n+bp:
+          nat_eq(ap, bp)
+
+def list_nonempty(xs: +List<Nat>) -> Bool:
+  match xs:
+    case []:
+      False{}
+    case _<>_:
+      True{}
+
+def list_len(xs: +List<Nat>) -> Nat:
+  match xs:
+    case []:
+      0n
+    case _<>t:
+      1n+list_len(t)
+
+def list_cat(a: +List<Nat>, b: +List<Nat>) -> +List<Nat>:
+  match a:
+    case []:
+      b
+    case h<>t:
+      h<>list_cat(t, b)
+
+def box_ok(+b: Boxed) -> Bool:
+  match b:
+    case Boxed{_, tag}:
+      nat_eq(tag, 1n)
+
+def box_expand(+b: Boxed) -> +List<Nat>:
+  match b:
+    case Boxed{items, _}:
+      list_cat(items, [0n])
+
+def guard_plan(+ok: Bool, ns: +List<Nat>) -> Plan:
+  match ok:
+    case True{}:
+      Runs{ns}
+    case False{}:
+      Refused{}
+
+def plan_box(+b: Boxed) -> Plan:
+  guard_plan(and_b(list_nonempty(box_expand(b)), box_ok(b)), box_expand(b))
+
+def update_ledger(+l: Ledger, +x: Nat) -> Ledger:
+  match l:
+    case Ledger{cap, items, extra}:
+      match x:
+        case 0n:
+          Ledger{cap, items, extra}
+        case 1n+_:
+          Ledger{cap, x<>items, list_len(items)}
+
+def consume_box(+b: Boxed) -> +List<Nat>:
+  match b:
+    case Boxed{items, _}:
+      items
+
+law plan_refused_law:
+  {plan_box(Boxed{[], 0n}) == Refused{} : Plan}
+
+def plan_refused_law():
+  {==}
+
+law ledger_noop_law:
+  for +l: Ledger
+  {update_ledger(l, 0n) == l : Ledger}
+
+def ledger_noop_law(l):
+  match l:
+    case Ledger{_, _, _}:
+      {==}
+
+def box_item_count(+b: Boxed) -> Nat:
+  match b:
+    case Boxed{items, _}:
+      list_len(items)
+
+law borrow_vs_move_law:
+  for +b: Boxed
+  {list_len(consume_box(b)) == box_item_count(b) : Nat}
+
+def borrow_vs_move_law(b):
+  match b:
+    case Boxed{_, _}:
+      {==}
+`,
+    );
+
+    const book = await checkBendFile(modelPath);
+    const rsEm = book.emit({
+      target: { kind: 'rust-module', modelName: 'wave27_superopt.bend', flags: ['--rust-module'] },
+      claimMode: 'claimed',
+      functions: ['plan_box', 'update_ledger', 'consume_box'],
+      laws: ['plan_refused_law', 'ledger_noop_law', 'borrow_vs_move_law'],
+    });
+    const tsEm = book.emit({
+      target: { kind: 'ts-module', modelName: 'wave27_superopt.bend', flags: ['--ts-module'] },
+      claimMode: 'code-only',
+      functions: ['plan_box', 'update_ledger'],
+    });
+    if (rsEm.kind !== 'module' || tsEm.kind !== 'module') throw new Error('expected module emission');
+
+    // 1. Copy-element list_append<T: Copy> uses *h with ZERO .clone() calls in the ENTIRE Rust module!
+    expect(rsEm.source).toContain('fn list_append<T: Copy>');
+    expect(rsEm.source).not.toContain('.clone()');
+
+    // 2. Guard-first demand sinking evaluates box_ok BEFORE box_expand in both TS and Rust!
+    const tsPlan = tsEm.source.split('export function plan_box(')[1]?.split('\n}\n')[0] ?? '';
+    expect(tsPlan.indexOf('=== 1')).toBeGreaterThan(-1);
+    expect(tsPlan.indexOf('list_append')).toBeGreaterThan(tsPlan.indexOf('=== 1'));
+
+    // 3. Constructor borrow-before-move hoisting + un-eta move-match destructures update_ledger with 0 clones!
+    const rsLedger = rsEm.source.split('pub fn update_ledger(')[1]?.split('\n}\n')[0] ?? '';
+    expect(rsLedger).toContain('match l_');
+    expect(rsLedger).not.toContain('match &l_');
+    expect(rsLedger).not.toContain('.clone()');
+
+    const rustc = findTool('rustc');
+    if (rustc !== null) {
+      const rsFile = join(dir, 'wave27.rs');
+      writeFileSync(
+        rsFile,
+        `${rsEm.source}
+fn main() {
+  assert!(check_plan_refused_law_definedness().passed());
+  assert!(check_ledger_noop_law_definedness().passed());
+  assert!(check_borrow_vs_move_law_definedness().passed());
+  let xs = Rc::new(List::Con(7, Rc::new(List::Nil)));
+  let bad = plan_box(Boxed::Boxed(xs.clone(), 0));
+  assert!(bad == Plan::Refused);
+  let good = plan_box(Boxed::Boxed(xs.clone(), 1));
+  assert!(matches!(good, Plan::Runs(_)));
+  let l0 = Ledger::Ledger(8, xs, 0);
+  let l1 = update_ledger(l0, 9);
+  assert!(matches!(l1, Ledger::Ledger(8, _, 1)));
+}
+`,
+      );
+      const binFile = join(dir, 'wave27_bin');
+      const rc = spawnSync(rustc, ['--edition', '2024', '-D', 'warnings', rsFile, '-o', binFile], {
+        encoding: 'utf8',
+      });
+      if (rc.status !== 0) throw new Error(`rustc -D warnings failed:\n${rc.stderr}`);
+      const run = spawnSync(binFile, [], { encoding: 'utf8' });
+      expect(run.status).toBe(0);
+    }
+  });
+});

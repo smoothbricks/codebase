@@ -12,6 +12,7 @@ import {
   rsNatBin,
   type RsParamRoKind,
   type RsScope,
+  rsTupleEvalOrder,
 } from './analysis.js';
 
 function rsFormatBorrowedArg(
@@ -111,18 +112,41 @@ export function rsExpr(
     case 'nil':
       return 'Rc::new(List::Nil)';
     case 'cons': {
-      const h = rsExpr(e.h, moveSet, remMoves, scope);
-      const t = rsExpr(e.t, moveSet, remMoves, scope);
-      return `Rc::new(List::Con(${h}, ${t}))`;
+      const pair = [e.h, e.t];
+      const plan = rsTupleEvalOrder(pair, scope.refRoots);
+      if (!plan.reordered) {
+        const h = rsExpr(e.h, moveSet, remMoves, scope);
+        const t = rsExpr(e.t, moveSet, remMoves, scope);
+        return `Rc::new(List::Con(${h}, ${t}))`;
+      }
+      const hoistStmts = plan.orderedIdx.map(
+        (idx) => `let __hoist_${idx}__ = ${rsExpr(pair[idx] ?? e.h, moveSet, remMoves, scope)};`,
+      );
+      return `{ ${hoistStmts.join(' ')} Rc::new(List::Con(__hoist_0__, __hoist_1__)) }`;
     }
     case 'ctor': {
       const an = tyName(e.ty);
       const cn = id(e.ctor);
+      const isRec = compilerState.recursiveAdts.has(an);
+      if (e.args.length >= 2) {
+        const plan = rsTupleEvalOrder(e.args, scope.refRoots);
+        if (plan.reordered) {
+          const hoistStmts: string[] = [];
+          for (const idx of plan.orderedIdx) {
+            const arg = e.args[idx];
+            if (arg === undefined) continue;
+            hoistStmts.push(`let __hoist_${idx}__ = ${rsExpr(arg, moveSet, remMoves, scope)};`);
+          }
+          const argNames = e.args.map((_, idx) => `__hoist_${idx}__`).join(', ');
+          const rawCtor = `${an}::${cn}(${argNames})`;
+          return `{ ${hoistStmts.join(' ')} ${isRec ? `Rc::new(${rawCtor})` : rawCtor} }`;
+        }
+      }
       const raw =
         e.args.length === 0
           ? `${an}::${cn}`
           : `${an}::${cn}(${e.args.map((a) => rsExpr(a, moveSet, remMoves, scope)).join(', ')})`;
-      return compilerState.recursiveAdts.has(an) ? `Rc::new(${raw})` : raw;
+      return isRec ? `Rc::new(${raw})` : raw;
     }
     case 'call': {
       const eqRule = activeRsRules.nullaryEqs.get(e.f);

@@ -1574,12 +1574,31 @@ pub fn pass(s_152: St) -> St {
 }
 
 pub fn grants_b(s_41: St) -> bool {
-    match &s_41 {
-        St::St(f0__, _f1__, f2__, _f3__, _f4__, _f5__, _f6__) => {
-            let __rp_1_0: &Rc<List<U>> = f0__;
-            let __rp_1_2: &Hold = f2__;
-            if __ro_any_fits(&**__rp_1_0, __rp_1_2) {
-                return (!__ro_is_nil(&*(granted(pass(s_41)))));
+    match s_41 {
+        St::St(f0__, f1__, f2__, f3__, f4__, f5__, _f6__) => {
+            let __rp_1_0: Rc<List<U>> = f0__;
+            let __rp_1_1: Rc<List<u64>> = f1__;
+            let __rp_1_2: Hold = f2__;
+            let __rp_1_3: u64 = f3__;
+            let __rp_1_4: u64 = f4__;
+            let __rp_1_5: u64 = f5__;
+            if __ro_any_fits(&*__rp_1_0, &__rp_1_2) {
+                return (!__ro_is_nil(
+                    &*(granted({
+                        let __hoist_0__ = __ro_len(&*__rp_1_0);
+                        let __hoist_2__ = __ro_pick(&*__rp_1_0, &__rp_1_2, __rp_1_3, __rp_1_4);
+                        let __hoist_1__ = St::St(
+                            __rp_1_0,
+                            __rp_1_1,
+                            __rp_1_2,
+                            __rp_1_3,
+                            __rp_1_4,
+                            __rp_1_5,
+                            Rc::new(List::Nil),
+                        );
+                        select(__hoist_0__, __hoist_1__, __hoist_2__)
+                    })),
+                ));
             } else {
                 return true;
             }
@@ -1874,16 +1893,21 @@ pub fn sf_sel(mut fuel_190: u64, mut s_191: St, mut p_192: Pick) -> bool {
 }
 
 pub fn no_starve_b(s_27: St) -> bool {
-    match &s_27 {
-        St::St(f0__, _f1__, f2__, f3__, f4__, _f5__, _f6__) => {
-            let __rp_0_0: &Rc<List<U>> = f0__;
-            let __rp_0_2: &Hold = f2__;
-            let __rp_0_3: u64 = *f3__;
-            let __rp_0_4: u64 = *f4__;
+    match s_27 {
+        St::St(f0__, f1__, f2__, f3__, f4__, f5__, f6__) => {
+            let __rp_0_0: Rc<List<U>> = f0__;
+            let __rp_0_1: Rc<List<u64>> = f1__;
+            let __rp_0_2: Hold = f2__;
+            let __rp_0_3: u64 = f3__;
+            let __rp_0_4: u64 = f4__;
+            let __rp_0_5: u64 = f5__;
+            let __rp_0_6: Rc<List<u64>> = f6__;
             return {
-                let __hoist_0__ = __ro_len(&**__rp_0_0);
-                let __hoist_2__ = __ro_pick(&**__rp_0_0, __rp_0_2, __rp_0_3, __rp_0_4);
-                let __hoist_1__ = s_27;
+                let __hoist_0__ = __ro_len(&*__rp_0_0);
+                let __hoist_2__ = __ro_pick(&*__rp_0_0, &__rp_0_2, __rp_0_3, __rp_0_4);
+                let __hoist_1__ = St::St(
+                    __rp_0_0, __rp_0_1, __rp_0_2, __rp_0_3, __rp_0_4, __rp_0_5, __rp_0_6,
+                );
                 sf_sel(__hoist_0__, __hoist_1__, __hoist_2__)
             };
         }

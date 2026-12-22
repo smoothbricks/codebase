@@ -263,13 +263,13 @@ pub fn detach_policy_ok(
     expired_11: bool,
 ) -> bool {
     let c0__: DissentAction = decide_dissent(intent_8, mode_9, dissented_10, expired_11);
-    let c1__: bool = (c0__ == DissentAction::ForceOnce);
-    if eq_bool(
-        c1__,
-        ((intent_8 == Intent::Release)
-            && ((mode_9 == Mode::Normal) && (dissented_10 && expired_11))),
-    ) {
-        if ((!(intent_8 == Intent::WhenIdle)) || (c0__ == DissentAction::ReturnError)) {
+    if ((!(intent_8 == Intent::WhenIdle)) || (c0__ == DissentAction::ReturnError)) {
+        let c1__: bool = (c0__ == DissentAction::ForceOnce);
+        if eq_bool(
+            c1__,
+            ((intent_8 == Intent::Release)
+                && ((mode_9 == Mode::Normal) && (dissented_10 && expired_11))),
+        ) {
             if (intent_8 == Intent::WithinGrace) {
                 return (!c1__);
             } else {

@@ -1231,18 +1231,35 @@ fn __ro_edit<'a>(n_217: u64, k_218: Edit, mut q_219: &'a List<E>) -> Rc<List<E>>
             List::Con(h__, t__) => {
                 let head_433: E = h__.clone();
                 let tail_434: &'a Rc<List<E>> = t__;
-                match &head_433 {
-                    E::E(f0__, _f1__, _f2__, _f3__, _f4__, _f5__, _f6__) => {
-                        let __rp_1_0: u64 = *f0__;
+                match head_433 {
+                    E::E(f0__, f1__, f2__, f3__, f4__, f5__, f6__) => {
+                        let __rp_1_0: u64 = f0__;
+                        let __rp_1_1: u64 = f1__;
+                        let __rp_1_2: bool = f2__;
+                        let __rp_1_3: Rc<List<u64>> = f3__;
+                        let __rp_1_4: bool = f4__;
+                        let __rp_1_5: bool = f5__;
+                        let __rp_1_6: bool = f6__;
                         if (n_217 == __rp_1_0) {
-                            let mut __res: Rc<List<E>> =
-                                Rc::new(List::Con(apply(k_218, head_433), tail_434.clone()));
+                            let mut __res: Rc<List<E>> = Rc::new(List::Con(
+                                apply(
+                                    k_218,
+                                    E::E(
+                                        __rp_1_0, __rp_1_1, __rp_1_2, __rp_1_3, __rp_1_4, __rp_1_5,
+                                        __rp_1_6,
+                                    ),
+                                ),
+                                tail_434.clone(),
+                            ));
                             while let Some(__h) = __trmc_acc.pop() {
                                 __res = Rc::new(List::Con(__h, __res));
                             }
                             return __res;
                         } else {
-                            __trmc_acc.push(head_433);
+                            __trmc_acc.push(E::E(
+                                __rp_1_0, __rp_1_1, __rp_1_2, __rp_1_3, __rp_1_4, __rp_1_5,
+                                __rp_1_6,
+                            ));
                             let __t2 = &**tail_434;
                             q_219 = __t2;
                             continue;
@@ -1823,13 +1840,20 @@ pub fn step(o_75: Op, s_76: St) -> St {
                 let fences_250: u64 = f2__;
                 let waiting_251: u64 = f3__;
                 let parked_252: Rc<List<P>> = f4__;
-                return St::St(
-                    q_248.clone(),
-                    numbered_249,
-                    __ro_fence(&*q_248, fences_250),
-                    waiting_251,
-                    parked_252,
-                );
+                return {
+                    let __hoist_1__ = numbered_249;
+                    let __hoist_2__ = __ro_fence(&*q_248, fences_250);
+                    let __hoist_0__ = q_248;
+                    let __hoist_3__ = waiting_251;
+                    let __hoist_4__ = parked_252;
+                    St::St(
+                        __hoist_0__,
+                        __hoist_1__,
+                        __hoist_2__,
+                        __hoist_3__,
+                        __hoist_4__,
+                    )
+                };
             }
         },
         Op::TUnfence => match s_76 {

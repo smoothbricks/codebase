@@ -1,10 +1,12 @@
 // Rust statement and zero-clone &'a List<T> / &'a Adt worker function emission.
 import { adtCtors } from '../../phases/frontend.js';
 import {
+  type AdtTy,
   analyzeAdtMatchCollapse,
   type Arm,
   children,
   compilerState,
+  type CtorInfo,
   type Expr,
   type Fn,
   id,
@@ -33,6 +35,7 @@ import {
   rsEvaluatedSelfArgs,
   rsHasLiveRefBorrow,
   rsIsCopyTy,
+  rsMaxOwnedPathUsesStmt,
   rsNatBin,
   type RsScope,
   type RsTcoCtx,
@@ -85,6 +88,84 @@ function substVarInExpr(e: Expr, target: string, repl: Expr): Expr {
     case 'call':
       return { k: 'call', f: e.f, args: e.args.map((a) => substVarInExpr(a, target, repl)) };
   }
+}
+
+function substFreeScrutInStmt(st: Stmt, scrut: string, recon: Expr, bindNames: ReadonlySet<string>): Stmt | null {
+  switch (st.k) {
+    case 'unreachable':
+      return st;
+    case 'ret':
+      return { k: 'ret', e: substVarInExpr(st.e, scrut, recon) };
+    case 'let': {
+      const nextE = substVarInExpr(st.e, scrut, recon);
+      if (st.n === scrut) return { ...st, e: nextE };
+      if (bindNames.has(st.n) && stmtReadsVar(st.body, scrut)) return null;
+      const nextBody = substFreeScrutInStmt(st.body, scrut, recon, bindNames);
+      if (nextBody === null) return null;
+      return { ...st, e: nextE, body: nextBody };
+    }
+    case 'match': {
+      if (st.scrut === scrut) return null;
+      let nextDflt: Stmt | null = null;
+      if (st.dflt !== null) {
+        nextDflt = substFreeScrutInStmt(st.dflt, scrut, recon, bindNames);
+        if (nextDflt === null) return null;
+      }
+      const nextArms: Arm[] = [];
+      for (const a of st.arms) {
+        if (a.binds.some((b) => b.n === scrut)) {
+          nextArms.push(a);
+          continue;
+        }
+        if (a.binds.some((b) => bindNames.has(b.n)) && stmtReadsVar(a.body, scrut)) {
+          return null;
+        }
+        const nb = substFreeScrutInStmt(a.body, scrut, recon, bindNames);
+        if (nb === null) return null;
+        nextArms.push({ ...a, body: nb });
+      }
+      return { ...st, arms: nextArms, dflt: nextDflt };
+    }
+  }
+}
+
+function tryUnEtaOwnedAdtMatch(
+  s: Stmt & { readonly k: 'match' },
+  adtTy: AdtTy,
+  ctors: readonly CtorInfo[],
+  tco: RsTcoCtx | null,
+  selfRoSlots: ReadonlySet<number>,
+): (Stmt & { readonly k: 'match' }) | null {
+  if (s.dflt !== null && stmtReadsVar(s.dflt, s.scrut)) return null;
+  const ctorByName = new Map<string, CtorInfo>();
+  for (const c of ctors) ctorByName.set(c.name, c);
+  let changed = false;
+  const newArms: Arm[] = [];
+  for (const a of s.arms) {
+    if (!stmtReadsVar(a.body, s.scrut) || a.binds.some((b) => b.n === s.scrut)) {
+      newArms.push(a);
+      continue;
+    }
+    const cInfo = ctorByName.get(a.ctor);
+    if (cInfo === undefined || a.binds.length !== cInfo.fields.length) return null;
+    const recon: Expr = {
+      k: 'ctor',
+      ty: adtTy,
+      ctor: a.ctor,
+      args: a.binds.map((b): Expr => ({ k: 'var', n: b.n, ty: b.ty })),
+    };
+    const bindNameSet = new Set(a.binds.map((b) => b.n));
+    const nextBody = substFreeScrutInStmt(a.body, s.scrut, recon, bindNameSet);
+    if (nextBody === null || stmtReadsVar(nextBody, s.scrut)) return null;
+    for (const b of a.binds) {
+      if (!rsIsCopyTy(b.ty) && rsMaxOwnedPathUsesStmt(nextBody, b.n, tco, selfRoSlots) > 1) {
+        return null;
+      }
+    }
+    changed = true;
+    newArms.push({ ...a, body: nextBody });
+  }
+  return changed ? { ...s, arms: newArms } : null;
 }
 
 function collectExprVarNames(e: Expr, out: Set<string>): void {
@@ -562,6 +643,18 @@ export function rsStmt(
       const scrutIsExt = isRefScrut && scope.extRoots.has(scrutRoot);
       const extLt = scrutIsExt ? scope.sliceLifetime : '';
       const includeUnchanged = tco !== null && scope.loopCarryParams.has(s.scrut);
+      if (
+        !isRec &&
+        !isCopyAdt &&
+        !isRefScrut &&
+        !includeUnchanged &&
+        scope.ownedVars.has(s.scrut) &&
+        !rsHasLiveRefBorrow(s, s.scrut, scope.refRoots) &&
+        rsCountVarUsesStmt(s, s.scrut, tco, false) > 1
+      ) {
+        const unEta = tryUnEtaOwnedAdtMatch(s, t, ctors, tco, scope.selfRoSlots);
+        if (unEta !== null) return rsStmt(unEta, ind, tco, moveSet, scope);
+      }
       const moveMatch =
         !isRec &&
         !isRefScrut &&

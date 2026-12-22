@@ -407,7 +407,8 @@ test('compiles TRMA (append & diff-list prefix builders), multi-field Record-TRM
       expect(stsFn).toContain('tail: for (;;)');
       expect(stsFn).not.toContain(`${fnName}(`);
 
-      const rsFn = rsSrc.split(`pub fn ${fnName}(`)[1]?.split('\n}\n')[0] ?? '';
+      const rsWorker = rsSrc.split(`fn __ro_${fnName}<`)[1]?.split('\n}\n')[0];
+      const rsFn = rsWorker ?? rsSrc.split(`pub fn ${fnName}(`)[1]?.split('\n}\n')[0] ?? '';
       expect(rsFn).toContain('loop {');
       expect(rsFn).not.toContain(`${fnName}(`);
     }
@@ -1465,7 +1466,7 @@ def scale_two():
     expect(rsPair).not.toContain('.clone()');
     const rsMerge = rsEm.source.split('pub fn merge_into(')[1]?.split('\n}\n')[0] ?? '';
     expect(rsMerge).not.toMatch(/acc_\d+\.clone\(\)/);
-    expect(rsEm.source).toMatch(/return acc_\d+;/);
+    expect(rsEm.source).toMatch(/return acc_\d+[;,]/);
 
     const rustc = findTool('rustc');
     if (rustc !== null) {

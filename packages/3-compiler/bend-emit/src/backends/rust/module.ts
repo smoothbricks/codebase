@@ -11,6 +11,7 @@ import {
   compilerState,
   type CtorInfo,
   type Expr,
+  exprReadsVar,
   genTys,
   id,
   MIX,
@@ -31,7 +32,9 @@ import {
   computeBorrowedParams,
   computeCopyAdts,
   EMPTY_RS_SCOPE,
+  isCopyTyWith,
   rsBuildRemMoves,
+  rsCountRawOwnedExpr,
   rsIsCopyTy,
   type RsScope,
   rsTcoCtxForFn,
@@ -120,8 +123,12 @@ export function emitRust(p: Program, module: string | null = null): string {
   const { roParams, roParamKinds } = computeBorrowedParams(p.fns, conds, tagPreds, nullaryEqs, copyAdts);
   const roWorkerFns = new Set<string>();
   let needsListAppend = false;
+  let allAppendElemCopy = true;
   const scanExprCalls = (e: Expr): void => {
-    if (e.k === 'append') needsListAppend = true;
+    if (e.k === 'append') {
+      needsListAppend = true;
+      if (!isCopyTyWith(e.el, copyAdts)) allAppendElemCopy = false;
+    }
     if (e.k === 'call') {
       const exp = expandCondInlineCall(e, conds);
       if (exp !== null) {
@@ -210,7 +217,9 @@ export function emitRust(p: Program, module: string | null = null): string {
   o += rsNatHelpers(p.natOps);
   o += rsU32Helpers(p.u32Ops);
   if (needsListAppend) {
-    o += `fn ${rtId('list_append')}<T: Clone>(a: &List<T>, b: Rc<List<T>>) -> Rc<List<T>> {\n  if matches!(a, List::Nil) { return b; }\n  let mut xs = Vec::new(); let mut c: &List<T> = a;\n  while let List::Con(h, t) = c { xs.push(h.clone()); c = &**t; }\n  let mut r = b; for h in xs.into_iter().rev() { r = Rc::new(List::Con(h, r)); } r\n}\n`;
+    const bound = allAppendElemCopy ? 'Copy' : 'Clone';
+    const elemCopy = allAppendElemCopy ? '*h' : 'h.clone()';
+    o += `fn ${rtId('list_append')}<T: ${bound}>(a: &List<T>, b: Rc<List<T>>) -> Rc<List<T>> {\n  if matches!(a, List::Nil) { return b; }\n  let mut xs = Vec::new(); let mut c: &List<T> = a;\n  while let List::Con(h, t) = c { xs.push(${elemCopy}); c = &**t; }\n  let mut r = b; for h in xs.into_iter().rev() { r = Rc::new(List::Con(h, r)); } r\n}\n`;
   }
   o += '\n';
   for (const a of p.adts) {
@@ -252,16 +261,62 @@ export function emitRust(p: Program, module: string | null = null): string {
   for (const l of p.laws) {
     const lawOwned = new Set(l.params.filter((x) => !rsIsCopyTy(x.ty)).map((x) => x.name));
     const lawScope: RsScope = { ...EMPTY_RS_SCOPE, ownedVars: lawOwned };
+    const bIsDirectParamBorrow = l.b.k === 'var' && lawOwned.has(l.b.n) && rsCountRawOwnedExpr(l.a, l.b.n) > 0;
+    const aIsDirectParamBorrow =
+      !bIsDirectParamBorrow && l.a.k === 'var' && lawOwned.has(l.a.n) && rsCountRawOwnedExpr(l.b, l.a.n) > 0;
+    let evalBFirst = false;
+    let aBorrowsMovedByB = false;
+    for (const param of l.params) {
+      if (rsIsCopyTy(param.ty)) continue;
+      const aOwned =
+        aIsDirectParamBorrow && param.name === (l.a.k === 'var' ? l.a.n : '')
+          ? 0
+          : rsCountRawOwnedExpr(l.a, param.name);
+      const bOwned =
+        bIsDirectParamBorrow && param.name === (l.b.k === 'var' ? l.b.n : '')
+          ? 0
+          : rsCountRawOwnedExpr(l.b, param.name);
+      if (aOwned === 0 && exprReadsVar(l.a, param.name) && bOwned > 0) aBorrowsMovedByB = true;
+      if (bOwned === 0 && exprReadsVar(l.b, param.name) && aOwned > 0) evalBFirst = true;
+    }
+    if (aBorrowsMovedByB) evalBFirst = false;
     const lawExprs: Expr[] = [];
     for (const h of l.hyps) {
       lawExprs.push(h.a, h.b);
     }
-    lawExprs.push(l.a, l.b);
+    if (bIsDirectParamBorrow) {
+      lawExprs.push(l.a);
+    } else if (aIsDirectParamBorrow) {
+      lawExprs.push(l.b);
+    } else if (evalBFirst) {
+      lawExprs.push(l.b, l.a);
+    } else {
+      lawExprs.push(l.a, l.b);
+    }
     const lawRem = rsBuildRemMoves(lawExprs, 'exit', null, lawScope);
     o += `\npub fn law_${id(l.name)}(${l.params.map((x) => `${x.name}: ${rsTy(x.ty)}`).join(', ')}) -> (bool, String) {\n`;
     for (const h of l.hyps)
       o += `  if ${rsShow(h.ty, `(${rsExpr(h.a, emptyMoveSet, lawRem, lawScope)})`)} != ${rsShow(h.ty, `(${rsExpr(h.b, emptyMoveSet, lawRem, lawScope)})`)} { return (true, "vacuous".to_string()); }\n`;
-    o += `  let a = ${rsExpr(l.a, emptyMoveSet, lawRem, lawScope)};\n  let b = ${rsExpr(l.b, emptyMoveSet, lawRem, lawScope)};\n  let sa = ${rsShow(l.ty, 'a')};\n  (sa == ${rsShow(l.ty, 'b')}, sa)\n}\n`;
+    if (bIsDirectParamBorrow && l.b.k === 'var') {
+      const sbCode = rsShow(l.ty, l.b.n);
+      const aCode = rsExpr(l.a, emptyMoveSet, lawRem, lawScope);
+      o += `  let sb = ${sbCode};\n  let a = ${aCode};\n  let sa = ${rsShow(l.ty, 'a')};\n  (sa == sb, sa)\n}\n`;
+    } else if (aIsDirectParamBorrow && l.a.k === 'var') {
+      const saCode = rsShow(l.ty, l.a.n);
+      const bCode = rsExpr(l.b, emptyMoveSet, lawRem, lawScope);
+      o += `  let sa = ${saCode};\n  let b = ${bCode};\n  (sa == ${rsShow(l.ty, 'b')}, sa)\n}\n`;
+    } else {
+      if (evalBFirst) {
+        const bCode = rsExpr(l.b, emptyMoveSet, lawRem, lawScope);
+        const aCode = rsExpr(l.a, emptyMoveSet, lawRem, lawScope);
+        o += `  let b = ${bCode};\n  let a = ${aCode};\n`;
+      } else {
+        const aCode = rsExpr(l.a, emptyMoveSet, lawRem, lawScope);
+        const bCode = rsExpr(l.b, emptyMoveSet, lawRem, lawScope);
+        o += `  let a = ${aCode};\n  let b = ${bCode};\n`;
+      }
+      o += `  let sa = ${rsShow(l.ty, 'a')};\n  (sa == ${rsShow(l.ty, 'b')}, sa)\n}\n`;
+    }
   }
   if (module !== null) return o + emitRustCorpus(p);
   o +=
