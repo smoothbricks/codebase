@@ -35,22 +35,6 @@ fn nat_sub(a: u64, b: u64) -> u64 {
 fn nat_min(a: u64, b: u64) -> u64 {
     if a < b { a } else { b }
 }
-fn list_append<T: Clone>(a: &List<T>, b: Rc<List<T>>) -> Rc<List<T>> {
-    if matches!(a, List::Nil) {
-        return b;
-    }
-    let mut xs = Vec::new();
-    let mut c: &List<T> = a;
-    while let List::Con(h, t) = c {
-        xs.push(h.clone());
-        c = &**t;
-    }
-    let mut r = b;
-    for h in xs.into_iter().rev() {
-        r = Rc::new(List::Con(h, r));
-    }
-    r
-}
 
 #[derive(Copy, Clone, PartialEq)]
 pub enum Band {
@@ -491,11 +475,12 @@ pub fn sumk(lane_48: Rc<List<E>>) -> u64 {
 }
 
 pub fn suml(l_39: Lane) -> u64 {
+    let l_39: &Lane = &l_39;
     match l_39 {
         Lane::Lane(f0__, f1__) => {
-            let old_43: Rc<List<E>> = f0__;
-            let new_44: Rc<List<E>> = f1__;
-            return nat_add(__ro_sumk(&*old_43), __ro_sumk(&*new_44));
+            let old_43: &Rc<List<E>> = f0__;
+            let new_44: &Rc<List<E>> = f1__;
+            return nat_add(__ro_sumk(&**old_43), __ro_sumk(&**new_44));
         }
     }
 }
@@ -507,12 +492,12 @@ fn __ro_sumls<'a>(mut ls_30: &'a List<Lane>) -> u64 {
         match ls_30 {
             List::Nil => return __acc__,
             List::Con(h__, t__) => {
-                let head_34: &Lane = h__;
+                let head_34: &'a Lane = h__;
                 let tail_35: &'a List<Lane> = &**t__;
                 match head_34 {
                     Lane::Lane(f0__, f1__) => {
-                        let __rp_0_0: &Rc<List<E>> = f0__;
-                        let __rp_0_1: &Rc<List<E>> = f1__;
+                        let __rp_0_0: &'a Rc<List<E>> = f0__;
+                        let __rp_0_1: &'a Rc<List<E>> = f1__;
                         let __t0 = tail_35;
                         let __t1 = nat_add(
                             __acc__,
@@ -532,11 +517,12 @@ pub fn sumls(ls_30: Rc<List<Lane>>) -> u64 {
 }
 
 pub fn total(s_18: St) -> u64 {
+    let s_18: &St = &s_18;
     match s_18 {
         St::St(f0__, _f1__, f2__) => {
-            let free_22: u64 = f0__;
-            let lanes_24: Rc<List<Lane>> = f2__;
-            return nat_add(free_22, __ro_sumls(&*lanes_24));
+            let free_22: u64 = *f0__;
+            let lanes_24: &Rc<List<Lane>> = f2__;
+            return nat_add(free_22, __ro_sumls(&**lanes_24));
         }
     }
 }
@@ -768,12 +754,12 @@ fn __ro_ticks<'a>(b_83: u64, mut ls_84: &'a List<Lane>) -> Rc<List<Lane>> {
                 return __res;
             }
             List::Con(h__, t__) => {
-                let head_85: &Lane = h__;
+                let head_85: &'a Lane = h__;
                 let tail_86: &'a List<Lane> = &**t__;
                 match head_85 {
                     Lane::Lane(f0__, f1__) => {
                         let __rp_0_0: Rc<List<E>> = f0__.clone();
-                        let __rp_0_1: &Rc<List<E>> = f1__;
+                        let __rp_0_1: &'a Rc<List<E>> = f1__;
                         let c0__: Sp = __ro_split(&**__rp_0_1, b_83);
                         match c0__ {
                             Sp::Sp(f0__, f1__) => {
@@ -797,41 +783,48 @@ pub fn ticks(b_83: u64, ls_84: Rc<List<Lane>>) -> Rc<List<Lane>> {
 }
 
 pub fn tick(s_71: St) -> St {
+    let s_71: &St = &s_71;
     match s_71 {
         St::St(f0__, f1__, f2__) => {
-            let free_75: u64 = f0__;
-            let bound_76: u64 = f1__;
-            let lanes_77: Rc<List<Lane>> = f2__;
-            return St::St(free_75, bound_76, __ro_ticks(bound_76, &*lanes_77));
+            let free_75: u64 = *f0__;
+            let bound_76: u64 = *f1__;
+            let lanes_77: &Rc<List<Lane>> = f2__;
+            return St::St(free_75, bound_76, __ro_ticks(bound_76, &**lanes_77));
         }
     }
 }
 
 pub fn lsf(w_218: LS) -> u64 {
+    let w_218: &LS = &w_218;
     match w_218 {
         LS::LS(f0__, _f1__) => {
-            let free_236: u64 = f0__;
+            let free_236: u64 = *f0__;
             return free_236;
         }
     }
 }
 
 pub fn lf(w_249: LW) -> u64 {
+    let w_249: &LW = &w_249;
     match w_249 {
         LW::LW(f0__, _f1__) => {
-            let free_317: u64 = f0__;
+            let free_317: u64 = *f0__;
             return free_317;
         }
     }
 }
 
-pub fn wf(w_348: W) -> u64 {
+#[inline]
+fn __ro_wf<'a>(w_348: &'a W) -> u64 {
     match w_348 {
         W::W(f0__, _f1__) => {
-            let free_530: u64 = f0__;
+            let free_530: u64 = *f0__;
             return free_530;
         }
     }
+}
+pub fn wf(w_348: W) -> u64 {
+    __ro_wf(&w_348)
 }
 
 pub fn W_cons(h_471: E, w_472: W) -> W {
@@ -1286,22 +1279,36 @@ pub fn glg_if(
     if sk_305 {
         return g_310;
     } else {
-        return __ro_gend(lo_306, n_308, wf(__ro_walk(o_307, free_309)), g_310);
+        return __ro_gend(lo_306, n_308, __ro_wf(&(__ro_walk(o_307, free_309))), g_310);
     }
 }
 
-pub fn glg(lo_264: bool, l_265: Lane, free_266: u64, g_267: Rc<List<u64>>) -> Rc<List<u64>> {
+#[inline]
+fn __ro_glg<'a>(
+    lo_264: bool,
+    l_265: &'a Lane,
+    free_266: u64,
+    g_267: Rc<List<u64>>,
+) -> Rc<List<u64>> {
     match l_265 {
         Lane::Lane(f0__, f1__) => {
-            let old_297: Rc<List<E>> = f0__;
-            let new_298: Rc<List<E>> = f1__;
+            let old_297: &'a Rc<List<E>> = f0__;
+            let new_298: &'a Rc<List<E>> = f1__;
             if __ro_skip(lo_264, &*g_267) {
                 return g_267;
             } else {
-                return __ro_gend(lo_264, &*new_298, wf(__ro_walk(&*old_297, free_266)), g_267);
+                return __ro_gend(
+                    lo_264,
+                    &**new_298,
+                    __ro_wf(&(__ro_walk(&**old_297, free_266))),
+                    g_267,
+                );
             }
         }
     }
+}
+pub fn glg(lo_264: bool, l_265: Lane, free_266: u64, g_267: Rc<List<u64>>) -> Rc<List<u64>> {
+    __ro_glg(lo_264, &l_265, free_266, g_267)
 }
 
 pub fn ll(w_270: LW) -> Lane {
@@ -1343,7 +1350,7 @@ fn __ro_gwalks<'a>(mut ls_222: &'a List<Lane>, mut f_223: u64, mut g_224: Rc<Lis
                     LW::LW(f0__, f1__) => {
                         let __rp_0_0: u64 = f0__;
                         let __rp_0_1: Lane = f1__;
-                        let c3___m1: Rc<List<u64>> = glg(c0__, head_240, f_223, g_224);
+                        let c3___m1: Rc<List<u64>> = __ro_glg(c0__, &head_240, f_223, g_224);
                         __trmc_h_1.push(__rp_0_1);
                         let __t0 = tail_241;
                         let __t1 = __rp_0_0;
@@ -1363,12 +1370,13 @@ pub fn gwalks(ls_222: Rc<List<Lane>>, f_223: u64, g_224: Rc<List<u64>>) -> LS {
 }
 
 pub fn decide(s_207: St) -> St {
+    let s_207: &St = &s_207;
     match s_207 {
         St::St(f0__, f1__, f2__) => {
-            let free_211: u64 = f0__;
-            let bound_212: u64 = f1__;
-            let lanes_213: Rc<List<Lane>> = f2__;
-            let c0__: LS = __ro_gwalks(&*lanes_213, free_211, Rc::new(List::Nil));
+            let free_211: u64 = *f0__;
+            let bound_212: u64 = *f1__;
+            let lanes_213: &Rc<List<Lane>> = f2__;
+            let c0__: LS = __ro_gwalks(&**lanes_213, free_211, Rc::new(List::Nil));
             match c0__ {
                 LS::LS(f0__, f1__) => {
                     let __rp_0_0: u64 = f0__;
@@ -1507,7 +1515,7 @@ fn __ro_arrive_at<'a>(
                     return __res;
                 }
                 List::Con(h__, t__) => {
-                    let head_835: &Lane = h__;
+                    let head_835: &'a Lane = h__;
                     let tail_836: Rc<List<Lane>> = t__.clone();
                     match head_835 {
                         Lane::Lane(f0__, f1__) => {
@@ -1539,10 +1547,10 @@ fn __ro_arrive_at<'a>(
                     let head_844: Lane = h__.clone();
                     let tail_845: &'a List<Lane> = &**t__;
                     __trmc_acc.push(head_844);
-                    let __t1 = pred_843;
                     let __t3 = tail_845;
-                    i_810 = __t1;
+                    let __t1 = pred_843;
                     ls_812 = __t3;
+                    i_810 = __t1;
                     continue;
                 }
             }
@@ -1554,15 +1562,16 @@ pub fn arrive_at(p_809: Pol, i_810: u64, y_811: E, ls_812: Rc<List<Lane>>) -> Rc
 }
 
 pub fn arrive(p_756: Pol, i_757: u64, y_758: E, s_759: St) -> St {
+    let s_759: &St = &s_759;
     match s_759 {
         St::St(f0__, f1__, f2__) => {
-            let free_799: u64 = f0__;
-            let bound_800: u64 = f1__;
-            let lanes_801: Rc<List<Lane>> = f2__;
+            let free_799: u64 = *f0__;
+            let bound_800: u64 = *f1__;
+            let lanes_801: &Rc<List<Lane>> = f2__;
             return St::St(
                 free_799,
                 bound_800,
-                __ro_arrive_at(p_756, i_757, y_758, &*lanes_801),
+                __ro_arrive_at(p_756, i_757, y_758, &**lanes_801),
             );
         }
     }
@@ -1613,7 +1622,7 @@ fn __ro_fin<'a>(mut lane_861: &'a List<E>, x_862: u64) -> W {
             }
             List::Con(h__, t__) => {
                 let head_888: E = *h__;
-                let tail_889: &Rc<List<E>> = t__;
+                let tail_889: &'a Rc<List<E>> = t__;
                 match head_888 {
                     E::E(f0__, _f1__, f2__, _f3__, _f4__, _f5__, _f6__) => {
                         let id_897: u64 = f0__;
@@ -1641,12 +1650,13 @@ pub fn fin(lane_861: Rc<List<E>>, x_862: u64) -> W {
 }
 
 pub fn lfin(l_824: Lane, x_825: u64) -> LW {
+    let l_824: &Lane = &l_824;
     match l_824 {
         Lane::Lane(f0__, f1__) => {
-            let old_852: Rc<List<E>> = f0__;
-            let new_853: Rc<List<E>> = f1__;
-            let c0__: W = __ro_fin(&*old_852, x_825);
-            let c1__: W = __ro_fin(&*new_853, x_825);
+            let old_852: &Rc<List<E>> = f0__;
+            let new_853: &Rc<List<E>> = f1__;
+            let c0__: W = __ro_fin(&**old_852, x_825);
+            let c1__: W = __ro_fin(&**new_853, x_825);
             match c0__ {
                 W::W(f0__, f1__) => {
                     let __rp_1_0: u64 = f0__;
@@ -1681,12 +1691,12 @@ fn __ro_fins<'a>(mut ls_791: &'a List<Lane>, x_792: u64) -> LS {
                 return LS::LS(__trmc_a_0, __list_1);
             }
             List::Con(h__, t__) => {
-                let head_815: &Lane = h__;
+                let head_815: &'a Lane = h__;
                 let tail_816: &'a List<Lane> = &**t__;
                 match head_815 {
                     Lane::Lane(f0__, f1__) => {
-                        let __rp_1_0: &Rc<List<E>> = f0__;
-                        let __rp_1_1: &Rc<List<E>> = f1__;
+                        let __rp_1_0: &'a Rc<List<E>> = f0__;
+                        let __rp_1_1: &'a Rc<List<E>> = f1__;
                         let c1__: W = __ro_fin(&**__rp_1_0, x_792);
                         let c2__: W = __ro_fin(&**__rp_1_1, x_792);
                         match c1__ {
@@ -1720,12 +1730,13 @@ pub fn fins(ls_791: Rc<List<Lane>>, x_792: u64) -> LS {
 }
 
 pub fn finish(x_775: u64, s_776: St) -> St {
+    let s_776: &St = &s_776;
     match s_776 {
         St::St(f0__, f1__, f2__) => {
-            let free_780: u64 = f0__;
-            let bound_781: u64 = f1__;
-            let lanes_782: Rc<List<Lane>> = f2__;
-            let c0__: LS = __ro_fins(&*lanes_782, x_775);
+            let free_780: u64 = *f0__;
+            let bound_781: u64 = *f1__;
+            let lanes_782: &Rc<List<Lane>> = f2__;
+            let c0__: LS = __ro_fins(&**lanes_782, x_775);
             match c0__ {
                 LS::LS(f0__, f1__) => {
                     let __rp_0_0: u64 = f0__;
@@ -1737,7 +1748,8 @@ pub fn finish(x_775: u64, s_776: St) -> St {
     }
 }
 
-pub fn step(p_735: Pol, o_736: Op, s_737: St) -> St {
+#[inline]
+fn __ro_step<'a>(p_735: Pol, o_736: Op, s_737: &'a St) -> St {
     match o_736 {
         Op::Arrive(f0__, f1__, f2__, f3__, f4__, f5__, f6__) => {
             let band_745: Band = f0__;
@@ -1749,9 +1761,9 @@ pub fn step(p_735: Pol, o_736: Op, s_737: St) -> St {
             let party_751: u64 = f6__;
             match s_737 {
                 St::St(f0__, f1__, f2__) => {
-                    let free_799_m0: u64 = f0__;
-                    let bound_800_m1: u64 = f1__;
-                    let lanes_801_m2: Rc<List<Lane>> = f2__;
+                    let free_799_m0: u64 = *f0__;
+                    let bound_800_m1: u64 = *f1__;
+                    let lanes_801_m2: &'a Rc<List<Lane>> = f2__;
                     return St::St(
                         free_799_m0,
                         bound_800_m1,
@@ -1767,7 +1779,7 @@ pub fn step(p_735: Pol, o_736: Op, s_737: St) -> St {
                                 min_750,
                                 party_751,
                             ),
-                            &*lanes_801_m2,
+                            &**lanes_801_m2,
                         ),
                     );
                 }
@@ -1775,10 +1787,10 @@ pub fn step(p_735: Pol, o_736: Op, s_737: St) -> St {
         }
         Op::Decide => match s_737 {
             St::St(f0__, f1__, f2__) => {
-                let free_211_m3: u64 = f0__;
-                let bound_212_m4: u64 = f1__;
-                let lanes_213_m5: Rc<List<Lane>> = f2__;
-                let c0__: LS = __ro_gwalks(&*lanes_213_m5, free_211_m3, Rc::new(List::Nil));
+                let free_211_m3: u64 = *f0__;
+                let bound_212_m4: u64 = *f1__;
+                let lanes_213_m5: &'a Rc<List<Lane>> = f2__;
+                let c0__: LS = __ro_gwalks(&**lanes_213_m5, free_211_m3, Rc::new(List::Nil));
                 match c0__ {
                     LS::LS(f0__, f1__) => {
                         let __rp_12_0: u64 = f0__;
@@ -1790,13 +1802,13 @@ pub fn step(p_735: Pol, o_736: Op, s_737: St) -> St {
         },
         Op::Tick => match s_737 {
             St::St(f0__, f1__, f2__) => {
-                let free_75_m6: u64 = f0__;
-                let bound_76_m7: u64 = f1__;
-                let lanes_77_m8: Rc<List<Lane>> = f2__;
+                let free_75_m6: u64 = *f0__;
+                let bound_76_m7: u64 = *f1__;
+                let lanes_77_m8: &'a Rc<List<Lane>> = f2__;
                 return St::St(
                     free_75_m6,
                     bound_76_m7,
-                    __ro_ticks(bound_76_m7, &*lanes_77_m8),
+                    __ro_ticks(bound_76_m7, &**lanes_77_m8),
                 );
             }
         },
@@ -1804,10 +1816,10 @@ pub fn step(p_735: Pol, o_736: Op, s_737: St) -> St {
             let id_772: u64 = f0__;
             match s_737 {
                 St::St(f0__, f1__, f2__) => {
-                    let free_780_m9: u64 = f0__;
-                    let bound_781_m10: u64 = f1__;
-                    let lanes_782_m11: Rc<List<Lane>> = f2__;
-                    let c1__: LS = __ro_fins(&*lanes_782_m11, id_772);
+                    let free_780_m9: u64 = *f0__;
+                    let bound_781_m10: u64 = *f1__;
+                    let lanes_782_m11: &'a Rc<List<Lane>> = f2__;
+                    let c1__: LS = __ro_fins(&**lanes_782_m11, id_772);
                     match c1__ {
                         LS::LS(f0__, f1__) => {
                             let __rp_13_0: u64 = f0__;
@@ -1824,6 +1836,9 @@ pub fn step(p_735: Pol, o_736: Op, s_737: St) -> St {
         }
     }
 }
+pub fn step(p_735: Pol, o_736: Op, s_737: St) -> St {
+    __ro_step(p_735, o_736, &s_737)
+}
 
 pub fn run(p_724: Pol, os_725: Rc<List<Op>>, mut s_726: St) -> St {
     let mut os_725: &List<Op> = &*os_725;
@@ -1834,7 +1849,7 @@ pub fn run(p_724: Pol, os_725: Rc<List<Op>>, mut s_726: St) -> St {
                 let head_727: Op = *h__;
                 let tail_728: &List<Op> = &**t__;
                 let __t1 = tail_728;
-                let __t2 = step(p_724, head_727, s_726);
+                let __t2 = __ro_step(p_724, head_727, &s_726);
                 os_725 = __t1;
                 s_726 = __t2;
                 continue;

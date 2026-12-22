@@ -27,22 +27,6 @@ fn nat_add(a: u64, b: u64) -> u64 {
     assert!(s < (1u64 << 48), "Nat past 2^48");
     s
 }
-fn list_append<T: Clone>(a: &List<T>, b: Rc<List<T>>) -> Rc<List<T>> {
-    if matches!(a, List::Nil) {
-        return b;
-    }
-    let mut xs = Vec::new();
-    let mut c: &List<T> = a;
-    while let List::Con(h, t) = c {
-        xs.push(h.clone());
-        c = &**t;
-    }
-    let mut r = b;
-    for h in xs.into_iter().rev() {
-        r = Rc::new(List::Con(h, r));
-    }
-    r
-}
 
 #[derive(Copy, Clone, PartialEq)]
 pub enum RT {
@@ -249,16 +233,16 @@ fn __ro_blockers<'a>(mut qs_5: &'a List<RQ>) -> Rc<List<u64>> {
                 return __res;
             }
             List::Con(h__, t__) => {
-                let head_25: &RQ = h__;
+                let head_25: &'a RQ = h__;
                 let tail_26: &'a List<RQ> = &**t__;
                 match head_25 {
                     RQ::RQ(_f0__, f1__) => {
-                        let tickets_30: &Rc<List<RT>> = f1__;
+                        let tickets_30: &'a Rc<List<RT>> = f1__;
                         {
                             let __src = __ro_blockers_q(&**tickets_30, Rc::new(List::Nil));
                             let mut __c: &List<u64> = &*__src;
                             while let List::Con(__h, __t) = __c {
-                                __trmc_acc.push(__h.clone());
+                                __trmc_acc.push(*__h);
                                 __c = &**__t;
                             }
                         }
@@ -346,7 +330,7 @@ pub fn law_a_held_turn_refuses(
     );
     let b = Rc::new(List::Con(
         n_1,
-        __ro_blockers(&*(Rc::new(List::Con(RQ::RQ(r_0, t_2.clone()), qs_3.clone())))),
+        __ro_blockers(&*(Rc::new(List::Con(RQ::RQ(r_0, t_2), qs_3)))),
     ));
     let sa = show_ListNat(&a);
     (sa == show_ListNat(&b), sa)
@@ -364,7 +348,7 @@ pub fn law_a_fenced_turn_does_not_refuse(
             qs_16.clone(),
         ))),
     );
-    let b = __ro_blockers(&*(Rc::new(List::Con(RQ::RQ(r_13, t_15.clone()), qs_16.clone()))));
+    let b = __ro_blockers(&*(Rc::new(List::Con(RQ::RQ(r_13, t_15), qs_16))));
     let sa = show_ListNat(&a);
     (sa == show_ListNat(&b), sa)
 }

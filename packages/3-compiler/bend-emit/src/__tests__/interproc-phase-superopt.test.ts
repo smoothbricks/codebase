@@ -629,3 +629,191 @@ fn main() {
     }
   });
 });
+
+test('Wave 25: generalizes &Adt zero-clone borrows, borrow-before-move TCO/call hoisting, Copy-element TRMC append, and law move elision', async () => {
+  await withTempDir(async (dir) => {
+    const modelPath = join(dir, 'wave25_superopt.bend');
+    writeFileSync(
+      modelPath,
+      `import Base
+
+type Chunk is Data:
+  Chunk{items: +List<Nat>}
+
+type Hold is Data:
+  Hold{grants: +List<Nat>, +limit: Nat}
+
+type State is Data:
+  State{queue: +List<Nat>, +hold: Hold, +now: Nat}
+
+def nat_add_p(+a: Nat, +b: Nat) -> Nat:
+  match a:
+    case 0n:
+      b
+    case 1n+p:
+      1n+nat_add_p(p, b)
+
+def list_len(xs: +List<Nat>) -> Nat:
+  match xs:
+    case []:
+      0n
+    case _<>t:
+      1n+list_len(t)
+
+def list_cat(a: +List<Nat>, b: +List<Nat>) -> +List<Nat>:
+  match a:
+    case []:
+      b
+    case h<>t:
+      h<>list_cat(t, b)
+
+def flatten_lists(xss: +List<Chunk>) -> +List<Nat>:
+  match xss:
+    case []:
+      []
+    case h<>t:
+      match h:
+        case Chunk{items}:
+          list_cat(items, flatten_lists(t))
+
+def nat_le(+a: Nat, +b: Nat) -> Bool:
+  match a:
+    case 0n:
+      True{}
+    case 1n+pa:
+      match b:
+        case 0n:
+          False{}
+        case 1n+pb:
+          nat_le(pa, pb)
+
+def hold_fits(+x: Nat, +h: Hold) -> Bool:
+  match h:
+    case Hold{grants, limit}:
+      nat_le(nat_add_p(list_len(grants), x), limit)
+
+def bool_to_one(+ok: Bool) -> Nat:
+  match ok:
+    case True{}:
+      1n
+    case False{}:
+      0n
+
+def count_fitting(xs: +List<Nat>, +h: Hold) -> Nat:
+  match xs:
+    case []:
+      0n
+    case x<>t:
+      nat_add_p(bool_to_one(hold_fits(x, h)), count_fitting(t, h))
+
+def finish_state(+n: Nat, +s: State, +fit_cnt: Nat) -> Nat:
+  match s:
+    case State{queue, hold, now}:
+      match hold:
+        case Hold{grants, limit}:
+          nat_add_p(nat_add_p(n, fit_cnt), nat_add_p(list_len(queue), nat_add_p(list_len(grants), nat_add_p(limit, now))))
+
+def step_loop(+fuel: Nat, +s: State, +acc: Nat) -> Nat:
+  match fuel:
+    case 0n:
+      finish_state(0n, s, acc)
+    case 1n+pf:
+      match s:
+        case State{queue, hold, now}:
+          next_s : State = State{queue, hold, 1n+now}
+          step_loop(pf, next_s, nat_add_p(acc, count_fitting(queue, hold)))
+
+def eval_state(+s: State) -> Nat:
+  match s:
+    case State{queue, hold, now}:
+      finish_state(list_len(queue), State{queue, hold, now}, count_fitting(queue, hold))
+
+law zero_fuel_law:
+  for +s: State
+  {nat_le(0n, eval_state(s)) == True{} : Bool}
+
+def zero_fuel_law(s):
+  {==}
+
+law step_zero_law:
+  for +s: State
+  {nat_le(0n, step_loop(0n, s, 0n)) == True{} : Bool}
+
+def step_zero_law(s):
+  {==}
+
+law flat_nil_law:
+  {list_len(flatten_lists([])) == 0n : Nat}
+
+def flat_nil_law():
+  {==}
+`,
+    );
+
+    const book = await checkBendFile(modelPath);
+    const rsStateOnly = book.emit({
+      target: { kind: 'rust-module', modelName: 'wave25_superopt.bend', flags: ['--rust-module'] },
+      claimMode: 'claimed',
+      functions: ['hold_fits', 'count_fitting', 'finish_state', 'step_loop', 'eval_state'],
+      laws: ['zero_fuel_law', 'step_zero_law'],
+    });
+    if (rsStateOnly.kind !== 'module') throw new Error('expected Rust module');
+    // Dead list_append helper is elided and the ENTIRE emitted Rust module has ZERO .clone() calls!
+    expect(rsStateOnly.source).not.toContain('fn list_append<');
+    expect(rsStateOnly.source).not.toContain('.clone()');
+    expect(rsStateOnly.source).toContain('fn __ro_eval_state<');
+    expect(rsStateOnly.source).toContain("&'a State");
+    expect(rsStateOnly.source).toContain('fn __ro_count_fitting<');
+    expect(rsStateOnly.source).toContain("&'a Hold");
+
+    const rsFull = book.emit({
+      target: { kind: 'rust-module', modelName: 'wave25_superopt.bend', flags: ['--rust-module'] },
+      claimMode: 'claimed',
+      functions: ['flatten_lists', 'hold_fits', 'count_fitting', 'finish_state', 'step_loop', 'eval_state'],
+      laws: ['zero_fuel_law', 'step_zero_law', 'flat_nil_law'],
+    });
+    if (rsFull.kind !== 'module') throw new Error('expected Rust module');
+    expect(rsFull.source).toContain('__trmc_acc.push(*__h)');
+    for (const fnName of [
+      '__ro_eval_state',
+      '__ro_count_fitting',
+      'step_loop',
+      'eval_state',
+      '__ro_flatten_lists',
+      'law_zero_fuel_law',
+    ]) {
+      const fnBody = rsFull.source.split(`fn ${fnName}`)[1]?.split('\n}\n')[0] ?? '';
+      expect(fnBody.length).toBeGreaterThan(0);
+      expect(fnBody).not.toContain('.clone()');
+    }
+
+    const rustc = findTool('rustc');
+    if (rustc !== null) {
+      const rsFile = join(dir, 'wave25.rs');
+      writeFileSync(
+        rsFile,
+        `${rsFull.source}
+fn main() {
+  assert!(check_zero_fuel_law_definedness().passed());
+  assert!(check_step_zero_law_definedness().passed());
+  assert!(check_flat_nil_law_definedness().passed());
+  let g = Rc::new(List::Con(1, Rc::new(List::Nil)));
+  let q = Rc::new(List::Con(2, Rc::new(List::Con(5, Rc::new(List::Nil)))));
+  let s = State::State(q.clone(), Hold::Hold(g, 4), 10);
+  assert_eq!(eval_state(s.clone()), 20);
+  assert_eq!(step_loop(3, s, 0), 23);
+  let chunks = Rc::new(List::Con(Chunk::Chunk(q), Rc::new(List::Nil)));
+  assert_eq!(list_len(flatten_lists(chunks)), 2);
+}
+`,
+      );
+      const binFile = join(dir, 'wave25_bin');
+      const rc = spawnSync(rustc, ['--edition', '2024', '-D', 'warnings', rsFile, '-o', binFile], {
+        encoding: 'utf8',
+      });
+      if (rc.status !== 0) throw new Error(`rustc -D warnings failed:\n${rc.stderr}`);
+      const run = spawnSync(binFile, [], { encoding: 'utf8' });
+      expect(run.status).toBe(0);
+    }
+  });
+});

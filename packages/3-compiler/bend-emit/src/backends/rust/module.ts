@@ -4,6 +4,7 @@ import {
   collectAdtTagPredRules,
   collectCondInlineRules,
   collectNullaryAdtEqRules,
+  expandCondInlineCall,
 } from '../../phases/interproc-superopt.js';
 import {
   children,
@@ -26,7 +27,17 @@ import {
   valExpr,
 } from '../../phases/ir.js';
 import { matchOptionTrmcStep, matchRecordTrmcStmt, matchRightFoldStep } from '../../phases/loop-superopt.js';
-import { computeBorrowedListParams, computeCopyAdts, rsTcoCtxForFn, rsTy, setActiveRsRules } from './analysis.js';
+import {
+  computeBorrowedParams,
+  computeCopyAdts,
+  EMPTY_RS_SCOPE,
+  rsBuildRemMoves,
+  rsIsCopyTy,
+  type RsScope,
+  rsTcoCtxForFn,
+  rsTy,
+  setActiveRsRules,
+} from './analysis.js';
 import { rsEmitFunction, rsExpr } from './emit-fn.js';
 
 function rsShow(t: Ty, x: string): string {
@@ -106,10 +117,21 @@ export function emitRust(p: Program, module: string | null = null): string {
   const nullaryEqs = collectNullaryAdtEqRules(p.fns, tagPreds);
   const conds = collectCondInlineRules(p.fns);
   const copyAdts = computeCopyAdts(p.adts);
-  const roParams = computeBorrowedListParams(p.fns, conds, tagPreds, nullaryEqs, copyAdts);
+  const { roParams, roParamKinds } = computeBorrowedParams(p.fns, conds, tagPreds, nullaryEqs, copyAdts);
   const roWorkerFns = new Set<string>();
+  let needsListAppend = false;
   const scanExprCalls = (e: Expr): void => {
-    if (e.k === 'call' && roParams.has(e.f)) roWorkerFns.add(e.f);
+    if (e.k === 'append') needsListAppend = true;
+    if (e.k === 'call') {
+      const exp = expandCondInlineCall(e, conds);
+      if (exp !== null) {
+        scanExprCalls(exp.cond);
+        scanExprCalls(exp.trueExpr);
+        scanExprCalls(exp.falseExpr);
+        return;
+      }
+      if (roParams.has(e.f)) roWorkerFns.add(e.f);
+    }
     for (const ch of children(e)) scanExprCalls(ch);
   };
   for (const fn of p.fns) {
@@ -170,7 +192,15 @@ export function emitRust(p: Program, module: string | null = null): string {
     };
     scanStmt(fn.body);
   }
-  setActiveRsRules({ conds, tagPreds, nullaryEqs, copyAdts, roParams, roWorkerFns });
+  for (const l of p.laws) {
+    for (const h of l.hyps) {
+      scanExprCalls(h.a);
+      scanExprCalls(h.b);
+    }
+    scanExprCalls(l.a);
+    scanExprCalls(l.b);
+  }
+  setActiveRsRules({ conds, tagPreds, nullaryEqs, copyAdts, roParams, roParamKinds, roWorkerFns });
 
   let o =
     module !== null
@@ -179,7 +209,10 @@ export function emitRust(p: Program, module: string | null = null): string {
   o += '#[derive(Clone, PartialEq)]\npub enum List<T> { Nil, Con(T, Rc<List<T>>) }\n\n';
   o += rsNatHelpers(p.natOps);
   o += rsU32Helpers(p.u32Ops);
-  o += `fn ${rtId('list_append')}<T: Clone>(a: &List<T>, b: Rc<List<T>>) -> Rc<List<T>> {\n  if matches!(a, List::Nil) { return b; }\n  let mut xs = Vec::new(); let mut c: &List<T> = a;\n  while let List::Con(h, t) = c { xs.push(h.clone()); c = &**t; }\n  let mut r = b; for h in xs.into_iter().rev() { r = Rc::new(List::Con(h, r)); } r\n}\n\n`;
+  if (needsListAppend) {
+    o += `fn ${rtId('list_append')}<T: Clone>(a: &List<T>, b: Rc<List<T>>) -> Rc<List<T>> {\n  if matches!(a, List::Nil) { return b; }\n  let mut xs = Vec::new(); let mut c: &List<T> = a;\n  while let List::Con(h, t) = c { xs.push(h.clone()); c = &**t; }\n  let mut r = b; for h in xs.into_iter().rev() { r = Rc::new(List::Con(h, r)); } r\n}\n`;
+  }
+  o += '\n';
   for (const a of p.adts) {
     const an = tyName(a);
     const rty = rsTy(a);
@@ -215,11 +248,20 @@ export function emitRust(p: Program, module: string | null = null): string {
   for (const f of p.fns) {
     o += rsEmitFunction(f);
   }
+  const emptyMoveSet: ReadonlySet<string> = new Set();
   for (const l of p.laws) {
+    const lawOwned = new Set(l.params.filter((x) => !rsIsCopyTy(x.ty)).map((x) => x.name));
+    const lawScope: RsScope = { ...EMPTY_RS_SCOPE, ownedVars: lawOwned };
+    const lawExprs: Expr[] = [];
+    for (const h of l.hyps) {
+      lawExprs.push(h.a, h.b);
+    }
+    lawExprs.push(l.a, l.b);
+    const lawRem = rsBuildRemMoves(lawExprs, 'exit', null, lawScope);
     o += `\npub fn law_${id(l.name)}(${l.params.map((x) => `${x.name}: ${rsTy(x.ty)}`).join(', ')}) -> (bool, String) {\n`;
     for (const h of l.hyps)
-      o += `  if ${rsShow(h.ty, `(${rsExpr(h.a)})`)} != ${rsShow(h.ty, `(${rsExpr(h.b)})`)} { return (true, "vacuous".to_string()); }\n`;
-    o += `  let a = ${rsExpr(l.a)};\n  let b = ${rsExpr(l.b)};\n  let sa = ${rsShow(l.ty, 'a')};\n  (sa == ${rsShow(l.ty, 'b')}, sa)\n}\n`;
+      o += `  if ${rsShow(h.ty, `(${rsExpr(h.a, emptyMoveSet, lawRem, lawScope)})`)} != ${rsShow(h.ty, `(${rsExpr(h.b, emptyMoveSet, lawRem, lawScope)})`)} { return (true, "vacuous".to_string()); }\n`;
+    o += `  let a = ${rsExpr(l.a, emptyMoveSet, lawRem, lawScope)};\n  let b = ${rsExpr(l.b, emptyMoveSet, lawRem, lawScope)};\n  let sa = ${rsShow(l.ty, 'a')};\n  (sa == ${rsShow(l.ty, 'b')}, sa)\n}\n`;
   }
   if (module !== null) return o + emitRustCorpus(p);
   o +=
@@ -283,7 +325,11 @@ export function emitRustCorpus(p: Program): string {
         const base = baseCtorsOf(t);
         o += `pub fn gen_${n}(r: &mut Rng, m: u64) -> ${rsTy(t)} {\n  let d = if m > 3 { 3 } else { m };\n  if d == 0 {\n    match r.next() % ${base.length} {\n${base.map((c, i) => `      ${i === base.length - 1 ? '_' : String(i)} => { ${arm(c, '0')} }\n`).join('')}    }\n  } else {\n    match r.next() % ${cs.length} {\n${cs.map((c, i) => `      ${i === cs.length - 1 ? '_' : String(i)} => { ${arm(c, 'd - 1')} }\n`).join('')}    }\n  }\n}\n`;
       } else {
-        o += `pub fn gen_${n}(r: &mut Rng, _m: u64) -> ${rsTy(t)} {\n  match r.next() % ${cs.length} {\n${cs.map((c, i) => `    ${i === cs.length - 1 ? '_' : String(i)} => { ${arm(c, '3')} }\n`).join('')}  }\n}\n`;
+        o +=
+          `fn gen_${n}(r: &mut Rng, _m: u64) -> ${rsTy(t)} {\n  match r.next() % ${cs.length} {\n${cs.map((c, i) => `    ${i === cs.length - 1 ? '_' : String(i)} => { ${arm(c, '3')} }\n`).join('')}  }\n}\n`.replace(
+            'fn gen_',
+            'pub fn gen_',
+          );
       }
     }
   }

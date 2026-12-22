@@ -426,13 +426,14 @@ pub fn cat(xs_159: Rc<List<u64>>, ys_160: Rc<List<u64>>) -> Rc<List<u64>> {
 }
 
 pub fn root_names(r_109: R) -> Rc<List<u64>> {
+    let r_109: &R = &r_109;
     match r_109 {
         R::R(f0__, f1__) => {
-            let pool_155: u64 = f0__;
-            let parents_156: Rc<List<u64>> = f1__;
+            let pool_155: u64 = *f0__;
+            let parents_156: &Rc<List<u64>> = f1__;
             return Rc::new(List::Con(
                 pool_155,
-                list_append(&*parents_156, Rc::new(List::Con(0u64, Rc::new(List::Nil)))),
+                list_append(&**parents_156, Rc::new(List::Con(0u64, Rc::new(List::Nil)))),
             ));
         }
     }
@@ -444,7 +445,7 @@ pub fn one(rs_46: Rc<List<R>>) -> Sel {
         List::Con(h__, t__) => {
             let head_125: &R = h__;
             let tail_126: &Rc<List<R>> = t__;
-            match tail_126.as_ref() {
+            match &**tail_126 {
                 List::Nil => match head_125 {
                     R::R(f0__, f1__) => {
                         let __rp_0_0: u64 = *f0__;
@@ -467,7 +468,7 @@ pub fn held(rs_32: Rc<List<R>>) -> Sel {
         List::Con(h__, t__) => {
             let head_43: &R = h__;
             let tail_44: &Rc<List<R>> = t__;
-            match tail_44.as_ref() {
+            match &**tail_44 {
                 List::Nil => match head_43 {
                     R::R(f0__, f1__) => {
                         let __rp_2_0: u64 = *f0__;
@@ -545,21 +546,21 @@ pub fn eq_names(xs_119: Rc<List<u64>>, ys_120: Rc<List<u64>>) -> bool {
 }
 
 #[inline]
-fn __ro_member<'a>(r_75: R, mut rs_76: &'a List<R>) -> bool {
+fn __ro_member<'a>(r_75: &'a R, mut rs_76: &'a List<R>) -> bool {
     loop {
         match rs_76 {
             List::Nil => return false,
             List::Con(h__, t__) => {
-                let head_111: &R = h__;
+                let head_111: &'a R = h__;
                 let tail_112: &'a List<R> = &**t__;
-                match &r_75 {
+                match r_75 {
                     R::R(f0__, f1__) => {
                         let __rp_2_0: u64 = *f0__;
-                        let __rp_2_1: &Rc<List<u64>> = f1__;
+                        let __rp_2_1: &'a Rc<List<u64>> = f1__;
                         match head_111 {
                             R::R(f0__, f1__) => {
                                 let __rp_1_0: u64 = *f0__;
-                                let __rp_1_1: &Rc<List<u64>> = f1__;
+                                let __rp_1_1: &'a Rc<List<u64>> = f1__;
                                 if __ro_eq_names(
                                     &*(Rc::new(List::Con(
                                         __rp_2_0,
@@ -591,7 +592,7 @@ fn __ro_member<'a>(r_75: R, mut rs_76: &'a List<R>) -> bool {
     }
 }
 pub fn member(r_75: R, rs_76: Rc<List<R>>) -> bool {
-    __ro_member(r_75, &*rs_76)
+    __ro_member(&r_75, &*rs_76)
 }
 
 pub fn declared_or_one(d_41: Named, rs_42: Rc<List<R>>) -> Sel {
@@ -601,7 +602,7 @@ pub fn declared_or_one(d_41: Named, rs_42: Rc<List<R>>) -> Sel {
             List::Con(h__, t__) => {
                 let head_125_m0: &R = h__;
                 let tail_126_m1: &Rc<List<R>> = t__;
-                match tail_126_m1.as_ref() {
+                match &**tail_126_m1 {
                     List::Nil => match head_125_m0 {
                         R::R(f0__, f1__) => {
                             let __rp_5_0: u64 = *f0__;
@@ -621,7 +622,7 @@ pub fn declared_or_one(d_41: Named, rs_42: Rc<List<R>>) -> Sel {
         },
         Named::Name(f0__) => {
             let root_68: R = f0__;
-            if __ro_member(root_68.clone(), &*rs_42) {
+            if __ro_member(&root_68, &*rs_42) {
                 match root_68 {
                     R::R(f0__, f1__) => {
                         let __rp_6_0: u64 = f0__;
@@ -647,7 +648,7 @@ pub fn asked(a_36: bool, d_37: Named, rs_38: Rc<List<R>>) -> Sel {
                 List::Con(h__, t__) => {
                     let head_125_m0_m0: &R = h__;
                     let tail_126_m1_m1: &Rc<List<R>> = t__;
-                    match tail_126_m1_m1.as_ref() {
+                    match &**tail_126_m1_m1 {
                         List::Nil => match head_125_m0_m0 {
                             R::R(f0__, f1__) => {
                                 let __rp_6_0: u64 = *f0__;
@@ -667,7 +668,7 @@ pub fn asked(a_36: bool, d_37: Named, rs_38: Rc<List<R>>) -> Sel {
             },
             Named::Name(f0__) => {
                 let root_68_m4: R = f0__;
-                if __ro_member(root_68_m4.clone(), &*rs_38) {
+                if __ro_member(&root_68_m4, &*rs_38) {
                     match root_68_m4 {
                         R::R(f0__, f1__) => {
                             let __rp_7_0: u64 = f0__;
@@ -691,8 +692,9 @@ pub fn asked(a_36: bool, d_37: Named, rs_38: Rc<List<R>>) -> Sel {
     }
 }
 
-pub fn select(
-    m_20: Main,
+#[inline]
+fn __ro_select<'a>(
+    m_20: &'a Main,
     a_21: bool,
     d_22: Named,
     serving_23: Rc<List<R>>,
@@ -701,8 +703,8 @@ pub fn select(
     match m_20 {
         Main::MFile => return Sel::Images,
         Main::MPlace(f0__) => {
-            let d_26: Rc<List<u64>> = f0__;
-            let __ms_0: Found = __ro_root_of(&*d_26);
+            let d_26: &'a Rc<List<u64>> = f0__;
+            let __ms_0: Found = __ro_root_of(&**d_26);
             match __ms_0 {
                 Found::Nothing => return Sel::Images,
                 Found::Named(f0__) => {
@@ -720,7 +722,7 @@ pub fn select(
             List::Con(h__, t__) => {
                 let head_43_m3: &R = h__;
                 let tail_44_m4: &Rc<List<R>> = t__;
-                match tail_44_m4.as_ref() {
+                match &**tail_44_m4 {
                     List::Nil => match head_43_m3 {
                         R::R(f0__, f1__) => {
                             let __rp_13_0: u64 = *f0__;
@@ -746,7 +748,7 @@ pub fn select(
                         List::Con(h__, t__) => {
                             let head_125_m0_m0_m7: &R = h__;
                             let tail_126_m1_m1_m8: &Rc<List<R>> = t__;
-                            match tail_126_m1_m1_m8.as_ref() {
+                            match &**tail_126_m1_m1_m8 {
                                 List::Nil => match head_125_m0_m0_m7 {
                                     R::R(f0__, f1__) => {
                                         let __rp_14_0: u64 = *f0__;
@@ -766,7 +768,7 @@ pub fn select(
                     },
                     Named::Name(f0__) => {
                         let root_68_m4_m11: R = f0__;
-                        if __ro_member(root_68_m4_m11.clone(), &*serving_23) {
+                        if __ro_member(&root_68_m4_m11, &*serving_23) {
                             match root_68_m4_m11 {
                                 R::R(f0__, f1__) => {
                                     let __rp_15_0: u64 = f0__;
@@ -791,6 +793,15 @@ pub fn select(
         }
     }
 }
+pub fn select(
+    m_20: Main,
+    a_21: bool,
+    d_22: Named,
+    serving_23: Rc<List<R>>,
+    holding_24: Rc<List<R>>,
+) -> Sel {
+    __ro_select(&m_20, a_21, d_22, serving_23, holding_24)
+}
 
 pub fn is_file(m_10: Main) -> bool {
     match m_10 {
@@ -807,6 +818,7 @@ pub fn needs_holding(m_170: Main) -> bool {
 }
 
 pub fn needs_serving(m_171: Main, a_172: bool) -> bool {
+    let m_171: &Main = &m_171;
     match m_171 {
         Main::MAbsent => return a_172,
         _ => return false,
@@ -822,13 +834,7 @@ pub fn law_a_file_main_check(
 ) -> (bool, String) {
     let a = (matches!(&m_0, Main::MFile)
         && (!matches!(
-            &(select(
-                m_0.clone(),
-                a_1,
-                d_2.clone(),
-                serving_3.clone(),
-                holding_4.clone()
-            )),
+            &(__ro_select(&m_0, a_1, d_2, serving_3, holding_4)),
             Sel::Images
         )));
     let b = false;

@@ -346,7 +346,7 @@ fn __ro_all_below<'a>(root_4: &'a List<u64>, mut ds_5: &'a List<Rc<List<u64>>>) 
         match ds_5 {
             List::Nil => return true,
             List::Con(h__, t__) => {
-                let head_54: &Rc<List<u64>> = h__;
+                let head_54: &'a Rc<List<u64>> = h__;
                 let tail_55: &'a List<Rc<List<u64>>> = &**t__;
                 if __ro_below(root_4, &**head_54) {
                     let __t1 = tail_55;
@@ -368,17 +368,21 @@ pub fn cat(xs_72: Rc<List<u64>>, ys_73: Rc<List<u64>>) -> Rc<List<u64>> {
     return list_append(xs_72, ys_73);
 }
 
-pub fn root_names(r_7: R) -> Rc<List<u64>> {
+#[inline]
+fn __ro_root_names<'a>(r_7: &'a R) -> Rc<List<u64>> {
     match r_7 {
         R::R(f0__, f1__) => {
-            let pool_68: u64 = f0__;
-            let parents_69: Rc<List<u64>> = f1__;
+            let pool_68: u64 = *f0__;
+            let parents_69: &'a Rc<List<u64>> = f1__;
             return Rc::new(List::Con(
                 pool_68,
-                list_append(&*parents_69, Rc::new(List::Con(0u64, Rc::new(List::Nil)))),
+                list_append(&**parents_69, Rc::new(List::Con(0u64, Rc::new(List::Nil)))),
             ));
         }
     }
+}
+pub fn root_names(r_7: R) -> Rc<List<u64>> {
+    __ro_root_names(&r_7)
 }
 
 pub fn args(v_91: Verb) -> Rc<List<Rc<List<u64>>>> {
@@ -523,30 +527,31 @@ pub fn build_at(root_119: Rc<List<u64>>, d_120: Rc<List<u64>>) -> bool {
 }
 
 #[inline]
-fn __ro_shape<'a>(root_94: &'a List<u64>, v_95: Verb) -> bool {
+fn __ro_shape<'a>(root_94: &'a List<u64>, v_95: &'a Verb) -> bool {
     match v_95 {
         Verb::VPromote(f0__) => {
-            let d_116: Rc<List<u64>> = f0__;
-            return __ro_build_at(root_94, &*d_116);
+            let d_116: &'a Rc<List<u64>> = f0__;
+            return __ro_build_at(root_94, &**d_116);
         }
         _ => return true,
     }
 }
 pub fn shape(root_94: Rc<List<u64>>, v_95: Verb) -> bool {
-    __ro_shape(&*root_94, v_95)
+    __ro_shape(&*root_94, &v_95)
 }
 
-pub fn plan(root_12: R, v_13: Verb) -> Plan {
+#[inline]
+fn __ro_plan<'a>(root_12: &'a R, v_13: Verb) -> Plan {
     match root_12 {
         R::R(f0__, f1__) => {
-            let __rp_1_0: u64 = f0__;
-            let __rp_1_1: Rc<List<u64>> = f1__;
+            let __rp_1_0: u64 = *f0__;
+            let __rp_1_1: &'a Rc<List<u64>> = f1__;
             let c0__: Rc<List<u64>> = Rc::new(List::Con(
                 __rp_1_0,
-                list_append(&*__rp_1_1, Rc::new(List::Con(0u64, Rc::new(List::Nil)))),
+                list_append(&**__rp_1_1, Rc::new(List::Con(0u64, Rc::new(List::Nil)))),
             ));
             let c1__: Rc<List<Rc<List<u64>>>> = args(v_13.clone());
-            if (__ro_all_below(&*c0__, &*c1__) && __ro_shape(&*c0__, v_13)) {
+            if (__ro_all_below(&*c0__, &*c1__) && __ro_shape(&*c0__, &v_13)) {
                 return Plan::Runs(c1__);
             } else {
                 return Plan::Refused;
@@ -554,10 +559,14 @@ pub fn plan(root_12: R, v_13: Verb) -> Plan {
         }
     }
 }
+pub fn plan(root_12: R, v_13: Verb) -> Plan {
+    __ro_plan(&root_12, v_13)
+}
 
-pub fn admits(root_26: R, o_27: Owner, c_28: u64, v_29: Verb) -> bool {
+#[inline]
+fn __ro_admits<'a>(root_26: &'a R, o_27: Owner, c_28: u64, v_29: Verb) -> bool {
     if names(o_27, c_28) {
-        let __ms_1: Plan = plan(root_26, v_29);
+        let __ms_1: Plan = __ro_plan(root_26, v_29);
         match __ms_1 {
             Plan::Refused => return false,
             Plan::Runs(_f0__) => return true,
@@ -565,6 +574,9 @@ pub fn admits(root_26: R, o_27: Owner, c_28: u64, v_29: Verb) -> bool {
     } else {
         return false;
     }
+}
+pub fn admits(root_26: R, o_27: Owner, c_28: u64, v_29: Verb) -> bool {
+    __ro_admits(&root_26, o_27, c_28, v_29)
 }
 
 pub fn named(p_9: Plan) -> Rc<List<Rc<List<u64>>>> {
@@ -579,8 +591,8 @@ pub fn named(p_9: Plan) -> Rc<List<Rc<List<u64>>>> {
 
 pub fn law_a_plan_stays_below_its_root(root_0: R, v_1: Verb) -> (bool, String) {
     let a = __ro_all_below(
-        &*(root_names(root_0.clone())),
-        &*(named(plan(root_0.clone(), v_1.clone()))),
+        &*(__ro_root_names(&root_0)),
+        &*(named(__ro_plan(&root_0, v_1))),
     );
     let b = true;
     let sa = show_Bool(&a);
@@ -588,7 +600,7 @@ pub fn law_a_plan_stays_below_its_root(root_0: R, v_1: Verb) -> (bool, String) {
 }
 
 pub fn law_admit_check(root_14: R, o_15: Owner, c_16: u64, v_17: Verb) -> (bool, String) {
-    let a = (admits(root_14.clone(), o_15, c_16, v_17.clone()) && (!names(o_15, c_16)));
+    let a = (__ro_admits(&root_14, o_15, c_16, v_17) && (!names(o_15, c_16)));
     let b = false;
     let sa = show_Bool(&a);
     (sa == show_Bool(&b), sa)
