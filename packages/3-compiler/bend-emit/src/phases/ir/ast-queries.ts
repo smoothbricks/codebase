@@ -102,8 +102,9 @@ export function stmtIsIdentityOf(s: Stmt | undefined, varName: string): boolean 
     const zArm = s.arms.find((x) => x.ctor === 'Zero')?.body;
     const sArm = s.arms.find((x) => x.ctor === 'Succ');
     const q = sArm?.binds[0];
-    if (stmtConstNat(zArm) === 0 && sArm !== undefined && q !== undefined) {
-      return stmtReturnsSuccOfPredOrOrig(sArm.body, q.n, varName);
+    if (stmtConstNat(zArm) === 0 && sArm !== undefined) {
+      if (stmtReturnsVarPlusConst(sArm.body, varName, 0)) return true;
+      if (q !== undefined && stmtReturnsVarPlusConst(sArm.body, q.n, 1)) return true;
     }
   }
   return false;

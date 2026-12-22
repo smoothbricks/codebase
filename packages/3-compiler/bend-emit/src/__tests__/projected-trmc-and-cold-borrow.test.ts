@@ -390,3 +390,139 @@ def guarded_hash_smoke():
     expect(mod.guarded_hash(10, 4096)).toBe(0);
   });
 });
+
+test('Wave 45: path-sensitive relational/interval folding, closed-form CSE, and U32 power-of-2 div shift across backends', async () => {
+  await withTempDir(async (dir) => {
+    const bendPath = join(dir, 'wave45.bend');
+    writeFileSync(
+      bendPath,
+      `import Base
+
+def tri(+n: Nat) -> Nat:
+  match n:
+    case 0n:
+      0n
+    case 1n+p:
+      Nat.add(p, tri(p))
+
+def min_nat(+a: Nat, +b: Nat) -> Nat:
+  match a b:
+    case 0n _:
+      0n
+    case 1n+_ 0n:
+      0n
+    case 1n+pa 1n+pb:
+      Nat.add(1n, min_nat(pa, pb))
+
+def max_nat(+a: Nat, +b: Nat) -> Nat:
+  match a b:
+    case 0n b:
+      b
+    case a 0n:
+      a
+    case 1n+pa 1n+pb:
+      Nat.add(1n, max_nat(pa, pb))
+
+def inner_check(dup_lt: Bool, impossible_gt: Bool, +x: Nat, +y: Nat) -> Nat:
+  match dup_lt:
+    case True{}:
+      match impossible_gt:
+        case True{}:
+          999999n
+        case False{}:
+          Nat.add(
+            Nat.add(min_nat(x, y), max_nat(x, y)),
+            Nat.add(Nat.sub(x, y), Nat.add(tri(y), tri(y)))
+          )
+    case False{}:
+      777777n
+
+def rel_ordered(le_xy: Bool, +x: Nat, +y: Nat) -> Nat:
+  match le_xy:
+    case True{}:
+      inner_check(Nat.is_lt(x, 128n), Nat.is_gt(x, 256n), x, y)
+    case False{}:
+      0n
+
+def guard_y(ok_y: Bool, +x: Nat, +y: Nat, +u: U32) -> Nat:
+  match ok_y:
+    case True{}:
+      Nat.add(rel_ordered(Nat.is_le(x, y), x, y), U32.to_nat(U32.div(u, 8)))
+    case False{}:
+      0n
+
+def guard_x(ok_x: Bool, +x: Nat, +y: Nat, +u: U32) -> Nat:
+  match ok_x:
+    case True{}:
+      guard_y(Nat.is_lt(y, 1024n), x, y, u)
+    case False{}:
+      0n
+
+def guarded_rel_cse(+x: Nat, +y: Nat, +u: U32) -> Nat:
+  guard_x(Nat.is_lt(x, 64n), x, y, u)
+
+law guarded_rel_cse_smoke:
+  {guarded_rel_cse(10n, 20n, 40) == 415n : Nat}
+
+def guarded_rel_cse_smoke():
+  {==}
+`,
+    );
+
+    const book = await checkBendFile(bendPath);
+    const stsMod = book.emit({
+      target: {
+        kind: 'sts-module',
+        natRepr: 'f64',
+        modelName: 'wave45.bend',
+        flags: ['--sts-module', '--proven-kernel'],
+      },
+      functions: ['guarded_rel_cse'],
+      laws: ['guarded_rel_cse_smoke'],
+      claimMode: 'proven-kernel',
+    });
+    if (stsMod.kind !== 'module') throw new Error('expected sts module');
+    expect(stsMod.source).toMatch(/export function guarded_rel_cse\([^)]*\): NoThrow<CheckFree<number>>/);
+    expect(stsMod.source).not.toContain('999999');
+    expect(stsMod.source).not.toContain('777777');
+    expect(stsMod.source).not.toContain('u32_div');
+    expect(stsMod.source).toContain('>>> 3');
+    expect((stsMod.source.match(/y_\d+ - 1/g) ?? []).length).toBe(1);
+
+    const rustMod = book.emit({
+      target: {
+        kind: 'rust-module',
+        natRepr: 'f64',
+        modelName: 'wave45.bend',
+        flags: ['--rust-module'],
+      },
+      functions: ['guarded_rel_cse'],
+      claimMode: 'code-only',
+    });
+    if (rustMod.kind !== 'module') throw new Error('expected rust module');
+    expect(rustMod.source).toContain('pub fn guarded_rel_cse');
+    const fnBody = rustMod.source.slice(rustMod.source.indexOf('pub fn guarded_rel_cse'));
+    expect(fnBody).not.toContain('999999');
+    expect(fnBody).not.toContain('777777');
+
+    const tsMod = book.emit({
+      target: {
+        kind: 'ts-module',
+        natRepr: 'f64',
+        modelName: 'wave45.bend',
+        flags: ['--ts-module', '--proven-kernel'],
+      },
+      functions: ['guarded_rel_cse'],
+      laws: ['guarded_rel_cse_smoke'],
+      claimMode: 'proven-kernel',
+    });
+    if (tsMod.kind !== 'module') throw new Error('expected ts module');
+    const tsOut = join(dir, 'wave45_mod.ts');
+    writeFileSync(tsOut, tsMod.source);
+    const mod: { readonly guarded_rel_cse: (x: number, y: number, u: number) => number } = await import(tsOut);
+    expect(mod.guarded_rel_cse(10, 20, 40)).toBe(415);
+    expect(mod.guarded_rel_cse(25, 20, 40)).toBe(5);
+    expect(mod.guarded_rel_cse(70, 20, 40)).toBe(0);
+    expect(mod.guarded_rel_cse(64, 100, 40)).toBe(0);
+  });
+});

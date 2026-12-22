@@ -10,21 +10,74 @@ function firstFreeVarInExpr(e: Expr): string | null {
   return null;
 }
 
+function isShareCheapAtom(e: Expr): boolean {
+  return e.k === 'var' || e.k === 'nat' || e.k === 'u32' || e.k === 'bool' || e.k === 'nil';
+}
+
 function getShareableExprTy(
   x: Expr,
   allowSelfCalls: boolean,
   selfFnName: string,
   fns: ReadonlyMap<string, Fn>,
+  forLetAvail = false,
 ): Ty | null {
   if (x.k === 'call') {
     if (!allowSelfCalls && exprCalls(x, selfFnName)) return null;
     return fns.get(x.f)?.ret ?? null;
   }
-  if (x.k === 'cons') {
-    if (exprCalls(x, selfFnName) || firstFreeVarInExpr(x) === null) return null;
-    return { k: 'list', el: x.el };
+  if (exprCalls(x, selfFnName) || firstFreeVarInExpr(x) === null) return null;
+  switch (x.k) {
+    case 'cons':
+    case 'append':
+      return { k: 'list', el: x.el };
+    case 'natun':
+      return x.op !== 'double' || forLetAvail || !isShareCheapAtom(x.a) ? { k: 'nat' } : null;
+    case 'natbin':
+      if (
+        forLetAvail ||
+        x.op === 'div' ||
+        x.op === 'mod' ||
+        x.op === 'mul' ||
+        x.op === 'pow' ||
+        x.op === 'geom' ||
+        !isShareCheapAtom(x.a) ||
+        !isShareCheapAtom(x.b)
+      ) {
+        return { k: 'nat' };
+      }
+      return null;
+    case 'u32bin':
+      if (
+        forLetAvail ||
+        x.op === 'div' ||
+        x.op === 'mod' ||
+        x.op === 'mul' ||
+        !isShareCheapAtom(x.a) ||
+        !isShareCheapAtom(x.b)
+      ) {
+        return { k: 'u32' };
+      }
+      return null;
+    case 'u32tonat':
+      return x.op !== 'to_nat' ? { k: 'nat' } : null;
+    case 'cmp':
+      return forLetAvail || !isShareCheapAtom(x.a) || !isShareCheapAtom(x.b) ? { k: 'bool' } : null;
+    default:
+      return null;
   }
-  return null;
+}
+
+function isAvailCandidateExpr(e: Expr): boolean {
+  return (
+    e.k === 'call' ||
+    e.k === 'cons' ||
+    e.k === 'append' ||
+    e.k === 'natun' ||
+    e.k === 'natbin' ||
+    e.k === 'u32bin' ||
+    e.k === 'u32tonat' ||
+    e.k === 'cmp'
+  );
 }
 
 export function shareCalls(fns: ReadonlyMap<string, Fn>, f: Fn): Fn {
@@ -89,7 +142,7 @@ export function shareCalls(fns: ReadonlyMap<string, Fn>, f: Fn): Fn {
   const replaceAvailInExpr = (e: Expr, avail: ReadonlyMap<string, AvailExprEntry>): Expr => {
     if (avail.size === 0) return e;
     const step = withChildren(e, (ch) => replaceAvailInExpr(ch, avail));
-    if (step.k === 'call' || step.k === 'cons') {
+    if (isAvailCandidateExpr(step)) {
       const hit = avail.get(JSON.stringify(step));
       if (hit !== undefined) return hit.varExpr;
     }
@@ -139,7 +192,7 @@ export function shareCalls(fns: ReadonlyMap<string, Fn>, f: Fn): Fn {
       if (exprReadsVar(entryExpr, sh)) return false;
     }
     const exprHas = (e: Expr): boolean => {
-      if ((e.k === 'call' || e.k === 'cons') && JSON.stringify(e) === targetKey) return true;
+      if (isAvailCandidateExpr(e) && JSON.stringify(e) === targetKey) return true;
       return children(e).some(exprHas);
     };
     switch (st.k) {
@@ -193,7 +246,7 @@ export function shareCalls(fns: ReadonlyMap<string, Fn>, f: Fn): Fn {
           }
           curInit = replaceAvailInExpr(curInit, curAvail);
           curAvail = filterAvailForShadow(curAvail, new Set([s.n]));
-          if (getShareableExprTy(curInit, allowSelf, f.name, fns) !== null) {
+          if (getShareableExprTy(curInit, allowSelf, f.name, fns, true) !== null) {
             curAvail.set(JSON.stringify(curInit), {
               expr: curInit,
               varExpr: { k: 'var', n: s.n, ty: s.ty },

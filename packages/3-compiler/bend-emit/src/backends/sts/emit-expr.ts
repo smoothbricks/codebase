@@ -185,13 +185,23 @@ export function stsExpr(e: Expr, ctx: StsEmitCtx): string {
           return `${rtId('nat_shr')}(${stsExpr(e.a, ctx)}, ${stsExpr(e.b, ctx)})`;
         case 'div':
           if (e.b.k === 'nat' && e.b.v > 0) {
-            return e.b.v === 1 ? stsExpr(e.a, ctx) : `Math.floor(${stsExpr(e.a, ctx)} / ${e.b.v})`;
+            if (e.b.v === 1) return stsExpr(e.a, ctx);
+            if (stsNatMaxBound(e.a, ctx.varMaxBounds, ctx.condRules) <= 0xffffffff) {
+              const sh = powerOfTwoShiftU32(e.b.v);
+              if (sh !== null) return `(${stsU32OperandWith(e.a, ctx)} >>> ${sh})`;
+            }
+            return `Math.floor(${stsExpr(e.a, ctx)} / ${e.b.v})`;
           }
           ctx.used.natOps.add('div');
           return `${rtId('nat_div')}(${stsExpr(e.a, ctx)}, ${stsExpr(e.b, ctx)})`;
         case 'mod':
           if (e.b.k === 'nat' && e.b.v > 0) {
-            return e.b.v === 1 ? '0' : `(${stsExpr(e.a, ctx)} % ${e.b.v})`;
+            if (e.b.v === 1) return '0';
+            if (stsNatMaxBound(e.a, ctx.varMaxBounds, ctx.condRules) <= 0xffffffff) {
+              const sh = powerOfTwoShiftU32(e.b.v);
+              if (sh !== null) return `((${stsU32OperandWith(e.a, ctx)} & ${((1 << sh) >>> 0) - 1}) >>> 0)`;
+            }
+            return `(${stsExpr(e.a, ctx)} % ${e.b.v})`;
           }
           ctx.used.natOps.add('mod');
           return `${rtId('nat_mod')}(${stsExpr(e.a, ctx)}, ${stsExpr(e.b, ctx)})`;
@@ -284,6 +294,13 @@ export function stsExpr(e: Expr, ctx: StsEmitCtx): string {
       return `${rtId(`nat_${e.op}`)}(${stsExpr(e.a, ctx)})`;
     }
     case 'u32bin': {
+      if (e.op === 'div' && e.b.k === 'u32' && e.b.v >>> 0 > 0) {
+        const sh = powerOfTwoShiftU32(e.b.v);
+        if (sh !== null) {
+          const ua = stsU32OperandWith(e.a, ctx);
+          return sh === 0 ? ua : `(${ua} >>> ${sh})`;
+        }
+      }
       const maskCode = e.op === 'mod' ? u32ModMaskExpr(e.b) : '';
       if (maskCode !== '') {
         return `((${stsU32OperandWith(e.a, ctx)} & ${maskCode}) >>> 0)`;

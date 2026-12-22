@@ -110,8 +110,10 @@ function pruneDeadExtendedTrmcLets(fnItem: Fn): Fn {
 }
 
 export function lower(order: readonly Fn[]): Fn[] {
-  const fns = new Map(order.map((f) => [f.name, f]));
-  let cur = order.map((f) => lowerNatRelation(fns, f));
+  const rawFns = new Map(order.map((f) => [f.name, f]));
+  const canonOrder = order.map((f) => simplifyCanonicalFn(f, rawFns));
+  const fns = new Map(canonOrder.map((f) => [f.name, f]));
+  let cur = canonOrder.map((f) => lowerNatRelation(fns, f));
   {
     const earlyMuxMap = new Map(cur.map((f) => [f.name, f]));
     const earlyRecordProjs = detectRecordProjections(earlyMuxMap);
