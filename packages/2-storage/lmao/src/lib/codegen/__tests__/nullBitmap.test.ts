@@ -1,3 +1,4 @@
+import { describe, expect, it } from 'bun:test';
 /**
  * Unit tests for null bitmap correctness in SpanLogger code generation
  *
@@ -13,8 +14,6 @@
  * - Scope filling happens at Arrow conversion time, NOT during span execution
  * - Direct writes (tag/log) win over scope values on their respective rows
  */
-
-import { describe, expect, it } from 'bun:test';
 import {
   createBuffer,
   createTestSchema,
@@ -26,6 +25,7 @@ import { S } from '../../schema/builder.js';
 import type { LogSchema } from '../../schema/types.js';
 import { createSpanBuffer, SpanBufferTestUtils } from '../../spanBuffer.js';
 import type { SpanBuffer } from '../../types.js';
+import { SPAN_LOGGER_HELPERS } from '../spanLoggerGenerator.js';
 
 /**
  * Create a test buffer from a schema
@@ -198,5 +198,27 @@ describe('null bitmap correctness', () => {
         expect(nulls[byteIndex] & (1 << bitOffset)).toBe(0);
       }
     });
+  });
+});
+
+describe('Wave 51: closed-form O(1) fillNullBitmapRange & empty byte-boundary range safety', () => {
+  it('leaves bitmap untouched on empty [8, 8) and [0, 0) ranges and matches bit-by-bit across all [start, end)', () => {
+    const bm = new Uint8Array(4);
+    SPAN_LOGGER_HELPERS.fillNullBitmapRange(bm, 8, 8);
+    SPAN_LOGGER_HELPERS.fillNullBitmapRange(bm, 0, 0);
+    expect([...bm]).toEqual([0, 0, 0, 0]);
+    bm.fill(0xff);
+    SPAN_LOGGER_HELPERS.fillBooleanBitmapRange(bm, 8, 8, false);
+    expect([...bm]).toEqual([0xff, 0xff, 0xff, 0xff]);
+
+    for (let s = 0; s <= 24; s += 1) {
+      for (let e = s; e <= 24; e += 1) {
+        const got = new Uint8Array(3);
+        const ref = new Uint8Array(3);
+        SPAN_LOGGER_HELPERS.fillNullBitmapRange(got, s, e);
+        for (let i = s; i < e; i += 1) ref[i >>> 3] |= 1 << (i & 7);
+        expect([...got]).toEqual([...ref]);
+      }
+    }
   });
 });
