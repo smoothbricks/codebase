@@ -1,6 +1,6 @@
 {
   "name": "@smoothbricks/exec-schedule",
-  "version": "0.0.1",
+  "version": "0.0.2-next.0",
   "description": "Zero-dependency, Bend2-proven execution scheduling, memory admission, I/O staging, runner sizing, bounds, and Linux host resource readers.",
   "type": "module",
   "sideEffects": false,
