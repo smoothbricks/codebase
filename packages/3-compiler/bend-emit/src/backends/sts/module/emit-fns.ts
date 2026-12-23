@@ -65,7 +65,7 @@ export function emitStsFunctions(prep: StsPreparedModule, meta: StsModuleMeta, u
   for (const f of emittedFns) {
     const exp = meta.exportedNames.has(f.name) ? 'export ' : '';
     const isNoThrow = noThrowFns.has(f.name);
-    const checkFreeDoc = isSts && isNoThrow ? '/** @checkfree */\n' : '';
+    const checkFreeDoc = isNoThrow ? '/** @checkfree */\n' : '';
     const rawRet = stsTy(f.ret, tyCtx);
     const retTy = isSts && isNoThrow ? `NoThrow<CheckFree<${rawRet}>>` : rawRet;
     const paramsStr = f.params.map((x) => `${x.name}: ${stsTy(x.ty, tyCtx)}`).join(', ');

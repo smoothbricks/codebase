@@ -1,3 +1,4 @@
+import type { Acyclic, CheckFree, Immutable, NoThrow, Steady } from '@smoothbricks/aspects';
 import {
   type AdmEvent,
   admission_wait_ms,
@@ -18,14 +19,14 @@ import {
 
 export const DEFAULT_CPU_ACTIVE_MULTIPLIER = 3;
 
-export interface BoundLimits {
+export interface BoundLimits extends Acyclic {
   readonly idleMs?: number;
   readonly cpuActiveMs?: number;
   readonly fixtureMs?: number;
   readonly totalMs?: number;
 }
 
-export interface Bounds {
+export interface Bounds extends Acyclic {
   readonly idle: number | null;
   readonly cpuActiveCeiling: number | null;
   readonly cpuActiveRemaining: number | null;
@@ -70,7 +71,7 @@ export type BoundEvent =
   | { readonly kind: 'cpu-active'; readonly at: number; readonly testing: boolean }
   | { readonly kind: 'fixture-done' };
 
-export const UNARMED: Bounds = {
+export const UNARMED: Immutable<Bounds> = {
   idle: null,
   cpuActiveCeiling: null,
   cpuActiveRemaining: null,
@@ -83,11 +84,16 @@ export const UNARMED: Bounds = {
   idleRemaining: null,
 };
 
-const OPT_NONE: OptNat = { $: 'OptNone' };
-const toOpt = (value: number | null | undefined): OptNat => (value == null ? OPT_NONE : { $: 'OptSome', v: value });
-const fromOpt = (opt: OptNat): number | null => (opt.$ === 'OptSome' ? opt.v : null);
+const OPT_NONE: Immutable<OptNat> = { $: 'OptNone' };
+function toOpt(value: number | null | undefined): OptNat {
+  return value == null ? OPT_NONE : { $: 'OptSome', v: value };
+}
+function fromOpt(opt: OptNat): number | null {
+  return 'v' in opt ? opt.v : null;
+}
 
-export function effectiveCpuActiveMs(limits: BoundLimits): number | null {
+/** @checkfree */
+export function effectiveCpuActiveMs(limits: BoundLimits): CheckFree<number | null> {
   return fromOpt(effective_cpu_active_ms(toOpt(limits.idleMs), toOpt(limits.cpuActiveMs)));
 }
 
@@ -132,7 +138,8 @@ function toKernelEvent(event: BoundEvent): BoundEvt {
   }
 }
 
-export function stepBounds(bounds: Bounds, limits: BoundLimits, event: BoundEvent): Bounds {
+/** @checkfree */
+export function stepBounds(bounds: Bounds, limits: BoundLimits, event: BoundEvent): CheckFree<Bounds> {
   const kState: BoundsState = {
     $: 'BoundsState',
     idle: toOpt(bounds.idle),
@@ -169,11 +176,12 @@ export function stepBounds(bounds: Bounds, limits: BoundLimits, event: BoundEven
 }
 
 /** The bound that expires first, or `null` when none is armed. A tie names total, then fixture, then idle. */
+/** @checkfree */
 export function earliestBound(
   bounds: Bounds,
   awakeNow: number,
   wallNow: number,
-): { readonly kind: BoundKind; readonly remainingMs: number } | null {
+): NoThrow<CheckFree<{ readonly kind: BoundKind; readonly remainingMs: number } | null>> {
   let earliest: { kind: BoundKind; remainingMs: number } | null = null;
   for (const kind of ['total', 'fixture', 'idle'] as const) {
     const at = bounds[kind];
@@ -192,7 +200,7 @@ export type AdmissionWaitEvent =
   | { readonly kind: 'snapshot'; readonly at: number; readonly waiting: boolean }
   | { readonly kind: 'stop'; readonly at: number };
 
-export const NO_ADMISSION_WAIT: AdmissionWait = { kind: 'observing', since: null, waitedMs: 0 };
+export const NO_ADMISSION_WAIT: Immutable<AdmissionWait> = { kind: 'observing', since: null, waitedMs: 0 };
 
 function toKernelWait(wait: AdmissionWait): AdmWait {
   return wait.kind === 'stopped'
@@ -200,11 +208,13 @@ function toKernelWait(wait: AdmissionWait): AdmWait {
     : { $: 'AdmObserving', since: toOpt(wait.since), waited_ms: wait.waitedMs };
 }
 
-export function admissionWaitMs(wait: AdmissionWait, at: number): number {
+/** @checkfree */
+export function admissionWaitMs(wait: AdmissionWait, at: number): CheckFree<Steady<number>> {
   return admission_wait_ms(toKernelWait(wait), at);
 }
 
-export function stepAdmissionWait(wait: AdmissionWait, event: AdmissionWaitEvent): AdmissionWait {
+/** @checkfree */
+export function stepAdmissionWait(wait: AdmissionWait, event: AdmissionWaitEvent): CheckFree<AdmissionWait> {
   const kEvent: AdmEvent =
     event.kind === 'stop' ? { $: 'AdmStop', at: event.at } : { $: 'AdmSnap', at: event.at, waiting: event.waiting };
   const next = step_admission_wait(toKernelWait(wait), kEvent);

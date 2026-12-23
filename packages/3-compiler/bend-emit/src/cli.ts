@@ -72,6 +72,9 @@ function resolveScriptcTypesImport(outPath: string): string {
 }
 
 function resolveAspectsImport(outPath: string): string | undefined {
+  if (resolveScriptcTypesImport(outPath) === '@smoothbricks/aspects') {
+    return '@smoothbricks/aspects';
+  }
   let current = dirname(outPath);
   while (true) {
     if (existsSync(join(current, 'node_modules', '@smoothbricks', 'aspects', 'package.json'))) {

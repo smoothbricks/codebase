@@ -1,3 +1,4 @@
+import type { Acyclic } from '@smoothbricks/aspects';
 // Public types and interfaces for `@smoothbricks/bend-emit/mbt` model-based state-machine verification.
 
 export type CannotDrive = 'cannot-drive';
@@ -13,7 +14,7 @@ export interface Machine<S, I> {
   readonly isHandledSelfLoop?: (state: S, input: I) => boolean;
 }
 
-export interface ExcludedTransition {
+export interface ExcludedTransition extends Acyclic {
   readonly state: string;
   readonly input: string;
   readonly why: string;
@@ -26,7 +27,7 @@ export interface MachineBinding<S, I, Impl> {
   readonly excluded?: readonly ExcludedTransition[];
 }
 
-export interface TransitionKey {
+export interface TransitionKey extends Acyclic {
   readonly state: string;
   readonly input: string;
 }
@@ -57,7 +58,7 @@ export interface MachinePath<S, I> {
   readonly targetKey: string;
 }
 
-export interface StateBudget {
+export interface StateBudget extends Acyclic {
   readonly maxStates: number;
   readonly exploredStates: number;
   readonly exhausted: boolean;
@@ -73,7 +74,7 @@ export interface ModelGraph<S, I> {
   readonly duplicateInputKeys: readonly string[];
 }
 
-export interface DrivenPath {
+export interface DrivenPath extends Acyclic {
   readonly steps: readonly TransitionKey[];
   readonly targetKey: string;
   readonly ok: boolean;

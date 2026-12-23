@@ -18,7 +18,7 @@ export interface StsTrmcBufSpec {
   readonly arrElemTy: string;
   readonly pushExpr: (e: Expr, ctx: StsEmitCtx) => string;
   readonly pushHeadCode: (headAccess: string) => string;
-  readonly readCode: (bufVar: string, idxVar: string) => string;
+  readonly fromRawElem: (elemVar: string) => string;
 }
 
 export function stsTrmcBufSpec(
@@ -33,7 +33,7 @@ export function stsTrmcBufSpec(
       arrElemTy: 'Int32',
       pushExpr: (e, ctx) => `(${stsU32OperandWith(e, ctx)} | 0)`,
       pushHeadCode: (h) => `(${h} | 0)`,
-      readCode: (bufVar, idxVar) => `(${bufVar}[${idxVar}]! >>> 0)`,
+      fromRawElem: (v) => `(${v} >>> 0)`,
     };
   }
   const isNullarySlot = elIrTy?.k === 'adt' && nullaryAdts.has(tyName(elIrTy));
@@ -42,14 +42,14 @@ export function stsTrmcBufSpec(
       arrElemTy: 'Int32',
       pushExpr: (e, ctx) => `(${stsExpr(e, ctx)} | 0)`,
       pushHeadCode: (h) => `(${h} | 0)`,
-      readCode: (bufVar, idxVar) => `(${bufVar}[${idxVar}]! as ${elTs})`,
+      fromRawElem: (v) => `(${v} as ${elTs})`,
     };
   }
   return {
     arrElemTy: elTs,
     pushExpr: (e, ctx) => stsExpr(e, ctx),
     pushHeadCode: (h) => h,
-    readCode: (bufVar, idxVar) => `${bufVar}[${idxVar}]!`,
+    fromRawElem: (v) => v,
   };
 }
 
@@ -62,9 +62,10 @@ function emitBackToFrontFold(
   idxVar: string,
   spec: StsTrmcBufSpec,
 ): string {
+  const elVar = `__e${idxVar}`;
   return (
     `${ind}let ${headVar}: List<${elTs}> = ${baseTailCode};\n` +
-    `${ind}for (let ${idxVar}: Int32 = (${bufVar}.length - 1) | 0; ${idxVar} >= 0; ${idxVar} = (${idxVar} - 1) | 0) { ${headVar} = { $: "Con", head: ${spec.readCode(bufVar, idxVar)}, tail: ${headVar} }; }\n`
+    `${ind}for (let ${idxVar}: Int32 = (${bufVar}.length - 1) | 0; ${idxVar} >= 0; ${idxVar} = (${idxVar} - 1) | 0) { const ${elVar} = ${bufVar}[${idxVar}]; if (${elVar} !== undefined) { ${headVar} = { $: "Con", head: ${spec.fromRawElem(elVar)}, tail: ${headVar} }; } }\n`
   );
 }
 
@@ -335,7 +336,9 @@ export function stsEmitRetTrmcOrFold(
       const slotRead = (i: number): string => {
         const capTy = spec.captured[i]?.ty;
         const isU32Slot = capTy?.k === 'u32' || (capTy?.k === 'nat' && ctx.natRepr === 'u32');
-        return isU32Slot ? `(__rf_${i}[__rf_i]! >>> 0)` : `__rf_${i}[__rf_i]!`;
+        if (isU32Slot) return `((__rf_${i}[__rf_i] ?? 0) >>> 0)`;
+        if (capTy?.k === 'bool') return `(__rf_${i}[__rf_i] ?? false)`;
+        return `(__rf_${i}[__rf_i] ?? 0)`;
       };
       let foldExpr: string;
       if (spec.k === 'call') {

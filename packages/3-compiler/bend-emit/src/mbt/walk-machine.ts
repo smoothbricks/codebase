@@ -18,6 +18,7 @@ import type {
   WalkOptions,
 } from './types.js';
 
+/** @checkfree */
 export function walkMachine<S, I, Impl>(
   machine: Machine<S, I>,
   binding: MachineBinding<S, I, Impl>,

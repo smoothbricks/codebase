@@ -1,3 +1,4 @@
+import type { Acyclic } from '@smoothbricks/aspects';
 // bend-emit public API: validates checked Bend2 books, runs super-optimization phases, and emits targets.
 import * as Bend from '../vendor/bend2/bend.js';
 import { type CompileBitcodeOptions, compileCToBitcode } from './c-emit.js';
@@ -42,7 +43,7 @@ type Target =
 
 export type ClaimMode = 'claimed' | 'proven-kernel' | 'code-only';
 
-export interface TargetManifestBinding {
+export interface TargetManifestBinding extends Acyclic {
   readonly kind: Target['kind'];
   readonly prefix?: string;
   readonly targetTriple?: string;
@@ -62,7 +63,7 @@ export interface RootManifestEntry {
   readonly coveredByLaws: readonly string[];
 }
 
-export interface ArtifactManifestEntry {
+export interface ArtifactManifestEntry extends Acyclic {
   readonly kind:
     | 'c-source'
     | 'c-header'
@@ -93,7 +94,7 @@ export interface LawManifestEntry {
   readonly coveredRoots: readonly string[];
 }
 
-export interface MachineSpec {
+export interface MachineSpec extends Acyclic {
   readonly name: string;
   readonly init: string;
   readonly step: string;
@@ -101,7 +102,7 @@ export interface MachineSpec {
   readonly handled?: string;
 }
 
-export interface MachineManifestEntry {
+export interface MachineManifestEntry extends Acyclic {
   readonly name: string;
   readonly init: string;
   readonly step: string;
@@ -111,14 +112,14 @@ export interface MachineManifestEntry {
   readonly inputCount: number;
 }
 
-export interface NegativeCounterexampleResult {
+export interface NegativeCounterexampleResult extends Acyclic {
   readonly file: string;
   readonly digest: string;
   readonly rejectedDef: string;
   readonly diagnostic: string;
 }
 
-export interface NegativeCheckEntry {
+export interface NegativeCheckEntry extends Acyclic {
   readonly kind: 'falsified-law' | 'counterexample-book';
   readonly name: string;
   readonly rejectedDef: string;

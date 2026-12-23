@@ -1,7 +1,7 @@
+import type { CheckFree, Immutable, NoThrow, Steady } from '@smoothbricks/aspects';
 /**
  * Zero-BigInt IEEE-754 exact 48-bit Bend2 Nat bounds checks and arbitrary-precision BigInt fallback math.
  */
-
 import { charge_at, type MemoryModel as KernelMemoryModel, tokens_fitting } from '../pool-kernel.js';
 import { type MemoryModel, type PoolAsk, resolveMemoryModel, toNonNegInt } from './types.js';
 
@@ -16,7 +16,8 @@ export function toNonNegBigInt(value: number | undefined): bigint {
   return BigInt(Math.floor(value));
 }
 
-export function clampBigToNumber(value: bigint): number {
+/** @checkfree */
+export function clampBigToNumber(value: bigint): NoThrow<CheckFree<Steady<number>>> {
   return value > MAX_SAFE_BIG ? Number.MAX_SAFE_INTEGER : Number(value);
 }
 
@@ -24,7 +25,8 @@ export function clampBigToNumber(value: bigint): number {
  * Exact non-overflowing check for `a * b <= 2^45` across all integers `0 <= a, b <= MAX_KERNEL_NAT` (`< 2^44`)
  * using pure IEEE-754 double arithmetic with zero `BigInt` allocations.
  */
-function productFitsKernel(a: number, b: number): boolean {
+/** @checkfree */
+function productFitsKernel(a: number, b: number): NoThrow<CheckFree<Steady<boolean>>> {
   if (a === 0 || b === 0) return true;
   if (a <= 512 || b <= 512) return a * b <= MAX_KERNEL_PRODUCT;
   if (b > Math.ceil(MAX_KERNEL_PRODUCT / a)) return false;
@@ -35,16 +37,15 @@ function productFitsKernel(a: number, b: number): boolean {
  * Check whether a single scalar `charge_at` or `tokens_fitting` call fits cleanly in Bend2's
  * 48-bit Nat bounds at `unit = 1` using pure integer IEEE-754 checks (zero `BigInt` allocations).
  */
+/** @checkfree */
 export function fitsKernelExactScalar(
   model: MemoryModel,
-  floor: number | undefined,
+  floorInt: number,
   width: number,
-  room?: number,
-): boolean {
+  roomInt: number,
+): NoThrow<CheckFree<Steady<boolean>>> {
   if (width > MAX_KERNEL_NAT) return false;
   const effWidth = width >= 1 ? width : 1;
-  const floorInt = toNonNegInt(floor);
-  const roomInt = room === undefined ? 0 : toNonNegInt(room);
   if (floorInt > MAX_KERNEL_NAT || roomInt > MAX_KERNEL_NAT) return false;
   switch (model.kind) {
     case 'flat':
@@ -61,7 +62,7 @@ export function fitsKernelExactScalar(
       }
       return true;
     }
-    case 'affine': {
+    default: {
       const base = toNonNegInt(model.baseBytes);
       const perJob = toNonNegInt(model.perJobBytes);
       if (base > MAX_KERNEL_NAT || perJob > MAX_KERNEL_NAT) return false;
@@ -163,7 +164,7 @@ export function tokensFittingBig(model: MemoryModel, floor: bigint, most: bigint
   }
 }
 
-const ZERO_FLAT_KERNEL_MEM: KernelMemoryModel = { $: 'MemFlat', kib: 0 };
+const ZERO_FLAT_KERNEL_MEM: Immutable<KernelMemoryModel> = { $: 'MemFlat', kib: 0 };
 
 export function toKernelMemory(model: MemoryModel, maxEffectiveJobs: number): KernelMemoryModel {
   switch (model.kind) {
@@ -194,25 +195,28 @@ export function toKernelMemory(model: MemoryModel, maxEffectiveJobs: number): Ke
 }
 
 /** Memory charged in KiB when `ask` (fields interpreted in KiB) is lent `tokens`. Exact with zero byte normalization. */
+/** @checkfree */
 export function chargeAtKib(ask: PoolAsk, tokens: number): number {
   const k = toNonNegInt(tokens);
   if (k <= 0) return 0;
   const model = resolveMemoryModel(ask);
   const floorInt = toNonNegInt(ask.floor);
-  if (fitsKernelExactScalar(model, ask.floor, k)) {
+  if (fitsKernelExactScalar(model, floorInt, k, 0)) {
     return charge_at(toKernelMemory(model, k), floorInt, k);
   }
   return clampBigToNumber(chargeAtBig(model, toNonNegBigInt(ask.floor), BigInt(k)));
 }
 
 /** Maximum tokens up to `most` fitting in `roomKib` KiB (ask fields in KiB). Exact with zero byte normalization. */
+/** @checkfree */
 export function tokensFittingKib(ask: PoolAsk, most: number, roomKib: number): number {
   const m = toNonNegInt(most);
   const room = toNonNegInt(roomKib);
   if (m <= 0) return 0;
   const model = resolveMemoryModel(ask);
-  if (fitsKernelExactScalar(model, ask.floor, m, room)) {
-    return tokens_fitting(toKernelMemory(model, m), toNonNegInt(ask.floor), m, room);
+  const floorInt = toNonNegInt(ask.floor);
+  if (fitsKernelExactScalar(model, floorInt, m, room)) {
+    return tokens_fitting(toKernelMemory(model, m), floorInt, m, room);
   }
   return clampBigToNumber(tokensFittingBig(model, toNonNegBigInt(ask.floor), BigInt(m), BigInt(room)));
 }
@@ -221,6 +225,7 @@ export function tokensFittingKib(ask: PoolAsk, most: number, roomKib: number): n
  * The bytes `ask` is charged when it is lent `tokens`. Routes exact representable values through
  * the proven `charge_at` kernel and uses exact arbitrary-precision arithmetic above 48-bit Nat bounds.
  */
+/** @checkfree */
 export function chargeAt(ask: PoolAsk, tokens: number): number {
   return chargeAtKib(ask, tokens);
 }

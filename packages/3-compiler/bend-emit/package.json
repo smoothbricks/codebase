@@ -10,10 +10,12 @@
   "types": "./dist/ts/src/emit.d.ts",
   "exports": {
     ".": {
+      "scriptc": "./src/emit.ts",
       "types": "./dist/ts/src/emit.d.ts",
       "default": "./src/emit.ts"
     },
     "./mbt": {
+      "scriptc": "./src/mbt.ts",
       "types": "./dist/ts/src/mbt.d.ts",
       "default": "./src/mbt.ts"
     },
@@ -62,5 +64,8 @@
     "type": "git",
     "url": "git+https://github.com/smoothbricks/codebase.git",
     "directory": "packages/3-compiler/bend-emit"
+  },
+  "dependencies": {
+    "@smoothbricks/aspects": "workspace:*"
   }
 }

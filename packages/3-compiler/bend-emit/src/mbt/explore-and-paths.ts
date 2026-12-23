@@ -1,18 +1,19 @@
 // Dense-integer-indexed BFS reachability, parent-tree transition-coverage generator,
 // and zero-Set-clone backtracking simple-paths generator.
 
+import type { CheckFree, Int32, NoThrow } from '@smoothbricks/aspects';
 import type { Machine, MachinePath, ModelGraph, ModelTransition, PathStep, TransitionKey } from './types.js';
 
 const DEFAULT_MAX_PATHS = 10_000;
 
 export interface IndexedPathStep<S, I> extends PathStep<S, I> {
   readonly from: S;
-  readonly edgeId: number;
+  readonly edgeId: Int32;
   readonly keyObj: TransitionKey;
 }
 
 export interface IndexedGraphTopology {
-  readonly stateCount: number;
+  readonly stateCount: Int32;
   readonly stateKeys: readonly string[];
   readonly stateIdByKey: ReadonlyMap<string, number>;
   readonly edgeFromId: Int32Array;
@@ -20,7 +21,7 @@ export interface IndexedGraphTopology {
   readonly edgeKeys: readonly TransitionKey[];
   readonly outgoingEdges: readonly (readonly number[])[];
   readonly edgeByStateAndInput: ReadonlyMap<string, ReadonlyMap<string, number>>;
-  readonly unhandledTotal: number;
+  readonly unhandledTotal: Int32;
 }
 
 export interface IndexedGraphMeta<S, I> extends IndexedGraphTopology {
@@ -36,7 +37,8 @@ export interface IndexedPathsBundle<S, I> {
 
 const TOPOLOGY_CACHE = new WeakMap<object, IndexedGraphTopology>();
 
-export function transitionEdgeKey(stateKey: string, inputKey: string): string {
+/** @checkfree */
+export function transitionEdgeKey(stateKey: string, inputKey: string): CheckFree<NoThrow<string>> {
   return JSON.stringify([stateKey, inputKey]);
 }
 
@@ -145,6 +147,7 @@ function buildIndexedGraphMeta<S, I>(graph: ModelGraph<S, I>): IndexedGraphMeta<
   return { ...topo, edgeSteps };
 }
 
+/** @checkfree */
 export function exploreMachineWithMeta<S, I>(
   machine: Machine<S, I>,
   maxStates: number,
@@ -277,10 +280,12 @@ export function exploreMachineWithMeta<S, I>(
 }
 
 /** Pure BFS reachability up to maxStates. General over any Machine<S, I>. */
+/** @checkfree */
 export function exploreMachine<S, I>(machine: Machine<S, I>, maxStates: number): ModelGraph<S, I> {
   return exploreMachineWithMeta(machine, maxStates).graph;
 }
 
+/** @checkfree */
 export function transitionCoverageIndexed<S, I>(
   graph: ModelGraph<S, I>,
   meta: IndexedGraphMeta<S, I>,
@@ -378,6 +383,7 @@ export function transitionCoverageIndexed<S, I>(
   return { paths, indexedSteps };
 }
 
+/** @checkfree */
 export function transitionCoveragePaths<S, I>(
   graph: ModelGraph<S, I>,
   excludedKeys?: ReadonlySet<string>,
@@ -396,6 +402,7 @@ export function transitionCoveragePaths<S, I>(
   return transitionCoverageIndexed(graph, meta, excludedBitmap).paths;
 }
 
+/** @checkfree */
 export function simplePathsIndexed<S, I>(
   graph: ModelGraph<S, I>,
   meta: IndexedGraphMeta<S, I>,
@@ -459,6 +466,7 @@ export function simplePathsIndexed<S, I>(
   return { paths, indexedSteps, exhausted, maxPaths };
 }
 
+/** @checkfree */
 export function simplePaths<S, I>(
   graph: ModelGraph<S, I>,
   options: { readonly maxDepth: number; readonly maxPaths?: number },

@@ -1,3 +1,4 @@
+import type { CheckFree, Int32, NoThrow, Steady } from '@smoothbricks/aspects';
 // Pure-TypeScript BLAKE3 (256-bit unkeyed digest) with zero per-block heap allocations.
 
 const IV0 = 0x6a09e667 | 0;
@@ -36,17 +37,18 @@ const ROOT_OUT = new Uint32Array(8);
 const CV_STACK = new Uint32Array(64 * 8);
 const TAIL_BLOCK = new Uint8Array(BLOCK_LEN);
 
+/** @checkfree */
 function compress8(
   cv: Uint32Array,
-  cvOff: number,
+  cvOff: Int32,
   m: Uint32Array,
-  counterLo: number,
-  counterHi: number,
-  blockLen: number,
-  flags: number,
+  counterLo: Int32,
+  counterHi: Int32,
+  blockLen: Int32,
+  flags: Int32,
   out: Uint32Array,
-  outOff: number,
-): void {
+  outOff: Int32,
+): NoThrow<CheckFree<Steady<void>>> {
   const cv0 = (cv[cvOff] ?? 0) | 0;
   const cv1 = (cv[cvOff + 1] ?? 0) | 0;
   const cv2 = (cv[cvOff + 2] ?? 0) | 0;
@@ -90,7 +92,7 @@ function compress8(
   let m14 = (m[14] ?? 0) | 0;
   let m15 = (m[15] ?? 0) | 0;
 
-  for (let r = 0; r < 7; r++) {
+  for (let r: Int32 = 0; r < 7; r = (r + 1) | 0) {
     // Column step: (0,4,8,12), (1,5,9,13), (2,6,10,14), (3,7,11,15)
     s0 = (s0 + s4 + m0) | 0;
     s12 ^= s0;
@@ -243,9 +245,10 @@ function compress8(
   out[outOff + 7] = (s7 ^ s15) >>> 0;
 }
 
-function loadWordsFromBytes(bytes: Uint8Array, offset: number, len: number): void {
+/** @checkfree */
+function loadWordsFromBytes(bytes: Uint8Array, offset: Int32, len: Int32): NoThrow<CheckFree<Steady<void>>> {
   if (len === BLOCK_LEN) {
-    for (let i = 0; i < 16; i++) {
+    for (let i: Int32 = 0; i < 16; i = (i + 1) | 0) {
       const p = offset + (i << 2);
       WORDS_BUF[i] =
         ((bytes[p] ?? 0) | ((bytes[p + 1] ?? 0) << 8) | ((bytes[p + 2] ?? 0) << 16) | ((bytes[p + 3] ?? 0) << 24)) >>>
@@ -254,10 +257,10 @@ function loadWordsFromBytes(bytes: Uint8Array, offset: number, len: number): voi
     return;
   }
   TAIL_BLOCK.fill(0);
-  for (let i = 0; i < len; i++) {
+  for (let i: Int32 = 0; i < len; i = (i + 1) | 0) {
     TAIL_BLOCK[i] = bytes[offset + i] ?? 0;
   }
-  for (let i = 0; i < 16; i++) {
+  for (let i: Int32 = 0; i < 16; i = (i + 1) | 0) {
     const p = i << 2;
     WORDS_BUF[i] =
       ((TAIL_BLOCK[p] ?? 0) |
@@ -268,15 +271,21 @@ function loadWordsFromBytes(bytes: Uint8Array, offset: number, len: number): voi
   }
 }
 
-function packParentWords(leftStackOff: number, right: Uint32Array): void {
-  for (let i = 0; i < 8; i++) {
+/** @checkfree */
+function packParentWords(leftStackOff: Int32, right: Uint32Array): NoThrow<CheckFree<Steady<void>>> {
+  for (let i: Int32 = 0; i < 8; i = (i + 1) | 0) {
     PARENT_BUF[i] = CV_STACK[leftStackOff + i] ?? 0;
     PARENT_BUF[i + 8] = right[i] ?? 0;
   }
 }
 
-/** Compute the 256-bit unkeyed BLAKE3 digest as 64 lowercase hex characters. */
-export function blake3Hex(input: string | Uint8Array): string {
+/**
+ * Compute the 256-bit unkeyed BLAKE3 digest as 64 lowercase hex characters.
+ *
+ * @checkfree
+ * @establish Blake3, CollisionResistant, UniformDistribution, HexLower, Ascii, Utf8, NonEmpty
+ */
+export function blake3Hex(input: string | Uint8Array): CheckFree<string> {
   const data = typeof input === 'string' ? TEXT_ENCODER.encode(input) : input;
   const totalChunks = Math.max(1, Math.ceil(data.length / CHUNK_LEN));
   let stackDepth = 0;
@@ -286,8 +295,8 @@ export function blake3Hex(input: string | Uint8Array): string {
     const chunkEnd = Math.min(data.length, chunkStart + CHUNK_LEN);
     const chunkLen = chunkEnd - chunkStart;
     const blocks = Math.max(1, Math.ceil(chunkLen / BLOCK_LEN));
-    const counterLo = chunkIdx >>> 0;
-    const counterHi = chunkIdx >= TWO_POW_32 ? Math.floor(chunkIdx / TWO_POW_32) >>> 0 : 0;
+    const counterLo: Int32 = chunkIdx | 0;
+    const counterHi: Int32 = chunkIdx >= TWO_POW_32 ? Math.floor(chunkIdx / TWO_POW_32) | 0 : 0;
 
     CV_BUF[0] = IV0 >>> 0;
     CV_BUF[1] = IV1 >>> 0;
@@ -298,11 +307,11 @@ export function blake3Hex(input: string | Uint8Array): string {
     CV_BUF[6] = IV6 >>> 0;
     CV_BUF[7] = IV7 >>> 0;
 
-    for (let b = 0; b < blocks; b++) {
-      const bStart = chunkStart + (b << 6);
-      const bLen = Math.min(BLOCK_LEN, chunkEnd - bStart);
+    for (let b: Int32 = 0; b < blocks; b = (b + 1) | 0) {
+      const bStart: Int32 = (chunkStart + (b << 6)) | 0;
+      const bLen: Int32 = Math.min(BLOCK_LEN, chunkEnd - bStart) | 0;
       loadWordsFromBytes(data, bStart, bLen);
-      const flags = (b === 0 ? CHUNK_START : 0) | (b === blocks - 1 ? CHUNK_END : 0);
+      const flags: Int32 = (b === 0 ? CHUNK_START : 0) | (b === blocks - 1 ? CHUNK_END : 0);
 
       if (b < blocks - 1) {
         compress8(CV_BUF, 0, WORDS_BUF, counterLo, counterHi, bLen, flags, CV_BUF, 0);
@@ -337,7 +346,7 @@ export function blake3Hex(input: string | Uint8Array): string {
   }
 
   let hex = '';
-  for (let i = 0; i < 8; i++) {
+  for (let i: Int32 = 0; i < 8; i = (i + 1) | 0) {
     const w = ROOT_OUT[i] ?? 0;
     hex +=
       (HEX_LUT[w & 0xff] ?? '00') +

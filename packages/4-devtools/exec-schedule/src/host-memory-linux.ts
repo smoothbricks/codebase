@@ -1,6 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { posix } from 'node:path';
+import type { Acyclic } from '@smoothbricks/aspects';
 
 /**
  * Zero-subprocess Linux host and cgroup v2 memory/telemetry readers:
@@ -24,7 +25,7 @@ export type FileRead =
   | { readonly ok: true; readonly text: string }
   | { readonly ok: false; readonly code: string; readonly message: string };
 
-export interface LiveUsage {
+export interface LiveUsage extends Acyclic {
   readonly anon: number;
   readonly shmem: number;
   readonly source: string;
@@ -37,12 +38,12 @@ export type ResidentUsageReading =
   | { readonly ok: true; readonly bytes: number; readonly source: string }
   | { readonly ok: false; readonly reason: string };
 
-export interface RunMemory {
+export interface RunMemory extends Acyclic {
   readonly bytes: number;
   readonly source: string;
 }
 
-export interface RunMemoryError {
+export interface RunMemoryError extends Acyclic {
   readonly operation: 'read-run-memory';
   readonly code: 'unreadable' | 'malformed' | 'unmounted' | 'unsupported-platform';
   readonly subject: string;
@@ -52,25 +53,25 @@ export interface RunMemoryError {
 export type RunMemoryReading =
   { readonly ok: true; readonly memory: RunMemory } | { readonly ok: false; readonly error: RunMemoryError };
 
-export interface PsiWindow {
+export interface PsiWindow extends Acyclic {
   readonly avg10: number;
   readonly avg60: number;
   readonly avg300: number;
   readonly totalUsec: number;
 }
 
-export interface PsiMetrics {
+export interface PsiMetrics extends Acyclic {
   readonly some: PsiWindow;
   readonly full: PsiWindow | null;
 }
 
-export interface ZfsArcMemory {
+export interface ZfsArcMemory extends Acyclic {
   readonly sizeBytes: number;
   readonly cMinBytes: number;
   readonly reclaimableBytes: number;
 }
 
-export interface EffectiveMemoryReading {
+export interface EffectiveMemoryReading extends Acyclic {
   readonly memTotalBytes: number;
   readonly memAvailableBytes: number;
   readonly zfsReclaimableBytes: number;

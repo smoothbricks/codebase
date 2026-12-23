@@ -15,5 +15,12 @@
     "src/**/__tests__/**/*.tsx",
     "src/test-suite-tracer.ts"
   ],
-  "references": [{ "path": "./tsconfig.lib.json" }]
+  "references": [
+    {
+      "path": "../../1-base/aspects/tsconfig.lib.json"
+    },
+    {
+      "path": "./tsconfig.lib.json"
+    }
+  ]
 }

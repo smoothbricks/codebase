@@ -1,3 +1,4 @@
+import type { CheckFree, Immutable, NoThrow, Steady } from '@smoothbricks/aspects';
 // Canonical Bend IR types, shared compiler session state, and pure AST queries/rewrites.
 import * as Bend from '../../../vendor/bend2/bend.js';
 import type { CU32Op } from '../../c-emit.js';
@@ -11,9 +12,9 @@ export const BEND_REVISION = '38103b3d46425026eff2d16bef93684967bee992';
 export type AdtTy = { k: 'adt'; name: string; args: Ty[] };
 export type Ty = { k: 'nat' } | { k: 'u32' } | { k: 'bool' } | { k: 'list'; el: Ty } | AdtTy;
 
-export const NAT: Ty = { k: 'nat' };
-export const U32: Ty = { k: 'u32' };
-export const BOOL: Ty = { k: 'bool' };
+export const NAT: Immutable<{ readonly k: 'nat' }> = { k: 'nat' };
+export const U32: Immutable<{ readonly k: 'u32' }> = { k: 'u32' };
+export const BOOL: Immutable<{ readonly k: 'bool' }> = { k: 'bool' };
 
 export function id(k: string): string {
   const out = k.replace(/[^A-Za-z0-9_]/g, '_');
@@ -23,7 +24,8 @@ export function id(k: string): string {
   return out;
 }
 
-export function sameTy(a: Ty, b: Ty): boolean {
+/** @checkfree */
+export function sameTy(a: Ty, b: Ty): NoThrow<CheckFree<Steady<boolean>>> {
   if (a.k !== b.k) return false;
   if (a.k === 'list' && b.k === 'list') return sameTy(a.el, b.el);
   if (a.k === 'adt' && b.k === 'adt') {
@@ -39,7 +41,8 @@ export function sameTy(a: Ty, b: Ty): boolean {
   return true;
 }
 
-export function showRawTy(t: Ty): string {
+/** @checkfree */
+export function showRawTy(t: Ty): NoThrow<CheckFree<string>> {
   switch (t.k) {
     case 'nat':
       return 'Nat';

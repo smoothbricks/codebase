@@ -104,6 +104,7 @@ const WORKER_FLAGS: Readonly<Record<WorkerFlagKind, WorkerFlag>> = {
   },
 };
 
+/** @checkfree */
 export function runnerDemand(
   command: string,
   declared: number | undefined,
@@ -265,6 +266,7 @@ function namedCounts(text: string, flag: RegExp): number[] {
   return [...text.matchAll(flag)].flatMap((match) => (match[1] === undefined ? [] : [Number(match[1])]));
 }
 
+/** @checkfree */
 export function invocationSpan(command: string, invocation: RegExp): { end: number; argsEnd: number } {
   const found = invocation.exec(command);
   const end = found === null ? command.length : found.index + found[0].length;
@@ -293,6 +295,7 @@ function invocationArgs(command: string, invocation: RegExp): string {
   return command.slice(end, argsEnd);
 }
 
+/** @checkfree */
 export function withInvocationFlag(
   command: string,
   invocation: RegExp,
@@ -306,6 +309,7 @@ export function withInvocationFlag(
   return `${command.slice(0, end)}${sizedArgs}${command.slice(argsEnd)}`;
 }
 
+/** @checkfree */
 export function sizeRunner(
   demand: Demand,
   command: string,
@@ -398,6 +402,7 @@ export function sizeRunner(
   }
 }
 
+/** @checkfree */
 export function grantedSizing(demand: ReservedDemand, gated: boolean): string {
   const asked = `$${WANT_ENV}`;
   const named = `$${GRANTED_CPUS_ENV}`;
@@ -429,6 +434,7 @@ export function grantedSizing(demand: ReservedDemand, gated: boolean): string {
   return statements.map((statement) => `${statement}; `).join('');
 }
 
+/** @checkfree */
 export function sizeRunnerToGrant(demand: ReservedDemand, command: string, gated: boolean): string {
   const granted = `\${${CPU_TOKENS_ENV}}`;
   switch (demand.kind) {
@@ -450,6 +456,7 @@ function inheritedCeiling(inherited: string | undefined, configured: string | un
   return combined === 0 ? null : combined;
 }
 
+/** @checkfree */
 export function parseInheritedTokens(value: string | undefined): number | null {
   if (value === undefined || !INHERITED_COUNT.test(value)) {
     return null;

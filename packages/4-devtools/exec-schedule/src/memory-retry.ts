@@ -1,3 +1,4 @@
+import type { Acyclic, CheckFree, NoThrow, Steady } from '@smoothbricks/aspects';
 import { killed_from_outside } from './pool-kernel.js';
 
 /**
@@ -5,20 +6,21 @@ import { killed_from_outside } from './pool-kernel.js';
  * `pool-kernel`.
  */
 
-export interface RunOutcome {
+export interface RunOutcome extends Acyclic {
   success: boolean;
   terminalOutput: string;
   killedForMemory?: boolean;
 }
 
-export interface Ending {
+export interface Ending extends Acyclic {
   readonly sentSignal: boolean;
   readonly bounded: boolean;
   readonly exitSignal: NodeJS.Signals | null;
   readonly code: number;
 }
 
-export function killedFromOutside(ending: Ending): boolean {
+/** @checkfree */
+export function killedFromOutside(ending: Ending): NoThrow<CheckFree<Steady<boolean>>> {
   return killed_from_outside(
     ending.sentSignal,
     ending.bounded,

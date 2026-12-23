@@ -1,5 +1,6 @@
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import type { Acyclic, CheckFree, Immutable } from '@smoothbricks/aspects';
 import {
   fewest_threads_within,
   type List,
@@ -21,13 +22,13 @@ export const DEFAULT_TEST_RESULTS_FILE = 'test-results.ndjson';
 const MAX_KERNEL_NAT = 281_474_976_710_656; // 2 ** 48
 const MAX_KERNEL_NAT_BIG = 281_474_976_710_656n;
 
-interface SafeStride {
+interface SafeStride extends Acyclic {
   readonly start: number;
   readonly step: number;
   readonly count: number;
 }
 
-const ZERO_STRIDE: SafeStride = { start: 0, step: 0, count: 0 };
+const ZERO_STRIDE: Immutable<SafeStride> = { start: 0, step: 0, count: 0 };
 const EMPTY_F64 = new Float64Array(0);
 const FROZEN_STRIDE_CACHE = new WeakMap<readonly number[], SafeStride | null>();
 
@@ -330,6 +331,7 @@ function wallsDescList(recordedWallsMs: readonly number[]): List<number> {
   return list;
 }
 
+/** @checkfree */
 export function suiteMinimum(recordedWallsMs: readonly number[], want: number, idleMs: number): number {
   const normWant = Math.max(0, Math.floor(want));
   if (Number.isFinite(idleMs) && idleMs >= 0) {
@@ -345,7 +347,8 @@ export function suiteMinimum(recordedWallsMs: readonly number[], want: number, i
   return suite_minimum(wallsDescList(recordedWallsMs), normWant, idleMs);
 }
 
-export function suiteWall(recordedWallsMs: readonly number[], threads: number): number {
+/** @checkfree */
+export function suiteWall(recordedWallsMs: readonly number[], threads: number): CheckFree<number> {
   const normThreads = Math.max(0, Math.floor(threads));
   const stride = inferSafeStride(recordedWallsMs);
   if (stride !== null) {
@@ -358,7 +361,12 @@ export function suiteWall(recordedWallsMs: readonly number[], threads: number): 
   return suite_wall(wallsDescList(recordedWallsMs), normThreads);
 }
 
-export function fewestThreadsWithin(recordedWallsMs: readonly number[], want: number, targetMs: number): number {
+/** @checkfree */
+export function fewestThreadsWithin(
+  recordedWallsMs: readonly number[],
+  want: number,
+  targetMs: number,
+): CheckFree<number> {
   const normWant = Math.max(0, Math.floor(want));
   if (Number.isFinite(targetMs) && targetMs >= 0) {
     const stride = inferSafeStride(recordedWallsMs);

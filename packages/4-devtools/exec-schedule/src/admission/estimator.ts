@@ -1,7 +1,7 @@
+import type { Acyclic, CheckFree, Int32, NoThrow, Steady } from '@smoothbricks/aspects';
 /**
  * Cold -> Learned workload memory estimator with zero-Map small-array width deduplication.
  */
-
 import { compile_budget } from '../pool-kernel.js';
 import { affineMemory, flatMemory, GIB, type MemoryModel, MIB, proportionalMemory } from './types.js';
 
@@ -9,7 +9,7 @@ const MAX_OBSERVED_WIDTHS = 8;
 
 export type PeakObservationSource = 'tree' | 'rusage' | 'rusage-fallback';
 
-export interface PeakObservation {
+export interface PeakObservation extends Acyclic {
   readonly jobs: number;
   readonly peakBytes: number;
   readonly source: PeakObservationSource;
@@ -18,7 +18,7 @@ export interface PeakObservation {
 
 export type WorkloadClass = 'rust-precompile' | 'rust-build' | 'go-compile' | 'general';
 
-export interface EstimateMemoryInput {
+export interface EstimateMemoryInput extends Acyclic {
   readonly workload: WorkloadClass;
   readonly demandJobs: number;
   readonly capacityBytes: number | null;
@@ -27,7 +27,7 @@ export interface EstimateMemoryInput {
   readonly legacyFlatPeakBytes?: number | null | undefined;
 }
 
-export interface EstimatedMemoryRequest {
+export interface EstimatedMemoryRequest extends Acyclic {
   readonly wantJobs: number;
   readonly memory: MemoryModel;
   readonly floorBytes: number;
@@ -38,11 +38,12 @@ export interface EstimatedMemoryRequest {
  * Append a credible observation into a bounded history (at most {@link MAX_OBSERVED_WIDTHS}
  * distinct job widths, retaining the most recent credible observation for each width).
  */
+/** @checkfree */
 export function recordPeakObservation(
   history: readonly PeakObservation[],
   sample: PeakObservation | null,
   credible: boolean,
-): readonly PeakObservation[] {
+): NoThrow<CheckFree<readonly PeakObservation[]>> {
   if (!credible || sample === null || sample.source === 'rusage-fallback' || !sample.enforcedJobs) {
     return history;
   }
@@ -58,7 +59,7 @@ export function recordPeakObservation(
     enforcedJobs: true,
   };
   const filtered: PeakObservation[] = [];
-  for (let i = 0; i < history.length; i += 1) {
+  for (let i: Int32 = 0; i < history.length; i = (i + 1) | 0) {
     const entry = history[i];
     if (entry !== undefined && entry.jobs !== jobs) filtered.push(entry);
   }
@@ -67,7 +68,8 @@ export function recordPeakObservation(
 }
 
 /** Exact integer `ceil(bytes * 9 / 8)` headroom without floating-point precision loss. */
-function withNineEighthsHeadroom(bytes: number): number {
+/** @checkfree */
+function withNineEighthsHeadroom(bytes: number): NoThrow<CheckFree<Steady<number>>> {
   if (!Number.isFinite(bytes) || bytes <= 0) return 0;
   const whole = Math.ceil(bytes);
   return Math.floor((whole * 9 + 7) / 8);
@@ -76,7 +78,8 @@ function withNineEighthsHeadroom(bytes: number): number {
 /**
  * Derive `(wantJobs, memory, floorBytes)` for a workload from its bounded observation history.
  */
-export function estimateMemoryRequest(input: EstimateMemoryInput): EstimatedMemoryRequest {
+/** @checkfree */
+export function estimateMemoryRequest(input: EstimateMemoryInput): CheckFree<EstimatedMemoryRequest> {
   const demand = Math.max(1, Math.floor(input.demandJobs));
   const capacity =
     input.capacityBytes !== null && Number.isFinite(input.capacityBytes) && input.capacityBytes > 0
@@ -86,7 +89,7 @@ export function estimateMemoryRequest(input: EstimateMemoryInput): EstimatedMemo
   // Zero-Map flat deduplication + insertion sort by ascending `jobs` (bounded small history).
   const comparable: PeakObservation[] = [];
   const obsList = input.observations;
-  for (let i = 0; i < obsList.length; i += 1) {
+  for (let i: Int32 = 0; i < obsList.length; i = (i + 1) | 0) {
     const obs = obsList[i];
     if (
       obs === undefined ||

@@ -1,3 +1,4 @@
+import type { Acyclic, CheckFree, Immutable, NoThrow, Steady } from '@smoothbricks/aspects';
 /**
  * Pool admission domain types, explicit tagged memory models, and starved-idle token-time tracking.
  */
@@ -7,16 +8,27 @@ export const MIB = 1024 * 1024;
 export const GIB = 1024 * 1024 * 1024;
 
 /** Explicit tagged memory model for pool admission (replaces the old `per_token === 0` overload). */
-export type MemoryModel =
-  | { readonly kind: 'flat'; readonly bytes: number }
-  | { readonly kind: 'proportional'; readonly peakBytes: number; readonly measuredJobs: number }
-  | { readonly kind: 'affine'; readonly baseBytes: number; readonly perJobBytes: number };
+type __FlatMemoryModel = Acyclic<{ readonly kind: 'flat'; readonly bytes: number }>;
+type __ProportionalMemoryModel = Acyclic<{
+  readonly kind: 'proportional';
+  readonly peakBytes: number;
+  readonly measuredJobs: number;
+}>;
+type __AffineMemoryModel = Acyclic<{
+  readonly kind: 'affine';
+  readonly baseBytes: number;
+  readonly perJobBytes: number;
+}>;
 
-export function flatMemory(bytes: number): MemoryModel {
+export type MemoryModel = __FlatMemoryModel | __ProportionalMemoryModel | __AffineMemoryModel;
+
+/** @checkfree */
+export function flatMemory(bytes: number): NoThrow<CheckFree<MemoryModel>> {
   return { kind: 'flat', bytes: Math.max(0, Math.floor(bytes)) };
 }
 
-export function proportionalMemory(peakBytes: number, measuredJobs: number): MemoryModel {
+/** @checkfree */
+export function proportionalMemory(peakBytes: number, measuredJobs: number): NoThrow<CheckFree<MemoryModel>> {
   return {
     kind: 'proportional',
     peakBytes: Math.max(0, Math.floor(peakBytes)),
@@ -24,7 +36,8 @@ export function proportionalMemory(peakBytes: number, measuredJobs: number): Mem
   };
 }
 
-export function affineMemory(baseBytes: number, perJobBytes: number): MemoryModel {
+/** @checkfree */
+export function affineMemory(baseBytes: number, perJobBytes: number): NoThrow<CheckFree<MemoryModel>> {
   return {
     kind: 'affine',
     baseBytes: Math.max(0, Math.floor(baseBytes)),
@@ -55,14 +68,17 @@ export interface Holding {
   readonly locks?: Set<string> | readonly string[] | undefined;
 }
 
-export const NOTHING_HELD: Holding = { holders: 0, alone: false };
+export const NOTHING_HELD: Immutable<{ readonly holders: number; readonly alone: boolean }> = {
+  holders: 0,
+  alone: false,
+};
 
-export interface MemoryLedger {
+export interface MemoryLedger extends Acyclic {
   readonly capacity: number;
   readonly held: number;
 }
 
-export interface PoolGrant<Ask extends PoolAsk> {
+export interface PoolGrant<Ask extends PoolAsk> extends Acyclic {
   /** Zero-based index of the granted entry in the input `queue` (for ID-based removal, never prefix splice). */
   readonly index: number;
   readonly request: Ask;
@@ -71,33 +87,35 @@ export interface PoolGrant<Ask extends PoolAsk> {
   readonly oversized: boolean;
 }
 
-export interface Admission<Ask extends PoolAsk> {
+export interface Admission<Ask extends PoolAsk> extends Acyclic {
   readonly grants: readonly PoolGrant<Ask>[];
   readonly waiting: 'cpu' | 'memory' | 'alone' | 'settle' | 'lock' | null;
   /** True whenever at least one runnable queued waiter stopped on CPU availability (needs FIFO wakeup). */
   readonly needsCpu: boolean;
 }
 
-export interface HeldGrant {
+export interface HeldGrant extends Acyclic {
   readonly id: number;
   readonly tokens: number;
   readonly charge: number;
   readonly exclusive: boolean;
 }
 
-export interface ReleaseGrantResult {
+export interface ReleaseGrantResult extends Acyclic {
   readonly released: boolean;
   readonly free: number;
   readonly held: number;
   readonly holders: readonly HeldGrant[];
 }
 
-export function toNonNegInt(value: number | undefined): number {
+/** @checkfree */
+export function toNonNegInt(value: number | undefined): NoThrow<CheckFree<Steady<number>>> {
   return value === undefined || !Number.isFinite(value) || value <= 0 ? 0 : Math.floor(value);
 }
 
 /** Normalize a `PoolAsk`'s `memory` (and optional legacy `parallelism`) into the explicit tagged `MemoryModel`. */
-export function resolveMemoryModel(ask: Pick<PoolAsk, 'memory' | 'parallelism'>): MemoryModel {
+/** @checkfree */
+export function resolveMemoryModel(ask: Pick<PoolAsk, 'memory' | 'parallelism'>): CheckFree<MemoryModel> {
   if (typeof ask.memory === 'object') {
     return ask.memory;
   }
@@ -107,7 +125,7 @@ export function resolveMemoryModel(ask: Pick<PoolAsk, 'memory' | 'parallelism'>)
 }
 
 /** The token-time a pool's tokens stood idle beside a starved hold. */
-export class IdleBesideStarved {
+export class IdleBesideStarved implements Acyclic {
   #at: number;
   #idle = 0;
   #starved = false;
@@ -124,7 +142,8 @@ export class IdleBesideStarved {
     this.#starved = starved;
   }
 
-  tokenMs(now: number): number {
+  /** @checkfree */
+  tokenMs(now: number): NoThrow<CheckFree<Steady<number>>> {
     return this.#tokenMs + (this.#starved ? this.#idle * (now - this.#at) : 0);
   }
 }

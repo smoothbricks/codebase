@@ -1,3 +1,4 @@
+import type { Acyclic, CheckFree, Int32, NoThrow, Steady } from '@smoothbricks/aspects';
 import { type List, NIL, type StageAsk as KernelStageAsk, type StageWait, staging_slots_grant } from './pool-kernel.js';
 
 /**
@@ -5,23 +6,23 @@ import { type List, NIL, type StageAsk as KernelStageAsk, type StageWait, stagin
  * Bend2-proven `staging_slots_grant` kernel (`pool-kernel.ts`).
  */
 
-export interface StagingAsk {
+export interface StagingAsk extends Acyclic {
   readonly slots: number;
   readonly memoryKib?: number | undefined;
 }
 
-export interface StagingGrant<Ask extends StagingAsk> {
+export interface StagingGrant<Ask extends StagingAsk> extends Acyclic {
   readonly request: Ask;
   readonly slots: number;
   readonly memoryKib: number;
 }
 
-export interface StagingLedger {
+export interface StagingLedger extends Acyclic {
   readonly capacityKib: number;
   readonly heldKib: number;
 }
 
-export interface StagingAdmission<Ask extends StagingAsk> {
+export interface StagingAdmission<Ask extends StagingAsk> extends Acyclic {
   readonly grants: readonly StagingGrant<Ask>[];
   readonly waiting: 'slots' | 'memory' | null;
   readonly freeSlots: number;
@@ -31,7 +32,8 @@ export interface StagingAdmission<Ask extends StagingAsk> {
 const nonNegInt = (value: number | undefined): number =>
   value === undefined || !Number.isFinite(value) || value <= 0 ? 0 : Math.floor(value);
 
-function mapStageWait(wait: StageWait): StagingAdmission<StagingAsk>['waiting'] {
+/** @checkfree */
+function mapStageWait(wait: StageWait): NoThrow<CheckFree<Steady<StagingAdmission<StagingAsk>['waiting']>>> {
   switch (wait.$) {
     case 'StageWaitNone':
       return null;
@@ -43,13 +45,14 @@ function mapStageWait(wait: StageWait): StagingAdmission<StagingAsk>['waiting'] 
 }
 
 /** Admit FIFO pre-execution I/O staging asks without consuming compute CPU tokens. */
+/** @checkfree */
 export function admitStaging<Ask extends StagingAsk>(
   queue: readonly Ask[],
   freeSlots: number,
   memory: StagingLedger | null = null,
-): StagingAdmission<Ask> {
+): CheckFree<StagingAdmission<Ask>> {
   let list: List<KernelStageAsk> = NIL;
-  for (let i = queue.length - 1; i >= 0; i -= 1) {
+  for (let i: Int32 = (queue.length - 1) | 0; i >= 0; i = (i - 1) | 0) {
     const req = queue[i];
     if (req === undefined) continue;
     list = {

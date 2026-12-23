@@ -1,5 +1,6 @@
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { availableParallelism } from 'node:os';
+import type { CheckFree, NoThrow } from '@smoothbricks/aspects';
 
 const CPUINFO = '/proc/cpuinfo';
 const SYSFS_CPU_DIR = '/sys/devices/system/cpu';
@@ -8,7 +9,8 @@ const SYSFS_CPU_DIR = '/sys/devices/system/cpu';
  * Physical CPU cores described by Linux `/proc/cpuinfo`, excluding SMT/hyperthreads.
  * Returns `null` when the kernel does not report core topology (e.g. minimal ARM64/VM cpuinfo).
  */
-export function parseLinuxPhysicalCores(cpuinfo: string): number | null {
+/** @checkfree */
+export function parseLinuxPhysicalCores(cpuinfo: string): NoThrow<CheckFree<number | null>> {
   const corePairs = new Set<string>();
   const socketCores = new Map<string, number>();
 

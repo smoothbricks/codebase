@@ -1,8 +1,8 @@
+import type { CheckFree, Immutable, Int32, NoThrow, Steady } from '@smoothbricks/aspects';
 /**
  * Single-pass fused pool admission, wide >48-bit surrogate projection, release-once holder accounting,
  * and zero-MemoryModel-allocation queue placement backed by Bend2 `pool-kernel`.
  */
-
 import {
   admit_queue,
   type Ask as KernelAsk,
@@ -36,11 +36,12 @@ import {
   toNonNegInt,
 } from './types.js';
 
-const PLACEMENT_DUMMY_MEM: KernelMemoryModel = { $: 'MemFlat', kib: 0 };
+const PLACEMENT_DUMMY_MEM: Immutable<KernelMemoryModel> = { $: 'MemFlat', kib: 0 };
 
-function toNatList(values: readonly number[]): List<number> {
+/** @checkfree */
+function toNatList(values: readonly number[]): NoThrow<CheckFree<List<number>>> {
   let list: List<number> = NIL;
-  for (let i = values.length - 1; i >= 0; i -= 1) {
+  for (let i: Int32 = (values.length - 1) | 0; i >= 0; i = (i - 1) | 0) {
     const v = values[i];
     if (v === undefined) continue;
     list = { $: 'Con', head: v, tail: list };
@@ -97,7 +98,8 @@ function encodeLocks(
   return { held: heldList, perAsk };
 }
 
-function mapWaitReason(reason: WaitReason): Admission<PoolAsk>['waiting'] {
+/** @checkfree */
+function mapWaitReason(reason: WaitReason): NoThrow<CheckFree<Steady<Admission<PoolAsk>['waiting']>>> {
   switch (reason.$) {
     case 'WaitNone':
       return null;
@@ -278,6 +280,7 @@ function admitWideViaKernel<Ask extends PoolAsk>(
  * Fuses exact 48-bit bounds checking, lock detection, and `List<KernelAsk>` construction into a
  * single zero-BigInt, zero-Map pass on lock-free queues.
  */
+/** @checkfree */
 export function admitKib<Ask extends PoolAsk>(
   queue: readonly Ask[],
   available: number,
@@ -378,6 +381,7 @@ export function admitKib<Ask extends PoolAsk>(
 }
 
 /** CPU + memory + lock-set pool admission via the proven `admit_queue` kernel. */
+/** @checkfree */
 export function admit<Ask extends PoolAsk>(
   queue: readonly Ask[],
   available: number,
@@ -390,6 +394,7 @@ export function admit<Ask extends PoolAsk>(
 }
 
 /** Work-conserving `WaitMemory` backfill admission (`allowBackfill = true`; `WaitAlone` remains exclusive). */
+/** @checkfree */
 export function admitBackfill<Ask extends PoolAsk>(
   queue: readonly Ask[],
   available: number,
@@ -403,6 +408,7 @@ export function admitBackfill<Ask extends PoolAsk>(
 /**
  * Release a single holder at most once via the proven `release_holder` kernel.
  */
+/** @checkfree */
 export function releaseHeldGrant(
   id: number,
   free: number,

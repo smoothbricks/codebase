@@ -1,3 +1,4 @@
+import type { Acyclic, CheckFree, Steady } from '@smoothbricks/aspects';
 import { cpu_progress_threshold_ms, cpu_sample_interval_ms } from './sizing-kernel.js';
 
 /**
@@ -18,7 +19,7 @@ export type CpuMs = number & { readonly __unit?: 'cpu-ms' };
 /** Wall-clock slack (microseconds) when classifying a newly spawned process against the prior snapshot's wall time. */
 const NEW_PROCESS_SLACK_US = 1_000_000;
 
-export interface TreeCpuEntry {
+export interface TreeCpuEntry extends Acyclic {
   readonly pid: number;
   readonly startedUs: number;
   readonly cpuNs: bigint;
@@ -30,7 +31,7 @@ export interface TreeCpuSnapshot {
   readonly processes: ReadonlyMap<number, TreeCpuEntry>;
 }
 
-export interface CpuProgressReading {
+export interface CpuProgressReading extends Acyclic {
   readonly progressed: boolean;
   readonly gainedMs: CpuMs;
   readonly thresholdMs: CpuMs;
@@ -38,12 +39,14 @@ export interface CpuProgressReading {
 }
 
 /** Sampling cadence for an idle bound: one quarter of `idleMs`, clamped to `[250 ms, 15 s]`. */
-export function cpuSampleIntervalMs(idleMs: AwakeMs): AwakeMs {
+/** @checkfree */
+export function cpuSampleIntervalMs(idleMs: AwakeMs): CheckFree<Steady<AwakeMs>> {
   return cpu_sample_interval_ms(Math.max(0, Math.floor(idleMs)));
 }
 
 /** Least total process-tree CPU time (ms) over `elapsedAwakeMs` that proves active CPU progress. */
-export function cpuProgressThresholdMs(elapsedAwakeMs: AwakeMs): CpuMs {
+/** @checkfree */
+export function cpuProgressThresholdMs(elapsedAwakeMs: AwakeMs): CheckFree<Steady<CpuMs>> {
   return cpu_progress_threshold_ms(Math.max(0, elapsedAwakeMs));
 }
 
@@ -55,7 +58,8 @@ export function cpuProgressThresholdMs(elapsedAwakeMs: AwakeMs): CpuMs {
  *   `before.sampledAtWallUs` (within `NEW_PROCESS_SLACK_US`) contributes its accumulated CPU time.
  * - Zero or negative awake elapsed time never proves progress (protects against host-sleep edge cases).
  */
-export function measureTreeCpuProgress(before: TreeCpuSnapshot, after: TreeCpuSnapshot): CpuProgressReading {
+/** @checkfree */
+export function measureTreeCpuProgress(before: TreeCpuSnapshot, after: TreeCpuSnapshot): CheckFree<CpuProgressReading> {
   const elapsedAwakeMs = Math.max(0, after.sampledAtAwakeMs - before.sampledAtAwakeMs);
   const thresholdMs = cpuProgressThresholdMs(elapsedAwakeMs);
   if (elapsedAwakeMs <= 0) {
