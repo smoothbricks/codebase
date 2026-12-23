@@ -1,7 +1,7 @@
 // Go List runtime, ADT interface/struct definitions, and top-level function loop shells.
 import { adtCtors } from '../../phases/frontend.js';
 import { type Program, type TcoCtx, tyName } from '../../phases/ir.js';
-import { goReads, goStmt, resetGoUnpackSeq } from './emit-expr-stmt.js';
+import { goExpr, goReads, goStmt, resetGoUnpackSeq } from './emit-expr-stmt.js';
 import { goCtorName, goName, goNatHelpers, goTy, goU32Helpers } from './names-and-helpers.js';
 
 export function goData(p: Program): string {
@@ -29,12 +29,21 @@ ${goNatHelpers(p.natOps)}${goU32Helpers(p.u32Ops)}`;
   for (const f of p.fns) {
     const used = new Set<string>();
     goReads(f.body, used, f);
+    if (f.tailRecursive && f.additiveAcc?.initExpr !== undefined) {
+      goReads({ k: 'ret', e: f.additiveAcc.initExpr }, used, f);
+    }
     const sig = `func ${goName('Fn', f.name)}(${f.params.map((x) => `${x.name} ${goTy(x.ty)}`).join(', ')}) ${goTy(f.ret)}`;
     if (f.tailRecursive) {
       const tcoParams = f.additiveAcc !== undefined ? [...f.params, f.additiveAcc] : f.params;
       const accDecl =
         f.additiveAcc !== undefined
-          ? `\tvar ${f.additiveAcc.name} ${goTy(f.additiveAcc.ty)} = ${f.additiveAcc.ty.k === 'u32' ? (f.additiveAcc.init ?? 0) >>> 0 : (f.additiveAcc.init ?? 0)}\n`
+          ? `\tvar ${f.additiveAcc.name} ${goTy(f.additiveAcc.ty)} = ${
+              f.additiveAcc.initExpr !== undefined
+                ? goExpr(f.additiveAcc.initExpr)
+                : f.additiveAcc.ty.k === 'u32'
+                  ? (f.additiveAcc.init ?? 0) >>> 0
+                  : (f.additiveAcc.init ?? 0)
+            }\n`
           : '';
       const tco: TcoCtx = { name: f.name, params: tcoParams };
       out += `\n${sig} {\n${accDecl}tail:\n\tfor {\n${goStmt(f.body, used, '\t\t', tco)}\t}\n}\n`;

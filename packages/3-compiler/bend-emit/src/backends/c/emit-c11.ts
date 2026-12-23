@@ -294,7 +294,7 @@ ${initLines}
     return parts.length === 0 ? 'void' : parts.join(', ');
   };
 
-  const { cStmt, didUseUnreachable } = createCExprStmtEmitter({
+  const { cExpr, cStmt, didUseUnreachable } = createCExprStmtEmitter({
     prefix,
     useArena,
     layoutMap,
@@ -336,6 +336,9 @@ ${initLines}
         : null;
     const used = new Set<string>();
     collectUsedVars(f.body, used, tco);
+    if (f.tailRecursive && f.additiveAcc?.initExpr !== undefined) {
+      collectUsedVars({ k: 'ret', e: f.additiveAcc.initExpr }, used, null);
+    }
     const unusedSilencers = [
       ...(useArena ? ['  (void)bend_arena;\n'] : []),
       ...f.params.filter((p) => !used.has(p.name)).map((p) => `  (void)${cVar(p.name)};\n`),
@@ -345,7 +348,13 @@ ${initLines}
     if (f.tailRecursive && tco !== null) {
       const accInit =
         f.additiveAcc !== undefined
-          ? `  ${cTy(f.additiveAcc.ty)} ${cVar(f.additiveAcc.name)} = ${f.additiveAcc.ty.k === 'u32' ? `UINT32_C(${(f.additiveAcc.init ?? 0) >>> 0})` : `UINT64_C(${f.additiveAcc.init ?? 0})`};\n`
+          ? `  ${cTy(f.additiveAcc.ty)} ${cVar(f.additiveAcc.name)} = ${
+              f.additiveAcc.initExpr !== undefined
+                ? cExpr(f.additiveAcc.initExpr)
+                : f.additiveAcc.ty.k === 'u32'
+                  ? `UINT32_C(${(f.additiveAcc.init ?? 0) >>> 0})`
+                  : `UINT64_C(${f.additiveAcc.init ?? 0})`
+            };\n`
           : '';
       fnDefs.push(
         `${linkage}${sigLine} {\n${unusedSilencers}${accInit}  for (;;) {\n${cStmt(f.body, f.ret, used, '    ', tco)}  }\n}`,

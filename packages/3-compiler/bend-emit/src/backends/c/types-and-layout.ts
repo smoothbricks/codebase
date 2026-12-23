@@ -63,7 +63,7 @@ export type CFn = {
   recursive: boolean;
   tailRecursive: boolean;
   trmc?: boolean;
-  additiveAcc?: CParam & { init?: number };
+  additiveAcc?: CParam & { init?: number; initExpr?: CExpr };
 };
 
 export interface CTcoCtx {

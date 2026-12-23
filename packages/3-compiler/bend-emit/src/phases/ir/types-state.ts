@@ -208,7 +208,7 @@ export type Fn = {
   recordTrmc?: RecordTrmcSpec;
   optionTrmc?: OptionTrmcSpec;
   rightFold?: RightFoldSpec;
-  additiveAcc?: { name: string; rawName: string; ty: Ty; init?: number };
+  additiveAcc?: { name: string; rawName: string; ty: Ty; init?: number; initExpr?: Expr };
   gooseBody?: Stmt;
 };
 

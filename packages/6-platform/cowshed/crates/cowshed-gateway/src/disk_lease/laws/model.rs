@@ -1252,7 +1252,7 @@ fn __ro_gate_wait_b<'a>(
                 let tail_1153: &'a List<Wt> = &**t__;
                 let Wt::Wt(__rp_1_0, _f1__, _f2__) = head_1152;
                 let c0__: bool = __ro_mem_n(__rp_1_0, gates_1126);
-                if imp(c0__, clear_1127) {
+                if ((!c0__) || clear_1127) {
                     ws_1125 = tail_1153;
                     clear_1127 = (clear_1127 && c0__);
                     continue;
@@ -1332,10 +1332,8 @@ pub fn young_after(l_1183: Lg, now_1184: u64) -> bool {
     match phase_1191 {
         Ph::PhIdle => return true,
         Ph::PhRun(cls_1196, _f1__, holders_1198) => {
-            return imp(
-                __ro_any_cls(other(cls_1196), &*waiting_1192),
-                __ro_young_b(bound_1190, now_1184, &*holders_1198),
-            );
+            return ((!__ro_any_cls(other(cls_1196), &*waiting_1192))
+                || __ro_young_b(bound_1190, now_1184, &*holders_1198));
         }
     }
 }
@@ -1351,11 +1349,9 @@ pub fn starve_b(a_1223: Lg, b_1224: Lg) -> bool {
                 Ph::PhIdle => return true,
                 Ph::PhRun(cls_1264_m4, meta_1265_m5, _f2__) => {
                     let Mt::Mt(started_1270_m7, members_1271_m8, _f2__) = meta_1265_m5;
-                    return imp(
-                        (((cls_1236 == cls_1264_m4) && (started_1242 == started_1270_m7))
-                            && __ro_any_cls(other(cls_1264_m4), &*waiting_1260_m3)),
-                        (members_1243 == members_1271_m8),
-                    );
+                    return ((!(((cls_1236 == cls_1264_m4) && (started_1242 == started_1270_m7))
+                        && __ro_any_cls(other(cls_1264_m4), &*waiting_1260_m3)))
+                        || (members_1243 == members_1271_m8));
                 }
             }
         }
@@ -1371,7 +1367,7 @@ fn __ro_allgt_b<'a>(k_1333: Cls, m_1334: u64, mut ws_1335: &'a List<Wt>) -> bool
                 let head_1340: Wt = *h__;
                 let tail_1341: &'a List<Wt> = &**t__;
                 let Wt::Wt(__rp_1_0, __rp_1_1, _f2__) = head_1340;
-                if imp((k_1333 == __rp_1_1), (nat_add(m_1334, 1u64) <= __rp_1_0)) {
+                if ((!(k_1333 == __rp_1_1)) || (nat_add(m_1334, 1u64) <= __rp_1_0)) {
                     ws_1335 = tail_1341;
                     continue;
                 } else {

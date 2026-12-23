@@ -585,32 +585,6 @@ pub fn rank(now_1104: u64, bound_1105: u64, u_1106: U) -> u64 {
     }
 }
 
-pub fn is_lt(o_1141: Ord) -> bool {
-    match o_1141 {
-        Ord::KLt => return true,
-        _ => return false,
-    }
-}
-
-pub fn then(o_1207: Ord, p_1208: Ord) -> Ord {
-    match o_1207 {
-        Ord::KEq => return p_1208,
-        _ => return o_1207,
-    }
-}
-
-pub fn cmp(a_1217: u64, b_1218: u64) -> Ord {
-    if (a_1217 == b_1218) {
-        return Ord::KEq;
-    } else {
-        return if (a_1217 < b_1218) {
-            Ord::KLt
-        } else {
-            Ord::KGt
-        };
-    }
-}
-
 pub fn cmp_urgent(a_1211: bool, b_1212: bool) -> Ord {
     if a_1211 {
         return if b_1212 { Ord::KEq } else { Ord::KLt };
@@ -619,125 +593,147 @@ pub fn cmp_urgent(a_1211: bool, b_1212: bool) -> Ord {
     }
 }
 
-pub fn cmp_dl(a_1223: Dl, b_1224: Dl) -> Ord {
-    match a_1223 {
-        Dl::DNone => match b_1224 {
-            Dl::DNone => return Ord::KEq,
-            Dl::DAt(_f0__) => return Ord::KGt,
-        },
-        Dl::DAt(at_1308) => match b_1224 {
-            Dl::DNone => return Ord::KLt,
-            Dl::DAt(at_1310) => return cmp(at_1308, at_1310),
-        },
-    }
-}
-
-pub fn pick_y(now_812: u64, bound_813: u64, x_814: U, r_815: Pick) -> Pick {
-    match r_815 {
-        Pick::PNone => return Pick::PSome(x_814),
-        Pick::PSome(u_1011) => {
-            let __it_0_m1: u64 = rank(now_812, bound_813, x_814);
-            let __it_1_m2: u64 = rank(now_812, bound_813, u_1011);
-            if (__it_0_m1 == __it_1_m2) {
-                let U::U(
-                    __rp_9_0,
-                    _f1__,
-                    __rp_9_2,
-                    __rp_9_3,
-                    __rp_9_4,
-                    __rp_9_5,
-                    __rp_9_6,
-                    __rp_9_7,
-                ) = x_814;
-                if (__rp_9_6 <= now_812) && (bound_813 <= nat_sub(now_812, __rp_9_6)) {
-                    let U::U(
-                        _f0__,
-                        _f1__,
-                        _f2__,
-                        _f3__,
-                        _f4__,
-                        _f5__,
-                        adm_1291_m25,
-                        entry_1292_m26,
-                    ) = u_1011;
-                    let __sp_27: Ord =
-                        then(cmp(__rp_9_6, adm_1291_m25), cmp(__rp_9_7, entry_1292_m26));
-                    return if (__sp_27 == Ord::KLt) {
-                        Pick::PSome(x_814)
-                    } else {
-                        r_815
-                    };
-                } else {
-                    let Ls::Ls(_f0__, _f1__, ld_902_m56) = __rp_9_5;
-                    let U::U(
-                        __hc_81_0,
-                        _f1__,
-                        __hc_81_2,
-                        __hc_81_3,
-                        __hc_81_4,
-                        _f5__,
-                        _f6__,
-                        __hc_81_7,
-                    ) = u_1011;
-                    if ld_902_m56 {
-                        let __sp_70: Ord = cmp(__rp_9_7, __hc_81_7);
-                        return if (__sp_70 == Ord::KLt) {
-                            Pick::PSome(x_814)
-                        } else {
-                            r_815
-                        };
-                    } else {
-                        let __sp_79: Ord = then(
-                            cmp_urgent(__rp_9_2, __hc_81_2),
-                            then(
-                                cmp(__hc_81_3, __rp_9_3),
-                                then(cmp_dl(__rp_9_4, __hc_81_4), cmp(__rp_9_0, __hc_81_0)),
-                            ),
-                        );
-                        return if (__sp_79 == Ord::KLt) {
-                            Pick::PSome(x_814)
-                        } else {
-                            r_815
-                        };
-                    }
-                }
-            } else {
-                return if (__it_0_m1 < __it_1_m2) {
-                    Pick::PSome(x_814)
-                } else {
-                    r_815
-                };
-            }
-        }
-    }
-}
-
 #[inline]
 fn __ro_pick<'a>(mut q_183: &'a List<U>, h_184: &'a Hold, now_185: u64, bound_186: u64) -> Pick {
-    let mut __rf_acc: Vec<U> = Vec::new();
+    let mut __acc__: Pick = Pick::PNone;
     loop {
         match q_183 {
-            List::Nil => {
-                let mut __res: Pick = Pick::PNone;
-                while let Some(__rf_0) = __rf_acc.pop() {
-                    __res = pick_y(now_185, bound_186, __rf_0, __res);
-                }
-                return __res;
-            }
+            List::Nil => return __acc__,
             List::Con(h__, t__) => {
                 let head_584: U = *h__;
                 let tail_585: &'a List<U> = &**t__;
-                let U::U(_f0__, _f1__, _f2__, _f3__, _f4__, __rp_1_5, _f6__, _f7__) = head_584;
+                let U::U(
+                    __rp_1_0,
+                    _f1__,
+                    __rp_1_2,
+                    __rp_1_3,
+                    __rp_1_4,
+                    __rp_1_5,
+                    __rp_1_6,
+                    __rp_1_7,
+                ) = head_584;
                 let Ls::Ls(cn_835_m2, im_836_m3, ld_837_m4) = __rp_1_5;
                 let Hold::Hold(hn_841_m5, hi_842_m6, hl_843_m7) = h_184;
                 if (((!cn_835_m2) || __ro_is_nil(&**hn_841_m5))
                     && (((!im_836_m3) || __ro_is_nil(&**hi_842_m6))
                         && ((!ld_837_m4) || __ro_is_nil(&**hl_843_m7))))
                 {
-                    __rf_acc.push(head_584);
+                    match __acc__ {
+                        Pick::PNone => {
+                            q_183 = tail_585;
+                            __acc__ = Pick::PSome(head_584);
+                            continue;
+                        }
+                        Pick::PSome(__tp_9) => {
+                            let __it_0_m1_m10: u64 = rank(now_185, bound_186, __tp_9);
+                            let __it_1_m2_m11: u64 = rank(now_185, bound_186, head_584);
+                            if (__it_0_m1_m10 == __it_1_m2_m11) {
+                                let U::U(
+                                    __rp_9_0_m13,
+                                    _f1__,
+                                    __rp_9_2_m15,
+                                    __rp_9_3_m16,
+                                    __rp_9_4_m17,
+                                    __rp_9_5_m18,
+                                    __rp_9_6_m19,
+                                    __rp_9_7_m20,
+                                ) = __tp_9;
+                                if (__rp_9_6_m19 <= now_185)
+                                    && (bound_186 <= nat_sub(now_185, __rp_9_6_m19))
+                                {
+                                    if (__rp_9_6_m19 == __rp_1_6) {
+                                        if !(__rp_9_7_m20 < __rp_1_7) {
+                                            __acc__ = Pick::PSome(head_584);
+                                        }
+                                        q_183 = tail_585;
+                                        continue;
+                                    } else if !(__rp_9_6_m19 < __rp_1_6) {
+                                        __acc__ = Pick::PSome(head_584);
+                                    }
+                                    q_183 = tail_585;
+                                    continue;
+                                } else {
+                                    let Ls::Ls(_f0__, _f1__, ld_902_m91_m58) = __rp_9_5_m18;
+                                    if ld_902_m91_m58 {
+                                        if !(__rp_9_7_m20 < __rp_1_7) {
+                                            __acc__ = Pick::PSome(head_584);
+                                        }
+                                        q_183 = tail_585;
+                                        continue;
+                                    } else {
+                                        let __eo_117_m68_m184: Ord =
+                                            cmp_urgent(__rp_9_2_m15, __rp_1_2);
+                                        match __eo_117_m68_m184 {
+                                            Ord::KLt => {
+                                                q_183 = tail_585;
+                                                continue;
+                                            }
+                                            Ord::KEq => {
+                                                if (__rp_1_3 == __rp_9_3_m16) {
+                                                    match __rp_9_4_m17 {
+                                                        Dl::DNone => match __rp_1_4 {
+                                                            Dl::DNone => {
+                                                                if !(__rp_9_0_m13 < __rp_1_0) {
+                                                                    __acc__ = Pick::PSome(head_584);
+                                                                }
+                                                                q_183 = tail_585;
+                                                                continue;
+                                                            }
+                                                            Dl::DAt(_f0__) => {
+                                                                q_183 = tail_585;
+                                                                __acc__ = Pick::PSome(head_584);
+                                                                continue;
+                                                            }
+                                                        },
+                                                        Dl::DAt(at_1308_m125_m136_m70_m186) => {
+                                                            match __rp_1_4 {
+                                                                Dl::DNone => {
+                                                                    q_183 = tail_585;
+                                                                    continue;
+                                                                }
+                                                                Dl::DAt(
+                                                                    at_1310_m126_m137_m71_m187,
+                                                                ) => {
+                                                                    if (at_1308_m125_m136_m70_m186 == at_1310_m126_m137_m71_m187) {
+                                    if !((__rp_9_0_m13 < __rp_1_0)) {
+                                      __acc__ = Pick::PSome(head_584);
+                                    }
+                                    q_183 = tail_585;
+                                    continue;
+                                  } else if !((at_1308_m125_m136_m70_m186 < at_1310_m126_m137_m71_m187)) {
+                                    __acc__ = Pick::PSome(head_584);
+                                  }
+                                                                    q_183 = tail_585;
+                                                                    continue;
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                } else if !(__rp_1_3 < __rp_9_3_m16) {
+                                                    __acc__ = Pick::PSome(head_584);
+                                                }
+                                                q_183 = tail_585;
+                                                continue;
+                                            }
+                                            Ord::KGt => {
+                                                q_183 = tail_585;
+                                                __acc__ = Pick::PSome(head_584);
+                                                continue;
+                                            }
+                                        }
+                                    }
+                                }
+                            } else if !(__it_0_m1_m10 < __it_1_m2_m11) {
+                                __acc__ = Pick::PSome(head_584);
+                            }
+                            q_183 = tail_585;
+                            continue;
+                        }
+                    }
+                } else {
+                    q_183 = tail_585;
+                    continue;
                 }
-                q_183 = tail_585;
-                continue;
             }
         }
     }

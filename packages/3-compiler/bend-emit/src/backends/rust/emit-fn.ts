@@ -15,6 +15,7 @@ import {
   type RsTcoCtx,
   rsTy,
 } from './analysis.js';
+import { rsExpr } from './emit-expr.js';
 import { rsStmt } from './emit-stmt.js';
 import { rsTcoCtxForFn } from './types.js';
 
@@ -166,6 +167,10 @@ function rsEmitSingleFnBody(f: Fn, rawRoSlots: ReadonlySet<number>, splitRoWorke
       loopOwnedParams.add(x.name);
     }
   });
+  if (f.tailRecursive && f.additiveAcc !== undefined) {
+    loopOwnedParams.add(f.additiveAcc.name);
+    mutatedParams.add(f.additiveAcc.name);
+  }
 
   const loopScope: RsScope = {
     ownedVars: loopOwnedParams,
@@ -196,6 +201,9 @@ function rsEmitSingleFnBody(f: Fn, rawRoSlots: ReadonlySet<number>, splitRoWorke
       if (roSlots.has(idx) || refCursorSlots.has(idx) || rsIsCopyTy(x.ty)) return;
       if (rsCountVarUsesStmt(f.body, x.name, tco, true) === 1) m.add(x.name);
     });
+    if (f.additiveAcc !== undefined && !rsIsCopyTy(f.additiveAcc.ty)) {
+      if (rsCountVarUsesStmt(f.body, f.additiveAcc.name, tco, true) === 1) m.add(f.additiveAcc.name);
+    }
     return m;
   };
   const fmtParamType = (idx: number, ty: Fn['params'][number]['ty']): string => {
@@ -246,7 +254,13 @@ function rsEmitSingleFnBody(f: Fn, rawRoSlots: ReadonlySet<number>, splitRoWorke
     const tcoParams = f.additiveAcc !== undefined ? [...f.params, f.additiveAcc] : f.params;
     const accDecl =
       f.additiveAcc !== undefined
-        ? `  let mut ${f.additiveAcc.name}: ${rsTy(f.additiveAcc.ty)} = ${f.additiveAcc.ty.k === 'u32' ? `${(f.additiveAcc.init ?? 0) >>> 0}u32` : `${f.additiveAcc.init ?? 0}u64`};\n`
+        ? `  let mut ${f.additiveAcc.name}: ${rsTy(f.additiveAcc.ty)} = ${
+            f.additiveAcc.initExpr !== undefined
+              ? rsExpr(f.additiveAcc.initExpr, new Set(), new Map(), loopScope)
+              : f.additiveAcc.ty.k === 'u32'
+                ? `${(f.additiveAcc.init ?? 0) >>> 0}u32`
+                : `${f.additiveAcc.init ?? 0}u64`
+          };\n`
         : '';
     const tco: RsTcoCtx = { name: f.name, params: tcoParams };
     return `${fnHeader(fmtLoopParams())} {\n${inlineRoRebinds}${refCursorRebinds}${accDecl}  loop {\n${rsStmt(f.body, '    ', tco, calcLoopMoves(tco), loopScope)}  }\n}\n`;

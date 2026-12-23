@@ -355,7 +355,7 @@ export function stmtStructEq(a: Stmt, b: Stmt): boolean {
   return stmtAlphaEq(a, b, new Map(), new Map(), 0);
 }
 
-const TEMP_PREFIX_UID_RE = /^__(?:rp|sp|ca|bc|it|m[alctfnzsp])_(\d+)(?:_|$)/;
+const TEMP_PREFIX_UID_RE = /^__[a-z]+_(\d+)(?:_|$)/;
 const TEMP_SUFFIX_UID_RE = /_m(\d+)$/;
 
 export function nextTempUidForFn(f: Fn): number {

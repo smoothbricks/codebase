@@ -212,11 +212,8 @@ export function emitSts(
     const varMaxBounds = initialFnVarBounds(f);
     if (f.tailRecursive) {
       const tcoParams = f.additiveAcc !== undefined ? [...f.params, f.additiveAcc] : f.params;
-      const accDecl =
-        f.additiveAcc !== undefined
-          ? `  let ${f.additiveAcc.name}: ${stsTy(f.additiveAcc.ty, tyCtx)} = ${f.additiveAcc.ty.k === 'u32' ? (f.additiveAcc.init ?? 0) >>> 0 : (f.additiveAcc.init ?? 0)};\n`
-          : '';
-      if (f.additiveAcc !== undefined) {
+      const isScalarAcc = f.additiveAcc !== undefined && (f.additiveAcc.ty.k === 'nat' || f.additiveAcc.ty.k === 'u32');
+      if (f.additiveAcc !== undefined && isScalarAcc) {
         varMaxBounds.set(
           f.additiveAcc.name,
           f.additiveAcc.ty.k === 'u32' || natRepr === 'u32' ? 0xffffffff : MAX_SAFE_NAT,
@@ -232,7 +229,7 @@ export function emitSts(
         nullaryEqRules,
         u32VarMap: new Map(),
         knownU32Vars: new Set(
-          f.additiveAcc !== undefined && (f.additiveAcc.ty.k === 'u32' || natRepr === 'u32')
+          f.additiveAcc !== undefined && isScalarAcc && (f.additiveAcc.ty.k === 'u32' || natRepr === 'u32')
             ? [f.additiveAcc.name]
             : [],
         ),
@@ -240,6 +237,16 @@ export function emitSts(
         letEnv: new Map(),
         used: usedHelpers,
       };
+      const accDecl =
+        f.additiveAcc !== undefined
+          ? `  let ${f.additiveAcc.name}: ${stsTy(f.additiveAcc.ty, tyCtx)} = ${
+              f.additiveAcc.initExpr !== undefined
+                ? stsExpr(f.additiveAcc.initExpr, tcoCtx)
+                : f.additiveAcc.ty.k === 'u32'
+                  ? (f.additiveAcc.init ?? 0) >>> 0
+                  : (f.additiveAcc.init ?? 0)
+            };\n`
+          : '';
       fnOut += `\n${checkFreeDoc}${exp}function ${id(f.name)}(${paramsStr}): ${retTy} {\n${accDecl}  tail: for (;;) {\n${stsStmt(f.body, '    ', tco, tcoCtx)}  }\n}\n`;
     } else {
       const varUses = new Map<string, number>();

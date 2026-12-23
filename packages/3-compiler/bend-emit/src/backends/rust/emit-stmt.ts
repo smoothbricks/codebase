@@ -139,9 +139,50 @@ export function rsStmt(
       const tLines = tCode.slice(0, -1).split('\n');
       const fLines = fBodyCode.slice(0, -1).split('\n');
       const sharedTail: string[] = [];
+      const extractIdents = (text: string): Set<string> => {
+        const out = new Set<string>();
+        const matches = text.match(/[A-Za-z_][A-Za-z0-9_]*/g);
+        if (matches !== null) {
+          for (const m of matches) out.add(m);
+        }
+        return out;
+      };
       while (tLines.length > 0 && fLines.length > 0) {
-        const tl = tLines[tLines.length - 1];
-        const fl = fLines[fLines.length - 1];
+        let tl = tLines[tLines.length - 1];
+        let fl = fLines[fLines.length - 1];
+        if (tl !== fl && tLines[0] !== undefined && tLines[0] === fLines[0] && tLines[0].startsWith(armPrefix)) {
+          const headStmt = tLines[0].slice(armPrefix.length);
+          if (
+            !headStmt.includes('{') &&
+            !headStmt.includes('}') &&
+            !headStmt.startsWith('let ') &&
+            headStmt.includes(' = ') &&
+            headStmt.endsWith(';')
+          ) {
+            const restText = [...tLines.slice(1), ...fLines.slice(1)].join('\n');
+            if (!/\b(return|continue|break)\b/.test(restText)) {
+              const headIds = extractIdents(headStmt);
+              const restIds = extractIdents(restText);
+              let disjoint = true;
+              for (const idTok of headIds) {
+                if (restIds.has(idTok)) {
+                  disjoint = false;
+                  break;
+                }
+              }
+              if (disjoint) {
+                const movedT = tLines.shift();
+                const movedF = fLines.shift();
+                if (movedT !== undefined && movedF !== undefined) {
+                  tLines.push(movedT);
+                  fLines.push(movedF);
+                  tl = tLines[tLines.length - 1];
+                  fl = fLines[fLines.length - 1];
+                }
+              }
+            }
+          }
+        }
         if (tl === undefined || tl !== fl || !tl.startsWith(armPrefix)) break;
         const stmtBody = tl.slice(armPrefix.length);
         if (

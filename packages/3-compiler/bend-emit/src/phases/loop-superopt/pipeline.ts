@@ -15,6 +15,7 @@ import {
   tryPromoteAdditiveTailRec,
   tryPromoteAdtAdditiveTailRec,
   tryPromoteAssociativeMonoidTailRec,
+  tryPromoteOptionTournamentTailRec,
 } from './additive-monoid.js';
 import { detectDiffListPrefixHelpers, inlineDiffListTailCallsForTrma, isSelfTrmc, lowerListOp } from './diff-list.js';
 import {
@@ -168,7 +169,8 @@ export function lower(order: readonly Fn[]): Fn[] {
     const withTco = { ...f, tailRecursive: isSelfTailRecursive(f) };
     const promotedAdd = tryPromoteAdditiveTailRec(withTco);
     const promotedScalar = tryPromoteAssociativeMonoidTailRec(postHoistMap, promotedAdd);
-    const promoted = tryPromoteAdtAdditiveTailRec(bumpHelpers, promotedScalar);
+    const promotedAdt = tryPromoteAdtAdditiveTailRec(bumpHelpers, promotedScalar);
+    const promoted = tryPromoteOptionTournamentTailRec(postHoistMap, recAdts, promotedAdt);
     if (isSelfTrmc(promoted)) {
       promotedFns.push({ ...promoted, trmc: true });
       continue;

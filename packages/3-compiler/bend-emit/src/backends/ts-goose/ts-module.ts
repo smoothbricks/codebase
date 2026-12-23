@@ -133,7 +133,13 @@ export function emitTs(p: Program, module: string | null = null): string {
       const tcoParams = f.additiveAcc !== undefined ? [...f.params, f.additiveAcc] : f.params;
       const accDecl =
         f.additiveAcc !== undefined
-          ? `  let ${f.additiveAcc.name}: ${tsTy(f.additiveAcc.ty)} = ${f.additiveAcc.ty.k === 'u32' ? (f.additiveAcc.init ?? 0) >>> 0 : (f.additiveAcc.init ?? 0)};\n`
+          ? `  let ${f.additiveAcc.name}: ${tsTy(f.additiveAcc.ty)} = ${
+              f.additiveAcc.initExpr !== undefined
+                ? tsExpr(f.additiveAcc.initExpr)
+                : f.additiveAcc.ty.k === 'u32'
+                  ? (f.additiveAcc.init ?? 0) >>> 0
+                  : (f.additiveAcc.init ?? 0)
+            };\n`
           : '';
       const tco: TcoCtx = { name: f.name, params: tcoParams };
       o += `\nexport function ${id(f.name)}(${f.params.map((x) => `${x.name}: ${tsTy(x.ty)}`).join(', ')}): ${tsTy(f.ret)} {\n${accDecl}  tail: for (;;) {\n${tsStmt(f.body, '    ', tco)}  }\n}\n`;

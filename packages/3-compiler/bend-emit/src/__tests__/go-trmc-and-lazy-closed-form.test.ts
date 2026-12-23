@@ -313,7 +313,7 @@ def pick_min_id(xs):
 
     // Go parenthesizes nullary ctor literals in comparisons, types Right-Fold __res as interface, and uses evalLaw_*.
     expect(goEm.source).toContain('(Ctor_KLt{})');
-    expect(goEm.source).toContain('var __res Type_Pick =');
+    expect(goEm.source).toContain('var __acc__ Type_Pick = Ctor_PNone{}');
     expect(goEm.source).toContain('func evalLaw_mirror_state_id(');
     expect(goEm.source).toContain('func eqType_BoxedState(');
 
@@ -514,5 +514,237 @@ def fold_self_law(xs, req, allow, scale, bias):
     const st = tsLoaded.check_fold_self_law_definedness();
     expect(st.passed).toBe(true);
     expect(st.tested).toBeGreaterThan(80);
+  });
+});
+
+test('Wave 68: Option-Tournament O(1)-stack Left-Fold, lazy Ord then/cmp fusion, nested monoid chains, and multi-field ADT bumps', async () => {
+  await withTempDir(async (dir) => {
+    const file = join(dir, 'wave68.bend');
+    writeFileSync(
+      file,
+      `import Base
+
+type Ord is Data:
+  KLt{}
+  KEq{}
+  KGt{}
+
+type Job is Data:
+  Job{id: Nat, prio: Nat, urgent: Bool, seq: Nat}
+
+type PickJob is Data:
+  JNone{}
+  JSome{j: Job}
+
+type TaggedCount is Data:
+  TMiss{}
+  THit{tag: U32, count: U32}
+
+def cmp_n(a: Nat, b: Nat) -> Ord:
+  match a b:
+    case 0n 0n:
+      KEq{}
+    case 0n 1n+q:
+      KLt{}
+    case 1n+p 0n:
+      KGt{}
+    case 1n+p 1n+q:
+      cmp_n(p, q)
+
+def cmp_urg(a: Bool, b: Bool) -> Ord:
+  match a b:
+    case True{} True{}:
+      KEq{}
+    case True{} False{}:
+      KLt{}
+    case False{} True{}:
+      KGt{}
+    case False{} False{}:
+      KEq{}
+
+def then_ord(o: Ord, p: Ord) -> Ord:
+  match o:
+    case KEq{}:
+      p
+    case KLt{}:
+      KLt{}
+    case KGt{}:
+      KGt{}
+
+def is_ord_lt(o: Ord) -> Bool:
+  match o:
+    case KLt{}:
+      True{}
+    case KEq{}:
+      False{}
+    case KGt{}:
+      False{}
+
+def job_lt(a: Job, b: Job) -> Bool:
+  match a b:
+    case Job{ia, pa, ua, sa} Job{ib, pb, ub, sb}:
+      is_ord_lt(then_ord(cmp_urg(ua, ub), then_ord(cmp_n(pa, pb), cmp_n(sa, sb))))
+
+def pick_lt(x: Job, y: Job, b: Bool) -> PickJob:
+  match b:
+    case True{}:
+      JSome{x}
+    case False{}:
+      JSome{y}
+
+def step_best(+x: Job, r: PickJob) -> PickJob:
+  match r:
+    case JNone{}:
+      JSome{x}
+    case JSome{+y}:
+      pick_lt(x, y, job_lt(x, y))
+
+def best_job(xs: +List<Job>) -> PickJob:
+  match xs:
+    case []:
+      JNone{}
+    case +h<>t:
+      step_best(h, best_job(t))
+
+def job_prio(x: Job) -> Nat:
+  match x:
+    case Job{ix, px, ux, sx}:
+      px
+
+def step_non_assoc(+x: Job, r: PickJob) -> PickJob:
+  match r:
+    case JNone{}:
+      JSome{x}
+    case JSome{y}:
+      pick_lt(x, y, is_ord_lt(cmp_n(job_prio(x), 3n)))
+
+def bad_fold(xs: +List<Job>) -> PickJob:
+  match xs:
+    case []:
+      JNone{}
+    case +h<>t:
+      step_non_assoc(h, bad_fold(t))
+
+def nested_add_u32(xs: +List<U32>) -> U32:
+  match xs:
+    case []:
+      0
+    case h<>t:
+      U32.add(h, U32.inc(U32.add(2, nested_add_u32(t))))
+
+def nested_xor_u32(xs: +List<U32>) -> U32:
+  match xs:
+    case []:
+      0
+    case h<>t:
+      U32.xor(h, U32.xor(7, nested_xor_u32(t)))
+
+def bump_tagged(r: TaggedCount) -> TaggedCount:
+  match r:
+    case TMiss{}:
+      TMiss{}
+    case THit{tag, count}:
+      THit{tag, U32.inc(count)}
+
+def count_tagged.step(z: Bool, r: TaggedCount) -> TaggedCount:
+  match z:
+    case True{}:
+      TMiss{}
+    case False{}:
+      bump_tagged(r)
+
+def count_tagged(xs: +List<U32>, +target: U32) -> TaggedCount:
+  match xs:
+    case []:
+      THit{target, 0}
+    case h<>t:
+      count_tagged.step(U32.is_eq(h, 0), count_tagged(t, target))
+
+law best_self_law:
+  for +xs: +List<Job>
+  {best_job(xs) == best_job(xs) : PickJob}
+
+def best_self_law(xs):
+  {==}
+`,
+    );
+
+    const book = await checkBendFile(file);
+    const common = {
+      functions: ['best_job', 'bad_fold', 'nested_add_u32', 'nested_xor_u32', 'count_tagged'],
+      laws: ['best_self_law'],
+      cap: 40,
+      properties: 64,
+    };
+    const rsEm = book.emit({ ...common, target: { kind: 'rust-module', modelName: 'wave68', flags: [] } });
+    const tsEm = book.emit({ ...common, target: { kind: 'ts-module', modelName: 'wave68', flags: [] } });
+    const goEm = book.emit({ ...common, target: { kind: 'go-module', modelName: 'wave68', flags: [] } });
+    const stsEm = book.emit({ ...common, target: { kind: 'sts-module', modelName: 'wave68', flags: [] } });
+    if (rsEm.kind !== 'module' || tsEm.kind !== 'module' || goEm.kind !== 'module' || stsEm.kind !== 'module') {
+      throw new Error('expected module outputs');
+    }
+
+    expect(rsEm.source).toContain('let mut __acc__: PickJob = PickJob::JNone;');
+    expect(rsEm.source).not.toContain('pub fn then_ord(');
+    expect(tsEm.source).not.toContain('__Rf_best_job');
+    expect(goEm.source).toContain('var __acc__ Type_PickJob = Ctor_JNone{}');
+    expect(goEm.source).toContain('var __res Type_PickJob = Ctor_JNone{}');
+    expect(stsEm.source).not.toContain('__Rf_best_job');
+
+    const badFoldStart = rsEm.source.indexOf('pub fn bad_fold(');
+    expect(badFoldStart).toBeGreaterThan(0);
+    const badFoldRs = rsEm.source.slice(badFoldStart, rsEm.source.indexOf('\npub fn law_best_self_law'));
+    expect(badFoldRs).toContain('__rf_acc');
+    expect(badFoldRs).not.toContain('let mut __acc__: PickJob');
+
+    const tsPath = join(dir, 'wave68_mod.ts');
+    writeFileSync(tsPath, tsEm.source);
+    type JobVal = {
+      readonly $: 'Job';
+      readonly id: number;
+      readonly prio: number;
+      readonly urgent: boolean;
+      readonly seq: number;
+    };
+    type PickJobVal = { readonly $: 'JNone' } | { readonly $: 'JSome'; readonly j: JobVal };
+    type TaggedVal = { readonly $: 'TMiss' } | { readonly $: 'THit'; readonly tag: number; readonly count: number };
+    type ModList<T> = { readonly $: 'Nil' } | { readonly $: 'Con'; readonly head: T; readonly tail: ModList<T> };
+    const mod: {
+      readonly best_job: (xs: ModList<JobVal>) => PickJobVal;
+      readonly nested_add_u32: (xs: ModList<number>) => number;
+      readonly nested_xor_u32: (xs: ModList<number>) => number;
+      readonly count_tagged: (xs: ModList<number>, target: number) => TaggedVal;
+      readonly check_best_self_law_definedness: () => { readonly passed: boolean; readonly tested: number };
+    } = await import(tsPath);
+
+    const jobs: ModList<JobVal> = {
+      $: 'Con',
+      head: { $: 'Job', id: 100, prio: 5, urgent: true, seq: 1 },
+      tail: {
+        $: 'Con',
+        head: { $: 'Job', id: 200, prio: 5, urgent: true, seq: 1 },
+        tail: {
+          $: 'Con',
+          head: { $: 'Job', id: 300, prio: 9, urgent: false, seq: 0 },
+          tail: { $: 'Nil' },
+        },
+      },
+    };
+    expect(mod.best_job(jobs)).toEqual({
+      $: 'JSome',
+      j: { $: 'Job', id: 200, prio: 5, urgent: true, seq: 1 },
+    });
+
+    const u32List: ModList<number> = {
+      $: 'Con',
+      head: 10,
+      tail: { $: 'Con', head: 20, tail: { $: 'Nil' } },
+    };
+    expect(mod.nested_add_u32(u32List)).toBe(36);
+    expect(mod.nested_xor_u32(u32List)).toBe(30);
+    expect(mod.count_tagged(u32List, 42)).toEqual({ $: 'THit', tag: 42, count: 2 });
+
+    const st = mod.check_best_self_law_definedness();
+    expect(st.passed).toBe(true);
   });
 });

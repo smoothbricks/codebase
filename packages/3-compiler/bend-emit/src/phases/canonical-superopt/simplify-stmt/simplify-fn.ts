@@ -30,6 +30,11 @@ import {
 } from './bool-sinking.js';
 import { hoistCommonSingleCtorArmMatches } from './common-arm-hoist.js';
 import {
+  tryCollapseTrichotomousBoolIf,
+  tryLiftNestedEnumPredCall,
+  trySpliceNullaryEnumCallMatch,
+} from './enum-sinking.js';
+import {
   canonicalizeMatchDefaults,
   type EtaCtorRule,
   etaReduceExpr,
@@ -114,6 +119,7 @@ export function simplifyCanonicalFn(f: Fn, fns?: ReadonlyMap<string, Fn>): Fn {
     eta: ReadonlyMap<string, EtaCtorRule>,
     active: ReadonlySet<string>,
     rel: RelContext,
+    enumDepth = 0,
   ): Stmt => {
     const s: Stmt = rawStmt.k === 'match' ? canonicalizeMatchDefaults(rawStmt) : rawStmt;
     switch (s.k) {
@@ -121,6 +127,10 @@ export function simplifyCanonicalFn(f: Fn, fns?: ReadonlyMap<string, Fn>): Fn {
         return s;
       case 'ret': {
         const pre = etaReduceExpr(s.e, eta);
+        if (enumDepth < 8) {
+          const liftedRet = tryLiftNestedEnumPredCall(f, pre, (pe) => ({ k: 'ret', e: pe }), fns, uid);
+          if (liftedRet !== null) return simp(liftedRet, known, eta, active, rel, enumDepth);
+        }
         if (pre.k === 'call' && (!f.recursive || !pre.args.some((a) => exprCalls(a, f.name)))) {
           const sp = trySpecializeKnownCtorCall(active, pre, known, fns, uid);
           if (sp !== null) {
@@ -139,6 +149,10 @@ export function simplifyCanonicalFn(f: Fn, fns?: ReadonlyMap<string, Fn>): Fn {
       }
       case 'let': {
         const preLet = etaReduceExpr(s.e, eta);
+        if (s.ty.k === 'bool' && enumDepth < 8) {
+          const liftedLet = tryLiftNestedEnumPredCall(f, preLet, (pe) => ({ ...s, e: pe }), fns, uid);
+          if (liftedLet !== null) return simp(liftedLet, known, eta, active, rel, enumDepth);
+        }
         if (
           s.ty.k === 'bool' &&
           preLet.k === 'call' &&
@@ -245,6 +259,14 @@ export function simplifyCanonicalFn(f: Fn, fns?: ReadonlyMap<string, Fn>): Fn {
         }
         if (!stmtReadsVar(nextBody, s.n) && isTotalPureExprWithFns(nextE, fns)) {
           return nextBody;
+        }
+        const enumSpliced = trySpliceNullaryEnumCallMatch(f, s.n, s.ty, nextE, nextBody, fns, uid, enumDepth);
+        if (enumSpliced !== null) {
+          return simp(enumSpliced, known, eta, active, rel, enumDepth + 1);
+        }
+        if (s.ty.k === 'bool') {
+          const triCollapsed = tryCollapseTrichotomousBoolIf(s.n, nextE, nextBody, fns);
+          if (triCollapsed !== null) return triCollapsed;
         }
         const sunkGuard = trySinkGuardedDemandLet(s.n, s.ty, nextE, nextBody, fns, uid);
         if (sunkGuard !== null) return sunkGuard;
