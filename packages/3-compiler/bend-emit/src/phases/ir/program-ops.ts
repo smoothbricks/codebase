@@ -167,6 +167,7 @@ export type TcoCtx = {
   name: string;
   params: readonly { name: string; rawName: string; ty: Ty }[];
   trmcElTy?: string;
+  trmcElIrTy?: Ty;
   recordTrmc?: RecordTrmcSpec;
   optionTrmc?: OptionTrmcSpec;
   rightFold?: RightFoldSpec;

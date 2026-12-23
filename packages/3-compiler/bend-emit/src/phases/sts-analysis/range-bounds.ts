@@ -55,6 +55,7 @@ export function stsNatMaxBound(
   e: Expr,
   varBounds: ReadonlyMap<string, number>,
   condRules: ReadonlyMap<string, StsCondInlineRule>,
+  fnReturnBounds?: ReadonlyMap<string, number>,
 ): number {
   switch (e.k) {
     case 'nat':
@@ -77,36 +78,36 @@ export function stsNatMaxBound(
       if (e.op === 'log2') return 31;
       return 32;
     case 'natun':
-      if (e.op === 'double') return 2 * stsNatMaxBound(e.a, varBounds, condRules);
+      if (e.op === 'double') return 2 * stsNatMaxBound(e.a, varBounds, condRules, fnReturnBounds);
       if (e.op === 'tri') {
-        const ba = stsNatMaxBound(e.a, varBounds, condRules);
+        const ba = stsNatMaxBound(e.a, varBounds, condRules, fnReturnBounds);
         return ba <= 1 ? 0 : (ba * (ba - 1)) / 2;
       }
       if (e.op === 'sum_sq') {
-        const ba = stsNatMaxBound(e.a, varBounds, condRules);
+        const ba = stsNatMaxBound(e.a, varBounds, condRules, fnReturnBounds);
         return ba <= 1 ? 0 : ((ba - 1) * ba * (2 * ba - 1)) / 6;
       }
       if (e.op === 'tetra') {
-        const ba = stsNatMaxBound(e.a, varBounds, condRules);
+        const ba = stsNatMaxBound(e.a, varBounds, condRules, fnReturnBounds);
         return ba <= 1 ? 0 : ((ba - 1) * ba * (ba + 1)) / 6;
       }
       if (e.op === 'prefix_xor') {
-        return stsNatMaxBound(e.a, varBounds, condRules);
+        return stsNatMaxBound(e.a, varBounds, condRules, fnReturnBounds);
       }
       if (e.op === 'popcount') return 48;
       if (e.op === 'ctz_z0') return 47;
       if (e.op === 'bit_len') {
-        const ba = stsNatMaxBound(e.a, varBounds, condRules);
+        const ba = stsNatMaxBound(e.a, varBounds, condRules, fnReturnBounds);
         return ba <= 0 ? 0 : Math.min(48, Math.floor(Math.log2(ba)) + 1);
       }
       if (e.op === 'log2') {
-        const ba = stsNatMaxBound(e.a, varBounds, condRules);
+        const ba = stsNatMaxBound(e.a, varBounds, condRules, fnReturnBounds);
         return ba <= 1 ? 0 : Math.min(47, Math.floor(Math.log2(ba)));
       }
       return 64;
     case 'natbin': {
-      const ba = stsNatMaxBound(e.a, varBounds, condRules);
-      const bb = stsNatMaxBound(e.b, varBounds, condRules);
+      const ba = stsNatMaxBound(e.a, varBounds, condRules, fnReturnBounds);
+      const bb = stsNatMaxBound(e.b, varBounds, condRules, fnReturnBounds);
       switch (e.op) {
         case 'add':
           return ba + bb;
@@ -147,11 +148,11 @@ export function stsNatMaxBound(
       const exp = expandStsInlineCall(e, condRules);
       if (exp !== null) {
         return Math.max(
-          stsNatMaxBound(exp.trueExpr, varBounds, condRules),
-          stsNatMaxBound(exp.falseExpr, varBounds, condRules),
+          stsNatMaxBound(exp.trueExpr, varBounds, condRules, fnReturnBounds),
+          stsNatMaxBound(exp.falseExpr, varBounds, condRules, fnReturnBounds),
         );
       }
-      return MAX_SAFE_NAT;
+      return fnReturnBounds?.get(e.f) ?? MAX_SAFE_NAT;
     }
     default:
       return MAX_SAFE_NAT;
@@ -213,22 +214,23 @@ export function refineStsBoundsForCond(
   whenTrue: boolean,
   varBounds: ReadonlyMap<string, number>,
   condRules: ReadonlyMap<string, StsCondInlineRule>,
+  fnReturnBounds?: ReadonlyMap<string, number>,
 ): ReadonlyMap<string, number> {
   const exp = expandStsInlineCall(cond, condRules);
   if (exp !== null) {
     if (exp.trueExpr.k === 'bool' && exp.falseExpr.k === 'bool' && exp.trueExpr.v !== exp.falseExpr.v) {
       const effectiveTrue = exp.trueExpr.v ? whenTrue : !whenTrue;
-      return refineStsBoundsForCond(exp.cond, effectiveTrue, varBounds, condRules);
+      return refineStsBoundsForCond(exp.cond, effectiveTrue, varBounds, condRules, fnReturnBounds);
     }
     if (whenTrue && exp.falseExpr.k === 'bool' && !exp.falseExpr.v) {
       // Logical AND (`a ? b : false` is true => BOTH `a` and `b` are true!)
-      const b1 = refineStsBoundsForCond(exp.cond, true, varBounds, condRules);
-      return refineStsBoundsForCond(exp.trueExpr, true, b1, condRules);
+      const b1 = refineStsBoundsForCond(exp.cond, true, varBounds, condRules, fnReturnBounds);
+      return refineStsBoundsForCond(exp.trueExpr, true, b1, condRules, fnReturnBounds);
     }
     if (!whenTrue && exp.trueExpr.k === 'bool' && exp.trueExpr.v) {
       // Logical OR (`a ? true : b` is false => BOTH `a` and `b` are false!)
-      const b1 = refineStsBoundsForCond(exp.cond, false, varBounds, condRules);
-      return refineStsBoundsForCond(exp.falseExpr, false, b1, condRules);
+      const b1 = refineStsBoundsForCond(exp.cond, false, varBounds, condRules, fnReturnBounds);
+      return refineStsBoundsForCond(exp.falseExpr, false, b1, condRules, fnReturnBounds);
     }
     return varBounds;
   }
@@ -242,7 +244,7 @@ export function refineStsBoundsForCond(
     cur: ReadonlyMap<string, number>,
   ): ReadonlyMap<string, number> => {
     if (lhs.k !== 'var') return cur;
-    const rhsMax = stsNatMaxBound(rhs, cur, condRules);
+    const rhsMax = stsNatMaxBound(rhs, cur, condRules, fnReturnBounds);
     if (!Number.isFinite(rhsMax)) return cur;
     if (op === '<') {
       return rhsMax <= 0 ? clampBoundMap(cur, lhs.n, 0) : clampBoundMap(cur, lhs.n, rhsMax - 1);
@@ -283,33 +285,36 @@ export function stsNatSubtreeMayOverflow(
   e: Expr,
   varBounds: ReadonlyMap<string, number>,
   condRules: ReadonlyMap<string, StsCondInlineRule>,
+  fnReturnBounds?: ReadonlyMap<string, number>,
 ): boolean {
   const exp = expandStsInlineCall(e, condRules);
   if (exp !== null) {
-    if (stsNatSubtreeMayOverflow(exp.cond, varBounds, condRules)) return true;
-    const tB = refineStsBoundsForCond(exp.cond, true, varBounds, condRules);
-    const fB = refineStsBoundsForCond(exp.cond, false, varBounds, condRules);
+    if (stsNatSubtreeMayOverflow(exp.cond, varBounds, condRules, fnReturnBounds)) return true;
+    const tB = refineStsBoundsForCond(exp.cond, true, varBounds, condRules, fnReturnBounds);
+    const fB = refineStsBoundsForCond(exp.cond, false, varBounds, condRules, fnReturnBounds);
     return (
-      stsNatSubtreeMayOverflow(exp.trueExpr, tB, condRules) || stsNatSubtreeMayOverflow(exp.falseExpr, fB, condRules)
+      stsNatSubtreeMayOverflow(exp.trueExpr, tB, condRules, fnReturnBounds) ||
+      stsNatSubtreeMayOverflow(exp.falseExpr, fB, condRules, fnReturnBounds)
     );
   }
   if (e.k === 'natbin' && (e.op === 'add' || e.op === 'mul' || e.op === 'shl' || e.op === 'pow' || e.op === 'geom')) {
-    if (stsNatMaxBound(e, varBounds, condRules) > MAX_SAFE_NAT) return true;
+    if (stsNatMaxBound(e, varBounds, condRules, fnReturnBounds) > MAX_SAFE_NAT) return true;
   }
   if (e.k === 'natun' && (e.op === 'double' || e.op === 'tri' || e.op === 'sum_sq' || e.op === 'tetra')) {
-    if (stsNatMaxBound(e, varBounds, condRules) > MAX_SAFE_NAT) return true;
+    if (stsNatMaxBound(e, varBounds, condRules, fnReturnBounds) > MAX_SAFE_NAT) return true;
   }
-  return children(e).some((c) => stsNatSubtreeMayOverflow(c, varBounds, condRules));
+  return children(e).some((c) => stsNatSubtreeMayOverflow(c, varBounds, condRules, fnReturnBounds));
 }
 
 export function canSingleCheckMonotoneF64(
   root: Expr,
   varBounds: ReadonlyMap<string, number>,
   condRules: ReadonlyMap<string, StsCondInlineRule>,
+  fnReturnBounds?: ReadonlyMap<string, number>,
 ): boolean {
-  if (stsNatMaxBound(root, varBounds, condRules) > Number.MAX_SAFE_INTEGER) return false;
+  if (stsNatMaxBound(root, varBounds, condRules, fnReturnBounds) > Number.MAX_SAFE_INTEGER) return false;
   const check = (e: Expr): boolean => {
-    if (!stsNatSubtreeMayOverflow(e, varBounds, condRules)) return true;
+    if (!stsNatSubtreeMayOverflow(e, varBounds, condRules, fnReturnBounds)) return true;
     if (e.k === 'natbin' && e.op === 'add') return check(e.a) && check(e.b);
     if (e.k === 'natun' && e.op === 'double') return check(e.a);
     if (e.k === 'natbin' && e.op === 'mul') {
@@ -325,6 +330,7 @@ export function canEvalModU32(
   e: Expr,
   varBounds: ReadonlyMap<string, number>,
   condRules: ReadonlyMap<string, StsCondInlineRule>,
+  fnReturnBounds?: ReadonlyMap<string, number>,
 ): boolean {
   switch (e.k) {
     case 'nat':
@@ -335,10 +341,13 @@ export function canEvalModU32(
     case 'u32tonat':
       return e.op === 'to_nat';
     case 'natun':
-      return e.op === 'double' && canEvalModU32(e.a, varBounds, condRules);
+      return e.op === 'double' && canEvalModU32(e.a, varBounds, condRules, fnReturnBounds);
     case 'natbin':
       if (e.op === 'add' || e.op === 'mul') {
-        return canEvalModU32(e.a, varBounds, condRules) && canEvalModU32(e.b, varBounds, condRules);
+        return (
+          canEvalModU32(e.a, varBounds, condRules, fnReturnBounds) &&
+          canEvalModU32(e.b, varBounds, condRules, fnReturnBounds)
+        );
       }
       if (
         e.op === 'min' ||
@@ -349,14 +358,17 @@ export function canEvalModU32(
         e.op === 'bit_xor'
       ) {
         return (
-          stsNatMaxBound(e.a, varBounds, condRules) <= 0xffffffff &&
-          stsNatMaxBound(e.b, varBounds, condRules) <= 0xffffffff &&
-          canEvalModU32(e.a, varBounds, condRules) &&
-          canEvalModU32(e.b, varBounds, condRules)
+          stsNatMaxBound(e.a, varBounds, condRules, fnReturnBounds) <= 0xffffffff &&
+          stsNatMaxBound(e.b, varBounds, condRules, fnReturnBounds) <= 0xffffffff &&
+          canEvalModU32(e.a, varBounds, condRules, fnReturnBounds) &&
+          canEvalModU32(e.b, varBounds, condRules, fnReturnBounds)
         );
       }
       if (e.op === 'shr' && e.b.k === 'nat' && e.b.v < 32) {
-        return stsNatMaxBound(e.a, varBounds, condRules) <= 0xffffffff && canEvalModU32(e.a, varBounds, condRules);
+        return (
+          stsNatMaxBound(e.a, varBounds, condRules, fnReturnBounds) <= 0xffffffff &&
+          canEvalModU32(e.a, varBounds, condRules, fnReturnBounds)
+        );
       }
       return false;
     default:

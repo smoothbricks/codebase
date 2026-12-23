@@ -46,6 +46,7 @@ export interface StsEmitCtx {
   readonly mustReturnU32?: boolean;
   readonly scalarRightFold?: boolean;
   readonly varMaxBounds: ReadonlyMap<string, number>;
+  readonly fnReturnMaxBounds?: ReadonlyMap<string, number>;
   readonly letEnv: ReadonlyMap<string, Expr>;
   readonly boolCondEnv?: ReadonlyMap<string, Expr>;
   readonly used: StsUsedHelpers;
@@ -68,6 +69,17 @@ export function stsTy(t: Ty, ctx: Pick<StsEmitCtx, 'natRepr' | 'isSts'>): string
 }
 
 export function stsAmbientTypes(scriptcTypesImport: string, aspectsImport?: string, hasMemoryContracts = true): string {
+  const scImports = hasMemoryContracts ? 'Acyclic, Immutable, Int32, NoThrow' : 'Int32, NoThrow';
+  if (aspectsImport !== undefined && scriptcTypesImport === aspectsImport) {
+    return (
+      `import type { ${scImports}, AspectMarker, BoundedInt as _AspectsBoundedInt, CheckFree, NonEscaping as _AspectsNonEscaping, NonZero as _AspectsNonZero } from ${JSON.stringify(aspectsImport)};\n` +
+      `export type { ${scImports}, CheckFree };\n` +
+      'export type BoundedInt<Min extends number, Max extends number> = AspectMarker<_AspectsBoundedInt<Min, Max>>;\n' +
+      'export type NonZero = AspectMarker<_AspectsNonZero>;\n' +
+      'export type NonEscaping = AspectMarker<_AspectsNonEscaping>;\n' +
+      'export type UInt32 = number & { readonly __uint32?: true };\n'
+    );
+  }
   const aspectDecls =
     aspectsImport !== undefined
       ? `import type { AspectMarker, BoundedInt as _AspectsBoundedInt, CheckFree, NonEscaping as _AspectsNonEscaping, NonZero as _AspectsNonZero } from ${JSON.stringify(aspectsImport)};\n` +
@@ -80,7 +92,6 @@ export function stsAmbientTypes(scriptcTypesImport: string, aspectsImport?: stri
         'export type BoundedInt<Min extends number, Max extends number> = { readonly [ASPECT_BRAND]: { readonly BoundedInt: readonly [Min, Max] } };\n' +
         'export type NonZero = { readonly [ASPECT_BRAND]: { readonly NonZero: true } };\n' +
         'export type NonEscaping = { readonly [ASPECT_BRAND]: { readonly NonEscaping: true } };\n';
-  const scImports = hasMemoryContracts ? 'Acyclic, Immutable, Int32, NoThrow' : 'Int32, NoThrow';
   return (
     `import type { ${scImports} } from ${JSON.stringify(scriptcTypesImport)};\n` +
     `export type { ${scImports} };\n` +

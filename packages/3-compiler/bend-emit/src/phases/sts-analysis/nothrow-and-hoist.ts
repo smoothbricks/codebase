@@ -237,14 +237,15 @@ export function computeNoThrowFns(
   nullaryAdts: ReadonlyMap<string, ReadonlyMap<string, number>>,
   condRules: ReadonlyMap<string, StsCondInlineRule>,
   inlineBoolCalls?: ReadonlySet<string>,
+  fnReturnBounds?: ReadonlyMap<string, number>,
 ): Set<string> {
   const noThrow = new Set<string>();
   const mayThrowExpr = (e: Expr, current: ReadonlySet<string>, varBounds: ReadonlyMap<string, number>): boolean => {
     const exp = expandStsInlineCall(e, condRules);
     if (exp !== null) {
       if (mayThrowExpr(exp.cond, current, varBounds)) return true;
-      const tBounds = refineStsBoundsForCond(exp.cond, true, varBounds, condRules);
-      const fBounds = refineStsBoundsForCond(exp.cond, false, varBounds, condRules);
+      const tBounds = refineStsBoundsForCond(exp.cond, true, varBounds, condRules, fnReturnBounds);
+      const fBounds = refineStsBoundsForCond(exp.cond, false, varBounds, condRules, fnReturnBounds);
       return mayThrowExpr(exp.trueExpr, current, tBounds) || mayThrowExpr(exp.falseExpr, current, fBounds);
     }
     switch (e.k) {
@@ -252,7 +253,7 @@ export function computeNoThrowFns(
         if (
           natRepr !== 'u32' &&
           (e.op === 'add' || e.op === 'mul' || e.op === 'shl' || e.op === 'pow' || e.op === 'geom') &&
-          stsNatMaxBound(e, varBounds, condRules) > MAX_SAFE_NAT
+          stsNatMaxBound(e, varBounds, condRules, fnReturnBounds) > MAX_SAFE_NAT
         ) {
           return true;
         }
@@ -261,7 +262,7 @@ export function computeNoThrowFns(
         if (
           natRepr !== 'u32' &&
           (e.op === 'double' || e.op === 'tri' || e.op === 'sum_sq' || e.op === 'tetra') &&
-          stsNatMaxBound(e, varBounds, condRules) > MAX_SAFE_NAT
+          stsNatMaxBound(e, varBounds, condRules, fnReturnBounds) > MAX_SAFE_NAT
         ) {
           return true;
         }
@@ -341,7 +342,7 @@ export function computeNoThrowFns(
         const nextBounds = new Map(varBounds);
         if (s.ty.k === 'u32') nextBounds.set(s.n, 0xffffffff);
         else if (s.ty.k === 'nat') {
-          nextBounds.set(s.n, Math.min(MAX_SAFE_NAT, stsNatMaxBound(s.e, varBounds, condRules)));
+          nextBounds.set(s.n, Math.min(MAX_SAFE_NAT, stsNatMaxBound(s.e, varBounds, condRules, fnReturnBounds)));
         } else {
           nextBounds.delete(s.n);
         }
@@ -361,9 +362,13 @@ export function computeNoThrowFns(
         if (s.ty.k === 'bool') {
           const condExpr = boolCondEnv.get(s.scrut);
           const tBounds =
-            condExpr !== undefined ? refineStsBoundsForCond(condExpr, true, varBounds, condRules) : varBounds;
+            condExpr !== undefined
+              ? refineStsBoundsForCond(condExpr, true, varBounds, condRules, fnReturnBounds)
+              : varBounds;
           const fBounds =
-            condExpr !== undefined ? refineStsBoundsForCond(condExpr, false, varBounds, condRules) : varBounds;
+            condExpr !== undefined
+              ? refineStsBoundsForCond(condExpr, false, varBounds, condRules, fnReturnBounds)
+              : varBounds;
           for (const a of s.arms) {
             const armBounds = a.ctor === 'True' ? tBounds : a.ctor === 'False' ? fBounds : varBounds;
             if (mayThrowStmt(a.body, current, fnItem, isLoop, armBounds, boolCondEnv)) return true;

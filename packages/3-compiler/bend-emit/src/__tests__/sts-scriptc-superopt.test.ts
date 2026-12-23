@@ -179,3 +179,210 @@ def fold_sanity_law():
     }
   });
 });
+
+test('Wave 72: zero-mutation Acyclic array-buffered List/Record/Option-TRMC eliminates SC6001 list copies & cycle-GC tracing, and interprocedural return bounds promote Safe-Nat callers to NoThrow<CheckFree<number>>', async () => {
+  await withRealScriptcWorkspace(async (dir) => {
+    const bendPath = join(dir, 'wave72_sts.bend');
+    const stsU32Path = join(dir, 'wave72_u32.sts.ts');
+    const stsF64Path = join(dir, 'wave72_f64.sts.ts');
+    writeFileSync(
+      bendPath,
+      `import Base
+
+type Grant is Data:
+  Grant{id: Nat, kib: Nat}
+
+type Batch is Data:
+  Batch{grants: +List<Grant>, total_kib: Nat}
+
+type Item is Data:
+  Bad{}
+  Good{val: Nat}
+
+type OptList is Data:
+  ONone{}
+  OSome{items: +List<Nat>}
+
+def add_one_each(xs: List<Nat>) -> List<Nat>:
+  match xs:
+    case []:
+      []
+    case h <> rest:
+      Nat.add(h, 1n) <> add_one_each(rest)
+
+def batch_prepend(+gid: Nat, +kib: Nat, b: Batch) -> Batch:
+  match b:
+    case Batch{gs, tot}:
+      Batch{Grant{gid, kib} <> gs, Nat.add(kib, tot)}
+
+def collect_batch(xs: List<Grant>) -> Batch:
+  match xs:
+    case []:
+      Batch{[], 0n}
+    case g <> rest:
+      match g:
+        case Grant{+gid, +kib}:
+          batch_prepend(gid, kib, collect_batch(rest))
+
+def opt_prepend(x: Nat, r: OptList) -> OptList:
+  match r:
+    case ONone{}:
+      ONone{}
+    case OSome{ys}:
+      OSome{x <> ys}
+
+def parse_items(xs: List<Item>) -> OptList:
+  match xs:
+    case []:
+      OSome{[]}
+    case it <> rest:
+      match it:
+        case Bad{}:
+          ONone{}
+        case Good{v}:
+          opt_prepend(v, parse_items(rest))
+
+def clamp_window(x: Nat) -> Nat:
+  Nat.min(x, 12n)
+
+def scaled_budget(a: Nat, b: Nat) -> Nat:
+  Nat.add(Nat.mul(clamp_window(a), 6n), clamp_window(b))
+
+law window_bound_law:
+  {scaled_budget(20n, 5n) == 77n : Nat}
+
+def window_bound_law():
+  {==}
+
+law add_one_law:
+  {add_one_each([1n]) == [2n] : List<Nat>}
+
+def add_one_law():
+  {==}
+
+law collect_batch_law:
+  {collect_batch([Grant{1n, 2n}]) == Batch{[Grant{1n, 2n}], 2n} : Batch}
+
+def collect_batch_law():
+  {==}
+
+law parse_items_law:
+  {parse_items([Good{3n}]) == OSome{[3n]} : OptList}
+
+def parse_items_law():
+  {==}
+`,
+      'utf8',
+    );
+
+    await run([
+      bendPath,
+      '--fns',
+      'add_one_each,collect_batch,parse_items,scaled_budget',
+      '--laws',
+      'window_bound_law,add_one_law,collect_batch_law,parse_items_law',
+      '--proven-kernel',
+      '--nat-repr',
+      'u32',
+      '--sts-module',
+      stsU32Path,
+    ]);
+    await run([
+      bendPath,
+      '--fns',
+      'add_one_each,collect_batch,parse_items,scaled_budget',
+      '--laws',
+      'window_bound_law,add_one_law,collect_batch_law,parse_items_law',
+      '--proven-kernel',
+      '--sts-module',
+      stsF64Path,
+    ]);
+
+    const u32Src = readFileSync(stsU32Path, 'utf8');
+    const f64Src = readFileSync(stsF64Path, 'utf8');
+    expect(strictTypeErrors(stsU32Path)).toEqual([]);
+    expect(strictTypeErrors(stsF64Path)).toEqual([]);
+
+    // 1. Zero .tail = field mutations anywhere in --sts-module (both u32 and f64):
+    expect(u32Src).not.toContain('.tail =');
+    expect(f64Src).not.toContain('.tail =');
+    expect(u32Src).toContain('const __trmc_buf: Int32[] = [];');
+    expect(u32Src).toContain('const __trmc_buf_0: Grant[] = [];');
+
+    // 2. Interprocedural return-bound propagation promotes scaled_budget in f64 mode to NoThrow<CheckFree<number>> with zero nat_add/nat_mul 2^48 checks:
+    expect(f64Src).toMatch(/export function scaled_budget\([^)]*\): NoThrow<CheckFree<number>>/);
+    const f64ScaledBody = f64Src.split('export function scaled_budget(')[1]?.split('\n}\n')[0] ?? '';
+    expect(f64ScaledBody).not.toContain('nat_add(');
+    expect(f64ScaledBody).not.toContain('nat_mul(');
+
+    // 3. Bun runtime parity across List-TRMC, Record-TRMC, Option-TRMC, and scaled_budget:
+    const u32Mod: unknown = await import(stsU32Path);
+    const f64Mod: unknown = await import(stsF64Path);
+    for (const mod of [u32Mod, f64Mod]) {
+      const addOneEach = getExportFn(mod, 'add_one_each');
+      const collectBatch = getExportFn(mod, 'collect_batch');
+      const parseItems = getExportFn(mod, 'parse_items');
+      const scaledBudget = getExportFn(mod, 'scaled_budget');
+
+      const nums = { $: 'Con', head: 3, tail: { $: 'Con', head: 5, tail: { $: 'Nil' } } };
+      expect(addOneEach(nums)).toEqual({ $: 'Con', head: 4, tail: { $: 'Con', head: 6, tail: { $: 'Nil' } } });
+
+      const goodItems = {
+        $: 'Con',
+        head: { $: 'Good', val: 3 },
+        tail: { $: 'Con', head: { $: 'Good', val: 5 }, tail: { $: 'Nil' } },
+      };
+      const badItems = {
+        $: 'Con',
+        head: { $: 'Good', val: 3 },
+        tail: { $: 'Con', head: { $: 'Bad' }, tail: { $: 'Nil' } },
+      };
+      expect(parseItems(goodItems)).toEqual({ $: 'OSome', items: nums });
+      expect(parseItems(badItems)).toEqual({ $: 'ONone' });
+
+      const grants = {
+        $: 'Con',
+        head: { $: 'Grant', id: 1, kib: 128 },
+        tail: { $: 'Con', head: { $: 'Grant', id: 3, kib: 256 }, tail: { $: 'Nil' } },
+      };
+      expect(collectBatch(grants)).toEqual({
+        $: 'Batch',
+        grants,
+        total_kib: 384,
+      });
+      expect(scaledBudget(20000, 5)).toBe(77);
+    }
+
+    // 4. Caller passing List<number> into exported List<UInt32> compiles under `scriptc --tier static-only --strict` with 0 SC6001 & 0 cycle-GC IR:
+    const scriptc = findTool('scriptc');
+    if (scriptc !== null) {
+      const callerPath = join(dir, 'caller_w72.ts');
+      const exePath = join(dir, 'caller_w72');
+      writeFileSync(
+        callerPath,
+        `import { add_one_each, collect_batch, NIL, parse_items, scaled_budget, type Grant, type Item, type List } from "./wave72_u32.sts.ts";
+let xs: List<number> = { $: "Con", head: 4, tail: { $: "Con", head: 7, tail: NIL } };
+const ys = add_one_each(xs);
+let items: List<Item> = { $: "Con", head: { $: "Good", val: 5 }, tail: NIL };
+const opt = parse_items(items);
+let gs: List<Grant> = { $: "Con", head: { $: "Grant", id: 1, kib: 200 }, tail: NIL };
+const b = collect_batch(gs);
+console.log(("head" in ys ? ys.head : 0) + ("items" in opt ? 1 : 0) + b.total_kib + scaled_budget(20000, 5));
+`,
+        'utf8',
+      );
+      const sc = spawnSync(scriptc, ['build', '--tier', 'static-only', '--strict', callerPath, '-o', exePath], {
+        encoding: 'utf8',
+      });
+      expect(sc.status).toBe(0);
+      expect(sc.stderr).not.toContain('SC6001');
+      const llSrc = readFileSync(join(dir, 'caller_w72.ll'), 'utf8');
+      expect(llSrc).not.toContain('@scr_cyc_alloc');
+      expect(llSrc).not.toContain('@sc_cyc_append');
+      expect(llSrc).not.toContain('sc_rtrace_');
+      const runExe = spawnSync(exePath, [], { encoding: 'utf8' });
+      expect(runExe.status).toBe(0);
+      expect(runExe.stdout.trim()).toBe(String(5 + 1 + 200 + 77));
+    }
+  });
+});

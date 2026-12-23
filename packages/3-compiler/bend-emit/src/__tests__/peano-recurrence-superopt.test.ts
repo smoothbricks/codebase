@@ -1367,7 +1367,8 @@ test('promotes ADT-wrapped additive tail recurrences (rank_if_present) and Recor
 
     const relBody = stsSrc.split('export function release_and_compact(')[1]?.split('\n}\n')[0] ?? '';
     expect(relBody).toContain('__trmc_head');
-    expect(relBody).toContain('__trmc_last');
+    expect(relBody).toContain('__trmc_buf');
+    expect(relBody).not.toContain('.tail =');
     expect(relBody).toContain('tail: for (;;)');
     expect(relBody).not.toContain('rel_cons(');
     expect(relBody).not.toContain('release_and_compact(');

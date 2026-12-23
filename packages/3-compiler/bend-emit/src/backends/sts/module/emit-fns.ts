@@ -1,4 +1,4 @@
-// Per-function code emission (TCO, List/Record/Option-TRMC, flat-array Right-Fold, and UInt32 hoisting) for STS/TS.
+// Per-function code emission (TCO, zero-mutation Acyclic TRMC, flat-array Right-Fold, and UInt32 hoisting) for STS/TS.
 import {
   type Arm,
   children,
@@ -23,6 +23,7 @@ import {
 import { stsExpr } from '../emit-expr.js';
 import { stsStmt } from '../emit-stmt.js';
 import { maxPathU32Coercions } from '../emit-stmt/match-adt.js';
+import { stsTrmcBufSpec } from '../emit-stmt/trmc-steps.js';
 import type { emitSts } from '../module.js';
 type StsModuleMeta = Parameters<typeof emitSts>[1];
 import type { StsPreparedModule } from './reachability.js';
@@ -46,7 +47,17 @@ function normalizeLoopU32Params(
 export function emitStsFunctions(prep: StsPreparedModule, meta: StsModuleMeta, usedHelpers: StsUsedHelpers): string {
   const isSts = meta.targetLabel === 'sts-module';
   const hasMem = isSts && (meta.scriptcMemoryContracts ?? true);
-  const { natRepr, nullaryAdts, condRules, tagPredRules, nullaryEqRules, noThrowFns, u32RetFns, emittedFns } = prep;
+  const {
+    natRepr,
+    nullaryAdts,
+    condRules,
+    tagPredRules,
+    nullaryEqRules,
+    noThrowFns,
+    u32RetFns,
+    fnReturnMaxBounds,
+    emittedFns,
+  } = prep;
   const tyCtx = { natRepr, isSts };
   const hoistedU32Ty = isSts ? 'UInt32' : 'number';
 
@@ -88,6 +99,7 @@ export function emitStsFunctions(prep: StsPreparedModule, meta: StsModuleMeta, u
         u32RetFns,
         mustReturnU32,
         varMaxBounds,
+        fnReturnMaxBounds,
         letEnv: new Map(),
         used: usedHelpers,
       };
@@ -169,6 +181,7 @@ export function emitStsFunctions(prep: StsPreparedModule, meta: StsModuleMeta, u
       u32RetFns,
       mustReturnU32,
       varMaxBounds,
+      fnReturnMaxBounds,
       letEnv: new Map(),
       used: usedHelpers,
     };
@@ -212,8 +225,10 @@ export function emitStsFunctions(prep: StsPreparedModule, meta: StsModuleMeta, u
       const elTy = stsTy(f.ret.el, tyCtx);
       const norm = normalizeLoopU32Params(f, prep);
       const trmcCtx: StsEmitCtx = { ...fnCtx, u32VarMap: new Map(), knownU32Vars: norm.knownVars };
-      const trmcTco: TcoCtx = { name: f.name, params: f.params, trmcElTy: elTy };
-      const trmcDecls = `${norm.initLines}  let __trmc_head: List<${elTy}> = NIL;\n  let __trmc_last: { $: "Con"; head: ${elTy}; tail: List<${elTy}> } | null = null;\n`;
+      const trmcTco: TcoCtx = { name: f.name, params: f.params, trmcElTy: elTy, trmcElIrTy: f.ret.el };
+      const trmcDecls = isSts
+        ? `${norm.initLines}  const __trmc_buf: ${stsTrmcBufSpec(f.ret.el, elTy, natRepr, nullaryAdts).arrElemTy}[] = [];\n`
+        : `${norm.initLines}  let __trmc_head: List<${elTy}> = NIL;\n  let __trmc_last: { $: "Con"; head: ${elTy}; tail: List<${elTy}> } | null = null;\n`;
       fnOut += `\n${checkFreeDoc}${exp}function ${id(f.name)}(${paramsStr}): ${retTy} {\n${trmcDecls}  tail: for (;;) {\n${stsStmt(f.body, '    ', trmcTco, trmcCtx)}  }\n}\n`;
     } else if (customBody === null && f.recordTrmc !== undefined) {
       const norm = normalizeLoopU32Params(f, prep);
@@ -228,6 +243,10 @@ export function emitStsFunctions(prep: StsPreparedModule, meta: StsModuleMeta, u
         norm.initLines,
         ...f.recordTrmc.listFields.map((lf) => {
           const elTy = stsTy(lf.elTy, tyCtx);
+          if (isSts) {
+            const bSpec = stsTrmcBufSpec(lf.elTy, elTy, natRepr, nullaryAdts);
+            return `  const __trmc_buf_${lf.idx}: ${bSpec.arrElemTy}[] = [];\n`;
+          }
           return `  let __trmc_head_${lf.idx}: List<${elTy}> = NIL;\n  let __trmc_last_${lf.idx}: { $: "Con"; head: ${elTy}; tail: List<${elTy}> } | null = null;\n`;
         }),
         ...f.recordTrmc.addFields.map((af) => `  let __trmc_a_${af.idx}: ${stsTy(af.ty, tyCtx)} = 0;\n`),
@@ -243,7 +262,9 @@ export function emitStsFunctions(prep: StsPreparedModule, meta: StsModuleMeta, u
         optionTrmc: f.optionTrmc,
         recordRetTy: rawRet,
       };
-      const trmcDecls = `${norm.initLines}  let __trmc_head: List<${elTy}> = NIL;\n  let __trmc_last: { $: "Con"; head: ${elTy}; tail: List<${elTy}> } | null = null;\n`;
+      const trmcDecls = isSts
+        ? `${norm.initLines}  const __trmc_buf: ${stsTrmcBufSpec(f.optionTrmc.elTy, elTy, natRepr, nullaryAdts).arrElemTy}[] = [];\n`
+        : `${norm.initLines}  let __trmc_head: List<${elTy}> = NIL;\n  let __trmc_last: { $: "Con"; head: ${elTy}; tail: List<${elTy}> } | null = null;\n`;
       fnOut += `\n${checkFreeDoc}${exp}function ${id(f.name)}(${paramsStr}): ${retTy} {\n${trmcDecls}  tail: for (;;) {\n${stsStmt(f.body, '    ', trmcTco, trmcCtx)}  }\n}\n`;
     } else if (customBody === null && f.rightFold !== undefined) {
       const norm = normalizeLoopU32Params(f, prep);

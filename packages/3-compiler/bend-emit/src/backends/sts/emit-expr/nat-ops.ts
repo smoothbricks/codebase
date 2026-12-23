@@ -101,15 +101,25 @@ export function stsEmitNatBinExpr(
         return `${rtId('nat_geom')}(${emitExpr(e.a, ctx)}, ${emitExpr(e.b, ctx)})`;
     }
   }
-  const maxB = stsNatMaxBound(e, ctx.varMaxBounds, ctx.condRules);
+  const maxB = stsNatMaxBound(e, ctx.varMaxBounds, ctx.condRules, ctx.fnReturnMaxBounds);
   switch (e.op) {
     case 'add':
       if (maxB <= MAX_SAFE_NAT) return `(${emitExpr(e.a, ctx)} + ${emitExpr(e.b, ctx)})`;
       ctx.used.natOps.add('add');
       return `${rtId('nat_add')}(${emitExpr(e.a, ctx)}, ${emitExpr(e.b, ctx)})`;
     case 'mul':
-      if (e.a.k === 'nat' && e.a.v === 0 && !stsNatSubtreeMayOverflow(e.b, ctx.varMaxBounds, ctx.condRules)) return '0';
-      if (e.b.k === 'nat' && e.b.v === 0 && !stsNatSubtreeMayOverflow(e.a, ctx.varMaxBounds, ctx.condRules)) return '0';
+      if (
+        e.a.k === 'nat' &&
+        e.a.v === 0 &&
+        !stsNatSubtreeMayOverflow(e.b, ctx.varMaxBounds, ctx.condRules, ctx.fnReturnMaxBounds)
+      )
+        return '0';
+      if (
+        e.b.k === 'nat' &&
+        e.b.v === 0 &&
+        !stsNatSubtreeMayOverflow(e.a, ctx.varMaxBounds, ctx.condRules, ctx.fnReturnMaxBounds)
+      )
+        return '0';
       if (maxB <= MAX_SAFE_NAT) return `(${emitExpr(e.a, ctx)} * ${emitExpr(e.b, ctx)})`;
       ctx.used.natOps.add('mul');
       return `${rtId('nat_mul')}(${emitExpr(e.a, ctx)}, ${emitExpr(e.b, ctx)})`;
@@ -142,7 +152,7 @@ export function stsEmitNatBinExpr(
       if (e.b.k === 'nat') {
         if (e.b.v >= 48) return '0';
         if (e.b.v === 0) return emitExpr(e.a, ctx);
-        if (stsNatMaxBound(e.a, ctx.varMaxBounds, ctx.condRules) <= 0xffffffff && e.b.v < 32) {
+        if (stsNatMaxBound(e.a, ctx.varMaxBounds, ctx.condRules, ctx.fnReturnMaxBounds) <= 0xffffffff && e.b.v < 32) {
           return `(${u32Op(e.a, ctx)} >>> ${e.b.v})`;
         }
         return `Math.floor(${emitExpr(e.a, ctx)} / ${2 ** e.b.v})`;
@@ -152,7 +162,7 @@ export function stsEmitNatBinExpr(
     case 'div':
       if (e.b.k === 'nat' && e.b.v > 0) {
         if (e.b.v === 1) return emitExpr(e.a, ctx);
-        if (stsNatMaxBound(e.a, ctx.varMaxBounds, ctx.condRules) <= 0xffffffff) {
+        if (stsNatMaxBound(e.a, ctx.varMaxBounds, ctx.condRules, ctx.fnReturnMaxBounds) <= 0xffffffff) {
           const sh = powerOfTwoShiftU32(e.b.v);
           if (sh !== null) return `(${u32Op(e.a, ctx)} >>> ${sh})`;
         }
@@ -163,7 +173,7 @@ export function stsEmitNatBinExpr(
     case 'mod':
       if (e.b.k === 'nat' && e.b.v > 0) {
         if (e.b.v === 1) return '0';
-        if (stsNatMaxBound(e.a, ctx.varMaxBounds, ctx.condRules) <= 0xffffffff) {
+        if (stsNatMaxBound(e.a, ctx.varMaxBounds, ctx.condRules, ctx.fnReturnMaxBounds) <= 0xffffffff) {
           const sh = powerOfTwoShiftU32(e.b.v);
           if (sh !== null) return `((${u32Op(e.a, ctx)} & ${((1 << sh) >>> 0) - 1}) >>> 0)`;
         }
@@ -184,11 +194,21 @@ export function stsEmitNatBinExpr(
       ctx.used.natOps.add('shl');
       return `${rtId('nat_shl')}(${emitExpr(e.a, ctx)}, ${emitExpr(e.b, ctx)})`;
     case 'bit_and':
-      if (e.b.k === 'nat' && e.b.v === 0 && !stsNatSubtreeMayOverflow(e.a, ctx.varMaxBounds, ctx.condRules)) return '0';
-      if (e.a.k === 'nat' && e.a.v === 0 && !stsNatSubtreeMayOverflow(e.b, ctx.varMaxBounds, ctx.condRules)) return '0';
       if (
-        stsNatMaxBound(e.a, ctx.varMaxBounds, ctx.condRules) <= 0xffffffff ||
-        stsNatMaxBound(e.b, ctx.varMaxBounds, ctx.condRules) <= 0xffffffff
+        e.b.k === 'nat' &&
+        e.b.v === 0 &&
+        !stsNatSubtreeMayOverflow(e.a, ctx.varMaxBounds, ctx.condRules, ctx.fnReturnMaxBounds)
+      )
+        return '0';
+      if (
+        e.a.k === 'nat' &&
+        e.a.v === 0 &&
+        !stsNatSubtreeMayOverflow(e.b, ctx.varMaxBounds, ctx.condRules, ctx.fnReturnMaxBounds)
+      )
+        return '0';
+      if (
+        stsNatMaxBound(e.a, ctx.varMaxBounds, ctx.condRules, ctx.fnReturnMaxBounds) <= 0xffffffff ||
+        stsNatMaxBound(e.b, ctx.varMaxBounds, ctx.condRules, ctx.fnReturnMaxBounds) <= 0xffffffff
       ) {
         return `((${u32Op(e.a, ctx)} & ${u32Op(e.b, ctx)}) >>> 0)`;
       }
@@ -196,8 +216,8 @@ export function stsEmitNatBinExpr(
       return `${rtId('nat_bit_and')}(${emitExpr(e.a, ctx)}, ${emitExpr(e.b, ctx)})`;
     case 'bit_or':
       if (
-        stsNatMaxBound(e.a, ctx.varMaxBounds, ctx.condRules) <= 0xffffffff &&
-        stsNatMaxBound(e.b, ctx.varMaxBounds, ctx.condRules) <= 0xffffffff
+        stsNatMaxBound(e.a, ctx.varMaxBounds, ctx.condRules, ctx.fnReturnMaxBounds) <= 0xffffffff &&
+        stsNatMaxBound(e.b, ctx.varMaxBounds, ctx.condRules, ctx.fnReturnMaxBounds) <= 0xffffffff
       ) {
         return `((${u32Op(e.a, ctx)} | ${u32Op(e.b, ctx)}) >>> 0)`;
       }
@@ -205,8 +225,8 @@ export function stsEmitNatBinExpr(
       return `${rtId('nat_bit_or')}(${emitExpr(e.a, ctx)}, ${emitExpr(e.b, ctx)})`;
     case 'bit_xor':
       if (
-        stsNatMaxBound(e.a, ctx.varMaxBounds, ctx.condRules) <= 0xffffffff &&
-        stsNatMaxBound(e.b, ctx.varMaxBounds, ctx.condRules) <= 0xffffffff
+        stsNatMaxBound(e.a, ctx.varMaxBounds, ctx.condRules, ctx.fnReturnMaxBounds) <= 0xffffffff &&
+        stsNatMaxBound(e.b, ctx.varMaxBounds, ctx.condRules, ctx.fnReturnMaxBounds) <= 0xffffffff
       ) {
         return `((${u32Op(e.a, ctx)} ^ ${u32Op(e.b, ctx)}) >>> 0)`;
       }
@@ -243,8 +263,8 @@ export function stsEmitNatUnExpr(
     return `((((${ua} & 1) === 0 ? Math.imul(${ua} >>> 1, (${ua} - 1) | 0) : Math.imul(${ua} | 0, (${ua} - 1) >>> 1)) >>> 0))`;
   }
   if (ctx.natRepr !== 'u32') {
-    const aMax = stsNatMaxBound(e.a, ctx.varMaxBounds, ctx.condRules);
-    const eMax = stsNatMaxBound(e, ctx.varMaxBounds, ctx.condRules);
+    const aMax = stsNatMaxBound(e.a, ctx.varMaxBounds, ctx.condRules, ctx.fnReturnMaxBounds);
+    const eMax = stsNatMaxBound(e, ctx.varMaxBounds, ctx.condRules, ctx.fnReturnMaxBounds);
     if (e.op === 'double' && eMax <= MAX_SAFE_NAT) {
       return `(${emitExpr(e.a, ctx)} * 2)`;
     }

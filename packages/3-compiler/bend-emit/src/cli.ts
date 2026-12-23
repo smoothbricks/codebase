@@ -49,6 +49,25 @@ function resolveScriptcTypesImport(outPath: string): string {
   if (existsSync(join(dir, '..', '@scriptc', 'types', 'index.d.ts'))) {
     return '../@scriptc/types/index.d.ts';
   }
+  let current = dir;
+  for (let depth = 0; depth < 4; depth++) {
+    const pj = join(current, 'package.json');
+    if (existsSync(pj)) {
+      try {
+        const raw = readFileSync(pj, 'utf8');
+        if (/"workspaces"\s*:/.test(raw)) break;
+        if (/"@smoothbricks\/aspects"\s*:/.test(raw) && !/"@scriptc\/types"\s*:/.test(raw)) {
+          return '@smoothbricks/aspects';
+        }
+      } catch {
+        // Ignore unreadable manifest.
+      }
+      break;
+    }
+    const parent = dirname(current);
+    if (parent === current) break;
+    current = parent;
+  }
   return '@scriptc/types';
 }
 

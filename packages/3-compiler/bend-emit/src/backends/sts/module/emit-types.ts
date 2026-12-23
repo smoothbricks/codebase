@@ -9,29 +9,9 @@ import {
   stsU32Helpers,
   type StsUsedHelpers,
 } from '../../../phases/sts-analysis.js';
+import { stsTrmcBufSpec } from '../emit-stmt/trmc-steps.js';
 import type { emitSts } from '../module.js';
 type StsModuleMeta = Parameters<typeof emitSts>[1];
-
-function collectMutatedTrmcListElTys(
-  emittedFns: readonly Fn[],
-  tyCtx: { natRepr: StsNatRepr; isSts: boolean },
-): Set<string> {
-  const mutated = new Set<string>();
-  for (const f of emittedFns) {
-    if (f.trmc === true && f.ret.k === 'list') {
-      mutated.add(stsTy(f.ret.el, tyCtx));
-    }
-    if (f.recordTrmc !== undefined) {
-      for (const lf of f.recordTrmc.listFields) {
-        mutated.add(stsTy(lf.elTy, tyCtx));
-      }
-    }
-    if (f.optionTrmc !== undefined) {
-      mutated.add(stsTy(f.optionTrmc.elTy, tyCtx));
-    }
-  }
-  return mutated;
-}
 
 export function assembleStsHeaderAndTypes(
   p: Pick<Program, 'adts' | 'lists'>,
@@ -39,7 +19,7 @@ export function assembleStsHeaderAndTypes(
   natRepr: StsNatRepr,
   nullaryAdts: ReadonlyMap<string, ReadonlyMap<string, number>>,
   usedHelpers: StsUsedHelpers,
-  emittedFns: readonly Fn[],
+  _emittedFns: readonly Fn[],
   fnOut: string,
 ): string {
   const isSts = meta.targetLabel === 'sts-module';
@@ -130,18 +110,15 @@ export function assembleStsHeaderAndTypes(
     }
   }
   if (usesLists) {
-    const mutatedTrmcListElTys = collectMutatedTrmcListElTys(emittedFns, tyCtx);
     for (const [elName, elTy] of usedHelpers.appendEls) {
       const elTs = stsTy(elTy, tyCtx);
       const cfApp = isSts ? '/** @checkfree */\n' : '';
       const appRet = isSts ? `NoThrow<CheckFree<List<${elTs}>>>` : `List<${elTs}>`;
-      if (isSts && !mutatedTrmcListElTys.has(elTs)) {
-        // Pure back-to-front construction keeps List<elTs> 100% Acyclic (zero cycle-collector headers or tracing)!
-        o += `${cfApp}function ${rtId(`list_append_${elName}`)}(a: List<${elTs}>, b: List<${elTs}>): ${appRet} { if (!("head" in a)) return b; const __buf: ${elTs}[] = [a.head]; for (let __c: List<${elTs}> = a.tail; "head" in __c; __c = __c.tail) { __buf.push(__c.head); } let __acc: List<${elTs}> = b; for (let __i: Int32 = (__buf.length - 1) | 0; __i >= 0; __i = (__i - 1) | 0) { __acc = { $: "Con", head: __buf[__i]!, tail: __acc }; } return __acc; }\n`;
+      if (isSts) {
+        const bSpec = stsTrmcBufSpec(elTy, elTs, natRepr, nullaryAdts);
+        o += `${cfApp}function ${rtId(`list_append_${elName}`)}(a: List<${elTs}>, b: List<${elTs}>): ${appRet} { if (!("head" in a)) return b; const __buf: ${bSpec.arrElemTy}[] = [${bSpec.pushHeadCode('a.head')}]; for (let __c: List<${elTs}> = a.tail; "head" in __c; __c = __c.tail) { __buf.push(${bSpec.pushHeadCode('__c.head')}); } let __acc: List<${elTs}> = b; for (let __i: Int32 = (__buf.length - 1) | 0; __i >= 0; __i = (__i - 1) | 0) { __acc = { $: "Con", head: ${bSpec.readCode('__buf', '__i')}, tail: __acc }; } return __acc; }\n`;
       } else {
-        const isConCond = isSts ? '"head" in c' : 'c.$ === "Con"';
-        const isNilCond = isSts ? '!("head" in a)' : 'a.$ === "Nil"';
-        o += `${cfApp}function ${rtId(`list_append_${elName}`)}(a: List<${elTs}>, b: List<${elTs}>): ${appRet} { if (${isNilCond}) return b; const root: { $: "Con"; head: ${elTs}; tail: List<${elTs}> } = { $: "Con", head: a.head, tail: b }; let last: { $: "Con"; head: ${elTs}; tail: List<${elTs}> } = root; let c: List<${elTs}> = a.tail; for (; ${isConCond}; c = c.tail) { const next: { $: "Con"; head: ${elTs}; tail: List<${elTs}> } = { $: "Con", head: c.head, tail: b }; last.tail = next; last = next; } return root; }\n`;
+        o += `function ${rtId(`list_append_${elName}`)}(a: List<${elTs}>, b: List<${elTs}>): ${appRet} { if (a.$ === "Nil") return b; const root: { $: "Con"; head: ${elTs}; tail: List<${elTs}> } = { $: "Con", head: a.head, tail: b }; let last: { $: "Con"; head: ${elTs}; tail: List<${elTs}> } = root; let c: List<${elTs}> = a.tail; for (; c.$ === "Con"; c = c.tail) { const next: { $: "Con"; head: ${elTs}; tail: List<${elTs}> } = { $: "Con", head: c.head, tail: b }; last.tail = next; last = next; } return root; }\n`;
       }
     }
   }

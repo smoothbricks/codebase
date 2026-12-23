@@ -40,8 +40,8 @@ export function stsStmt(s: Stmt, ind: string, tco: TcoCtx | null, ctx: StsEmitCt
       }
       if (
         ctx.natRepr !== 'u32' &&
-        stsNatSubtreeMayOverflow(s.e, ctx.varMaxBounds, ctx.condRules) &&
-        canSingleCheckMonotoneF64(s.e, ctx.varMaxBounds, ctx.condRules)
+        stsNatSubtreeMayOverflow(s.e, ctx.varMaxBounds, ctx.condRules, ctx.fnReturnMaxBounds) &&
+        canSingleCheckMonotoneF64(s.e, ctx.varMaxBounds, ctx.condRules, ctx.fnReturnMaxBounds)
       ) {
         ctx.used.usesMaxSafeNat = true;
         const rawCode = stsUncheckedF64MonotoneExpr(s.e, ctx, stsExpr);
@@ -58,7 +58,10 @@ export function stsStmt(s: Stmt, ind: string, tco: TcoCtx | null, ctx: StsEmitCt
       const nextBounds = new Map(ctx.varMaxBounds);
       if (s.ty.k === 'u32') nextBounds.set(s.n, 0xffffffff);
       else if (s.ty.k === 'nat') {
-        nextBounds.set(s.n, Math.min(MAX_SAFE_NAT, stsNatMaxBound(s.e, ctx.varMaxBounds, ctx.condRules)));
+        nextBounds.set(
+          s.n,
+          Math.min(MAX_SAFE_NAT, stsNatMaxBound(s.e, ctx.varMaxBounds, ctx.condRules, ctx.fnReturnMaxBounds)),
+        );
       }
       const inlinedLet = expandStsInlineCall(s.e, ctx.condRules);
       const isAtom = (x: Expr): boolean => x.k === 'var' || x.k === 'nat' || x.k === 'u32' || x.k === 'bool';
@@ -93,11 +96,11 @@ export function stsStmt(s: Stmt, ind: string, tco: TcoCtx | null, ctx: StsEmitCt
           const condCode = stsExpr(s.e, ctx);
           const tCtx: StsEmitCtx = {
             ...nextCtx,
-            varMaxBounds: refineStsBoundsForCond(s.e, true, nextBounds, ctx.condRules),
+            varMaxBounds: refineStsBoundsForCond(s.e, true, nextBounds, ctx.condRules, ctx.fnReturnMaxBounds),
           };
           const fCtx: StsEmitCtx = {
             ...nextCtx,
-            varMaxBounds: refineStsBoundsForCond(s.e, false, nextBounds, ctx.condRules),
+            varMaxBounds: refineStsBoundsForCond(s.e, false, nextBounds, ctx.condRules, ctx.fnReturnMaxBounds),
           };
           const tCode = stsStmt(tArm, `${ind}  `, tco, tCtx);
           const fCode = stsStmt(fArm, `${ind}  `, tco, fCtx);
@@ -154,11 +157,29 @@ export function stsStmt(s: Stmt, ind: string, tco: TcoCtx | null, ctx: StsEmitCt
         const condExpr = ctx.boolCondEnv?.get(s.scrut);
         const tCtx: StsEmitCtx =
           condExpr !== undefined
-            ? { ...ctx, varMaxBounds: refineStsBoundsForCond(condExpr, true, ctx.varMaxBounds, ctx.condRules) }
+            ? {
+                ...ctx,
+                varMaxBounds: refineStsBoundsForCond(
+                  condExpr,
+                  true,
+                  ctx.varMaxBounds,
+                  ctx.condRules,
+                  ctx.fnReturnMaxBounds,
+                ),
+              }
             : ctx;
         const fCtx: StsEmitCtx =
           condExpr !== undefined
-            ? { ...ctx, varMaxBounds: refineStsBoundsForCond(condExpr, false, ctx.varMaxBounds, ctx.condRules) }
+            ? {
+                ...ctx,
+                varMaxBounds: refineStsBoundsForCond(
+                  condExpr,
+                  false,
+                  ctx.varMaxBounds,
+                  ctx.condRules,
+                  ctx.fnReturnMaxBounds,
+                ),
+              }
             : ctx;
         return `${ind}if (${scrutExpr}) {\n${bodyWith(armMap.get('True'), `${ind}  `, tCtx)}${ind}} else {\n${bodyWith(armMap.get('False'), `${ind}  `, fCtx)}${ind}}\n`;
       }

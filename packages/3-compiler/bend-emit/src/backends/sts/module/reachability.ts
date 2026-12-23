@@ -12,6 +12,7 @@ import { children, type Expr, type Fn, type Program, type Stmt, tyName } from '.
 import { matchOptionTrmcStep, matchRecordTrmcStmt, matchRightFoldStep } from '../../../phases/loop-superopt.js';
 import { structuralNatTailOrPolyMulti, verifyMultiNatExprCandidate } from '../../../phases/recurrence-superopt.js';
 import {
+  computeFnNatReturnBounds,
   computeNoThrowFns,
   expandStsInlineCall,
   hoistStsTernaryOperands,
@@ -28,6 +29,7 @@ export interface StsPreparedModule {
   readonly nullaryEqRules: ReadonlyMap<string, NullaryAdtEqRule>;
   readonly noThrowFns: ReadonlySet<string>;
   readonly u32RetFns: ReadonlySet<string>;
+  readonly fnReturnMaxBounds: ReadonlyMap<string, number>;
   readonly emittedFns: readonly Fn[];
 }
 
@@ -68,10 +70,12 @@ export function prepareStsModule(
   const nullaryEqRules: ReadonlyMap<string, NullaryAdtEqRule> = collectNullaryAdtEqRules(preparedFns, tagPredRules);
   const inlineBoolCalls = new Set<string>([...tagPredRules.keys(), ...nullaryEqRules.keys()]);
   let condRules: Map<string, StsCondInlineRule> = new Map();
-  let noThrowFns = computeNoThrowFns(preparedFns, natRepr, nullaryAdts, condRules, inlineBoolCalls);
+  let fnReturnMaxBounds = computeFnNatReturnBounds(preparedFns, condRules);
+  let noThrowFns = computeNoThrowFns(preparedFns, natRepr, nullaryAdts, condRules, inlineBoolCalls, fnReturnMaxBounds);
   condRules = collectCondInlineRules(preparedFns, (fn) => noThrowFns.has(fn.name));
   if (condRules.size > 0) {
-    noThrowFns = computeNoThrowFns(preparedFns, natRepr, nullaryAdts, condRules, inlineBoolCalls);
+    fnReturnMaxBounds = computeFnNatReturnBounds(preparedFns, condRules);
+    noThrowFns = computeNoThrowFns(preparedFns, natRepr, nullaryAdts, condRules, inlineBoolCalls, fnReturnMaxBounds);
   }
 
   const hoistedFns = preparedFns.map((f) => hoistStsTernaryOperands(f, condRules));
@@ -169,6 +173,7 @@ export function prepareStsModule(
     nullaryEqRules,
     noThrowFns,
     u32RetFns,
+    fnReturnMaxBounds,
     emittedFns,
   };
 }
