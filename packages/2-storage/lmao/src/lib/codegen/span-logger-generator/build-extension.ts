@@ -69,7 +69,7 @@ function generatePrefillScopedAttributesMethod(
     if (lmaoType === 'boolean') {
       return `
       {
-        const scopeValue = buffer._scopeValues?.${fieldName};
+        const scopeValue = _scope.${fieldName};
         if (scopeValue !== null && scopeValue !== undefined && buffer._${columnName}_values !== undefined) {
           helpers.fillBooleanBitmapRange(buffer.${columnName}_values, startIdx, endIdx, scopeValue);
           helpers.fillNullBitmapRange(buffer.${columnName}_nulls, startIdx, endIdx);
@@ -82,7 +82,7 @@ function generatePrefillScopedAttributesMethod(
     if (lmaoType === 'category' || lmaoType === 'text') {
       return `
       {
-        const scopeValue = buffer._scopeValues?.${fieldName};
+        const scopeValue = _scope.${fieldName};
         if (scopeValue !== null && scopeValue !== undefined && buffer._${columnName}_values !== undefined) {
           const values = buffer.${columnName}_values;
           for (let i = startIdx; i < endIdx; i++) {
@@ -94,7 +94,7 @@ function generatePrefillScopedAttributesMethod(
     }
     return `
       {
-        const scopeValue = buffer._scopeValues?.${fieldName};
+        const scopeValue = _scope.${fieldName};
         if (scopeValue !== null && scopeValue !== undefined && buffer._${columnName}_values !== undefined) {
           buffer.${columnName}_values.fill(${valueExpr}, startIdx, endIdx);
           helpers.fillNullBitmapRange(buffer.${columnName}_nulls, startIdx, endIdx);
@@ -102,10 +102,20 @@ function generatePrefillScopedAttributesMethod(
       }`;
   });
 
+  if (columnFills.every((chunk) => chunk.length === 0)) {
+    return `
+    _prefillScopedAttributesOn() {}`;
+  }
   return `
     _prefillScopedAttributesOn(buffer) {
+      const _scope = buffer._scopeValues;
+      if (!_scope) return;
+      let _hasScope = false;
+      for (const _k in _scope) { _hasScope = true; break; }
+      if (!_hasScope) return;
       const startIdx = buffer._writeIndex;
       const endIdx = buffer._capacity;
+      if (startIdx >= endIdx) return;
       ${columnFills.join('\n')}
     }`;
 }
