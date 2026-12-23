@@ -13,6 +13,7 @@ import {
   type OptionTrmcSpec,
   type Param,
   type RightFoldCapturedArg,
+  type RightFoldInvariantArg,
   type RightFoldSpec,
   sameTy,
   type Stmt,
@@ -196,6 +197,10 @@ export function matchRightFoldStep(
     if (rec === undefined || rec.k !== 'call' || rec.f !== selfName || rec.args.some((a) => exprCalls(a, selfName))) {
       return null;
     }
+    for (const inv of spec.invariantArgs ?? []) {
+      const arg = e.args[inv.argIdx];
+      if (arg === undefined || arg.k !== 'var' || arg.n !== inv.paramName) return null;
+    }
     const capturedExprs: Expr[] = [];
     for (const c of spec.captured) {
       const arg = e.args[c.argIdx];
@@ -218,10 +223,56 @@ export function matchRightFoldStep(
   return { capturedExprs: [other], selfArgs: rec.args };
 }
 
+function findInvariantScalarParams(f: Fn): Map<string, number> {
+  const candidates = new Map<string, number>();
+  f.params.forEach((p, idx) => {
+    if (p.ty.k === 'nat' || p.ty.k === 'u32' || p.ty.k === 'bool') {
+      candidates.set(p.name, idx);
+    }
+  });
+  if (candidates.size === 0) return candidates;
+  const walkExpr = (e: Expr): void => {
+    if (e.k === 'call' && e.f === f.name) {
+      for (const [pName, pIdx] of candidates) {
+        const arg = e.args[pIdx];
+        if (arg === undefined || arg.k !== 'var' || arg.n !== pName) {
+          candidates.delete(pName);
+        }
+      }
+    }
+    for (const ch of children(e)) walkExpr(ch);
+  };
+  const walkStmt = (s: Stmt): void => {
+    if (candidates.size === 0) return;
+    switch (s.k) {
+      case 'unreachable':
+        return;
+      case 'ret':
+        walkExpr(s.e);
+        return;
+      case 'let':
+        candidates.delete(s.n);
+        walkExpr(s.e);
+        walkStmt(s.body);
+        return;
+      case 'match':
+        for (const a of s.arms) {
+          for (const b of a.binds) candidates.delete(b.n);
+          walkStmt(a.body);
+        }
+        if (s.dflt !== null) walkStmt(s.dflt);
+        return;
+    }
+  };
+  walkStmt(f.body);
+  return candidates;
+}
+
 export function tryDetectRightFold(fnsMap: ReadonlyMap<string, Fn>, f: Fn): RightFoldSpec | undefined {
   if (!f.recursive || f.tailRecursive || f.params[0] === undefined) return undefined;
   let proto: RightFoldSpec | undefined;
   let sawStep = false;
+  const callStepArgs: (readonly Expr[])[] = [];
   const sameSpec = (a: RightFoldSpec, b: RightFoldSpec): boolean => {
     if (a.k !== b.k) return false;
     if (a.k === 'call' && b.k === 'call') {
@@ -292,6 +343,7 @@ export function tryDetectRightFold(fnsMap: ReadonlyMap<string, Fn>, f: Fn): Righ
           };
           if (proto !== undefined && !sameSpec(proto, cand)) return 0;
           proto = cand;
+          callStepArgs.push(s.e.args);
           sawStep = true;
           return 1;
         }
@@ -316,6 +368,38 @@ export function tryDetectRightFold(fnsMap: ReadonlyMap<string, Fn>, f: Fn): Righ
     }
   };
   if (check(f.body) !== 1 || !sawStep || proto === undefined) return undefined;
+  if (proto.k === 'call' && proto.captured.length >= 2 && callStepArgs.length > 0) {
+    const invParams = findInvariantScalarParams(f);
+    if (invParams.size > 0) {
+      const dynamicCaptured: RightFoldCapturedArg[] = [];
+      const invariantArgs: RightFoldInvariantArg[] = [];
+      for (const c of proto.captured) {
+        const firstArg = callStepArgs[0]?.[c.argIdx];
+        const pIdx = firstArg?.k === 'var' ? invParams.get(firstArg.n) : undefined;
+        const allSame =
+          pIdx !== undefined &&
+          firstArg?.k === 'var' &&
+          callStepArgs.every((args) => {
+            const a = args[c.argIdx];
+            return a !== undefined && a.k === 'var' && a.n === firstArg.n;
+          });
+        if (allSame && firstArg?.k === 'var' && pIdx !== undefined) {
+          invariantArgs.push({ argIdx: c.argIdx, paramIdx: pIdx, paramName: firstArg.n });
+        } else {
+          dynamicCaptured.push(c);
+        }
+      }
+      // Keep at least 1 dynamic lane if all lanes happened to be invariant so every backend has a concrete frame slot.
+      if (dynamicCaptured.length === 0 && invariantArgs.length > 0) {
+        const restored = invariantArgs.pop();
+        const origCap = restored !== undefined ? proto.captured.find((c) => c.argIdx === restored.argIdx) : undefined;
+        if (origCap !== undefined) dynamicCaptured.push(origCap);
+      }
+      if (invariantArgs.length > 0) {
+        return { ...proto, captured: dynamicCaptured, invariantArgs };
+      }
+    }
+  }
   return proto;
 }
 

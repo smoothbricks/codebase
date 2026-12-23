@@ -455,6 +455,9 @@ export function rsEmitRetTcoOrTrmc(
       spec.captured.forEach((c, i) => {
         argsArr[c.argIdx] = `__rf_${i}`;
       });
+      for (const inv of spec.invariantArgs ?? []) {
+        argsArr[inv.argIdx] = tco.params[inv.paramIdx]?.name ?? inv.paramName;
+      }
       foldExpr = `${id(spec.stepFn)}(${argsArr.join(', ')})`;
     } else {
       const lhs = spec.recIdx === 0 ? '__res' : '__rf_0';

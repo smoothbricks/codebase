@@ -714,13 +714,13 @@ pub fn pick_y(now_812: u64, bound_813: u64, x_814: U, r_815: Pick) -> Pick {
 
 #[inline]
 fn __ro_pick<'a>(mut q_183: &'a List<U>, h_184: &'a Hold, now_185: u64, bound_186: u64) -> Pick {
-    let mut __rf_acc: Vec<(u64, u64, U)> = Vec::new();
+    let mut __rf_acc: Vec<U> = Vec::new();
     loop {
         match q_183 {
             List::Nil => {
                 let mut __res: Pick = Pick::PNone;
-                while let Some((__rf_0, __rf_1, __rf_2)) = __rf_acc.pop() {
-                    __res = pick_y(__rf_0, __rf_1, __rf_2, __res);
+                while let Some(__rf_0) = __rf_acc.pop() {
+                    __res = pick_y(now_185, bound_186, __rf_0, __res);
                 }
                 return __res;
             }
@@ -734,7 +734,7 @@ fn __ro_pick<'a>(mut q_183: &'a List<U>, h_184: &'a Hold, now_185: u64, bound_18
                     && (((!im_836_m3) || __ro_is_nil(&**hi_842_m6))
                         && ((!ld_837_m4) || __ro_is_nil(&**hl_843_m7))))
                 {
-                    __rf_acc.push((now_185, bound_186, head_584));
+                    __rf_acc.push(head_584);
                 }
                 q_183 = tail_585;
                 continue;

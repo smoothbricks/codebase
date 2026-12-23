@@ -382,3 +382,137 @@ func TestWave55Parity(t *testing.T) {
     }
   });
 });
+
+test('Wave 63: loop-invariant Right-Fold scalar elision and transitive 6-law short-circuit booleans across Rust, TS, Go, and STS', async () => {
+  await withTempDir(async (dir) => {
+    const file = join(dir, 'wave63.bend');
+    writeFileSync(
+      file,
+      `import Base
+
+type Item is Data:
+  Item{+id: Nat, +weight: Nat}
+
+type Pick is Data:
+  PNone{}
+  PSome{+it: Item}
+
+def bnot(a: Bool) -> Bool:
+  match a:
+    case True{}:
+      False{}
+    case False{}:
+      True{}
+
+def bor(a: Bool, b: Bool) -> Bool:
+  match a:
+    case True{}:
+      True{}
+    case False{}:
+      b
+
+def implies_b(a: Bool, b: Bool) -> Bool:
+  bor(bnot(a), b)
+
+def lte_nat(+a: Nat, +b: Nat) -> Bool:
+  match a:
+    case 0n:
+      True{}
+    case 1n+ap:
+      match b:
+        case 0n:
+          False{}
+        case 1n+bp:
+          lte_nat(ap, bp)
+
+def item_w(it: Item) -> Nat:
+  match it:
+    case Item{id, w}:
+      w
+
+def choose_pick(lt: Bool, +x: Item, +prev: Item) -> Pick:
+  match lt:
+    case True{}:
+      PSome{x}
+    case False{}:
+      PSome{prev}
+
+def step_item(+scale: Nat, +bias: Nat, +x: Item, acc: Pick) -> Pick:
+  match acc:
+    case PNone{}:
+      PSome{x}
+    case PSome{+prev}:
+      choose_pick(lte_nat(Nat.add(Nat.mul(item_w(x), scale), bias), Nat.add(Nat.mul(item_w(prev), scale), bias)), x, prev)
+
+def step_item_if(+scale: Nat, +bias: Nat, +h: Item, ok: Bool, rest: Pick) -> Pick:
+  match ok:
+    case True{}:
+      step_item(scale, bias, h, rest)
+    case False{}:
+      rest
+
+def fold_items(xs: +List<Item>, +req: Bool, +allow: Bool, +scale: Nat, +bias: Nat) -> Pick:
+  match xs:
+    case []:
+      PNone{}
+    case +h<>t:
+      step_item_if(scale, bias, h, implies_b(req, allow), fold_items(t, req, allow, scale, bias))
+
+law fold_self_law:
+  for +xs: +List<Item>
+  for +req: Bool
+  for +allow: Bool
+  for +scale: Nat
+  for +bias: Nat
+  {fold_items(xs, req, allow, scale, bias) == fold_items(xs, req, allow, scale, bias) : Pick}
+
+def fold_self_law(xs, req, allow, scale, bias):
+  {==}
+`,
+    );
+
+    const book = await checkBendFile(file);
+    const common = {
+      functions: ['fold_items'],
+      laws: ['fold_self_law'],
+      cap: 48,
+      properties: 80,
+    };
+    const rsEm = book.emit({ ...common, target: { kind: 'rust-module', modelName: 'wave63', flags: [] } });
+    const tsEm = book.emit({ ...common, target: { kind: 'ts-module', modelName: 'wave63', flags: [] } });
+    const goEm = book.emit({ ...common, target: { kind: 'go-module', modelName: 'wave63', flags: [] } });
+    const stsEm = book.emit({ ...common, target: { kind: 'sts-module', modelName: 'wave63', flags: [] } });
+    if (rsEm.kind !== 'module' || tsEm.kind !== 'module' || goEm.kind !== 'module' || stsEm.kind !== 'module') {
+      throw new Error('expected module outputs');
+    }
+
+    // Invariant `scale` and `bias` are elided from Right-Fold frames in all 4 backends:
+    expect(rsEm.source).toContain('Vec<Item> = Vec::new()');
+    expect(rsEm.source).not.toContain('Vec<(u64, u64, Item)>');
+    expect(tsEm.source).toContain(
+      'type __Rf_fold_items = { readonly a0: Item; readonly prev: __Rf_fold_items | null }',
+    );
+    expect(goEm.source).toContain('type __rfFrame struct { a0 Type_Item }');
+    expect(stsEm.source).toContain(
+      'type __Rf_fold_items = { readonly a0: Item; readonly prev: __Rf_fold_items | null }',
+    );
+
+    // Transitive `implies_b(req, allow)` expands inline inside `fold_items` to short-circuit `(!req) || allow`:
+    expect(rsEm.source).not.toContain('if implies_b(');
+    expect(tsEm.source).not.toContain('if (implies_b(');
+    expect(goEm.source).not.toContain('if Fn_implies_b(');
+
+    const tsPath = join(dir, 'wave63_mod.ts');
+    writeFileSync(tsPath, tsEm.source);
+    const tsLoaded: {
+      readonly check_fold_self_law_definedness: () => {
+        readonly passed: boolean;
+        readonly total: number;
+        readonly tested: number;
+      };
+    } = await import(tsPath);
+    const st = tsLoaded.check_fold_self_law_definedness();
+    expect(st.passed).toBe(true);
+    expect(st.tested).toBeGreaterThan(80);
+  });
+});

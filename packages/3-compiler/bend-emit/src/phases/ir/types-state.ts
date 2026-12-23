@@ -163,6 +163,7 @@ export type RecordTrmcSpec = {
 };
 
 export type RightFoldCapturedArg = { readonly argIdx: number; readonly ty: Ty };
+export type RightFoldInvariantArg = { readonly argIdx: number; readonly paramIdx: number; readonly paramName: string };
 export type RightFoldSpec =
   | {
       readonly k: 'call';
@@ -170,6 +171,7 @@ export type RightFoldSpec =
       readonly totalArity: number;
       readonly recIdx: number;
       readonly captured: readonly RightFoldCapturedArg[];
+      readonly invariantArgs?: readonly RightFoldInvariantArg[];
     }
   | {
       readonly k: 'bin';

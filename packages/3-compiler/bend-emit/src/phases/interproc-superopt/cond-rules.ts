@@ -101,11 +101,30 @@ export function collectCondInlineRules(
     for (const f of fns) {
       if (f.recursive || out.has(f.name) || f.body.k !== 'ret') continue;
       const exp = expandCondInlineCall(f.body.e, out);
-      if (exp === null || exp.cond.k !== 'var') continue;
-      const condName = exp.cond.n;
+      if (exp === null) continue;
+      let condName: string | null = exp.cond.k === 'var' ? exp.cond.n : null;
+      let trueExpr = exp.trueExpr;
+      let falseExpr = exp.falseExpr;
+      if (condName === null) {
+        const innerCond = expandCondInlineCall(exp.cond, out);
+        if (
+          innerCond !== null &&
+          innerCond.cond.k === 'var' &&
+          innerCond.trueExpr.k === 'bool' &&
+          innerCond.falseExpr.k === 'bool' &&
+          innerCond.trueExpr.v !== innerCond.falseExpr.v
+        ) {
+          condName = innerCond.cond.n;
+          if (!innerCond.trueExpr.v) {
+            trueExpr = exp.falseExpr;
+            falseExpr = exp.trueExpr;
+          }
+        }
+      }
+      if (condName === null) continue;
       const scrutIdx = f.params.findIndex((param) => param.name === condName && param.ty.k === 'bool');
       if (scrutIdx < 0) continue;
-      if (tryEnroll(f, scrutIdx, exp.trueExpr, exp.falseExpr)) changed = true;
+      if (tryEnroll(f, scrutIdx, trueExpr, falseExpr)) changed = true;
     }
   }
   return out;
