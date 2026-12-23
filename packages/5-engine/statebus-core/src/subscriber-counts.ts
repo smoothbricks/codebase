@@ -1,10 +1,13 @@
+import type { CheckFree, NoThrow } from '@smoothbricks/aspects';
+
 type SubscriberCounts<Key extends string> = Readonly<Partial<Record<Key, number>>>;
 
 /** Copy at the ownership boundary; published payloads must never be recycled. */
+/** @checkfree */
 export function mergeSubscriberCounts<Key extends string>(
   previous: SubscriberCounts<Key>,
   next: SubscriberCounts<Key>,
-): Partial<Record<Key, number>> {
+): NoThrow<CheckFree<Partial<Record<Key, number>>>> {
   return { ...previous, ...next };
 }
 

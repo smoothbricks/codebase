@@ -1,3 +1,4 @@
+import type { CheckFree } from '@smoothbricks/aspects';
 import {
   connectNavigation,
   type NavigationChannel,
@@ -6,10 +7,11 @@ import {
 import { createBrowserNavigation } from './browser.js';
 
 /** Own the browser driver, StateBus channel binding and native unload guard together. */
+/** @checkfree */
 export function connectBrowserNavigation(options: {
   readonly window: Window;
   readonly channel: NavigationChannel<string, NavigationLocation>;
-}): () => void {
+}): CheckFree<() => void> {
   const driver = createBrowserNavigation(options);
   let disposed = false;
   let guarded = false;

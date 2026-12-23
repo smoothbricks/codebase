@@ -40,6 +40,7 @@
       "name": "@smoothbricks/duration",
       "version": "0.1.14-next.0",
       "dependencies": {
+        "@smoothbricks/aspects": "workspace:*",
         "@smoothbricks/time": "workspace:*",
         "tslib": "^2.9.1",
       },
@@ -51,6 +52,7 @@
       "name": "@smoothbricks/money",
       "version": "0.3.1-next.0",
       "dependencies": {
+        "@smoothbricks/aspects": "workspace:*",
         "tslib": "^2.9.1",
       },
       "devDependencies": {
@@ -68,6 +70,7 @@
       "name": "@smoothbricks/time",
       "version": "0.3.1-next.0",
       "dependencies": {
+        "@smoothbricks/aspects": "workspace:*",
         "tslib": "^2.9.1",
       },
       "devDependencies": {
@@ -78,6 +81,7 @@
       "name": "@smoothbricks/validation",
       "version": "0.2.1-next.0",
       "dependencies": {
+        "@smoothbricks/aspects": "workspace:*",
         "@ttsc/unplugin": "0.40.1",
         "tslib": "^2.9.1",
         "ttsc": "github:vizanto/ttsc#d272400f15722ec85c150329918443d3ec2ebb72",
@@ -90,6 +94,7 @@
       "version": "0.3.1-next.0",
       "dependencies": {
         "@noble/hashes": "2.5.0",
+        "@smoothbricks/aspects": "workspace:*",
         "@smoothbricks/duration": "workspace:*",
         "@smoothbricks/time": "workspace:*",
         "@uwdata/flechette": "^2.8.1",
@@ -131,6 +136,9 @@
       "bin": {
         "bend-emit": "./bin/bend-emit.ts",
       },
+      "dependencies": {
+        "@smoothbricks/aspects": "workspace:*",
+      },
       "devDependencies": {
         "typescript": "^6.0.3",
       },
@@ -139,6 +147,7 @@
       "name": "@smoothbricks/lmao-ttsc",
       "version": "0.2.1-next.0",
       "dependencies": {
+        "@smoothbricks/aspects": "workspace:*",
         "@ttsc/unplugin": "0.40.1",
         "ttsc": "github:vizanto/ttsc#d272400f15722ec85c150329918443d3ec2ebb72",
         "typescript": "^6.0.3",
@@ -164,6 +173,7 @@
         "smoo-nx-build-inputs": "./dist/ts/bin/smoo-nx-build-inputs.js",
       },
       "dependencies": {
+        "@smoothbricks/aspects": "workspace:*",
         "tslib": "^2.9.1",
       },
       "devDependencies": {
@@ -177,6 +187,7 @@
         "smoo-nx-cargo-retain": "./dist/ts/node-cli.js",
       },
       "dependencies": {
+        "@smoothbricks/aspects": "workspace:*",
         "tslib": "^2.9.1",
         "typia": "15.6.0",
       },
@@ -214,6 +225,9 @@
     "packages/4-devtools/exec-schedule": {
       "name": "@smoothbricks/exec-schedule",
       "version": "0.0.2-next.0",
+      "dependencies": {
+        "@smoothbricks/aspects": "workspace:*",
+      },
       "devDependencies": {
         "@types/node": "catalog:",
         "fast-check": "^4.11.0",
@@ -226,6 +240,7 @@
         "smoo-nx-failures": "./dist/ts/bin/smoo-nx-failures.js",
       },
       "dependencies": {
+        "@smoothbricks/aspects": "workspace:*",
         "tslib": "^2.9.1",
       },
     },
@@ -234,6 +249,7 @@
       "version": "0.1.23-next.0",
       "dependencies": {
         "@duckdb/duckdb-wasm": "1.33.1-dev20.0",
+        "@smoothbricks/aspects": "workspace:*",
         "@smoothbricks/lmao": "workspace:*",
         "@uwdata/flechette": "^2.8.1",
       },
@@ -253,6 +269,7 @@
         "smoo-nx-nextest-binaries": "./dist/ts/bin/smoo-nx-nextest-binaries.js",
       },
       "dependencies": {
+        "@smoothbricks/aspects": "workspace:*",
         "tslib": "^2.9.1",
       },
       "devDependencies": {
@@ -273,6 +290,7 @@
         "nx-cache-server": "./dist/ts/main.js",
       },
       "dependencies": {
+        "@smoothbricks/aspects": "workspace:*",
         "tslib": "^2.9.1",
       },
       "devDependencies": {
@@ -337,6 +355,9 @@
     "packages/4-devtools/procinfo": {
       "name": "@smoothbricks/procinfo",
       "version": "0.1.3-next.0",
+      "dependencies": {
+        "@smoothbricks/aspects": "workspace:*",
+      },
       "devDependencies": {
         "@napi-rs/cli": "3.7.3",
         "@types/node": "catalog:",
@@ -346,6 +367,7 @@
       "name": "@smoothbricks/statebus-core",
       "version": "0.1.10-next.0",
       "dependencies": {
+        "@smoothbricks/aspects": "workspace:*",
         "@tldraw/state": "^3.15.5",
         "tslib": "^2.9.1",
       },
@@ -359,6 +381,7 @@
       "name": "@smoothbricks/statebus-data-loader",
       "version": "0.2.1-next.0",
       "dependencies": {
+        "@smoothbricks/aspects": "workspace:*",
         "@smoothbricks/statebus-core": "workspace:*",
         "tslib": "^2.9.1",
       },
@@ -370,6 +393,7 @@
       "name": "@smoothbricks/statebus-navigation-core",
       "version": "0.2.1-next.0",
       "dependencies": {
+        "@smoothbricks/aspects": "workspace:*",
         "tslib": "^2.9.1",
       },
       "devDependencies": {
@@ -412,6 +436,7 @@
       "name": "@smoothbricks/statebus-navigation-browser",
       "version": "0.1.5-next.0",
       "dependencies": {
+        "@smoothbricks/aspects": "workspace:*",
         "@smoothbricks/statebus-navigation-core": "workspace:*",
         "tslib": "^2.9.1",
       },
@@ -430,6 +455,7 @@
       "name": "@smoothbricks/statebus-react",
       "version": "0.1.10-next.0",
       "dependencies": {
+        "@smoothbricks/aspects": "workspace:*",
         "@smoothbricks/statebus-core": "workspace:*",
         "@tldraw/state": "^3.15.5",
         "@tldraw/state-react": "^3.15.5",
@@ -450,6 +476,7 @@
       "name": "@smoothbricks/statebus-tanstack-query",
       "version": "0.1.7-next.0",
       "dependencies": {
+        "@smoothbricks/aspects": "workspace:*",
         "@smoothbricks/statebus-core": "workspace:*",
         "@smoothbricks/statebus-data-loader": "workspace:*",
         "tslib": "^2.9.1",

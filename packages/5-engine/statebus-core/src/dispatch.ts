@@ -1,8 +1,10 @@
+import type { CheckFree, Int32, NoThrow, Steady } from '@smoothbricks/aspects';
+
 /** The shared, capacity-retaining dispatcher used by both public StateBus APIs. */
 export class DispatchQueue<Event> {
-  private count = 0;
-  private pending = new Array<Event | undefined>(32).fill(undefined);
-  private working = new Array<Event | undefined>(32).fill(undefined);
+  private count: Int32 = 0;
+  private pending = Array.from<Event | undefined>({ length: 32 });
+  private working = Array.from<Event | undefined>({ length: 32 });
   private active = false;
   private disposed = false;
 
@@ -11,14 +13,17 @@ export class DispatchQueue<Event> {
     private readonly schedule: () => void,
   ) {}
 
-  get idle(): boolean {
+  /** @checkfree */
+  get idle(): NoThrow<CheckFree<Steady<boolean>>> {
     return !this.active && this.count === 0;
   }
 
   publish(event: Event): number {
     if (this.disposed) throw new Error('Cannot publish to a disposed StateBus.');
-    const length = ++this.count;
-    this.pending[length - 1] = event;
+    const index: Int32 = this.count;
+    const length: Int32 = (index + 1) | 0;
+    this.count = length;
+    this.pending[index] = event;
     if (!this.active) this.schedule();
     return length;
   }
@@ -29,7 +34,7 @@ export class DispatchQueue<Event> {
     try {
       while (this.count > 0 && !this.disposed) {
         const events = this.pending;
-        const count = this.count;
+        const count: Int32 = this.count;
         this.count = 0;
         this.pending = this.working;
         this.working = events;
@@ -37,7 +42,7 @@ export class DispatchQueue<Event> {
           this.wave(events, count);
         } finally {
           // Retain capacity, never payloads. A failed wave is never replayed.
-          for (let index = 0; index < count; index++) events[index] = undefined;
+          for (let index: Int32 = 0; index < count; index = (index + 1) | 0) events[index] = undefined;
         }
       }
     } finally {
@@ -49,7 +54,8 @@ export class DispatchQueue<Event> {
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
-    for (let index = 0; index < this.count; index++) this.pending[index] = undefined;
+    const n: Int32 = this.count;
+    for (let index: Int32 = 0; index < n; index = (index + 1) | 0) this.pending[index] = undefined;
     this.count = 0;
   }
 }

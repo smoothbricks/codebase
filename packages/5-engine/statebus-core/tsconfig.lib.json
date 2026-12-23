@@ -10,6 +10,10 @@
     "lib": ["ES2022", "WebWorker"]
   },
   "include": ["src/**/*.ts"],
-  "references": [],
+  "references": [
+    {
+      "path": "../../1-base/aspects/tsconfig.lib.json"
+    }
+  ],
   "exclude": ["src/**/*.test.ts", "src/**/__tests__/**", "src/test-suite-tracer.ts"]
 }

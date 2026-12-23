@@ -16,6 +16,7 @@
   "exports": {
     "./package.json": "./package.json",
     ".": {
+      "scriptc": "./src/index.ts",
       "types": "./dist/index.d.ts",
       "development": "./src/index.ts",
       "import": "./dist/index.js",
@@ -42,6 +43,7 @@
   ],
   "license": "MIT",
   "dependencies": {
+    "@smoothbricks/aspects": "workspace:*",
     "@smoothbricks/statebus-core": "workspace:*",
     "@tldraw/state": "^3.15.5",
     "@tldraw/state-react": "^3.15.5",

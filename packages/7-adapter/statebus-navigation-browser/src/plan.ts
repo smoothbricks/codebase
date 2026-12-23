@@ -1,11 +1,34 @@
+import type { Acyclic, CheckFree } from '@smoothbricks/aspects';
 import type { NavigationFailure, NavigationIntent } from '@smoothbricks/statebus-navigation-core';
 
+export interface BrowserNavigationUnchangedPlan extends Acyclic {
+  readonly kind: 'unchanged';
+}
+export interface BrowserNavigationWritePlan extends Acyclic {
+  readonly kind: 'write';
+  readonly mode: 'push' | 'replace';
+  readonly href: string;
+}
+export interface BrowserNavigationTraversePlan extends Acyclic {
+  readonly kind: 'traverse';
+  readonly delta: number;
+}
+export interface BrowserNavigationExternalPlan extends Acyclic {
+  readonly kind: 'external';
+  readonly mode: 'assign' | 'replace' | 'new-tab';
+  readonly href: string;
+}
+export interface BrowserNavigationFailedPlan extends Acyclic {
+  readonly kind: 'failed';
+  readonly error: NavigationFailure;
+}
+
 export type BrowserNavigationPlan =
-  | { readonly kind: 'unchanged' }
-  | { readonly kind: 'write'; readonly mode: 'push' | 'replace'; readonly href: string }
-  | { readonly kind: 'traverse'; readonly delta: number }
-  | { readonly kind: 'external'; readonly mode: 'assign' | 'replace' | 'new-tab'; readonly href: string }
-  | { readonly kind: 'failed'; readonly error: NavigationFailure };
+  | BrowserNavigationUnchangedPlan
+  | BrowserNavigationWritePlan
+  | BrowserNavigationTraversePlan
+  | BrowserNavigationExternalPlan
+  | BrowserNavigationFailedPlan;
 
 const UNCHANGED: BrowserNavigationPlan = Object.freeze({ kind: 'unchanged' });
 const INVALID: BrowserNavigationPlan = Object.freeze({
@@ -22,7 +45,11 @@ const CROSS_ORIGIN: BrowserNavigationPlan = Object.freeze({
 });
 
 /** Pure URL/intent policy. No global browser access or history writes. */
-export function planBrowserNavigation(intent: NavigationIntent<string>, baseHref: string): BrowserNavigationPlan {
+/** @checkfree */
+export function planBrowserNavigation(
+  intent: NavigationIntent<string>,
+  baseHref: string,
+): CheckFree<BrowserNavigationPlan> {
   switch (intent.kind) {
     case 'back':
       return { kind: 'traverse', delta: -1 };

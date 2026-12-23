@@ -1,3 +1,4 @@
+import type { CheckFree } from '@smoothbricks/aspects';
 import {
   captureViewProps,
   type ComposedRuntime,
@@ -47,6 +48,7 @@ export function useEventPublisher<T>(handle: EventHandle<T>): (payload: T) => vo
 }
 
 /** Bind once to an application composition, but never instantiate a global runtime. */
+/** @checkfree */
 export function createStateBusReact(composition: StateBusComposition) {
   function Provider({ runtime, children }: { readonly runtime: ComposedRuntime; readonly children?: ReactNode }) {
     if (runtime.composition !== composition || runtime.disposed)
@@ -57,6 +59,7 @@ export function createStateBusReact(composition: StateBusComposition) {
 }
 
 /** A reusable library connector is independent of the host application's types and provider factory. */
+/** @checkfree */
 export function createLibraryReact<Exports>(definition: LibraryDefinition<Exports>) {
   const LibraryContext = createContext<MountedLibrary<Exports> | null>(null);
   function Provider({ mount, children }: { readonly mount: MountedLibrary<Exports>; readonly children?: ReactNode }) {
@@ -79,7 +82,7 @@ export function createLibraryReact<Exports>(definition: LibraryDefinition<Export
     name: string,
     select: (state: StateReader, library: Exports, props: Props) => Value,
     interests: (library: Exports, props: Props) => readonly StateInterestHandle[] = () => [],
-  ): (props: Props) => Value {
+  ): CheckFree<(props: Props) => Value> {
     return function useLibrarySelection(props: Props): Value {
       const runtime = useComposedRuntime();
       const mount = useLibraryMount();
@@ -113,6 +116,7 @@ function useSelectionBinding<Props extends ViewProps, Key, Value>(
 }
 
 /** Props are captured only on change; unchanged bindings keep their computed signal and subscriptions. */
+/** @checkfree */
 export function createSelectionHook<Props extends ViewProps, Value>(
   name: string,
   select: (state: StateReader, props: Props) => Value,

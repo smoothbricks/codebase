@@ -12,6 +12,9 @@
   "exclude": ["src/**/*.test.ts", "src/**/__tests__/**", "src/test-suite-tracer.ts"],
   "references": [
     {
+      "path": "../../1-base/aspects/tsconfig.lib.json"
+    },
+    {
       "path": "../../5-engine/statebus-navigation-core/tsconfig.lib.json"
     }
   ]

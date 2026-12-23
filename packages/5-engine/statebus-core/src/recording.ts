@@ -1,3 +1,4 @@
+import type { Acyclic, CheckFree } from '@smoothbricks/aspects';
 import type {
   ComposedRuntime,
   DeclarationMetadata,
@@ -10,16 +11,16 @@ import type {
 import { ManualScheduler } from './dispatch.js';
 import type { EffectDefinition, EffectOutcome, EffectPlan } from './effects.js';
 
-export interface StateCheckpoint {
+export interface StateCheckpoint extends Acyclic {
   readonly formatVersion: 1;
   readonly schema: readonly DeclarationMetadata[];
   readonly states: readonly EncodedState[];
 }
-export interface RecordedWave {
+export interface RecordedWave extends Acyclic {
   readonly wave: number;
   readonly events: readonly EncodedEvent[];
 }
-export interface RecordedScenario {
+export interface RecordedScenario extends Acyclic {
   readonly formatVersion: 1;
   readonly checkpoint: StateCheckpoint;
   readonly waves: readonly RecordedWave[];
@@ -32,7 +33,8 @@ export interface ScenarioRecorder {
   reset(): void;
   dispose(): void;
 }
-export function captureCheckpoint(runtime: ComposedRuntime): StateCheckpoint {
+/** @checkfree */
+export function captureCheckpoint(runtime: ComposedRuntime): CheckFree<StateCheckpoint> {
   if (!runtime.idle || runtime.disposed) throw new Error('Checkpoint requires a live, quiescent dispatch queue.');
   return Object.freeze({
     formatVersion: 1,
@@ -182,6 +184,7 @@ export function decodeEffectOutcome<C, P extends EffectPlan, O, R>(
   return codec.decode(outcome.value);
 }
 /** Support exports are intentionally non-replayable when a policy removes data. Codecs own field-level redaction. */
+/** @checkfree */
 export function classifyScenario(
   scenario: RecordedScenario,
   include: (classification: SupportClassification) => boolean,

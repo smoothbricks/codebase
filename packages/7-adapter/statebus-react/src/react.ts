@@ -1,3 +1,4 @@
+import type { CheckFree, Int32, NoThrow } from '@smoothbricks/aspects';
 import type {
   AnyEvent,
   EventPayload,
@@ -34,14 +35,22 @@ export const useStateBus = () => {
 const NO_INTEREST: readonly StateInterest<never>[] = Object.freeze([]);
 type Interests<SK extends StateKeys> = readonly (SK | StateInterest<SK>)[];
 
-function captureInterests<SK extends StateKeys>(input: Interests<SK>): readonly StateInterest<SK>[] {
+/** @checkfree */
+function captureInterests<SK extends StateKeys>(
+  input: Interests<SK>,
+): NoThrow<CheckFree<readonly StateInterest<SK>[]>> {
   if (input.length === 0) return NO_INTEREST;
   return input.map((value) => (typeof value === 'string' ? { key: value } : { key: value.key, id: value.id }));
 }
 
-function sameInterests<SK extends StateKeys>(left: readonly StateInterest<SK>[], right: Interests<SK>): boolean {
-  if (left.length !== right.length) return false;
-  for (let index = 0; index < left.length; index += 1) {
+/** @checkfree */
+function sameInterests<SK extends StateKeys>(
+  left: readonly StateInterest<SK>[],
+  right: Interests<SK>,
+): NoThrow<CheckFree<boolean>> {
+  const len: Int32 = left.length | 0;
+  if (len !== (right.length | 0)) return false;
+  for (let index: Int32 = 0; index < len; index = (index + 1) | 0) {
     const value = right[index];
     const key = typeof value === 'string' ? value : value.key;
     const id = typeof value === 'string' ? undefined : value.id;

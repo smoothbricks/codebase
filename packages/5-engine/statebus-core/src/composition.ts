@@ -1,3 +1,4 @@
+import type { Acyclic, CheckFree, NoThrow } from '@smoothbricks/aspects';
 import { type Atom, atom, computed, react, type Signal, transaction } from '@tldraw/state';
 import { DispatchQueue, type DispatchScheduler, microtaskScheduler } from './dispatch.js';
 import { type StateInterest, StateInterestBatch, type StateInterestChange, StateInterestRegistry } from './interest.js';
@@ -16,7 +17,7 @@ export interface DeclarationOptions<T> {
   readonly classify?: (value: T) => SupportClassification;
   readonly description?: string;
 }
-export interface DeclarationMetadata {
+export interface DeclarationMetadata extends Acyclic {
   readonly key: string;
   readonly owner: string;
   readonly name: string;
@@ -82,7 +83,8 @@ export class Capability<T> {
     return entry.value;
   }
 }
-export function defineCapability<T>(name: string): Capability<T> {
+/** @checkfree */
+export function defineCapability<T>(name: string): NoThrow<CheckFree<Capability<T>>> {
   return new Capability(name);
 }
 

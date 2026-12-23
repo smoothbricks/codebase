@@ -1,3 +1,4 @@
+import type { CheckFree, NoThrow } from '@smoothbricks/aspects';
 import type { StateBusReader, StateInterest, StateInterestChange } from '@smoothbricks/statebus-core';
 import type { LoaderEvent, LoadState } from './model.js';
 
@@ -14,7 +15,10 @@ export interface InterestSource {
   subscribe(listener: (changes: readonly StateInterestChange[]) => void): () => void;
 }
 
-export function statebusInterestSource(bus: Pick<StateBusReader, 'subscribe' | 'getStateInterests'>): InterestSource {
+/** @checkfree */
+export function statebusInterestSource(
+  bus: Pick<StateBusReader, 'subscribe' | 'getStateInterests'>,
+): NoThrow<CheckFree<InterestSource>> {
   return {
     snapshot: () => bus.getStateInterests(),
     subscribe: (listener) =>

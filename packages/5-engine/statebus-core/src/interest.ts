@@ -1,10 +1,12 @@
+import type { Acyclic, CheckFree, Int32, NoThrow, Steady } from '@smoothbricks/aspects';
+
 /** Plain address data. An absent ID means scalar/whole-property interest. */
-export interface StateInterest<Key extends string = string> {
+export interface StateInterest<Key extends string = string> extends Acyclic {
   readonly key: Key;
   readonly id?: string | number;
 }
 
-export interface StateInterestChange<Key extends string = string> {
+export interface StateInterestChange<Key extends string = string> extends Acyclic {
   readonly interest: StateInterest<Key>;
   readonly subscribers: number;
 }
@@ -14,7 +16,8 @@ declare const interestKeyBrand: unique symbol;
 export type StateInterestKey = string & { readonly [interestKeyBrand]: 'StateInterestKey' };
 
 /** Cold-path codec for persistence/fingerprints. Runtime lookups use the structural address directly. */
-export function stateInterestKey(interest: StateInterest): StateInterestKey;
+/** @checkfree */
+export function stateInterestKey(interest: StateInterest): CheckFree<StateInterestKey>;
 export function stateInterestKey(interest: StateInterest): string {
   validateInterest(interest);
   return JSON.stringify([interest.key, typeof interest.id, interest.id ?? null]);
@@ -29,21 +32,25 @@ function validateInterest(interest: StateInterest): void {
 /** Structural indexing without tuple allocation or string encoding on get/set/delete. */
 export class StateInterestMap<Value, Key extends string = string> {
   private readonly properties = new Map<string, Map<string | number | undefined, Value>>();
-  private count = 0;
+  private count: Int32 = 0;
 
-  get size(): number {
+  /** @checkfree */
+  get size(): NoThrow<CheckFree<Steady<Int32>>> {
     return this.count;
   }
 
-  get(interest: StateInterest<Key>): Value | undefined {
+  /** @checkfree */
+  get(interest: StateInterest<Key>): NoThrow<CheckFree<Steady<Value | undefined>>> {
     return this.getAt(interest.key, interest.id);
   }
 
-  getAt(key: string, id?: string | number): Value | undefined {
+  /** @checkfree */
+  getAt(key: string, id?: string | number): NoThrow<CheckFree<Steady<Value | undefined>>> {
     return this.properties.get(key)?.get(id);
   }
 
-  has(interest: StateInterest<Key>): boolean {
+  /** @checkfree */
+  has(interest: StateInterest<Key>): NoThrow<CheckFree<Steady<boolean>>> {
     return this.properties.get(interest.key)?.has(interest.id) ?? false;
   }
 
@@ -53,14 +60,14 @@ export class StateInterestMap<Value, Key extends string = string> {
       ids = new Map();
       this.properties.set(interest.key, ids);
     }
-    if (!ids.has(interest.id)) this.count += 1;
+    if (!ids.has(interest.id)) this.count = (this.count + 1) | 0;
     ids.set(interest.id, value);
   }
 
   delete(interest: StateInterest<Key>): boolean {
     const ids = this.properties.get(interest.key);
     if (ids === undefined || !ids.delete(interest.id)) return false;
-    this.count -= 1;
+    this.count = (this.count - 1) | 0;
     if (ids.size === 0) this.properties.delete(interest.key);
     return true;
   }
@@ -75,12 +82,11 @@ export class StateInterestMap<Value, Key extends string = string> {
   }
 }
 
-interface InterestSlot {
+interface InterestSlot extends Acyclic {
   epoch: number;
   position: number;
 }
 
-const EMPTY_CHANGES: readonly StateInterestChange<never>[] = Object.freeze([]);
 const noop = () => {};
 
 /**
@@ -89,10 +95,11 @@ const noop = () => {};
  * The slot cache is capped between waves, never an unbounded address interner.
  */
 export class StateInterestBatch<Key extends string = string> {
-  private count = 0;
+  private count: Int32 = 0;
   private epoch = 0;
   private readonly slots = new StateInterestMap<InterestSlot, Key>();
-  private readonly latest = new Array<StateInterestChange<Key> | undefined>(32).fill(undefined);
+  private readonly latest = Array.from<StateInterestChange<Key> | undefined>({ length: 32 });
+  private readonly empty: readonly StateInterestChange<Key>[] = [];
   private first: readonly StateInterestChange<Key>[] | undefined;
   private multiple = false;
 
@@ -106,16 +113,21 @@ export class StateInterestBatch<Key extends string = string> {
     if (changes.length === 0) return;
     if (this.first === undefined) this.first = changes;
     else this.multiple = true;
-    for (let index = 0; index < changes.length; index += 1) {
+    const len: Int32 = changes.length | 0;
+    for (let index: Int32 = 0; index < len; index = (index + 1) | 0) {
       const change = changes[index];
       let slot = this.slots.get(change.interest);
       if (slot === undefined) {
         validateInterest(change.interest);
-        slot = { epoch: this.epoch, position: this.count++ };
+        const pos: Int32 = this.count;
+        this.count = (pos + 1) | 0;
+        slot = { epoch: this.epoch, position: pos };
         this.slots.set(change.interest, slot);
       } else if (slot.epoch !== this.epoch) {
+        const pos: Int32 = this.count;
+        this.count = (pos + 1) | 0;
         slot.epoch = this.epoch;
-        slot.position = this.count++;
+        slot.position = pos;
       }
       this.latest[slot.position] = change;
     }
@@ -123,14 +135,15 @@ export class StateInterestBatch<Key extends string = string> {
 
   take(): readonly StateInterestChange<Key>[] {
     let result: readonly StateInterestChange<Key>[];
-    if (this.count === 0) result = EMPTY_CHANGES;
+    if (this.count === 0) result = this.empty;
     else if (!this.multiple && this.first !== undefined && this.first.length === this.count) result = this.first;
     else {
-      const owned: StateInterestChange<Key>[] = new Array(this.count);
-      for (let index = 0; index < this.count; index += 1) {
+      const owned: StateInterestChange<Key>[] = [];
+      const n: Int32 = this.count;
+      for (let index: Int32 = 0; index < n; index = (index + 1) | 0) {
         const change = this.latest[index];
         if (change === undefined) throw new Error('Missing dirty interest slot.');
-        owned[index] = change;
+        owned.push(change);
       }
       result = owned;
     }
@@ -139,7 +152,8 @@ export class StateInterestBatch<Key extends string = string> {
   }
 
   clear(): void {
-    for (let index = 0; index < this.count; index += 1) this.latest[index] = undefined;
+    const n: Int32 = this.count;
+    for (let index: Int32 = 0; index < n; index = (index + 1) | 0) this.latest[index] = undefined;
     this.count = 0;
     this.first = undefined;
     this.multiple = false;
@@ -151,12 +165,14 @@ export class StateInterestBatch<Key extends string = string> {
   }
 
   /** Diagnostic bound, not an application state API. */
-  get retainedAddresses(): number {
+  /** @checkfree */
+  get retainedAddresses(): NoThrow<CheckFree<Steady<Int32>>> {
     return this.slots.size;
   }
 }
 
 /** Pure owned merge for standalone reducers; the dispatcher reuses its own batch instead. */
+/** @checkfree */
 export function mergeStateInterests<Key extends string>(
   previous: readonly StateInterestChange<Key>[],
   incoming: readonly StateInterestChange<Key>[],
@@ -171,6 +187,7 @@ export function mergeStateInterests<Key extends string>(
 export class StateInterestRegistry<Key extends string = string> {
   private readonly entries = new StateInterestMap<StateInterestChange<Key>, Key>();
   private readonly counts = new Map<Key, number>();
+  private readonly empty: readonly StateInterestChange<Key>[] = [];
 
   constructor(private readonly changed: (changes: readonly StateInterestChange<Key>[]) => void) {}
 
@@ -179,27 +196,32 @@ export class StateInterestRegistry<Key extends string = string> {
   }
 
   snapshot(): readonly StateInterestChange<Key>[] {
-    return this.entries.size === 0 ? EMPTY_CHANGES : Array.from(this.entries.values());
+    return this.entries.size === 0 ? this.empty : Array.from(this.entries.values());
   }
 
-  count(interest: StateInterest<Key>): number {
+  /** @checkfree */
+  count(interest: StateInterest<Key>): NoThrow<CheckFree<Steady<number>>> {
     return this.countAt(interest.key, interest.id);
   }
 
-  countAt(key: string, id?: string | number): number {
+  /** @checkfree */
+  countAt(key: string, id?: string | number): NoThrow<CheckFree<Steady<number>>> {
     return this.entries.getAt(key, id)?.subscribers ?? 0;
   }
 
   acquire(interests: readonly (Key | StateInterest<Key>)[]): () => void {
     if (interests.length === 0) return noop;
-    const owned: StateInterest<Key>[] = new Array(interests.length);
+    const owned: StateInterest<Key>[] = [];
+    const len: Int32 = interests.length | 0;
     // Validate and capture the complete lease before changing either exact or property counts.
-    for (let index = 0; index < interests.length; index += 1) {
+    for (let index: Int32 = 0; index < len; index = (index + 1) | 0) {
       const value = interests[index];
-      if (typeof value === 'string') owned[index] = Object.freeze({ key: value });
+      if (typeof value === 'string') owned.push(Object.freeze({ key: value }));
       else {
         validateInterest(value);
-        owned[index] = Object.freeze(value.id === undefined ? { key: value.key } : { key: value.key, id: value.id });
+        owned.push(
+          value.id === undefined ? Object.freeze({ key: value.key }) : Object.freeze({ key: value.key, id: value.id }),
+        );
       }
     }
     this.adjust(owned, 1);
@@ -212,8 +234,9 @@ export class StateInterestRegistry<Key extends string = string> {
   }
 
   private adjust(interests: readonly StateInterest<Key>[], delta: 1 | -1): void {
-    const changes: StateInterestChange<Key>[] = new Array(interests.length);
-    for (let index = 0; index < interests.length; index += 1) {
+    const changes: StateInterestChange<Key>[] = [];
+    const len: Int32 = interests.length | 0;
+    for (let index: Int32 = 0; index < len; index = (index + 1) | 0) {
       const interest = interests[index];
       const subscribers = (this.entries.get(interest)?.subscribers ?? 0) + delta;
       const propertyCount = (this.counts.get(interest.key) ?? 0) + delta;
@@ -222,7 +245,7 @@ export class StateInterestRegistry<Key extends string = string> {
       else this.entries.set(interest, change);
       if (propertyCount === 0) this.counts.delete(interest.key);
       else this.counts.set(interest.key, propertyCount);
-      changes[index] = change;
+      changes.push(change);
     }
     this.changed(changes);
   }

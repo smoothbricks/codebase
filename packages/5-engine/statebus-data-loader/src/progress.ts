@@ -1,3 +1,4 @@
+import type { CheckFree } from '@smoothbricks/aspects';
 import { type ByteSample, comparableByteTotal } from './model.js';
 import type { TimerPort } from './ports.js';
 
@@ -12,11 +13,12 @@ export interface ByteProgressReporter {
 }
 
 /** Accumulate primitives per attempt; create owned samples only at the notification boundary. */
+/** @checkfree */
 export function createByteProgressReporter(options: {
   readonly timer: TimerPort;
   readonly intervalMs: number;
   readonly emit: (sample: ByteSample) => void;
-}): ByteProgressReporter {
+}): CheckFree<ByteProgressReporter> {
   if (!Number.isFinite(options.intervalMs) || options.intervalMs <= 0) {
     throw new RangeError('A progress interval must be a finite positive number.');
   }

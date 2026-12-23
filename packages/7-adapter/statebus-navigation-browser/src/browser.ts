@@ -1,3 +1,4 @@
+import type { CheckFree } from '@smoothbricks/aspects';
 import {
   NAVIGATION_CANCELLED,
   NAVIGATION_DISPATCHED,
@@ -24,7 +25,8 @@ const FAILED: NavigationOutcome = Object.freeze({
 });
 
 /** No ambient window access: one composition owns one adapter and its subscription lifetime. */
-export function createBrowserNavigation(options: { readonly window: Window }): BrowserNavigationDriver {
+/** @checkfree */
+export function createBrowserNavigation(options: { readonly window: Window }): CheckFree<BrowserNavigationDriver> {
   const browser = options.window;
   const listeners = new Set<(observation: NavigationObservation<NavigationLocation>) => void>();
   let disposed = false;

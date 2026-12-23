@@ -1,3 +1,4 @@
+import type { CheckFree } from '@smoothbricks/aspects';
 import {
   NAVIGATION_CANCELLED,
   NAVIGATION_DISPATCHED,
@@ -7,11 +8,12 @@ import {
 } from './driver.js';
 
 /** Real in-memory history for stories and shell tests, not a mock of StateBus hooks. */
+/** @checkfree */
 export function createMemoryNavigation<Location>(options: {
   readonly entries: readonly Location[];
   readonly index?: number;
   readonly equal: (left: Location, right: Location) => boolean;
-}): NavigationDriver<Location, Location> {
+}): CheckFree<NavigationDriver<Location, Location>> {
   const first = options.entries[0];
   if (first === undefined) throw new RangeError('Memory navigation needs at least one entry.');
   const entries = [...options.entries];

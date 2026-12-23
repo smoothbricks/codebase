@@ -1,3 +1,4 @@
+import type { Acyclic, CheckFree } from '@smoothbricks/aspects';
 import {
   admittedNavigation,
   type NavigationEvent,
@@ -13,8 +14,14 @@ export interface NavigationObservation<Location> {
   readonly requestId?: NavigationRequestId;
 }
 
-export type NavigationOutcome =
-  { readonly kind: 'dispatched' } | { readonly kind: 'failed'; readonly error: NavigationFailure };
+export interface NavigationDispatchedOutcome extends Acyclic {
+  readonly kind: 'dispatched';
+}
+export interface NavigationFailedOutcome extends Acyclic {
+  readonly kind: 'failed';
+  readonly error: NavigationFailure;
+}
+export type NavigationOutcome = NavigationDispatchedOutcome | NavigationFailedOutcome;
 export const NAVIGATION_DISPATCHED: NavigationOutcome = Object.freeze({ kind: 'dispatched' });
 
 /** The future Expo adapter implements this contract without importing browser or React DOM code. */
@@ -35,10 +42,11 @@ export interface NavigationChannel<Target, Location> {
 }
 
 /** Composition-owned wiring only. Admission, guards and transition decisions live in the reducer. */
+/** @checkfree */
 export function connectNavigation<Target, Location>(options: {
   readonly channel: NavigationChannel<Target, Location>;
   readonly driver: NavigationDriver<Target, Location>;
-}): () => void {
+}): CheckFree<() => void> {
   let disposed = false;
   let lastStarted: NavigationRequestId | undefined;
   let activeScope: AbortController | undefined;

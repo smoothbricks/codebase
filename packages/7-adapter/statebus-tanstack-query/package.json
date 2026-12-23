@@ -15,6 +15,7 @@
   "types": "./dist/index.d.ts",
   "exports": {
     ".": {
+      "scriptc": "./src/index.ts",
       "types": "./dist/index.d.ts",
       "development": "./src/index.ts",
       "import": "./dist/index.js",
@@ -28,6 +29,7 @@
     "!**/*.tsbuildinfo"
   ],
   "dependencies": {
+    "@smoothbricks/aspects": "workspace:*",
     "@smoothbricks/statebus-core": "workspace:*",
     "@smoothbricks/statebus-data-loader": "workspace:*",
     "tslib": "^2.9.1"

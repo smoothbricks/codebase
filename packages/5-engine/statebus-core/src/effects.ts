@@ -1,6 +1,7 @@
+import type { Acyclic, CheckFree } from '@smoothbricks/aspects';
 import type { ComposedRuntime, EventHandle, StateReader, ValueCodec } from './composition.js';
 
-export interface EffectPlan {
+export interface EffectPlan extends Acyclic {
   readonly requestId: string | number;
 }
 export interface EffectExecution {
@@ -27,9 +28,10 @@ export interface EffectDefinition<C, P extends EffectPlan, O, R> extends EffectS
     readonly version?: number;
   };
 }
+/** @checkfree */
 export function defineEffect<Command, Plan extends EffectPlan, Outcome, ResultEvent>(
   definition: EffectSpecification<Command, Plan, Outcome, ResultEvent>,
-): EffectDefinition<Command, Plan, Outcome, ResultEvent> {
+): CheckFree<EffectDefinition<Command, Plan, Outcome, ResultEvent>> {
   if (definition.command.ownerToken !== definition.result.ownerToken)
     throw new Error('An effect command and result must have the same owner.');
   return Object.freeze({

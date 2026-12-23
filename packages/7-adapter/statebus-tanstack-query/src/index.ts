@@ -1,3 +1,4 @@
+import type { CheckFree } from '@smoothbricks/aspects';
 import {
   type StateInterest,
   type StateInterestChange,
@@ -80,7 +81,10 @@ interface QueryGroup<T> {
  * Interest -> request event -> reducer admission -> QueryClient -> result events.
  * Each instance belongs to one runtime. The caller owns and disposes the QueryClient.
  */
-export function installTanStackQueryLoader<T, Failure>(options: TanStackLoaderOptions<T, Failure>): () => void {
+/** @checkfree */
+export function installTanStackQueryLoader<T, Failure>(
+  options: TanStackLoaderOptions<T, Failure>,
+): CheckFree<() => void> {
   const timer = options.timer ?? systemTimer;
   const graceMs = options.graceMs ?? 250;
   const progressIntervalMs = options.progressIntervalMs ?? 100;
@@ -293,6 +297,7 @@ export function installTanStackQueryLoader<T, Failure>(options: TanStackLoaderOp
 }
 
 /** Runtime-owned binding of the existing QueryClient execution boundary. Replay installs no I/O. */
+/** @checkfree */
 export function bindComposedQueryLoader<T, Failure, ID extends string | number>(
   binding: import('@smoothbricks/statebus-data-loader').ComposedLoaderBinding<T, Failure, ID>,
   options: Omit<TanStackLoaderOptions<T, Failure>, 'channel' | 'interests' | 'matches'>,

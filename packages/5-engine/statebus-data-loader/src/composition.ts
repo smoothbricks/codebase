@@ -1,13 +1,15 @@
+import type { CheckFree } from '@smoothbricks/aspects';
 import type { ComposedRuntime, EventHandle, KeyedHandle, LibraryScope } from '@smoothbricks/statebus-core';
 import { type LoaderEvent, type LoadState, reduceLoadState } from './model.js';
 import type { InterestSource, LoaderChannel } from './ports.js';
 
 /** Register the existing pure loader reducer against one owned keyed declaration. */
+/** @checkfree */
 export function reduceComposedLoader<T, Failure, ID extends string | number>(
   scope: LibraryScope,
   state: KeyedHandle<LoadState<T, Failure>, ID>,
   event: EventHandle<LoaderEvent<T, Failure>>,
-): void {
+): CheckFree<void> {
   if (state.ownerToken !== scope.ownerToken || event.ownerToken !== scope.ownerToken)
     throw new Error('Loader state and events require the same owning library.');
   scope.reduce(event, (writer, payload) => {
@@ -27,11 +29,12 @@ export interface ComposedLoaderBinding<T, Failure, ID extends string | number = 
 }
 
 /** Bind the existing loader and QueryClient ports; this is not an independent store or executor. */
+/** @checkfree */
 export function composedLoaderChannel<T, Failure, ID extends string | number>(
   runtime: ComposedRuntime,
   state: KeyedHandle<LoadState<T, Failure>, ID>,
   event: EventHandle<LoaderEvent<T, Failure>>,
-): ComposedLoaderBinding<T, Failure, ID> {
+): CheckFree<ComposedLoaderBinding<T, Failure, ID>> {
   if (state.ownerToken !== event.ownerToken) throw new Error('Incompatible loader state/event owners.');
   runtime.assertOwner(state.ownerToken);
   runtime.assertOwner(event.ownerToken);

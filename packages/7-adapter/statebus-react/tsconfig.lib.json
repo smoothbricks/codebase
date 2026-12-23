@@ -12,6 +12,9 @@
   "include": ["src/**/*.ts"],
   "references": [
     {
+      "path": "../../1-base/aspects/tsconfig.lib.json"
+    },
+    {
       "path": "../../5-engine/statebus-core/tsconfig.lib.json"
     }
   ],
