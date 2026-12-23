@@ -33,6 +33,37 @@ fn nat_sub(a: u64, b: u64) -> u64 {
 fn __bend_nat_min(a: u64, b: u64) -> u64 {
     if a < b { a } else { b }
 }
+#[inline]
+fn __ro_cow_snoc<T: Copy>(mut s: &List<T>, y: T) -> Rc<List<T>> {
+    let mut v = Vec::new();
+    while let List::Con(h, t) = s {
+        v.push(*h);
+        s = &**t;
+    }
+    let mut r = Rc::new(List::Con(y, Rc::new(List::Nil)));
+    while let Some(h) = v.pop() {
+        r = Rc::new(List::Con(h, r));
+    }
+    r
+}
+#[inline]
+fn __cow_snoc<T: Copy>(mut xs: Rc<List<T>>, y: T) -> Rc<List<T>> {
+    let mut c = &mut xs;
+    loop {
+        if matches!(&**c, List::Nil) {
+            *c = Rc::new(List::Con(y, c.clone()));
+            return xs;
+        }
+        if Rc::strong_count(c) != 1 || Rc::weak_count(c) != 0 {
+            *c = __ro_cow_snoc(&**c, y);
+            return xs;
+        }
+        let Some(List::Con(_, t)) = Rc::get_mut(c) else {
+            unreachable!()
+        };
+        c = t;
+    }
+}
 
 fn __show<T>(x: &T, wf: fn(&T, &mut String)) -> String {
     let mut s = String::new();
@@ -63,16 +94,13 @@ pub enum Hd {
     Hd(u64, Cls, Shr, u64),
 }
 pub fn write_Hd(x: &Hd, out: &mut String) {
-    match x {
-        Hd::Hd(f0, f1, f2, f3) => {
-            out.push_str("Hd(");
-            write_Nat(f0, out);
-            __wc(f1, out, write_Cls);
-            __wc(f2, out, write_Shr);
-            __wc(f3, out, write_Nat);
-            out.push(')');
-        }
-    }
+    let Hd::Hd(f0, f1, f2, f3) = x;
+    out.push_str("Hd(");
+    write_Nat(f0, out);
+    __wc(f1, out, write_Cls);
+    __wc(f2, out, write_Shr);
+    __wc(f3, out, write_Nat);
+    out.push(')');
 }
 pub fn show_Hd(x: &Hd) -> String {
     __show(x, write_Hd)
@@ -96,16 +124,13 @@ pub enum Lg {
     Lg(u64, u64, Ph, Rc<List<Wt>>),
 }
 pub fn write_Lg(x: &Lg, out: &mut String) {
-    match x {
-        Lg::Lg(f0, f1, f2, f3) => {
-            out.push_str("Lg(");
-            write_Nat(f0, out);
-            __wc(f1, out, write_Nat);
-            __wc(f2, out, write_Ph);
-            __wc(f3, out, write_ListWt);
-            out.push(')');
-        }
-    }
+    let Lg::Lg(f0, f1, f2, f3) = x;
+    out.push_str("Lg(");
+    write_Nat(f0, out);
+    __wc(f1, out, write_Nat);
+    __wc(f2, out, write_Ph);
+    __wc(f3, out, write_ListWt);
+    out.push(')');
 }
 pub fn show_Lg(x: &Lg) -> String {
     __show(x, write_Lg)
@@ -135,15 +160,12 @@ pub enum Mt {
     Mt(u64, u64, u64),
 }
 pub fn write_Mt(x: &Mt, out: &mut String) {
-    match x {
-        Mt::Mt(f0, f1, f2) => {
-            out.push_str("Mt(");
-            write_Nat(f0, out);
-            __wc(f1, out, write_Nat);
-            __wc(f2, out, write_Nat);
-            out.push(')');
-        }
-    }
+    let Mt::Mt(f0, f1, f2) = x;
+    out.push_str("Mt(");
+    write_Nat(f0, out);
+    __wc(f1, out, write_Nat);
+    __wc(f2, out, write_Nat);
+    out.push(')');
 }
 pub fn show_Mt(x: &Mt) -> String {
     __show(x, write_Mt)
@@ -153,15 +175,12 @@ pub enum Wt {
     Wt(u64, Cls, Shr),
 }
 pub fn write_Wt(x: &Wt, out: &mut String) {
-    match x {
-        Wt::Wt(f0, f1, f2) => {
-            out.push_str("Wt(");
-            write_Nat(f0, out);
-            __wc(f1, out, write_Cls);
-            __wc(f2, out, write_Shr);
-            out.push(')');
-        }
-    }
+    let Wt::Wt(f0, f1, f2) = x;
+    out.push_str("Wt(");
+    write_Nat(f0, out);
+    __wc(f1, out, write_Cls);
+    __wc(f2, out, write_Shr);
+    out.push(')');
 }
 pub fn show_Wt(x: &Wt) -> String {
     __show(x, write_Wt)
@@ -171,16 +190,13 @@ pub enum St {
     St(Lg, u64, u64, Rc<List<Fx>>),
 }
 pub fn write_St(x: &St, out: &mut String) {
-    match x {
-        St::St(f0, f1, f2, f3) => {
-            out.push_str("St(");
-            write_Lg(f0, out);
-            __wc(f1, out, write_Nat);
-            __wc(f2, out, write_Nat);
-            __wc(f3, out, write_ListFx);
-            out.push(')');
-        }
-    }
+    let St::St(f0, f1, f2, f3) = x;
+    out.push_str("St(");
+    write_Lg(f0, out);
+    __wc(f1, out, write_Nat);
+    __wc(f2, out, write_Nat);
+    __wc(f3, out, write_ListFx);
+    out.push(')');
 }
 pub fn show_St(x: &St) -> String {
     __show(x, write_St)
@@ -224,14 +240,11 @@ pub enum Out {
     Out(Lg, Rc<List<Fx>>),
 }
 pub fn write_Out(x: &Out, out: &mut String) {
-    match x {
-        Out::Out(f0, f1) => {
-            out.push_str("Out(");
-            write_Lg(f0, out);
-            __wc(f1, out, write_ListFx);
-            out.push(')');
-        }
-    }
+    let Out::Out(f0, f1) = x;
+    out.push_str("Out(");
+    write_Lg(f0, out);
+    __wc(f1, out, write_ListFx);
+    out.push(')');
 }
 pub fn show_Out(x: &Out) -> String {
     __show(x, write_Out)
@@ -241,16 +254,13 @@ pub enum Adm {
     Adm(Rc<List<Hd>>, u64, Rc<List<Wt>>, Rc<List<Fx>>),
 }
 pub fn write_Adm(x: &Adm, out: &mut String) {
-    match x {
-        Adm::Adm(f0, f1, f2, f3) => {
-            out.push_str("Adm(");
-            write_ListHd(f0, out);
-            __wc(f1, out, write_Nat);
-            __wc(f2, out, write_ListWt);
-            __wc(f3, out, write_ListFx);
-            out.push(')');
-        }
-    }
+    let Adm::Adm(f0, f1, f2, f3) = x;
+    out.push_str("Adm(");
+    write_ListHd(f0, out);
+    __wc(f1, out, write_Nat);
+    __wc(f2, out, write_ListWt);
+    __wc(f3, out, write_ListFx);
+    out.push(')');
 }
 pub fn show_Adm(x: &Adm) -> String {
     __show(x, write_Adm)
@@ -260,15 +270,12 @@ pub enum Ev {
     Ev(Rc<List<Hd>>, u64, Rc<List<Fx>>),
 }
 pub fn write_Ev(x: &Ev, out: &mut String) {
-    match x {
-        Ev::Ev(f0, f1, f2) => {
-            out.push_str("Ev(");
-            write_ListHd(f0, out);
-            __wc(f1, out, write_Nat);
-            __wc(f2, out, write_ListFx);
-            out.push(')');
-        }
-    }
+    let Ev::Ev(f0, f1, f2) = x;
+    out.push_str("Ev(");
+    write_ListHd(f0, out);
+    __wc(f1, out, write_Nat);
+    __wc(f2, out, write_ListFx);
+    out.push(')');
 }
 pub fn show_Ev(x: &Ev) -> String {
     __show(x, write_Ev)
@@ -457,10 +464,11 @@ fn __ro_excl_b<'a>(l_4: &'a Lg) -> bool {
     let cap_19: u64 = *f0__;
     match phase_21 {
         Ph::PhIdle => return true,
-        Ph::PhRun(f0__, _f1__, holders_56_m2) => {
+        Ph::PhRun(f0__, _f1__, f2__) => {
             let cls_54_m0: Cls = *f0__;
-            return (__ro_cls_all_b(cls_54_m0, &**holders_56_m2)
-                && __ro_fits_b(&**holders_56_m2, cap_19));
+            let holders_56_m2: &'a List<Hd> = &**f2__;
+            return (__ro_cls_all_b(cls_54_m0, holders_56_m2)
+                && __ro_fits_b(holders_56_m2, cap_19));
         }
     }
 }
@@ -492,29 +500,11 @@ pub fn has_room(hs_453: Rc<List<Hd>>, s_454: Shr, cap_455: u64) -> bool {
 }
 
 #[inline]
-fn __ro_snoc_w<'a>(mut q_472: &'a List<Wt>, x_473: Wt) -> Rc<List<Wt>> {
-    let mut __trmc_acc: Vec<Wt> = Vec::new();
-    loop {
-        match q_472 {
-            List::Nil => {
-                let mut __res: Rc<List<Wt>> = Rc::new(List::Con(x_473, Rc::new(List::Nil)));
-                while let Some(__h) = __trmc_acc.pop() {
-                    __res = Rc::new(List::Con(__h, __res));
-                }
-                return __res;
-            }
-            List::Con(h__, t__) => {
-                let head_593: Wt = *h__;
-                let tail_594: &'a List<Wt> = &**t__;
-                __trmc_acc.push(head_593);
-                q_472 = tail_594;
-                continue;
-            }
-        }
-    }
+fn __ro_snoc_w<'a>(q_472: &'a List<Wt>, x_473: Wt) -> Rc<List<Wt>> {
+    __ro_cow_snoc(q_472, x_473)
 }
 pub fn snoc_w(q_472: Rc<List<Wt>>, x_473: Wt) -> Rc<List<Wt>> {
-    __ro_snoc_w(&*q_472, x_473)
+    __cow_snoc(q_472, x_473)
 }
 
 pub fn ask(l_92: Lg, now_93: u64, t_94: u64, c_95: Cls, s_96: Shr) -> Out {
@@ -577,7 +567,7 @@ pub fn ask(l_92: Lg, now_93: u64, t_94: u64, c_95: Cls, s_96: Shr) -> Out {
                             cap_251,
                             bound_252,
                             Ph::PhRun(cls_275, meta_276, holders_277),
-                            __ro_snoc_w(&*waiting_254, Wt::Wt(t_94, c_95, s_96)),
+                            snoc_w(waiting_254, Wt::Wt(t_94, c_95, s_96)),
                         ),
                         Rc::new(List::Nil),
                     );
@@ -638,29 +628,11 @@ pub fn head_room(hs_890: Rc<List<Hd>>, ws_891: Rc<List<Wt>>, cap_892: u64) -> bo
 }
 
 #[inline]
-fn __ro_snoc_f<'a>(mut q_784: &'a List<Fx>, x_785: Fx) -> Rc<List<Fx>> {
-    let mut __trmc_acc: Vec<Fx> = Vec::new();
-    loop {
-        match q_784 {
-            List::Nil => {
-                let mut __res: Rc<List<Fx>> = Rc::new(List::Con(x_785, Rc::new(List::Nil)));
-                while let Some(__h) = __trmc_acc.pop() {
-                    __res = Rc::new(List::Con(__h, __res));
-                }
-                return __res;
-            }
-            List::Con(h__, t__) => {
-                let head_920: Fx = *h__;
-                let tail_921: &'a List<Fx> = &**t__;
-                __trmc_acc.push(head_920);
-                q_784 = tail_921;
-                continue;
-            }
-        }
-    }
+fn __ro_snoc_f<'a>(q_784: &'a List<Fx>, x_785: Fx) -> Rc<List<Fx>> {
+    __ro_cow_snoc(q_784, x_785)
 }
 pub fn snoc_f(q_784: Rc<List<Fx>>, x_785: Fx) -> Rc<List<Fx>> {
-    __ro_snoc_f(&*q_784, x_785)
+    __cow_snoc(q_784, x_785)
 }
 
 pub fn admit(
@@ -697,7 +669,7 @@ pub fn admit(
                         ));
                         let __t0 = tail_974;
                         m_879 = nat_add(m_879, 1u64);
-                        fx_880 = __ro_snoc_f(&*fx_880, Fx::FxGrant(ticket_978));
+                        fx_880 = snoc_f(fx_880, Fx::FxGrant(ticket_978));
                         adm_881 = __ro_head_adm(c_875, &**tail_974);
                         room_882 = __ro_head_room(&*c0__, &**tail_974, cap_876);
                         hs_878 = c0__;
@@ -799,8 +771,8 @@ pub fn settle(l_379: Lg, now_380: u64, fx_381: Rc<List<Fx>>) -> Out {
             let Mt::Mt(__hc_10_0, __hc_10_1, __hc_10_2) = meta_668;
             match &*holders_669 {
                 List::Nil => {
-                    let __it_0_m1: Rc<List<Fx>> = __ro_snoc_f(
-                        &*fx_381,
+                    let __it_0_m1: Rc<List<Fx>> = snoc_f(
+                        fx_381,
                         Fx::FxEnd(cls_667, nat_sub(now_380, __hc_10_0), __hc_10_1, __hc_10_2),
                     );
                     match &*waiting_657 {
@@ -906,7 +878,36 @@ fn __ro_rm_w<'a>(t_388: u64, mut ws_389: &'a List<Wt>) -> Rc<List<Wt>> {
     }
 }
 pub fn rm_w(t_388: u64, ws_389: Rc<List<Wt>>) -> Rc<List<Wt>> {
-    __ro_rm_w(t_388, &*ws_389)
+    let mut ws_389 = ws_389;
+    let mut __cur: &mut Rc<List<Wt>> = &mut ws_389;
+    loop {
+        if matches!(&**__cur, List::Nil) {
+            return ws_389;
+        }
+        if Rc::strong_count(__cur) != 1 || Rc::weak_count(__cur) != 0 {
+            *__cur = __ro_rm_w(t_388, &**__cur);
+            return ws_389;
+        }
+        let head_578: Wt = match &**__cur {
+            List::Con(__h, _) => *__h,
+            List::Nil => unreachable!(),
+        };
+        let Wt::Wt(__rp_1_0, _f1__, _f2__) = head_578;
+        if (t_388 == __rp_1_0) {
+            let __next = match &**__cur {
+                List::Con(_, __t) => __t.clone(),
+                List::Nil => unreachable!(),
+            };
+            *__cur = __next;
+            return ws_389;
+        } else {
+            let Some(List::Con(_, __t)) = Rc::get_mut(__cur) else {
+                unreachable!()
+            };
+            __cur = __t;
+            continue;
+        }
+    }
 }
 
 #[inline]
@@ -941,7 +942,36 @@ fn __ro_rm_h<'a>(t_742: u64, mut hs_743: &'a List<Hd>) -> Rc<List<Hd>> {
     }
 }
 pub fn rm_h(t_742: u64, hs_743: Rc<List<Hd>>) -> Rc<List<Hd>> {
-    __ro_rm_h(t_742, &*hs_743)
+    let mut hs_743 = hs_743;
+    let mut __cur: &mut Rc<List<Hd>> = &mut hs_743;
+    loop {
+        if matches!(&**__cur, List::Nil) {
+            return hs_743;
+        }
+        if Rc::strong_count(__cur) != 1 || Rc::weak_count(__cur) != 0 {
+            *__cur = __ro_rm_h(t_742, &**__cur);
+            return hs_743;
+        }
+        let head_820: Hd = match &**__cur {
+            List::Con(__h, _) => *__h,
+            List::Nil => unreachable!(),
+        };
+        let Hd::Hd(__rp_1_0, _f1__, _f2__, _f3__) = head_820;
+        if (t_742 == __rp_1_0) {
+            let __next = match &**__cur {
+                List::Con(_, __t) => __t.clone(),
+                List::Nil => unreachable!(),
+            };
+            *__cur = __next;
+            return hs_743;
+        } else {
+            let Some(List::Con(_, __t)) = Rc::get_mut(__cur) else {
+                unreachable!()
+            };
+            __cur = __t;
+            continue;
+        }
+    }
 }
 
 #[inline]
@@ -994,12 +1024,7 @@ pub fn leave(l_113: Lg, now_114: u64, t_115: u64) -> Out {
     let Lg::Lg(cap_213, bound_214, phase_215, waiting_216) = l_113;
     if __ro_has_w(t_115, &*waiting_216) {
         return settle(
-            Lg::Lg(
-                cap_213,
-                bound_214,
-                phase_215,
-                __ro_rm_w(t_115, &*waiting_216),
-            ),
+            Lg::Lg(cap_213, bound_214, phase_215, rm_w(t_115, waiting_216)),
             now_114,
             Rc::new(List::Nil),
         );
@@ -1020,7 +1045,7 @@ pub fn leave(l_113: Lg, now_114: u64, t_115: u64) -> Out {
                             Ph::PhRun(
                                 cls_553_m0_m1,
                                 meta_554_m1_m2,
-                                __ro_rm_h(t_115, &*holders_555_m2_m3),
+                                rm_h(t_115, holders_555_m2_m3),
                             ),
                             waiting_216,
                         ),

@@ -295,7 +295,8 @@ export function rsEmitRecordTrmcStep(
           : `${ind}__trmc_a_${af.idx} = __trmc_a_${af.idx}.wrapping_add(${rsExpr(up.delta, moveSet, rem, scope)});\n`;
     }
   }
-  code += rsEmitSelfStepAssigns(step.selfArgs, sa.indices, tco, ind, moveSet, rem, scope);
+  const stepScope: RsScope = scope.loopCarryParams.size > 0 ? { ...scope, allowLoopCarryMove: sa.reassigned } : scope;
+  code += rsEmitSelfStepAssigns(step.selfArgs, sa.indices, tco, ind, moveSet, rem, stepScope);
   return `${code}${ind}continue;\n`;
 }
 
@@ -309,7 +310,8 @@ export function rsEmitRetTcoOrTrmc(
   if (tco !== null && s.e.k === 'call' && s.e.f === tco.name) {
     const sa = rsEvaluatedSelfArgs(s.e.args, tco, rsBorrowStepSlots(scope), scope.refRoots);
     const rem = rsBuildRemMoves(sa.exprs, 'continue', tco, scope, sa.reassigned);
-    return `${rsEmitSelfStepAssigns(s.e.args, sa.indices, tco, ind, moveSet, rem, scope)}${ind}continue;\n`;
+    const stepScope: RsScope = scope.loopCarryParams.size > 0 ? { ...scope, allowLoopCarryMove: sa.reassigned } : scope;
+    return `${rsEmitSelfStepAssigns(s.e.args, sa.indices, tco, ind, moveSet, rem, stepScope)}${ind}continue;\n`;
   }
   if (tco?.trmcElTy !== undefined) {
     if (s.e.k === 'cons' && s.e.t.k === 'call' && s.e.t.f === tco.name) {

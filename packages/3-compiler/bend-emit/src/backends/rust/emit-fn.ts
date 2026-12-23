@@ -15,6 +15,7 @@ import {
   type RsTcoCtx,
   rsTy,
 } from './analysis.js';
+import { rsEmitCowListPubFn, rsEmitCowSnocRoWorker } from './cow-list-trmc.js';
 import { rsExpr } from './emit-expr.js';
 import { rsStmt } from './emit-stmt.js';
 import { rsTcoCtxForFn } from './types.js';
@@ -308,12 +309,18 @@ export function rsEmitFunction(f: Fn): string {
   const splitRoWorker = roSlots.size > 0 && activeRsRules.roWorkerFns.has(f.name);
   const pureRoSlots = hasColdSlots ? new Set(Array.from(roSlots).filter((idx) => !coldSlots.has(idx))) : roSlots;
 
+  const cowSpec = activeRsRules.cowListSpecs?.get(f.name);
   if (!splitRoWorker) {
+    if (cowSpec !== undefined) return rsEmitCowListPubFn(f, cowSpec);
     return rsEmitSingleFnBody(f, pureRoSlots, false);
   }
-  const workerCode = rsEmitSingleFnBody(f, roSlots, true);
+  const workerCode =
+    cowSpec?.pureSnocElemParam != null ? rsEmitCowSnocRoWorker(f, cowSpec) : rsEmitSingleFnBody(f, roSlots, true);
   if (hasColdSlots) {
     return workerCode + rsEmitSingleFnBody(f, pureRoSlots, false);
+  }
+  if (cowSpec !== undefined) {
+    return workerCode + rsEmitCowListPubFn(f, cowSpec);
   }
   const pubParams = f.params.map((x) => `${x.name}: ${rsTy(x.ty)}`).join(', ');
   const callArgs = f.params

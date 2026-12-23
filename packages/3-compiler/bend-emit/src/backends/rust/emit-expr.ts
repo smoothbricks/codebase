@@ -316,7 +316,25 @@ export function rsExpr(
         plan.calleeRo !== undefined &&
         plan.calleeRo.size === coldSlots.size &&
         plan.directBorrowSlots.size === 0;
-      const isRoCall = !preferOwnedColdCall && plan.calleeRo !== undefined && plan.calleeRo.size > 0;
+      const cowSpec = activeRsRules.cowListSpecs?.get(e.f);
+      const cowArg = cowSpec !== undefined ? e.args[cowSpec.listIdx] : undefined;
+      const preferOwnedCowCall =
+        cowSpec !== undefined &&
+        cowArg !== undefined &&
+        !plan.reordered &&
+        (plan.calleeRo === undefined || (plan.calleeRo.size === 1 && plan.calleeRo.has(cowSpec.listIdx))) &&
+        (cowArg.k !== 'var'
+          ? cowArg.k !== 'nil'
+          : scope.ownedVars.has(cowArg.n) &&
+            !scope.refVars.has(cowArg.n) &&
+            !scope.sliceVars.has(cowArg.n) &&
+            moveSet.has(cowArg.n) &&
+            (remMoves?.get(cowArg.n) ?? 1) <= 1 &&
+            (!scope.loopCarryParams.has(cowArg.n) ||
+              scope.allowLoopCarryMove === 'all' ||
+              scope.allowLoopCarryMove?.has(cowArg.n) === true));
+      const isRoCall =
+        !preferOwnedColdCall && !preferOwnedCowCall && plan.calleeRo !== undefined && plan.calleeRo.size > 0;
       const fnName = isRoCall ? `__ro_${id(e.f)}` : id(e.f);
       if (!plan.reordered) {
         const renderedArgs = e.args.map((a, idx) =>

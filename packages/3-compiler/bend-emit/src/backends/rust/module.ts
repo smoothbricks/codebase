@@ -38,6 +38,7 @@ import {
   setActiveRsRules,
 } from './analysis.js';
 import { emitRustCorpus, emitRustGenerators } from './corpus.js';
+import { detectCowListTrmc, type RsCowListSpec, rsCowSnocHelper } from './cow-list-trmc.js';
 import { rsEmitFunction, rsExpr } from './emit-fn.js';
 import { rsZeroCloneDup } from './types.js';
 
@@ -242,6 +243,28 @@ export function emitRust(p: Program, module: string | null = null): string {
     coldCloneRoParams,
     roWorkerFns,
   });
+  const cowListSpecs = new Map<string, RsCowListSpec>();
+  let needsCowSnocHelper = false;
+  for (const fn of p.fns) {
+    if (coldCloneRoParams.has(fn.name)) continue;
+    const spec = detectCowListTrmc(fn, roParams.get(fn.name), roParamKinds.get(fn.name), roWorkerFns.has(fn.name));
+    if (spec !== null) {
+      cowListSpecs.set(fn.name, spec);
+      if (spec.pureSnocElemParam !== null) needsCowSnocHelper = true;
+      if (spec.needsRoWorker) roWorkerFns.add(fn.name);
+    }
+  }
+  setActiveRsRules({
+    conds,
+    tagPreds,
+    nullaryEqs,
+    copyAdts,
+    roParams,
+    roParamKinds,
+    coldCloneRoParams,
+    cowListSpecs,
+    roWorkerFns,
+  });
 
   let o =
     module !== null
@@ -250,6 +273,9 @@ export function emitRust(p: Program, module: string | null = null): string {
   o += '#[derive(Clone, PartialEq)]\npub enum List<T> { Nil, Con(T, Rc<List<T>>) }\n\n';
   o += rsNatHelpers(p.natOps);
   o += rsU32Helpers(p.u32Ops);
+  if (needsCowSnocHelper) {
+    o += rsCowSnocHelper();
+  }
   if (needsListAppend) {
     const bound = allAppendElemCopy ? 'Copy' : 'Clone';
     const elemCopy = allAppendElemCopy ? '*h' : 'h.clone()';
@@ -269,15 +295,24 @@ export function emitRust(p: Program, module: string | null = null): string {
     o += `${deriveTrait}\npub enum ${an} { ${ctors
       .map((c) => (c.fields.length ? `${id(c.name)}(${c.fields.map((f) => rsTy(f.ty)).join(', ')})` : id(c.name)))
       .join(', ')} }\n`;
-    o += `pub fn write_${an}(x: &${rty}, out: &mut String) { match ${isRec ? '&**x' : 'x'} { ${ctors
-      .map((c) => {
-        const fs = c.fields.map((_, i) => `f${i}`);
-        const body = fs.length
-          ? `{ out.push_str("${c.name}("); ${c.fields.map((f, i) => (i ? `__wc(f${i}, out, write_${tyName(f.ty)});` : `write_${tyName(f.ty)}(f${i}, out);`)).join(' ')} out.push(')'); }`
-          : `out.push_str("${c.name}"),`;
-        return `${an}::${id(c.name)}${fs.length ? `(${fs.join(', ')})` : ''} => ${body}`;
-      })
-      .join(' ')} } }\n`;
+    if (ctors.length === 1 && ctors[0] !== undefined) {
+      const c = ctors[0];
+      const fs = c.fields.map((_, i) => `f${i}`);
+      const body = fs.length
+        ? `let ${an}::${id(c.name)}(${fs.join(', ')}) = ${isRec ? '&**x' : 'x'}; out.push_str("${c.name}("); ${c.fields.map((f, i) => (i ? `__wc(f${i}, out, write_${tyName(f.ty)});` : `write_${tyName(f.ty)}(f${i}, out);`)).join(' ')} out.push(')');`
+        : `out.push_str("${c.name}");`;
+      o += `pub fn write_${an}(x: &${rty}, out: &mut String) { ${body} }\n`;
+    } else {
+      o += `pub fn write_${an}(x: &${rty}, out: &mut String) { match ${isRec ? '&**x' : 'x'} { ${ctors
+        .map((c) => {
+          const fs = c.fields.map((_, i) => `f${i}`);
+          const body = fs.length
+            ? `{ out.push_str("${c.name}("); ${c.fields.map((f, i) => (i ? `__wc(f${i}, out, write_${tyName(f.ty)});` : `write_${tyName(f.ty)}(f${i}, out);`)).join(' ')} out.push(')'); }`
+            : `out.push_str("${c.name}"),`;
+          return `${an}::${id(c.name)}${fs.length ? `(${fs.join(', ')})` : ''} => ${body}`;
+        })
+        .join(' ')} } }\n`;
+    }
     o += `pub fn show_${an}(x: &${rty}) -> String { __show(x, write_${an}) }\n`;
   }
   o +=

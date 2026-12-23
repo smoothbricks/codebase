@@ -12,6 +12,7 @@ import {
   type Ty,
   tyName,
 } from '../../phases/ir.js';
+import type { RsCowListSpec } from './cow-list-trmc.js';
 
 export function rsTy(t: Ty): string {
   switch (t.k) {
@@ -44,6 +45,7 @@ export interface RsInlineRules {
   readonly roParams: ReadonlyMap<string, ReadonlySet<number>>;
   readonly roParamKinds: ReadonlyMap<string, ReadonlyMap<number, RsParamRoKind>>;
   readonly coldCloneRoParams?: ReadonlyMap<string, ReadonlySet<number>>;
+  readonly cowListSpecs?: ReadonlyMap<string, RsCowListSpec>;
   readonly roWorkerFns: ReadonlySet<string>;
 }
 
@@ -103,6 +105,7 @@ export interface RsScope {
   readonly extRoots: ReadonlySet<string>;
   readonly selfRoSlots: ReadonlySet<number>;
   readonly selfRefCursorSlots?: ReadonlySet<number>;
+  readonly allowLoopCarryMove?: ReadonlySet<string> | 'all';
   readonly sliceLifetime: string;
 }
 

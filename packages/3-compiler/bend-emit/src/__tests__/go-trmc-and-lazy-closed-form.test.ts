@@ -748,3 +748,151 @@ def best_self_law(xs):
     expect(st.passed).toBe(true);
   });
 });
+
+test('Wave 70: in-place unique-Rc Spine-CoW List-TRMC (__cow_snoc / Rc::get_mut) and branch-scoped last-use move narrowing preserve persistent sharing', async () => {
+  await withTempDir(async (dir) => {
+    const bendPath = join(dir, 'wave70_cow.bend');
+    writeFileSync(
+      bendPath,
+      `import Base
+
+type Flag is Data:
+  Keep{}
+  Drop{}
+
+type BoxSt is Data:
+  BoxSt{items: +List<Flag>}
+
+def has_drop(xs: +List<Flag>) -> Bool:
+  match xs:
+    case []:
+      False{}
+    case h<>t:
+      match h:
+        case Drop{}:
+          True{}
+        case Keep{}:
+          has_drop(t)
+
+def snoc_flag(xs: +List<Flag>, +y: Flag) -> +List<Flag>:
+  match xs:
+    case []:
+      [y]
+    case h<>t:
+      h<>snoc_flag(t, y)
+
+def drop_all(xs: +List<Flag>) -> +List<Flag>:
+  match xs:
+    case []:
+      []
+    case h<>t:
+      match h:
+        case Drop{}:
+          drop_all(t)
+        case Keep{}:
+          Keep{}<>drop_all(t)
+
+def drop_first(xs: +List<Flag>) -> +List<Flag>:
+  match xs:
+    case []:
+      []
+    case h<>t:
+      match h:
+        case Drop{}:
+          t
+        case Keep{}:
+          Keep{}<>drop_first(t)
+
+def admit_drop.step(found: Bool, items: +List<Flag>) -> BoxSt:
+  match found:
+    case True{}:
+      BoxSt{items}
+    case False{}:
+      BoxSt{snoc_flag(items, Drop{})}
+
+def admit_drop(st: BoxSt) -> BoxSt:
+  match st:
+    case BoxSt{+items}:
+      admit_drop.step(has_drop(items), items)
+
+law cow_self_law:
+  for +xs: +List<Flag>
+  {snoc_flag(xs, Keep{}) == snoc_flag(xs, Keep{}) : +List<Flag>}
+
+def cow_self_law(xs):
+  {==}
+`,
+    );
+    const book = await checkBendFile(bendPath);
+    const rsEm = book.emit({
+      functions: ['has_drop', 'snoc_flag', 'drop_all', 'drop_first', 'admit_drop'],
+      laws: ['cow_self_law'],
+      cap: 16,
+      properties: 32,
+      target: { kind: 'rust-module', modelName: 'wave70_cow', flags: [] },
+    });
+    if (rsEm.kind !== 'module') throw new Error('expected rust module');
+    const rsSrc = rsEm.source;
+    expect(rsSrc).toContain('fn __cow_snoc<T: Copy>');
+    expect(rsSrc).toContain('Rc::get_mut(__cur)');
+    expect(rsSrc).toContain('BoxSt::BoxSt(snoc_flag(');
+    const admitIdx = rsSrc.indexOf('pub fn admit_drop(');
+    const admitFn = rsSrc.slice(admitIdx, rsSrc.indexOf('\n}\n', admitIdx));
+    expect(admitFn).not.toContain('__ro_snoc_flag(&*');
+
+    const rustc = findTool('rustc');
+    if (rustc !== null) {
+      const modPath = join(dir, 'wave70_mod.rs');
+      const drvPath = join(dir, 'wave70_drv.rs');
+      const binPath = join(dir, 'wave70_bin');
+      writeFileSync(modPath, rsSrc);
+      writeFileSync(
+        drvPath,
+        `use std::rc::Rc;
+#[path = "wave70_mod.rs"]
+mod m;
+use m::*;
+
+fn to_vec(mut xs: &List<Flag>) -> Vec<u8> {
+  let mut out = Vec::new();
+  while let List::Con(h, t) = xs {
+    out.push(match h { Flag::Keep => 1, Flag::Drop => 0 });
+    xs = &**t;
+  }
+  out
+}
+
+fn main() {
+  let mut l = Rc::new(List::Nil);
+  l = snoc_flag(l, Flag::Keep);
+  l = snoc_flag(l, Flag::Drop);
+  l = snoc_flag(l, Flag::Drop);
+  l = snoc_flag(l, Flag::Keep);
+  assert_eq!(to_vec(&*l), vec![1, 0, 0, 1]);
+
+  let shared = Rc::clone(&l);
+  let appended = snoc_flag(Rc::clone(&l), Flag::Keep);
+  let dropped_one = drop_first(Rc::clone(&l));
+  let dropped_all = drop_all(l);
+  assert_eq!(to_vec(&*shared), vec![1, 0, 0, 1]);
+  assert_eq!(to_vec(&*appended), vec![1, 0, 0, 1, 1]);
+  assert_eq!(to_vec(&*dropped_one), vec![1, 0, 1]);
+  assert_eq!(to_vec(&*dropped_all), vec![1, 1]);
+
+  let u1 = drop_first(appended);
+  assert_eq!(to_vec(&*u1), vec![1, 0, 1, 1]);
+  let u2 = drop_all(u1);
+  assert_eq!(to_vec(&*u2), vec![1, 1, 1]);
+  let BoxSt::BoxSt(u3) = admit_drop(BoxSt::BoxSt(u2));
+  assert_eq!(to_vec(&*u3), vec![1, 1, 1, 0]);
+}
+`,
+      );
+      const rc = spawnSync(rustc, ['--edition', '2024', '-O', drvPath, '-o', binPath], { encoding: 'utf8' });
+      expect(rc.stderr).toBe('');
+      expect(rc.status).toBe(0);
+      const run = spawnSync(binPath, [], { encoding: 'utf8' });
+      expect(run.status).toBe(0);
+    }
+  });
+});
