@@ -182,7 +182,9 @@ function installResultSystemMethods(prototype: object, messageLayoutFamily: Mess
         }
       : {
           message(this: RuntimeFixedWriter, text: string) {
-            messageLaneOf(this._state._spanBuffer)[1] = text;
+            const buf = this._state._spanBuffer;
+            if (buf._isThreadView) buf.message(1, text);
+            else messageLaneOf(buf)[1] = text;
             return this;
           },
         };

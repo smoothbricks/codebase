@@ -209,3 +209,125 @@ describe('Wave 50: zero-Map inline/dense-array log rows, lazy fakeToReal sync, a
     expect(view.physicalRow(f6)).toBe(-1);
   });
 });
+
+describe('Wave 69: zero-Proxy SpanLogger/ResultWriter fast paths, 4-slot inline fake rows, and per-cells vocab cache', () => {
+  it('caches numeric dense vocabulary span names per rowGeneration and re-interns on generation advance', () => {
+    const gen = getVocabularyGeneration();
+    if (gen.ids.length === 0) return;
+    let rowGen = 1;
+    let internCalls = 0;
+    const schema = createTestSchema({ flag: S.boolean() });
+    const cellBytes = new Uint8Array(1024);
+    const binding: ThreadSpanBufferBinding = {
+      capacity: 8,
+      get rowGeneration() {
+        return rowGen;
+      },
+      intern: () => {
+        internCalls += 1;
+        return internCalls;
+      },
+      free: () => {},
+      reset: () => 0,
+      openSpan: () => (1n << 32n) | 0n,
+      openSpanStatic: () => (1n << 32n) | 0n,
+      end: () => 0,
+      setCompletionMessage: () => 0,
+      appendLog: () => (1n << 32n) | 2n,
+      appendLogStatic: () => (1n << 32n) | 2n,
+      setScope: () => 0,
+      spanStartRow: () => 0,
+      attributeCells: () => cellBytes,
+    };
+    const cells = new ThreadSpanCells(binding);
+    const traceRoot = createTestTraceRoot('w69-vocab');
+    const opMetadata = createTestOpMetadata({ name: 'w69-vocab', line: 1 });
+    const provider = createUnusedProvider(binding);
+
+    const v1 = createThreadSpanView({
+      provider,
+      cells,
+      schema,
+      traceRoot,
+      opMetadata,
+      callsiteMetadata: opMetadata,
+      stats: { spansCreated: 0 },
+    });
+    v1.openSpan(0);
+    expect(internCalls).toBe(1);
+
+    const v2 = createThreadSpanView({
+      provider,
+      cells,
+      schema,
+      traceRoot,
+      opMetadata,
+      callsiteMetadata: opMetadata,
+      stats: { spansCreated: 0 },
+    });
+    v2.openSpan(0);
+    expect(internCalls).toBe(1);
+
+    // Advancing rowGeneration invalidates cached store ordinals
+    rowGen = 2;
+    const v3 = createThreadSpanView({
+      provider,
+      cells,
+      schema,
+      traceRoot,
+      opMetadata,
+      callsiteMetadata: opMetadata,
+      stats: { spansCreated: 0 },
+    });
+    v3.openSpan(0);
+    expect(internCalls).toBe(2);
+  });
+
+  it('keeps <= 4 log rows strictly in inline scalar slots without allocating _fakeRows or _fakeToReal', () => {
+    const schema = createTestSchema({ count: S.number() });
+    const cellBytes = new Uint8Array(1024);
+    let nextRow = 2;
+    const binding: ThreadSpanBufferBinding = {
+      capacity: 16,
+      rowGeneration: 1,
+      intern: () => 1,
+      free: () => {},
+      reset: () => 0,
+      openSpan: () => (1n << 32n) | 0n,
+      openSpanStatic: () => (1n << 32n) | 0n,
+      end: () => 0,
+      setCompletionMessage: () => 0,
+      appendLog: () => {
+        const r = nextRow;
+        nextRow += 1;
+        return (1n << 32n) | BigInt(r);
+      },
+      appendLogStatic: () => (1n << 32n) | 2n,
+      setScope: () => 0,
+      spanStartRow: () => 0,
+      attributeCells: () => cellBytes,
+    };
+    const cells = new ThreadSpanCells(binding);
+    const traceRoot = createTestTraceRoot('w69-inline4');
+    const opMetadata = createTestOpMetadata({ name: 'w69-inline4', line: 1 });
+    const view = createThreadSpanView({
+      provider: createUnusedProvider(binding),
+      cells,
+      schema,
+      traceRoot,
+      opMetadata,
+      callsiteMetadata: opMetadata,
+      stats: { spansCreated: 0 },
+    });
+    view.openSpan('w69-inline4');
+    for (let k = 0; k < 4; k += 1) {
+      const fake = view.beginLog(8);
+      view.message(fake, `m${k}`);
+      expect(view.physicalRow(fake)).toBe(2 + k);
+    }
+    expect(view._fakeRows).toBeUndefined();
+    expect(view._fakeToReal).toBeUndefined();
+    expect(view._msgLane).toBeUndefined();
+    expect(view._msgIdsLane).toBeUndefined();
+  });
+});

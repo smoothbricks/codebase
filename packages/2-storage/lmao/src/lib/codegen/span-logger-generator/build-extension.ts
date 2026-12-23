@@ -2,8 +2,9 @@
  * Codegen template builder for `SpanLogger` extending `arrow-builder`'s `ColumnWriter`.
  *
  * Hoists `const _buf = this._state._buffer` per method to eliminate repeated
- * `this._state._buffer` pointer chases, inlines the `{{` / `}}` template fast path,
- * and inlines validity bit stores without indirect `helpers.setNullBit` calls.
+ * `this._state._buffer` pointer chases, dispatches `_buf._isThreadView` directly
+ * to `ThreadSpanView` methods without `Proxy` lane traps, inlines the `{{` / `}}`
+ * template fast path, and inlines validity bit stores.
  */
 
 import { type ColumnEntry, type ColumnWriterExtension, generateColumnWriterClass } from '@smoothbricks/arrow-builder';
@@ -20,6 +21,7 @@ import {
 } from '../../schema/systemSchema.js';
 import { storageLaneOf } from '../../schema/typeGuards.js';
 import type { LogSchema } from '../../schema/types.js';
+import { generateThreadFastColumnSetters } from './column-setters.js';
 import { SPAN_LOGGER_HELPERS } from './helpers.js';
 
 function generateEnumFluentSetters(
@@ -128,25 +130,32 @@ export function buildSpanLoggerExtension(
   enumLookup: SchemaEnumLookupDescriptor,
 ): ColumnWriterExtension {
   const enumEncoderNames: Record<string, string> = {};
+  const enumFieldNames = new Set<string>();
   const enumEncoderBindings = enumLookup.ordered.map(({ fieldName }, index) => {
     const encoderName = `encodeEnum${index}`;
     enumEncoderNames[fieldName] = encoderName;
+    enumFieldNames.add(fieldName);
     return `  const ${encoderName} = enumLookup.byField[${JSON.stringify(fieldName)}].encode;`;
   });
 
   const setScopeMethod = generateSetScopeMethod();
   const prefillMethod = generatePrefillScopedAttributesMethod(schema._columns, enumEncoderNames);
+  const threadFastSetters = generateThreadFastColumnSetters(schema._columns, eagerColumns, enumFieldNames);
   const enumFluentSetters = generateEnumFluentSetters(enumLookup.ordered, enumEncoderNames);
 
   const staticMessageWrite = (entryType: number): string => {
     switch (messagePhysicalLayout) {
       case 'current':
-        return `const localMessageId = _st._physicalLayoutPlan.encodeLocalMessage(vocabularyIndex);
-      const _buf = _st._buffer;
-      if (localMessageId === 0) {
-        _buf.message_values[idx] = helpers.decodeVocabularyMessage(_buf._vocabularyGeneration, vocabularyIndex);
+        return `const _buf = _st._buffer;
+      if (_buf._isThreadView) {
+        _buf._commitStaticTemplate(idx, vocabularyIndex);
       } else {
-        _buf._messageIds[idx] = localMessageId;
+        const localMessageId = _st._physicalLayoutPlan.encodeLocalMessage(vocabularyIndex);
+        if (localMessageId === 0) {
+          _buf.message_values[idx] = helpers.decodeVocabularyMessage(_buf._vocabularyGeneration, vocabularyIndex);
+        } else {
+          _buf._messageIds[idx] = localMessageId;
+        }
       }`;
       case 'specialized':
         return '_st._buffer._logHeaders[idx] = vocabularyIndex + 1;';
@@ -159,15 +168,22 @@ export function buildSpanLoggerExtension(
   const dynNormWrite =
     messageLayoutFamily === 'static-only'
       ? `throw new TypeError('Dynamic log write reached a static-only callsite plan');`
-      : `_st._buffer.message_values[idx] = message.indexOf('{{') === -1 && message.indexOf('}}') === -1 ? message : message.replaceAll('{{', '{').replaceAll('}}', '}');`;
+      : `const _msg = message.indexOf('{{') === -1 && message.indexOf('}}') === -1 ? message : message.replaceAll('{{', '{').replaceAll('}}', '}');
+      const _buf = _st._buffer;
+      if (_buf._isThreadView) _buf.message(idx, _msg);
+      else _buf.message_values[idx] = _msg;`;
   const dynRawWrite =
     messageLayoutFamily === 'static-only'
       ? `throw new TypeError('Dynamic log write reached a static-only callsite plan');`
-      : `_st._buffer.message_values[idx] = message;`;
+      : `const _buf = _st._buffer;
+      if (_buf._isThreadView) _buf.message(idx, message);
+      else _buf.message_values[idx] = message;`;
   const dynFlagWrite =
     messageLayoutFamily === 'static-only'
       ? `throw new TypeError('Feature flag write reached a static-only callsite plan');`
-      : `_st._buffer.message_values[idx] = flagName;`;
+      : `const _buf = _st._buffer;
+      if (_buf._isThreadView) _buf.message(idx, flagName);
+      else _buf.message_values[idx] = flagName;`;
 
   return {
     preallocatedColumns: eagerColumns,
@@ -268,10 +284,16 @@ ${enumEncoderBindings.join('\n')}
       const _st = this._state;
       const idx = _st._appendWriterEntry(ENTRY_TYPE_FF_ACCESS);
       ${dynFlagWrite}
-      const _buf = _st._buffer;
-      if (_buf.ff_value_values) {
-        _buf.ff_value_values[idx] = value === null || value === undefined ? 'null' : String(value);
+      ${
+        messageLayoutFamily === 'static-only'
+          ? ''
+          : `const _ffVal = value === null || value === undefined ? 'null' : String(value);
+      if (_buf._isThreadView) {
+        _buf._writeLogSystemField('ff_value', idx, _ffVal);
+      } else if (_buf.ff_value_values) {
+        _buf.ff_value_values[idx] = _ffVal;
         if (_buf.ff_value_nulls) _buf.ff_value_nulls[idx >>> 3] |= 1 << (idx & 7);
+      }`
       }
     }
 
@@ -286,6 +308,10 @@ ${enumEncoderBindings.join('\n')}
     line(lineNumber) {
       const _buf = this._state._buffer;
       const idx = _buf._writeIndex - 1;
+      if (_buf._isThreadView) {
+        _buf.line(idx, lineNumber);
+        return this;
+      }
       if (_buf.line_values) {
         _buf.line_values[idx] = lineNumber;
         if (_buf.line_nulls) _buf.line_nulls[idx >>> 3] |= 1 << (idx & 7);
@@ -296,6 +322,10 @@ ${enumEncoderBindings.join('\n')}
     error_code(code) {
       const _buf = this._state._buffer;
       const idx = _buf._writeIndex - 1;
+      if (_buf._isThreadView) {
+        _buf._writeLogSystemField('error_code', idx, code);
+        return this;
+      }
       if (_buf.error_code_values) {
         _buf.error_code_values[idx] = code;
         if (_buf.error_code_nulls) _buf.error_code_nulls[idx >>> 3] |= 1 << (idx & 7);
@@ -306,6 +336,10 @@ ${enumEncoderBindings.join('\n')}
     exception_stack(stack) {
       const _buf = this._state._buffer;
       const idx = _buf._writeIndex - 1;
+      if (_buf._isThreadView) {
+        _buf._writeLogSystemField('exception_stack', idx, stack);
+        return this;
+      }
       if (_buf.exception_stack_values) {
         _buf.exception_stack_values[idx] = stack;
         if (_buf.exception_stack_nulls) _buf.exception_stack_nulls[idx >>> 3] |= 1 << (idx & 7);
@@ -316,6 +350,10 @@ ${enumEncoderBindings.join('\n')}
     ff_value(value) {
       const _buf = this._state._buffer;
       const idx = _buf._writeIndex - 1;
+      if (_buf._isThreadView) {
+        _buf._writeLogSystemField('ff_value', idx, value);
+        return this;
+      }
       if (_buf.ff_value_values) {
         _buf.ff_value_values[idx] = value;
         if (_buf.ff_value_nulls) _buf.ff_value_nulls[idx >>> 3] |= 1 << (idx & 7);
@@ -326,6 +364,10 @@ ${enumEncoderBindings.join('\n')}
     uint64_value(value) {
       const _buf = this._state._buffer;
       const idx = _buf._writeIndex - 1;
+      if (_buf._isThreadView) {
+        _buf._writeLogSystemField('uint64_value', idx, value);
+        return this;
+      }
       if (_buf.uint64_value_values) {
         _buf.uint64_value_values[idx] = value;
         if (_buf.uint64_value_nulls) _buf.uint64_value_nulls[idx >>> 3] |= 1 << (idx & 7);
@@ -340,6 +382,8 @@ ${enumEncoderBindings.join('\n')}
     ${setScopeMethod}
 
     ${prefillMethod}
+
+    ${threadFastSetters}
 
     ${enumFluentSetters}
 `,

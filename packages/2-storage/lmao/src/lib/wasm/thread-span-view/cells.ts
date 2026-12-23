@@ -76,6 +76,8 @@ export interface CellViews {
 export class ThreadSpanCells<B extends ThreadSpanViewBinding = FullThreadSpanBufferBinding> {
   readonly binding: B;
   refusedSpans = 0;
+  _vocabRowGen = -1;
+  _vocabOrdinals: (number | undefined)[] = [];
   private readonly capacity: number;
   private readonly capMask: number;
   private readonly capShift: number;

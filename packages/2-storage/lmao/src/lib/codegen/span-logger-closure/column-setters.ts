@@ -1,3 +1,4 @@
+import { isThreadSystemColumn } from '../../wasm/schemaBlob.js';
 import {
   type BigIntColumnLane,
   bigIntLaneOf,
@@ -37,6 +38,13 @@ function findPrototypeGetter<L>(
   return null;
 }
 
+function resolveThreadMethod(proto: object | null, fieldName: string | undefined): CallableBufferColumnSetter | null {
+  if (proto === null || fieldName === undefined) return null;
+  if (Reflect.get(proto, '_isThreadView') !== true) return null;
+  const method: unknown = Reflect.get(proto, fieldName);
+  return typeof method === 'function' ? method : null;
+}
+
 function freezeBinaryPayload(value: unknown): BinaryColumnLane[number] {
   if (value === null || value === undefined) return value;
   if (value instanceof Uint8Array) return value;
@@ -73,6 +81,8 @@ function toStringCell(value: unknown): string | null | undefined {
 }
 
 function makeTypedColumnSetter<L>(
+  threadFieldName: string | undefined,
+  coerceThreadBool: boolean,
   valuesKey: string,
   nullsKey: string,
   hasNulls: boolean,
@@ -80,11 +90,27 @@ function makeTypedColumnSetter<L>(
   validateLane: (raw: unknown) => L,
   writeCell: (lane: L, idx: number, value: unknown) => void,
 ): FluentLoggerSetter {
+  let cachedProto: object | null = null;
+  let cachedThreadWriter: CallableBufferColumnSetter | null = null;
+  let cachedValuesGet: CallableLaneGetter<L> | null = null;
+  let cachedNullsGet: CallableLaneGetter<Uint8Array> | null = null;
+
   if (isPreallocated) {
     if (hasNulls) {
       return function (this: LoggerInstance, value: unknown): LoggerInstance {
         const buf = this._state._buffer;
         const idx = buf._writeIndex - 1;
+        if (buf._isThreadView) {
+          const proto = Reflect.getPrototypeOf(buf);
+          if (proto !== cachedProto || cachedThreadWriter === null) {
+            cachedThreadWriter = resolveThreadMethod(proto, threadFieldName);
+            cachedProto = proto;
+          }
+          if (cachedThreadWriter !== null) {
+            cachedThreadWriter.call(buf, idx, coerceThreadBool ? Boolean(value) : value);
+            return this;
+          }
+        }
         bitmapOf(Reflect.get(buf, nullsKey))[idx >>> 3] |= 1 << (idx & 7);
         writeCell(validateLane(Reflect.get(buf, valuesKey)), idx, value);
         return this;
@@ -93,29 +119,52 @@ function makeTypedColumnSetter<L>(
     return function (this: LoggerInstance, value: unknown): LoggerInstance {
       const buf = this._state._buffer;
       const idx = buf._writeIndex - 1;
+      if (buf._isThreadView) {
+        const proto = Reflect.getPrototypeOf(buf);
+        if (proto !== cachedProto || cachedThreadWriter === null) {
+          cachedThreadWriter = resolveThreadMethod(proto, threadFieldName);
+          cachedProto = proto;
+        }
+        if (cachedThreadWriter !== null) {
+          cachedThreadWriter.call(buf, idx, coerceThreadBool ? Boolean(value) : value);
+          return this;
+        }
+      }
       writeCell(validateLane(Reflect.get(buf, valuesKey)), idx, value);
       return this;
     };
   }
-
-  let cachedProto: object | null = null;
-  let cachedValuesGet: CallableLaneGetter<L> | null = null;
-  let cachedNullsGet: CallableLaneGetter<Uint8Array> | null = null;
 
   if (hasNulls) {
     return function (this: LoggerInstance, value: unknown): LoggerInstance {
       const buf = this._state._buffer;
       const idx = buf._writeIndex - 1;
       const proto = Reflect.getPrototypeOf(buf);
-      if (proto === cachedProto && cachedValuesGet !== null && cachedNullsGet !== null) {
-        cachedNullsGet.call(buf)[idx >>> 3] |= 1 << (idx & 7);
-        writeCell(cachedValuesGet.call(buf), idx, value);
+      if (proto === cachedProto) {
+        if (cachedThreadWriter !== null) {
+          cachedThreadWriter.call(buf, idx, coerceThreadBool ? Boolean(value) : value);
+          return this;
+        }
+        if (cachedValuesGet !== null && cachedNullsGet !== null) {
+          cachedNullsGet.call(buf)[idx >>> 3] |= 1 << (idx & 7);
+          writeCell(cachedValuesGet.call(buf), idx, value);
+          return this;
+        }
+      }
+      const threadWriter = resolveThreadMethod(proto, threadFieldName);
+      if (proto !== null && threadWriter !== null) {
+        cachedProto = proto;
+        cachedThreadWriter = threadWriter;
+        cachedValuesGet = null;
+        cachedNullsGet = null;
+        threadWriter.call(buf, idx, coerceThreadBool ? Boolean(value) : value);
         return this;
       }
       const nullGet = findPrototypeGetter(proto, nullsKey, bitmapOf, buf);
       const valGet = findPrototypeGetter(proto, valuesKey, validateLane, buf);
       if (proto !== null && valGet !== null && nullGet !== null) {
         cachedProto = proto;
+        cachedThreadWriter = null;
         cachedValuesGet = valGet;
         cachedNullsGet = nullGet;
         nullGet.call(buf)[idx >>> 3] |= 1 << (idx & 7);
@@ -132,13 +181,28 @@ function makeTypedColumnSetter<L>(
     const buf = this._state._buffer;
     const idx = buf._writeIndex - 1;
     const proto = Reflect.getPrototypeOf(buf);
-    if (proto === cachedProto && cachedValuesGet !== null) {
-      writeCell(cachedValuesGet.call(buf), idx, value);
+    if (proto === cachedProto) {
+      if (cachedThreadWriter !== null) {
+        cachedThreadWriter.call(buf, idx, coerceThreadBool ? Boolean(value) : value);
+        return this;
+      }
+      if (cachedValuesGet !== null) {
+        writeCell(cachedValuesGet.call(buf), idx, value);
+        return this;
+      }
+    }
+    const threadWriter = resolveThreadMethod(proto, threadFieldName);
+    if (proto !== null && threadWriter !== null) {
+      cachedProto = proto;
+      cachedThreadWriter = threadWriter;
+      cachedValuesGet = null;
+      threadWriter.call(buf, idx, coerceThreadBool ? Boolean(value) : value);
       return this;
     }
     const valGet = findPrototypeGetter(proto, valuesKey, validateLane, buf);
     if (proto !== null && valGet !== null) {
       cachedProto = proto;
+      cachedThreadWriter = null;
       cachedValuesGet = valGet;
       writeCell(valGet.call(buf), idx, value);
       return this;
@@ -155,9 +219,12 @@ export function makeStateBoundSetter(column: SpanLoggerColumnPlan): FluentLogger
   const nullsKey = isPreallocated ? `_${name}_nulls` : `${name}_nulls`;
   const valuesKey = isPreallocated ? `_${name}_values` : `${name}_values`;
   const hasNulls = mode !== 'eager';
+  const threadName = isThreadSystemColumn(name) ? undefined : name;
 
   if (schemaType === 'boolean') {
     return makeTypedColumnSetter<Uint8Array>(
+      threadName,
+      true,
       valuesKey,
       nullsKey,
       hasNulls,
@@ -197,6 +264,8 @@ export function makeStateBoundSetter(column: SpanLoggerColumnPlan): FluentLogger
 
   if (schemaType === 'number') {
     return makeTypedColumnSetter<NumericColumnLane>(
+      threadName,
+      false,
       valuesKey,
       nullsKey,
       hasNulls,
@@ -210,6 +279,8 @@ export function makeStateBoundSetter(column: SpanLoggerColumnPlan): FluentLogger
 
   if (schemaType === 'bigUint64') {
     return makeTypedColumnSetter<BigIntColumnLane>(
+      threadName,
+      false,
       valuesKey,
       nullsKey,
       hasNulls,
@@ -223,6 +294,8 @@ export function makeStateBoundSetter(column: SpanLoggerColumnPlan): FluentLogger
 
   if (schemaType === 'category' || schemaType === 'text') {
     return makeTypedColumnSetter<StringColumnLane>(
+      threadName,
+      false,
       valuesKey,
       nullsKey,
       hasNulls,
@@ -234,20 +307,9 @@ export function makeStateBoundSetter(column: SpanLoggerColumnPlan): FluentLogger
     );
   }
 
-  if (schemaType === 'binary') {
-    return makeTypedColumnSetter<BinaryColumnLane>(
-      valuesKey,
-      nullsKey,
-      hasNulls,
-      isPreallocated,
-      binaryLaneOf,
-      (values, idx, value) => {
-        values[idx] = freezeBinaryPayload(value);
-      },
-    );
-  }
-
   return makeTypedColumnSetter<BinaryColumnLane>(
+    undefined,
+    false,
     valuesKey,
     nullsKey,
     hasNulls,

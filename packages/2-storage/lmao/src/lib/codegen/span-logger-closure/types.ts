@@ -53,6 +53,11 @@ export interface SpanBufferView {
   _capacity: number;
   _scopeValues?: object;
   _vocabularyGeneration: VocabularyGeneration;
+  readonly _isThreadView?: true;
+  message?: (pos: number, val: string) => unknown;
+  line?: (pos: number, val: number) => unknown;
+  _commitStaticTemplate?: (fakeIndex: number, vocabularyIndex: number) => void;
+  _writeLogSystemField?: (name: string, fakeIndex: number, value: string | bigint | null | undefined) => void;
   message_values?: (string | null | undefined)[];
   _messageIds?: Uint8Array | Uint16Array | Uint32Array;
   _logHeaders?: Uint32Array;

@@ -100,7 +100,7 @@ function createResultWriterExtension(messageLayoutFamily: MessageLayoutFamily): 
   const messageWrite =
     messageLayoutFamily === 'static-only'
       ? 'this._state._spanBuffer._terminalMessage = text;'
-      : 'this._state._spanBuffer.message_values[1] = text;';
+      : 'const _buf = this._state._spanBuffer; if (_buf._isThreadView) _buf.message(1, text); else _buf.message_values[1] = text;';
   return {
     methods: `
 message(text) {

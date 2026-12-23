@@ -20,6 +20,7 @@ import {
   UINT64_SINK,
 } from './cells.js';
 import { KIND_BOOLEAN, KIND_NUMBER, KIND_TEXT, KIND_UINT64, type ThreadAttributeField } from './fields.js';
+import { installLazySystemLaneAccessors } from './lane-proxies.js';
 import type { ThreadSpanView } from './view.js';
 
 export type ThreadScopeMap = Readonly<Record<string, ThreadLaneScalar>>;
@@ -287,6 +288,25 @@ export function installBaseThreadSpanViewPrototype(
       configurable: true,
     },
     [THREAD_SPAN_VIEW]: { value: true },
+    _isThreadView: { value: true },
+    thread_id: {
+      get(this: ThreadSpanView): bigint {
+        return this._threadId;
+      },
+      configurable: true,
+    },
+    pendingLine: { value: 0, writable: true, configurable: true },
+    pendingEntryType: { value: undefined, writable: true, configurable: true },
+    _statsSealed: { value: false, writable: true, configurable: true },
+    _statsReservedRows: { value: 2, writable: true, configurable: true },
+    _line0: { value: 0, writable: true, configurable: true },
+    parent_span_id: { value: 0, writable: true, configurable: true },
+    parent_thread_id: { value: 0n, writable: true, configurable: true },
+    _hasParent: { value: false, writable: true, configurable: true },
+    _r2: { value: -2, writable: true, configurable: true },
+    _r3: { value: -2, writable: true, configurable: true },
+    _r4: { value: -2, writable: true, configurable: true },
+    _r5: { value: -2, writable: true, configurable: true },
     _capacity: { value: Number.MAX_SAFE_INTEGER },
     _messageLayoutFamily: { value: 'mixed' },
     _messagePhysicalLayout: { value: 'current' },
@@ -305,4 +325,5 @@ export function installBaseThreadSpanViewPrototype(
     ff_value_nulls: NULL_SINK_DESCRIPTOR,
     uint64_value_nulls: NULL_SINK_DESCRIPTOR,
   });
+  installLazySystemLaneAccessors(ViewCtor.prototype);
 }

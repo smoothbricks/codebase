@@ -131,6 +131,8 @@ export interface AnySpanBuffer extends AnyColumnBuffer {
    * initialized row 0, row 1, and the shared write index.
    */
   _spanStartedAtAllocation?: boolean;
+  /** Prototype brand flag set on ThreadSpanView for direct zero-Proxy writer fast paths. */
+  readonly _isThreadView?: true;
   /** Concrete physical row layout selected once for this buffer constructor. */
   readonly _messagePhysicalLayout: MessagePhysicalLayout;
 

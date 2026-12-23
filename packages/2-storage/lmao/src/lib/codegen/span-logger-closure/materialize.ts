@@ -24,6 +24,14 @@ function messageValuesOf(buf: SpanBufferView): (string | null | undefined)[] {
   throw new TypeError('Expected an indexable column lane');
 }
 
+function writeBufferMessage(buf: SpanBufferView, idx: number, text: string): void {
+  if (buf._isThreadView && buf.message !== undefined) {
+    buf.message(idx, text);
+    return;
+  }
+  messageValuesOf(buf)[idx] = text;
+}
+
 function messageIdsOf(buf: SpanBufferView): Uint8Array | Uint16Array | Uint32Array {
   const lane = buf._messageIds;
   if (lane !== undefined) return lane;
@@ -94,7 +102,7 @@ export function materializeSpanLoggerClass(plan: SpanLoggerPlan): unknown {
     return function (this: LoggerInstance, message: string, fields?: object): LoggerInstance {
       const state = this._state;
       const idx = state._appendWriterEntry(entryType);
-      messageValuesOf(state._buffer)[idx] = helpers.normalizeOperationalTemplate(message);
+      writeBufferMessage(state._buffer, idx, helpers.normalizeOperationalTemplate(message));
       if (fields !== undefined) {
         if (this.with === defaultWith) {
           defaultWith.call(this, fields);
@@ -116,7 +124,7 @@ export function materializeSpanLoggerClass(plan: SpanLoggerPlan): unknown {
     return function (this: LoggerInstance, message: string): LoggerInstance {
       const state = this._state;
       const idx = state._appendWriterEntry(entryType);
-      messageValuesOf(state._buffer)[idx] = message;
+      writeBufferMessage(state._buffer, idx, message);
       return this;
     };
   };
@@ -133,8 +141,12 @@ export function materializeSpanLoggerClass(plan: SpanLoggerPlan): unknown {
         return function (this: LoggerInstance, vocabularyIndex: number): LoggerInstance {
           const state = this._state;
           const idx = state._appendWriterEntry(entryType);
-          const localMessageId = state._physicalLayoutPlan.encodeLocalMessage(vocabularyIndex);
           const buf = state._buffer;
+          if (buf._isThreadView && buf._commitStaticTemplate !== undefined) {
+            buf._commitStaticTemplate(idx, vocabularyIndex);
+            return this;
+          }
+          const localMessageId = state._physicalLayoutPlan.encodeLocalMessage(vocabularyIndex);
           if (localMessageId === 0) {
             messageValuesOf(buf)[idx] = helpers.decodeVocabularyMessage(buf._vocabularyGeneration, vocabularyIndex);
           } else {
@@ -188,10 +200,15 @@ export function materializeSpanLoggerClass(plan: SpanLoggerPlan): unknown {
           const state = this._state;
           const idx = state._appendWriterEntry(ENTRY_TYPE_FF_ACCESS);
           const buf = state._buffer;
-          messageValuesOf(buf)[idx] = flagName;
+          writeBufferMessage(buf, idx, flagName);
+          const ffVal = value === null || value === undefined ? 'null' : String(value);
+          if (buf._isThreadView && buf._writeLogSystemField !== undefined) {
+            buf._writeLogSystemField('ff_value', idx, ffVal);
+            return;
+          }
           const ffValues = buf.ff_value_values;
           if (ffValues !== undefined) {
-            ffValues[idx] = value === null || value === undefined ? 'null' : String(value);
+            ffValues[idx] = ffVal;
             const ffNulls = buf.ff_value_nulls;
             if (ffNulls !== undefined) {
               ffNulls[idx >>> 3] |= 1 << (idx & 7);
@@ -210,7 +227,7 @@ export function materializeSpanLoggerClass(plan: SpanLoggerPlan): unknown {
       : function (this: LoggerInstance, flagName: string, context?: object): LoggerInstance {
           const state = this._state;
           const idx = state._appendWriterEntry(ENTRY_TYPE_FF_USAGE);
-          messageValuesOf(state._buffer)[idx] = flagName;
+          writeBufferMessage(state._buffer, idx, flagName);
           if (context) {
             if (this.with === defaultWith) {
               defaultWith.call(this, context);
@@ -225,6 +242,10 @@ export function materializeSpanLoggerClass(plan: SpanLoggerPlan): unknown {
   defineMethod('line', function (this: LoggerInstance, lineNumber: number): LoggerInstance {
     const buf = this._state._buffer;
     const idx = buf._writeIndex - 1;
+    if (buf._isThreadView && buf.line !== undefined) {
+      buf.line(idx, lineNumber);
+      return this;
+    }
     const values = buf.line_values;
     if (values !== undefined) {
       values[idx] = lineNumber;
@@ -237,6 +258,10 @@ export function materializeSpanLoggerClass(plan: SpanLoggerPlan): unknown {
   defineMethod('error_code', function (this: LoggerInstance, code: string | null | undefined): LoggerInstance {
     const buf = this._state._buffer;
     const idx = buf._writeIndex - 1;
+    if (buf._isThreadView && buf._writeLogSystemField !== undefined) {
+      buf._writeLogSystemField('error_code', idx, code);
+      return this;
+    }
     const values = buf.error_code_values;
     if (values !== undefined) {
       values[idx] = code;
@@ -249,6 +274,10 @@ export function materializeSpanLoggerClass(plan: SpanLoggerPlan): unknown {
   defineMethod('exception_stack', function (this: LoggerInstance, stack: string | null | undefined): LoggerInstance {
     const buf = this._state._buffer;
     const idx = buf._writeIndex - 1;
+    if (buf._isThreadView && buf._writeLogSystemField !== undefined) {
+      buf._writeLogSystemField('exception_stack', idx, stack);
+      return this;
+    }
     const values = buf.exception_stack_values;
     if (values !== undefined) {
       values[idx] = stack;
@@ -261,6 +290,10 @@ export function materializeSpanLoggerClass(plan: SpanLoggerPlan): unknown {
   defineMethod('ff_value', function (this: LoggerInstance, value: string | null | undefined): LoggerInstance {
     const buf = this._state._buffer;
     const idx = buf._writeIndex - 1;
+    if (buf._isThreadView && buf._writeLogSystemField !== undefined) {
+      buf._writeLogSystemField('ff_value', idx, value);
+      return this;
+    }
     const values = buf.ff_value_values;
     if (values !== undefined) {
       values[idx] = value;
@@ -273,6 +306,10 @@ export function materializeSpanLoggerClass(plan: SpanLoggerPlan): unknown {
   defineMethod('uint64_value', function (this: LoggerInstance, value: bigint): LoggerInstance {
     const buf = this._state._buffer;
     const idx = buf._writeIndex - 1;
+    if (buf._isThreadView && buf._writeLogSystemField !== undefined) {
+      buf._writeLogSystemField('uint64_value', idx, value);
+      return this;
+    }
     const values = buf.uint64_value_values;
     if (values !== undefined) {
       values[idx] = value;
