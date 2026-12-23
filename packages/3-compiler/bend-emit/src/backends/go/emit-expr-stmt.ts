@@ -6,15 +6,15 @@ import {
   type Arm,
   children,
   type Expr,
+  extractBoolIfStmt,
   type Fn,
   natPowerOfTwoLog,
   powerOfTwoShiftU32,
-  type Program,
   type RecordTrmcSpec,
   refuse,
   type Stmt,
+  stmtStructEq,
   type TcoCtx,
-  tyName,
 } from '../../phases/ir.js';
 import {
   type MatchedRecordTrmcStep,
@@ -22,17 +22,7 @@ import {
   matchRecordTrmcStmt,
   matchRightFoldStep,
 } from '../../phases/loop-superopt.js';
-import {
-  goCtorName,
-  type GoInlineRules,
-  goName,
-  goNatBinFn,
-  goNatHelpers,
-  goNatUnFn,
-  goTy,
-  goU32Helpers,
-  goU32OpFn,
-} from './names-and-helpers.js';
+import { goCtorName, type GoInlineRules, goName, goNatBinFn, goNatUnFn, goTy, goU32OpFn } from './names-and-helpers.js';
 
 let activeGoRules: GoInlineRules = {
   conds: new Map(),
@@ -42,6 +32,11 @@ let activeGoRules: GoInlineRules = {
 
 export function setActiveGoRules(rules: GoInlineRules): void {
   activeGoRules = rules;
+}
+
+function goCmpAtom(e: Expr): string {
+  const code = goExpr(e);
+  return e.k === 'ctor' && e.args.length === 0 ? `(${code})` : code;
 }
 
 export function goExpr(e: Expr): string {
@@ -135,13 +130,13 @@ export function goExpr(e: Expr): string {
         const rhs = e.args[eqRule.rhsIdx];
         if (lhs !== undefined && rhs !== undefined) {
           const op = eqRule.invert ? '!=' : '==';
-          return `(${goExpr(lhs)} ${op} ${goExpr(rhs)})`;
+          return `(${goCmpAtom(lhs)} ${op} ${goCmpAtom(rhs)})`;
         }
       }
       const tpRule = activeGoRules.tagPreds.get(e.f);
       if (tpRule !== undefined && tpRule.isNullaryAdt && e.args.length === 1 && e.args[0] !== undefined) {
         const op = tpRule.invert ? '!=' : '==';
-        return `(${goExpr(e.args[0])} ${op} ${goCtorName(tpRule.adt, tpRule.targetCtor)}{})`;
+        return `(${goCmpAtom(e.args[0])} ${op} (${goCtorName(tpRule.adt, tpRule.targetCtor)}{}))`;
       }
       const exp = expandCondInlineCall(e, activeGoRules.conds);
       if (exp !== null) {
@@ -162,7 +157,6 @@ export function goExpr(e: Expr): string {
   }
 }
 
-// Only live pattern variables are legal Go locals. IR binders are already unique within a function.
 export function goReads(s: Stmt, used: Set<string>, fnCtx: Fn | null = null): void {
   const walk = (e: Expr): void => {
     if (e.k === 'var') used.add(e.n);
@@ -246,16 +240,48 @@ function goEmitRecordTrmcStep(step: MatchedRecordTrmcStep, spec: RecordTrmcSpec,
   return `${code}${ind}continue tail\n`;
 }
 
-export function goStmt(
-  s: Stmt,
-  used: ReadonlySet<string>,
-  ind: string,
-  tco: TcoCtx | null,
-  fnCtx: Fn | null = null,
-): string {
+let goUnpackSeq = 0;
+export function resetGoUnpackSeq(): void {
+  goUnpackSeq = 0;
+}
+
+export function goStmt(s: Stmt, used: ReadonlySet<string>, ind: string, tco: TcoCtx | null): string {
+  const isRecTrmc = (st: Stmt): boolean =>
+    tco?.recordTrmc !== undefined && matchRecordTrmcStmt(st, tco.name, tco.recordTrmc) !== null;
   if (tco?.recordTrmc !== undefined) {
     const recStep = matchRecordTrmcStmt(s, tco.name, tco.recordTrmc);
     if (recStep !== null) return goEmitRecordTrmcStep(recStep, tco.recordTrmc, tco, ind);
+  }
+  const bif = extractBoolIfStmt(s);
+  if (bif !== null) {
+    const conds: string[] = [stripOuterParens(goExpr(bif.condExpr))];
+    let curT = bif.tArm;
+    let curF = bif.fArm;
+    let joinOp: '&&' | '||' = '&&';
+    for (;;) {
+      if (isRecTrmc(curT)) break;
+      const inner = extractBoolIfStmt(curT);
+      if (inner === null || !stmtStructEq(inner.fArm, curF)) break;
+      conds.push(stripOuterParens(goExpr(inner.condExpr)));
+      curT = inner.tArm;
+    }
+    if (conds.length === 1) {
+      for (;;) {
+        if (isRecTrmc(curF)) break;
+        const inner = extractBoolIfStmt(curF);
+        if (inner === null || !stmtStructEq(inner.tArm, curT)) break;
+        joinOp = '||';
+        conds.push(stripOuterParens(goExpr(inner.condExpr)));
+        curF = inner.fArm;
+      }
+    }
+    const condStr = conds.length === 1 ? (conds[0] ?? 'false') : conds.map((c) => `(${c})`).join(` ${joinOp} `);
+    const tCode = goStmt(curT, used, `${ind}\t`, tco);
+    if (!isRecTrmc(curF) && extractBoolIfStmt(curF) !== null) {
+      const fCode = goStmt(curF, used, ind, tco);
+      return `${ind}if ${condStr} {\n${tCode}${ind}} else ${fCode.slice(ind.length)}`;
+    }
+    return `${ind}if ${condStr} {\n${tCode}${ind}} else {\n${goStmt(curF, used, `${ind}\t`, tco)}${ind}}\n`;
   }
   switch (s.k) {
     case 'ret': {
@@ -374,37 +400,23 @@ export function goStmt(
                 });
         }
         if (spec.captured.length === 0) {
-          return `${ind}__res := ${goExpr(s.e)}\n${ind}for ; __rfDepth > 0; __rfDepth-- { __res = ${foldExpr} }\n${ind}return __res\n`;
+          return `${ind}var __res ${tco.recordRetTy ?? ''} = ${goExpr(s.e)}\n${ind}for ; __rfDepth > 0; __rfDepth-- { __res = ${foldExpr} }\n${ind}return __res\n`;
         }
-        return `${ind}__res := ${goExpr(s.e)}\n${ind}for __i := len(__rfStack) - 1; __i >= 0; __i-- {\n${ind}\t__top := __rfStack[__i]\n${ind}\t__res = ${foldExpr}\n${ind}}\n${ind}return __res\n`;
+        return `${ind}var __res ${tco.recordRetTy ?? ''} = ${goExpr(s.e)}\n${ind}for __i := len(__rfStack) - 1; __i >= 0; __i-- {\n${ind}\t__top := __rfStack[__i]\n${ind}\t__res = ${foldExpr}\n${ind}}\n${ind}return __res\n`;
       }
       return `${ind}return ${goExpr(s.e)}\n`;
     }
     case 'unreachable':
       return `${ind}panic("unreachable Bend pattern")\n`;
-    case 'let': {
-      if (s.ty.k === 'bool' && s.body.k === 'match' && s.body.ty.k === 'bool' && s.body.scrut === s.n) {
-        const tArm = s.body.arms.find((a) => a.ctor === 'True')?.body ?? s.body.dflt;
-        const fArm = s.body.arms.find((a) => a.ctor === 'False')?.body ?? s.body.dflt;
-        const armReadsTarget = (st: Stmt): boolean => {
-          const tmp = new Set<string>();
-          goReads(st, tmp, fnCtx);
-          return tmp.has(s.n);
-        };
-        if (tArm !== null && fArm !== null && !armReadsTarget(tArm) && !armReadsTarget(fArm)) {
-          const cond = stripOuterParens(goExpr(s.e));
-          return `${ind}if ${cond} {\n${goStmt(tArm, used, `${ind}\t`, tco, fnCtx)}${ind}} else {\n${goStmt(fArm, used, `${ind}\t`, tco, fnCtx)}${ind}}\n`;
-        }
-      }
-      return `${ind}${s.n} := ${goExpr(s.e)}\n${goStmt(s.body, used, ind, tco, fnCtx)}`;
-    }
+    case 'let':
+      return `${ind}${s.n} := ${goExpr(s.e)}\n${goStmt(s.body, used, ind, tco)}`;
     case 'match': {
       if (s.ty.k === 'u32') return refuse('Go target does not support pattern matching directly on U32');
       const x = s.scrut;
       const emitArmBranch = (arm: Arm | undefined, branchInd: string): string => {
         if (arm === undefined) {
           return s.dflt !== null
-            ? goStmt(s.dflt, used, branchInd, tco, fnCtx)
+            ? goStmt(s.dflt, used, branchInd, tco)
             : `${branchInd}panic("unreachable Bend pattern")\n`;
         }
         let bindsOut = '';
@@ -414,7 +426,7 @@ export function goStmt(
             s.ty.k === 'nat' ? `${x} - 1` : s.ty.k === 'list' ? `${x}.${i === 0 ? 'Head' : 'Tail'}` : `variant.F${i}`;
           bindsOut += `${branchInd}${b.n} := ${field}\n`;
         });
-        return `${bindsOut}${goStmt(arm.body, used, branchInd, tco, fnCtx)}`;
+        return `${bindsOut}${goStmt(arm.body, used, branchInd, tco)}`;
       };
 
       if (s.ty.k === 'bool') {
@@ -433,7 +445,24 @@ export function goStmt(
         return `${ind}if ${x} == nil {\n${emitArmBranch(nilArm, `${ind}\t`)}${ind}} else {\n${emitArmBranch(conArm, `${ind}\t`)}${ind}}\n`;
       }
 
-      const goCollapse = analyzeAdtMatchCollapse(s, adtCtors(s.ty));
+      const ctors = adtCtors(s.ty);
+      if (ctors.length === 1 && s.arms.length === 1 && s.arms[0] !== undefined) {
+        const a0 = s.arms[0];
+        const bodyCode = goStmt(a0.body, used, ind, tco);
+        const live = a0.binds
+          .map((b, i) => ({ b, i }))
+          .filter(({ b }) => used.has(b.n) && new RegExp(`\\b${b.n}\\b`).test(bodyCode));
+        const ctorGo = goCtorName(s.ty, a0.ctor);
+        if (live.length === 0) return bodyCode;
+        if (live.length === 1 && live[0] !== undefined) {
+          return `${ind}${live[0].b.n} := ${x}.(${ctorGo}).F${live[0].i}\n${bodyCode}`;
+        }
+        const vName = `__gu_${goUnpackSeq++}`;
+        const bindsOut = live.map(({ b, i }) => `${ind}${b.n} := ${vName}.F${i}\n`).join('');
+        return `${ind}${vName} := ${x}.(${ctorGo})\n${bindsOut}${bodyCode}`;
+      }
+
+      const goCollapse = analyzeAdtMatchCollapse(s, ctors);
       const explicitSet = goCollapse !== null ? new Set(goCollapse.explicitCtors.map((c) => c.name)) : null;
       const bindVariant = s.arms.some(
         (a) => (explicitSet === null || explicitSet.has(a.ctor)) && a.binds.some((b) => used.has(b.n)),
@@ -444,77 +473,7 @@ export function goStmt(
         out += `${ind}case ${goCtorName(s.ty, a.ctor)}:\n${emitArmBranch(a, `${ind}\t`)}`;
       }
       const goDflt = goCollapse !== null ? goCollapse.majorityStmt : (s.dflt ?? { k: 'unreachable' });
-      return `${out}${ind}default:\n${goStmt(goDflt, used, `${ind}\t`, tco, fnCtx)}${ind}}\n`;
+      return `${out}${ind}default:\n${goStmt(goDflt, used, `${ind}\t`, tco)}${ind}}\n`;
     }
   }
-}
-
-export function goData(p: Program): string {
-  let out = `type List[T any] struct { Head T; Tail *List[T] }
-
-func listAppend[T any](a, b *List[T]) *List[T] {
-  var head *List[T]
-  end := &head
-  for ; a != nil; a = a.Tail { *end = &List[T]{Head: a.Head}; end = &(*end).Tail }
-  *end = b
-  return head
-}
-
-${goNatHelpers(p.natOps)}${goU32Helpers(p.u32Ops)}`;
-  for (const adt of p.adts) {
-    const an = tyName(adt);
-    const marker = goName('is', an);
-    out += `\ntype ${goName('Type', an)} interface { ${marker}() }\n`;
-    for (const c of adtCtors(adt)) {
-      const name = goCtorName(adt, c.name);
-      out += `type ${name} struct { ${c.fields.map((f, i) => `F${i} ${goTy(f.ty)}`).join('; ')} }\nfunc (${name}) ${marker}() {}\n`;
-    }
-  }
-  for (const f of p.fns) {
-    const used = new Set<string>();
-    goReads(f.body, used, f);
-    const sig = `func ${goName('Fn', f.name)}(${f.params.map((x) => `${x.name} ${goTy(x.ty)}`).join(', ')}) ${goTy(f.ret)}`;
-    if (f.tailRecursive) {
-      const tcoParams = f.additiveAcc !== undefined ? [...f.params, f.additiveAcc] : f.params;
-      const accDecl =
-        f.additiveAcc !== undefined
-          ? `\tvar ${f.additiveAcc.name} ${goTy(f.additiveAcc.ty)} = ${f.additiveAcc.ty.k === 'u32' ? (f.additiveAcc.init ?? 0) >>> 0 : (f.additiveAcc.init ?? 0)}\n`
-          : '';
-      const tco: TcoCtx = { name: f.name, params: tcoParams };
-      out += `\n${sig} {\n${accDecl}tail:\n\tfor {\n${goStmt(f.body, used, '\t\t', tco, f)}\t}\n}\n`;
-    } else if (f.trmc === true && f.ret.k === 'list') {
-      const elTy = goTy(f.ret.el);
-      const tco: TcoCtx = { name: f.name, params: f.params, trmcElTy: elTy };
-      const decls = `\tvar __trmcHead *List[${elTy}]\n\t__trmcEnd := &__trmcHead\n`;
-      out += `\n${sig} {\n${decls}tail:\n\tfor {\n${goStmt(f.body, used, '\t\t', tco, f)}\t}\n}\n`;
-    } else if (f.recordTrmc !== undefined) {
-      const retGo = goTy(f.ret);
-      const tco: TcoCtx = { name: f.name, params: f.params, recordTrmc: f.recordTrmc, recordRetTy: retGo };
-      const decls = [
-        ...f.recordTrmc.listFields.map((lf) => {
-          const elTy = goTy(lf.elTy);
-          return `\tvar __trmcHead_${lf.idx} *List[${elTy}]\n\t__trmcEnd_${lf.idx} := &__trmcHead_${lf.idx}\n`;
-        }),
-        ...f.recordTrmc.addFields.map((af) => `\tvar __trmcA_${af.idx} ${goTy(af.ty)}\n`),
-      ].join('');
-      out += `\n${sig} {\n${decls}tail:\n\tfor {\n${goStmt(f.body, used, '\t\t', tco, f)}\t}\n}\n`;
-    } else if (f.optionTrmc !== undefined) {
-      const elTy = goTy(f.optionTrmc.elTy);
-      const retGo = goTy(f.ret);
-      const tco: TcoCtx = { name: f.name, params: f.params, optionTrmc: f.optionTrmc, recordRetTy: retGo };
-      const decls = `\tvar __trmcHead *List[${elTy}]\n\t__trmcEnd := &__trmcHead\n`;
-      out += `\n${sig} {\n${decls}tail:\n\tfor {\n${goStmt(f.body, used, '\t\t', tco, f)}\t}\n}\n`;
-    } else if (f.rightFold !== undefined) {
-      const retGo = goTy(f.ret);
-      const tco: TcoCtx = { name: f.name, params: f.params, rightFold: f.rightFold, recordRetTy: retGo };
-      const decls =
-        f.rightFold.captured.length === 0
-          ? '\t__rfDepth := 0\n'
-          : `\ttype __rfFrame struct { ${f.rightFold.captured.map((c, i) => `a${i} ${goTy(c.ty)}`).join('; ')} }\n\tvar __rfStack []__rfFrame\n`;
-      out += `\n${sig} {\n${decls}tail:\n\tfor {\n${goStmt(f.body, used, '\t\t', tco, f)}\t}\n}\n`;
-    } else {
-      out += `\n${sig} {\n${goStmt(f.body, used, '\t', null, f)}}\n`;
-    }
-  }
-  return out;
 }

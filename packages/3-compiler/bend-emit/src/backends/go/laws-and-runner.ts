@@ -1,4 +1,4 @@
-// Go law drivers, DAG-indexed static corpus pools, emitGo entry, and differential conformance runner.
+// Go law drivers, structural equality, DAG-indexed static corpus pools, and emitGo entry.
 import { adtCtors, baseCtorsOf } from '../../phases/frontend.js';
 import {
   collectAdtTagPredRules,
@@ -18,11 +18,26 @@ import {
   type Val,
   valExpr,
 } from '../../phases/ir.js';
-import { goData, goExpr, setActiveGoRules } from './emit-expr-stmt.js';
+import { goExpr, setActiveGoRules } from './emit-expr-stmt.js';
+import { goData } from './go-data.js';
 import { goCtorName, goHelper, goName, goTy } from './names-and-helpers.js';
 
 function isScalarGoTy(t: Ty): boolean {
   return t.k === 'nat' || t.k === 'u32' || t.k === 'bool';
+}
+
+function tyHasGoList(t: Ty, seen = new Set<string>()): boolean {
+  if (t.k === 'nat' || t.k === 'u32' || t.k === 'bool') return false;
+  if (t.k === 'list') return true;
+  const key = tyName(t);
+  if (seen.has(key)) return false;
+  seen.add(key);
+  return adtCtors(t).some((c) => c.fields.some((f) => tyHasGoList(f.ty, seen)));
+}
+
+function goEq(t: Ty, a: string, b: string): string {
+  if (!tyHasGoList(t)) return `(${a}) == (${b})`;
+  return `${goHelper('eq', t)}(${a}, ${b})`;
 }
 
 function scalarGoValExpr(v: Val): string {
@@ -60,6 +75,7 @@ func genBool(r *rng, _ uint64) bool { return r.next() % 2 == 0 }
     const gen = `func ${goHelper('gen', t)}(r *rng, m uint64) ${ty}`;
     if (t.k === 'list') {
       out += `\n${writer} {\n  s.WriteByte('[')\n  for ; x != nil; x = x.Tail { ${goHelper('write', t.el)}(s, x.Head); if x.Tail != nil { s.WriteByte(',') } }\n  s.WriteByte(']')\n}\n`;
+      out += `func ${goHelper('eq', t)}(a, b ${ty}) bool {\n  for a != b {\n    if a == nil || b == nil || !(${goEq(t.el, 'a.Head', 'b.Head')}) { return false }\n    a, b = a.Tail, b.Tail\n  }\n  return true\n}\n`;
       out += `${gen} {\n  var head ${ty}\n  end := &head\n  for n := r.next() % (m + 1); n != 0; n-- { *end = &List[${goTy(t.el)}]{Head: ${goHelper('gen', t.el)}(r, 3)}; end = &(*end).Tail }\n  return head\n}\n`;
     } else {
       const cs = adtCtors(t);
@@ -73,12 +89,24 @@ func genBool(r *rng, _ uint64) bool { return r.next() % 2 == 0 }
         });
         if (c.fields.length) out += `    s.WriteByte(')')\n`;
       }
+      out += '  default: panic("invalid Bend value")\n  }\n}\n';
+      if (tyHasGoList(t)) {
+        const listCtors = cs.filter((c) => c.fields.some((f) => tyHasGoList(f.ty)));
+        const arms = listCtors
+          .map((c) => {
+            const cn = goCtorName(t, c.name);
+            const cmps = c.fields.map((f, i) => goEq(f.ty, `va.F${i}`, `vb.F${i}`)).join(' && ');
+            return `  case ${cn}:\n    vb, ok := b.(${cn})\n    return ok && ${cmps}\n`;
+          })
+          .join('');
+        out += `func ${goHelper('eq', t)}(a, b ${ty}) bool {\n  switch va := a.(type) {\n${arms}  default:\n    return a == b\n  }\n}\n`;
+      }
       const isRec = compilerState.recursiveAdts.has(tyName(t));
       const goGenArm = (c: CtorInfo, dExpr: string): string =>
         `${goCtorName(t, c.name)}{${c.fields.map((f) => `${goHelper('gen', f.ty)}(r, ${tyHasRecAdt(f.ty) ? dExpr : '3'})`).join(', ')}}`;
       if (isRec) {
         const base = baseCtorsOf(t);
-        out += `  default: panic("invalid Bend value")\n  }\n}\n${gen} {\n  d := m\n  if d > 3 { d = 3 }\n  if d == 0 {\n    switch r.next() % ${base.length} {\n`;
+        out += `${gen} {\n  d := m\n  if d > 3 { d = 3 }\n  if d == 0 {\n    switch r.next() % ${base.length} {\n`;
         base.forEach((c, i) => {
           out += `    ${i === base.length - 1 ? 'default' : `case ${i}`}: return ${goGenArm(c, '0')}\n`;
         });
@@ -88,7 +116,7 @@ func genBool(r *rng, _ uint64) bool { return r.next() % 2 == 0 }
         });
         out += '  }\n}\n';
       } else {
-        out += `  default: panic("invalid Bend value")\n  }\n}\n${gen} {\n  switch r.next() % ${cs.length} {\n`;
+        out += `${gen} {\n  switch r.next() % ${cs.length} {\n`;
         cs.forEach((c, i) => {
           out += `  ${i === cs.length - 1 ? 'default' : `case ${i}`}: return ${goGenArm(c, '3')}\n`;
         });
@@ -176,28 +204,46 @@ function emitGoLawsAndPools(p: Program, includeDefinedness: boolean): string {
     return idx;
   };
 
+  const rowTableDecls: string[] = [];
+  const rowTableByCells = new Map<string, string>();
+  const ensureRowTable = (cellsCode: string): string => {
+    let tbl = rowTableByCells.get(cellsCode);
+    if (tbl === undefined) {
+      tbl = `__goCRows_${rowTableDecls.length}`;
+      rowTableByCells.set(cellsCode, tbl);
+      rowTableDecls.push(`var ${tbl} = [...]uint64{${cellsCode}}\n`);
+    }
+    return tbl;
+  };
+
   const lawChunks: string[] = [];
   p.laws.forEach((law, index) => {
     const params = law.params.map((x) => `${x.name} ${goTy(x.ty)}`);
     const args = law.params.map((x) => x.name);
     const name = goName('Law', law.name);
+    const evalName = goName('evalLaw', law.name);
     let out = `\nfunc ${name}(${params.join(', ')}) (bool, string) {\n`;
     for (const h of law.hyps) {
-      const atom = isScalarGoTy(h.ty);
-      const a = goExpr(h.a);
-      const b = goExpr(h.b);
-      out += `  if ${atom ? a : goShow(h.ty, a)} != ${atom ? b : goShow(h.ty, b)} { return true, "vacuous" }\n`;
+      out += `  if !(${goEq(h.ty, goExpr(h.a), goExpr(h.b))}) { return true, "vacuous" }\n`;
     }
-    const atom = isScalarGoTy(law.ty);
-    if (atom) out += `  a := ${goExpr(law.a)}\n  return a == ${goExpr(law.b)}, ${goShow(law.ty, 'a')}\n}\n`;
-    else out += `  lhs := ${goShow(law.ty, goExpr(law.a))}\n  return lhs == ${goShow(law.ty, goExpr(law.b))}, lhs\n}\n`;
+    out += `  va := ${goExpr(law.a)}\n  return ${goEq(law.ty, 'va', goExpr(law.b))}, ${goShow(law.ty, 'va')}\n}\n`;
+
+    if (includeDefinedness) {
+      out += `\nfunc ${evalName}(${params.join(', ')}) uint8 {\n`;
+      for (const h of law.hyps) {
+        out += `  if !(${goEq(h.ty, goExpr(h.a), goExpr(h.b))}) { return 2 }\n`;
+      }
+      out += `  if ${goEq(law.ty, goExpr(law.a), goExpr(law.b))} { return 1 }\n  return 0\n}\n`;
+    }
 
     const visit = ['kind string', 'index int', 'ok bool', 'lhs string', ...params].join(', ');
     out += `\nfunc ${goName('Drive', law.name)}(visit func(${visit})) {\n`;
     out += `  run := func(${['kind string', 'index int', ...params].join(', ')}) {\n    ok, lhs := ${name}(${args.join(', ')})\n    visit(${['kind', 'index', 'ok', 'lhs', ...args].join(', ')})\n  }\n`;
 
     const rows = p.cases.get(law.name) ?? [];
-    const useIndexed = rows.length >= 16 && law.params.some((x) => !isScalarGoTy(x.ty));
+    const useIndexed = rows.length >= 4 && law.params.length > 0 && law.params.some((x) => !isScalarGoTy(x.ty));
+    let tblName = '';
+    let colExprs: string[] = [];
     if (useIndexed) {
       const flatCells: string[] = [];
       for (const row of rows) {
@@ -210,16 +256,16 @@ function emitGoLawsAndPools(p: Program, includeDefinedness: boolean): string {
           else flatCells.push(String(internGoStructured(v, pt)));
         });
       }
+      tblName = ensureRowTable(flatCells.join(', '));
       const kCols = law.params.length;
-      const colExprs = law.params.map((x, pi) => {
-        const cell = pi === 0 ? 'rows[off]' : `rows[off+${pi}]`;
+      colExprs = law.params.map((x, pi) => {
+        const cell = pi === 0 ? `${tblName}[off]` : `${tblName}[off+${pi}]`;
         if (x.ty.k === 'nat') return cell;
         if (x.ty.k === 'u32') return `uint32(${cell})`;
         if (x.ty.k === 'bool') return `${cell} != 0`;
         return `${goName('cp', tyName(x.ty))}[int(${cell})]`;
       });
-      out += `  rows := [...]uint64{${flatCells.join(', ')}}\n`;
-      out += `  for ci, off := 0, 0; off < len(rows); ci, off = ci+1, off+${kCols} {\n    run(${['"law"', 'ci', ...colExprs].join(', ')})\n  }\n`;
+      out += `  for ci, off := 0, 0; off < len(${tblName}); ci, off = ci+1, off+${kCols} {\n    run(${['"law"', 'ci', ...colExprs].join(', ')})\n  }\n`;
     } else {
       rows.forEach((row, i) => {
         out += `  run(${['"law"', i, ...row.map((v) => goExpr(valExpr(v)))].join(', ')})\n`;
@@ -230,8 +276,24 @@ function emitGoLawsAndPools(p: Program, includeDefinedness: boolean): string {
     const draws = law.params.map((x) => `${goHelper('gen', x.ty)}(&r, ${p.propLen})`);
     out += `  for i := 0; i < ${p.props}; i++ { run(${['"prop"', 'i', ...draws].join(', ')}) }\n}\n`;
     if (includeDefinedness) {
-      const ignored = law.params.map((x) => `_ ${goTy(x.ty)}`);
-      out += `\nfunc ${goName('Check', `${law.name}_definedness`)}() LawStats {\n  var s LawStats\n  ${goName('Drive', law.name)}(func(${['_ string', '_ int', 'ok bool', 'lhs string', ...ignored].join(', ')}) {\n    s.Total++\n    if !ok { s.Failed++; s.Tested++ } else if lhs == "vacuous" { s.Vacuous++ } else { s.Tested++ }\n  })\n  return s\n}\n`;
+      if (args.length === 0) {
+        const totalRuns = rows.length + p.props;
+        out += `\nfunc ${goName('Check', `${law.name}_definedness`)}() LawStats {\n  const runs = ${totalRuns}\n  if runs == 0 { return LawStats{} }\n  switch ${evalName}() {\n  case 0: return LawStats{Total: runs, Tested: runs, Failed: runs}\n  case 2: return LawStats{Total: runs, Vacuous: runs}\n  default: return LawStats{Total: runs, Tested: runs}\n  }\n}\n`;
+      } else {
+        const kCols = law.params.length;
+        const stepStmt = (callArgs: string): string =>
+          `st := ${evalName}(${callArgs}); s.Total++; if st == 0 { s.Failed++; s.Tested++ } else if st == 2 { s.Vacuous++ } else { s.Tested++ }`;
+        let checkBody = '  var s LawStats\n';
+        if (useIndexed) {
+          checkBody += `  for off := 0; off < len(${tblName}); off += ${kCols} { ${stepStmt(colExprs.join(', '))} }\n`;
+        } else {
+          for (const row of rows) {
+            checkBody += `  { ${stepStmt(row.map((v) => goExpr(valExpr(v))).join(', '))} }\n`;
+          }
+        }
+        checkBody += `  r := rng(${seedOf(index)})\n  for i := 0; i < ${p.props}; i++ { ${stepStmt(draws.join(', '))} }\n  return s\n`;
+        out += `\nfunc ${goName('Check', `${law.name}_definedness`)}() LawStats {\n${checkBody}}\n`;
+      }
     }
     lawChunks.push(out);
   });
@@ -247,6 +309,7 @@ function emitGoLawsAndPools(p: Program, includeDefinedness: boolean): string {
     }
     poolOut += `func init() {\n${initSteps.join('')}}\n`;
   }
+  poolOut += rowTableDecls.join('');
   return poolOut + lawChunks.join('');
 }
 
@@ -304,81 +367,4 @@ export function emitGo(p: Program, module: string | null = null): string {
     out += `  {\n    total, tested, vacuous, lawFailed := 0, 0, 0, 0\n    ${goName('Drive', l.name)}(func(${['kind string', 'index int', 'ok bool', 'lhs string', ...params].join(', ')}) {\n      fmt.Printf("%s %s %d %t %s", kind, ${JSON.stringify(l.name)}, index, ok, lhs)\n      total++\n      if !ok { failed = true; lawFailed++; tested++; fmt.Print(" | args ", strings.Join([]string{${show}}, " ; ")) } else if lhs == "vacuous" { vacuous++ } else { tested++ }\n      fmt.Println()\n    })\n    fmt.Printf("definedness %s total=%d tested=%d vacuous=%d failed=%d\\n", ${JSON.stringify(l.name)}, total, tested, vacuous, lawFailed)\n    if !allowVacuous && total > 0 && tested == 0 { failed = true }\n  }\n`;
   }
   return `${out}  if failed { os.Exit(1) }\n}\n`;
-}
-
-export function emitRunner(stem: string, p: Program): string {
-  const laws = p.laws.map((l) => ({ name: l.name, cases: p.cases.get(l.name)?.length ?? 0, proven: l.proven }));
-  return `// GENERATED by bend-emit. Compare the checked laws on Rust, Goose, Go and TypeScript.
-import { spawnSync } from "node:child_process";
-const here = import.meta.dir;
-const sh = (cmd: string, args: string[]) => {
-  const t0 = performance.now();
-  const r = spawnSync(cmd, args, { cwd: here, encoding: "utf8", maxBuffer: 1 << 28 });
-  return { code: r.status ?? -1, out: r.stdout ?? "", err: r.error?.message ?? r.stderr ?? "", ms: performance.now() - t0 };
-};
-const build = process.argv.includes("--build");
-const allowVacuous = process.argv.includes("--allow-vacuous");
-const extra = allowVacuous ? ["--allow-vacuous"] : [];
-if (build) {
-  const rs = sh("rustc", ["-C", "opt-level=1", "--edition", "2021", "${stem}.rs", "-o", "${stem}_rs"]);
-  if (rs.code !== 0) { console.error(rs.err); process.exit(2); }
-  const gs = sh(process.env.GOOSE ?? "goose", ["build", "${stem}.goose"]);
-  if (gs.code !== 0) { console.error(gs.err + gs.out); process.exit(2); }
-  const go = sh("go", ["build", "-o", "${stem}_go", "${stem}.go"]);
-  if (go.code !== 0) { console.error(go.err); process.exit(2); }
-}
-const runs = {
-  rust: sh("./${stem}_rs", extra),
-  goose: sh("./${stem}", []),
-  go: sh("./${stem}_go", extra),
-  ts: sh("bun", ["${stem}.ts", ...extra]),
-};
-type Row = { law: string; i: string; ok: string; v: string; args: string; kind: string };
-const parse = (out: string): Row[] => out.split("\\n").filter((l) => l.startsWith("law ") || l.startsWith("prop ")).map((l) => {
-  const [kind = "", law = "", i = "", ok = "", ...rest] = l.split(" ");
-  const [v = "", args = ""] = rest.join(" ").split(" | args ");
-  return { kind, law, i, ok, v, args };
-});
-const targets = ["rust", "goose", "go", "ts"] as const;
-const rows = { rust: parse(runs.rust.out), goose: parse(runs.goose.out), go: parse(runs.go.out), ts: parse(runs.ts.out) };
-const laws: { name: string; cases: number; proven: boolean }[] = ${JSON.stringify(laws)};
-const isLawVacuous = (xs: Row[]): boolean => xs.length > 0 && xs.every((r) => r.ok === "true" && r.v === "vacuous");
-let bad = 0;
-for (const t of targets) {
-  const anyVac = laws.some((l) => isLawVacuous(rows[t].filter((r) => r.law === l.name)));
-  const vacFail = anyVac && (t === "goose" || !allowVacuous);
-  const code = rows[t].some((r) => r.ok === "false") || vacFail ? 1 : 0;
-  if (runs[t].code !== code || rows[t].length !== ${laws.reduce((n, l) => n + l.cases + p.props, 0)}) {
-    console.error(t + ": unexpected exit or row count", runs[t].code, rows[t].length, runs[t].err);
-    process.exit(2);
-  }
-}
-for (const { name: law, cases, proven } of laws) {
-  const per = targets.map((t) => rows[t].filter((r) => r.law === law));
-  const ts = rows.ts.filter((r) => r.law === law);
-  let disagree = -1;
-  for (let k = 0; k < Math.max(cases + ${p.props}, ...per.map((xs) => xs.length)); k++) {
-    const ref = ts[k];
-    const kind = k < cases ? "law" : "prop";
-    const i = String(k < cases ? k : k - cases);
-    if (!ref || (ref.ok !== "true" && ref.ok !== "false") || per.some((xs, t) => {
-      const r = xs[k];
-      return !r || r.kind !== kind || r.i !== i || r.ok !== ref.ok || r.v !== ref.v
-        || (targets[t] === "go" && r.args !== ref.args);
-    })) { disagree = k; break; }
-  }
-  const fail = ts.find((r) => r.ok !== "true");
-  const vacuous = ts.filter((r) => r.ok === "true" && r.v === "vacuous").length;
-  const tested = ts.length - vacuous;
-  const counts = per.map((xs, i) => targets[i] + " " + xs.filter((r) => r.ok === "true").length + "/" + xs.length);
-  const vacFail = !allowVacuous && ts.length > 0 && tested === 0;
-  const verdict = disagree < 0 && !fail && !vacFail ? "PASS" : vacFail && disagree < 0 && !fail ? "VACUOUS" : "FAIL";
-  if (verdict !== "PASS") bad++;
-  console.log(verdict + " " + law + " [" + (proven ? "proven" : "open") + "]: " + counts.join("  ") + "  tested=" + tested + " vacuous=" + vacuous + "  targets " + (disagree < 0 ? "agree" : "DISAGREE at row " + disagree));
-  if (fail !== undefined) console.log(\`  counterexample (\${fail.kind} \${fail.i}): args \${fail.args}  lhs = \${fail.v}\`);
-  if (disagree >= 0) for (const [i, xs] of per.entries()) console.log("  " + targets[i] + ": " + JSON.stringify(xs[disagree] ?? "missing"));
-}
-console.log("runtime ms: " + targets.map((t) => t + " " + runs[t].ms.toFixed(0)).join("  "));
-process.exit(bad === 0 ? 0 : 1);
-`;
 }

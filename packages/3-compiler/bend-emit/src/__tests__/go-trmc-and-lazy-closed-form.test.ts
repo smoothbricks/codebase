@@ -188,3 +188,197 @@ func TestWave46LoopsAndDagCorpus(t *testing.T) {
     }
   });
 });
+
+test('Wave 55: unboxed 32-bit SplitMix64 TS Rng, zero-String structural-eq TS/Go laws, Go 1-ctor projection, and Go ADT Right-Fold typing', async () => {
+  await withTempDir(async (dir) => {
+    const bendPath = join(dir, 'wave55.bend');
+    writeFileSync(
+      bendPath,
+      `import Base
+
+type Ord is Data:
+  KLt{}
+  KEq{}
+  KGt{}
+
+type Pick is Data:
+  PNone{}
+  PSome{+val: Nat}
+
+type BoxedState is Data:
+  BoxedState{items: +List<Nat>, tag: Ord}
+
+def is_lt(o: Ord) -> Bool:
+  match o:
+    case KLt{}:
+      True{}
+    case KEq{}:
+      False{}
+    case KGt{}:
+      False{}
+
+def cmp_nat(+a: Nat, +b: Nat) -> Ord:
+  match a:
+    case 0n:
+      match b:
+        case 0n:
+          KEq{}
+        case 1n+bp:
+          KLt{}
+    case 1n+ap:
+      match b:
+        case 0n:
+          KGt{}
+        case 1n+bp:
+          cmp_nat(ap, bp)
+
+def pick_if_lt(lt: Bool, +x: Nat, +y: Nat) -> Pick:
+  match lt:
+    case True{}:
+      PSome{x}
+    case False{}:
+      PSome{y}
+
+def choose_min_step(+x: Nat, cur: Pick) -> Pick:
+  match cur:
+    case PNone{}:
+      PSome{x}
+    case PSome{+y}:
+      pick_if_lt(is_lt(cmp_nat(x, y)), x, y)
+
+def pick_min(xs: +List<Nat>) -> Pick:
+  match xs:
+    case []:
+      PNone{}
+    case +x<>rest:
+      choose_min_step(x, pick_min(rest))
+
+def pick_if_lt_nat(b: Bool, +x: Nat, +y: Nat) -> Nat:
+  match b:
+    case True{}:
+      x
+    case False{}:
+      y
+
+def pick_lt_tag(o: Ord) -> Nat:
+  pick_if_lt_nat(is_lt(o), 7n, 9n)
+
+def mirror_state(s: BoxedState) -> BoxedState:
+  match s:
+    case BoxedState{items, tag}:
+      BoxedState{items, tag}
+
+law mirror_state_id:
+  for s: BoxedState
+  {s == mirror_state(s) : BoxedState}
+
+def mirror_state_id(s):
+  match s:
+    case BoxedState{items, tag}:
+      {==}
+
+law pick_min_id:
+  for +xs: +List<Nat>
+  {pick_min(xs) == pick_min(xs) : Pick}
+
+def pick_min_id(xs):
+  {==}
+`,
+    );
+
+    const book = await checkBendFile(bendPath);
+    const tsEm = book.emit({
+      target: { kind: 'ts-module', modelName: 'wave55', flags: [] },
+      functions: ['is_lt', 'pick_lt_tag', 'cmp_nat', 'pick_min', 'mirror_state'],
+      laws: ['mirror_state_id', 'pick_min_id'],
+      cap: 32,
+      properties: 128,
+    });
+    const goEm = book.emit({
+      target: { kind: 'go-module', modelName: 'wave55', flags: [] },
+      functions: ['is_lt', 'pick_lt_tag', 'cmp_nat', 'pick_min', 'mirror_state'],
+      laws: ['mirror_state_id', 'pick_min_id'],
+      cap: 32,
+      properties: 128,
+    });
+    expect(tsEm.kind).toBe('module');
+    expect(goEm.kind).toBe('module');
+    if (tsEm.kind !== 'module' || goEm.kind !== 'module') return;
+
+    // TS uses unboxed Math.imul SplitMix64, __eq_<Ty>, and zero-String __eval_<law>.
+    expect(tsEm.source).toContain('Math.imul(');
+    expect(tsEm.source).toContain('function __eq_BoxedState(');
+    expect(tsEm.source).toContain('function __eval_mirror_state_id(');
+    expect(tsEm.source).not.toMatch(/function __eval_mirror_state_id[\s\S]*?show_BoxedState/);
+
+    // Go parenthesizes nullary ctor literals in comparisons, types Right-Fold __res as interface, and uses evalLaw_*.
+    expect(goEm.source).toContain('(Ctor_KLt{})');
+    expect(goEm.source).toContain('var __res Type_Pick =');
+    expect(goEm.source).toContain('func evalLaw_mirror_state_id(');
+    expect(goEm.source).toContain('func eqType_BoxedState(');
+
+    const tsPath = join(dir, 'wave55_mod.ts');
+    writeFileSync(tsPath, tsEm.source);
+    const tsLoaded: {
+      readonly Rng: new (seed: bigint) => { next(): bigint };
+      readonly check_mirror_state_id_definedness: () => {
+        readonly total: number;
+        readonly tested: number;
+        readonly vacuous: number;
+        readonly failed: number;
+        readonly passed: boolean;
+      };
+      readonly check_pick_min_id_definedness: () => {
+        readonly total: number;
+        readonly tested: number;
+        readonly vacuous: number;
+        readonly failed: number;
+        readonly passed: boolean;
+      };
+    } = await import(tsPath);
+
+    // Verify 32-bit Math.imul SplitMix64 matches reference 64-bit BigInt SplitMix64 bit-for-bit.
+    const m64 = (1n << 64n) - 1n;
+    let refState = 1000003n;
+    const fastRng = new tsLoaded.Rng(1000003n);
+    for (let i = 0; i < 64; i++) {
+      refState = (refState + 0x9e3779b97f4a7c15n) & m64;
+      let z = refState;
+      z = ((z ^ (z >> 30n)) * 0xbf58476d1ce4e5b9n) & m64;
+      z = ((z ^ (z >> 27n)) * 0x94d049bb133111ebn) & m64;
+      const expected = z ^ (z >> 31n);
+      expect(fastRng.next()).toBe(expected);
+    }
+
+    const tsS1 = tsLoaded.check_mirror_state_id_definedness();
+    const tsS2 = tsLoaded.check_pick_min_id_definedness();
+    expect(tsS1.passed).toBe(true);
+    expect(tsS2.passed).toBe(true);
+
+    const goBin = findTool('go');
+    if (goBin !== null) {
+      writeFileSync(join(dir, 'go.mod'), 'module bendwave55\n\ngo 1.22\n');
+      writeFileSync(join(dir, 'model.go'), goEm.source);
+      writeFileSync(
+        join(dir, 'model_test.go'),
+        `package bendmodel
+
+import "testing"
+
+func TestWave55Parity(t *testing.T) {
+	s1 := Check_mirror_state_id_definedness()
+	s2 := Check_pick_min_id_definedness()
+	if !s1.Passed() || s1.Tested != ${tsS1.tested} || s1.Total != ${tsS1.total} {
+		t.Fatalf("mirror_state_id mismatch: %+v", s1)
+	}
+	if !s2.Passed() || s2.Tested != ${tsS2.tested} || s2.Total != ${tsS2.total} {
+		t.Fatalf("pick_min_id mismatch: %+v", s2)
+	}
+}
+`,
+      );
+      const res = spawnSync(goBin, ['test', '-v', '.'], { cwd: dir, encoding: 'utf8' });
+      expect({ status: res.status, stderr: res.stderr }).toEqual({ status: 0, stderr: '' });
+    }
+  });
+});
