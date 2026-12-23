@@ -1,3 +1,5 @@
+import type { CheckFree, Int32, NoThrow, Steady } from '@smoothbricks/aspects';
+
 /**
  * Branded type for sorted arrays.
  *
@@ -29,6 +31,7 @@ function brandSortedArray<T>(arr: T[]): readonly T[] {
  * @param arr - Array to sort (mutated in-place)
  * @param compare - Comparison function
  */
+/** @checkfree */
 export function sortInPlace<T>(arr: T[], compare: (a: T, b: T) => number): SortedArray<T> {
   const n = arr.length;
   if (n <= 1) {
@@ -50,7 +53,8 @@ export function sortInPlace<T>(arr: T[], compare: (a: T, b: T) => number): Sorte
 /**
  * String comparison function for sorting.
  */
-export function compareStrings(a: string, b: string): number {
+/** @checkfree */
+export function compareStrings(a: string, b: string): NoThrow<CheckFree<Steady<Int32>>> {
   return a < b ? -1 : a > b ? 1 : 0;
 }
 //#endregion smoo/lmao!n/arrow-tree-walker-sort

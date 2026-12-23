@@ -1,19 +1,19 @@
 // Dense-integer-indexed BFS reachability, parent-tree transition-coverage generator,
 // and zero-Set-clone backtracking simple-paths generator.
 
-import type { CheckFree, Int32, NoThrow } from '@smoothbricks/aspects';
+import type { Acyclic, CheckFree, NoThrow } from '@smoothbricks/aspects';
 import type { Machine, MachinePath, ModelGraph, ModelTransition, PathStep, TransitionKey } from './types.js';
 
 const DEFAULT_MAX_PATHS = 10_000;
 
-export interface IndexedPathStep<S, I> extends PathStep<S, I> {
+export interface IndexedPathStep<S, I> extends PathStep<S, I>, Acyclic {
   readonly from: S;
-  readonly edgeId: Int32;
+  readonly edgeId: number;
   readonly keyObj: TransitionKey;
 }
 
-export interface IndexedGraphTopology {
-  readonly stateCount: Int32;
+export interface IndexedGraphTopology extends Acyclic {
+  readonly stateCount: number;
   readonly stateKeys: readonly string[];
   readonly stateIdByKey: ReadonlyMap<string, number>;
   readonly edgeFromId: Int32Array;
@@ -21,14 +21,14 @@ export interface IndexedGraphTopology {
   readonly edgeKeys: readonly TransitionKey[];
   readonly outgoingEdges: readonly (readonly number[])[];
   readonly edgeByStateAndInput: ReadonlyMap<string, ReadonlyMap<string, number>>;
-  readonly unhandledTotal: Int32;
+  readonly unhandledTotal: number;
 }
 
 export interface IndexedGraphMeta<S, I> extends IndexedGraphTopology {
   readonly edgeSteps: readonly IndexedPathStep<S, I>[];
 }
 
-export interface IndexedPathsBundle<S, I> {
+export interface IndexedPathsBundle<S, I> extends Acyclic {
   readonly paths: readonly MachinePath<S, I>[];
   readonly indexedSteps: readonly (readonly IndexedPathStep<S, I>[])[];
   readonly exhausted?: boolean;

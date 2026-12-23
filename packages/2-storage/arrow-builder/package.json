@@ -9,16 +9,19 @@
   "exports": {
     "./package.json": "./package.json",
     ".": {
+      "scriptc": "./src/index.ts",
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js",
       "default": "./dist/index.js"
     },
     "./arrow": {
+      "scriptc": "./src/lib/arrow/index.ts",
       "types": "./dist/lib/arrow/index.d.ts",
       "import": "./dist/lib/arrow/index.js",
       "default": "./dist/lib/arrow/index.js"
     },
     "./schema": {
+      "scriptc": "./src/lib/schema/index.ts",
       "types": "./dist/lib/schema/index.d.ts",
       "import": "./dist/lib/schema/index.js",
       "default": "./dist/lib/schema/index.js"
@@ -31,6 +34,7 @@
   ],
   "dependencies": {
     "@noble/hashes": "2.5.0",
+    "@smoothbricks/aspects": "workspace:*",
     "@smoothbricks/duration": "workspace:*",
     "@smoothbricks/time": "workspace:*",
     "@uwdata/flechette": "^2.8.1",

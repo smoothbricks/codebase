@@ -1,3 +1,5 @@
+import type { CheckFree, Int32, NoThrow, Steady } from '@smoothbricks/aspects';
+
 /**
  * UTF-8 encoding utilities for Arrow string columns.
  */
@@ -22,17 +24,19 @@ const encoder = new TextEncoder();
 /**
  * Calculate UTF-8 byte length without allocating.
  */
-export function utf8ByteLength(str: string): number {
-  let bytes = 0;
-  for (let i = 0; i < str.length; i++) {
-    const c = str.charCodeAt(i);
-    if (c < 0x80) bytes += 1;
-    else if (c < 0x800) bytes += 2;
-    else if (c < 0xd800 || c >= 0xe000) bytes += 3;
+/** @checkfree */
+export function utf8ByteLength(str: string): NoThrow<CheckFree<Steady<Int32>>> {
+  let bytes: Int32 = 0;
+  const len: Int32 = str.length;
+  for (let i: Int32 = 0; i < len; i = (i + 1) | 0) {
+    const c: Int32 = str.charCodeAt(i);
+    if (c < 0x80) bytes = (bytes + 1) | 0;
+    else if (c < 0x800) bytes = (bytes + 2) | 0;
+    else if (c < 0xd800 || c >= 0xe000) bytes = (bytes + 3) | 0;
     else {
       // Surrogate pair
-      i++;
-      bytes += 4;
+      i = (i + 1) | 0;
+      bytes = (bytes + 4) | 0;
     }
   }
   return bytes;

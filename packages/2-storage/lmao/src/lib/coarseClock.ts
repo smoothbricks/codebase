@@ -1,3 +1,4 @@
+import type { Acyclic } from '@smoothbricks/aspects';
 /**
  * Coarse row-stamp policy — the one process-wide coarsening constant.
  *
@@ -47,7 +48,7 @@ export const LOG_STAMP_REFRESH = 16;
  * read, not a property chain through an indirection, and the declared-field
  * shape keeps every trace of a lane on one hidden class.
  */
-export interface StampCache {
+export interface StampCache extends Acyclic {
   /** Last fresh read, reused by the rows that follow it. */
   _stampCache: bigint;
   /** Rows still allowed to ride {@link StampCache._stampCache} before a forced read. */

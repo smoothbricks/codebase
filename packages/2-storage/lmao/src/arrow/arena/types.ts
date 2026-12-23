@@ -1,7 +1,7 @@
 // Core discriminants, attribute column descriptors, and thread-ID generator for `@smoothbricks/lmao/arrow` arena.
 // Zero `node:*` imports.
 
-import type { Int32 } from '@smoothbricks/aspects';
+import type { Acyclic, CheckFree, Int32, NoThrow, Steady } from '@smoothbricks/aspects';
 import {
   ENTRY_BUFFER_CAPACITY,
   ENTRY_BUFFER_SPANS,
@@ -89,7 +89,8 @@ export const ENTRY_TYPE_NAMES: readonly ('' | SpanEntryKind)[] = [
   'signal-routed',
 ];
 
-export function entryKindToCode(kind: SpanEntryKind): Int32 {
+/** @checkfree */
+export function entryKindToCode(kind: SpanEntryKind): NoThrow<CheckFree<Steady<Int32>>> {
   switch (kind) {
     case 'span-start':
       return ENTRY_SPAN_START;
@@ -142,11 +143,13 @@ export function entryKindToCode(kind: SpanEntryKind): Int32 {
     case 'signal-admitted':
       return ENTRY_SIGNAL_ADMITTED;
     case 'signal-routed':
+    default:
       return ENTRY_SIGNAL_ROUTED;
   }
 }
 
-export function entryCodeToKind(code: Int32): SpanEntryKind | '' {
+/** @checkfree */
+export function entryCodeToKind(code: Int32): NoThrow<CheckFree<Steady<SpanEntryKind | ''>>> {
   const c = code | 0;
   if (c >= 1 && c < ENTRY_TYPE_NAMES.length) {
     return ENTRY_TYPE_NAMES[c] ?? '';
@@ -161,7 +164,8 @@ export const MAX_OPEN_SPANS = 0x0fff_ffff;
 export const MAX_FIXED_BYTE_WIDTH = 65_536;
 export const U64_MASK = 0xffff_ffff_ffff_ffffn;
 
-export function assertPositiveBoundedInt(name: string, value: number, max: number): Int32 {
+/** @checkfree */
+export function assertPositiveBoundedInt(name: string, value: number, max: number): CheckFree<Steady<Int32>> {
   if (!Number.isInteger(value) || value <= 0 || value > max) {
     throw new RangeError(`${name} must be an integer in [1..${max}], got ${String(value)}`);
   }
@@ -223,7 +227,8 @@ export const ATTR_TAG_U32 = 3;
 export const ATTR_TAG_BOOL = 4;
 export const ATTR_TAG_FIXED_BINARY = 5;
 
-export function attrKindToTag(kind: ArenaAttrKind): Int32 {
+/** @checkfree */
+export function attrKindToTag(kind: ArenaAttrKind): NoThrow<CheckFree<Steady<Int32>>> {
   switch (kind) {
     case 'utf8':
     case 'dict_u32':
@@ -238,17 +243,18 @@ export function attrKindToTag(kind: ArenaAttrKind): Int32 {
     case 'bool':
       return ATTR_TAG_BOOL;
     case 'fixed_binary':
+    default:
       return ATTR_TAG_FIXED_BINARY;
   }
 }
 
-export interface ArenaAttrSpec {
+export interface ArenaAttrSpec extends Acyclic {
   readonly name: string;
   readonly kind: ArenaAttrKind;
   readonly byteWidth?: number;
 }
 
-export interface ArenaAttrColumn {
+export interface ArenaAttrColumn extends Acyclic {
   readonly name: string;
   readonly kind: ArenaAttrKind;
   readonly byteWidth: number;
@@ -260,7 +266,7 @@ export interface ArenaAttrColumn {
   readonly fixedBytes?: Uint8Array;
 }
 
-export interface SpanArenaOptions {
+export interface SpanArenaOptions extends Acyclic {
   readonly capacity?: number;
   readonly threadId?: bigint;
   readonly stringBytes?: number;
@@ -269,7 +275,7 @@ export interface SpanArenaOptions {
   readonly attributes?: readonly ArenaAttrSpec[];
 }
 
-export interface OpenSpanRecord {
+export interface OpenSpanRecord extends Acyclic {
   readonly spanId: number;
   readonly startRow: number;
   readonly traceId: string;
@@ -285,7 +291,7 @@ export interface OpenSpanRecord {
   readonly line: number;
 }
 
-export interface ArenaBatchSlice {
+export interface ArenaBatchSlice extends Acyclic {
   readonly startRow: number;
   readonly endRow: number;
   readonly rowCount: number;
@@ -293,7 +299,7 @@ export interface ArenaBatchSlice {
   readonly restatedOpenCount: number;
 }
 
-export interface ArenaError {
+export interface ArenaError extends Acyclic {
   readonly code:
     | 'ARENA_FULL'
     | 'STRING_SLAB_FULL'
@@ -306,10 +312,12 @@ export interface ArenaError {
   readonly message: string;
 }
 
-export type ArenaResult<T> =
-  { readonly ok: true; readonly value: T } | { readonly ok: false; readonly error: ArenaError };
+type ArenaResultOk<T> = Acyclic<{ readonly ok: true; readonly value: T }>;
+type ArenaResultErr = Acyclic<{ readonly ok: false; readonly error: ArenaError }>;
+export type ArenaResult<T> = ArenaResultOk<T> | ArenaResultErr;
 
-export function arenaOk<T>(value: T): ArenaResult<T> {
+/** @checkfree */
+export function arenaOk<T>(value: T): NoThrow<CheckFree<ArenaResult<T>>> {
   return { ok: true, value };
 }
 

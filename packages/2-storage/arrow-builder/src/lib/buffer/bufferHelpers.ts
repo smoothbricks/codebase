@@ -1,3 +1,5 @@
+import type { CheckFree, NoThrow, Steady } from '@smoothbricks/aspects';
+
 /**
  * Helper utilities for generated ColumnBuffer classes.
  *
@@ -23,7 +25,11 @@
  * @returns Capacity rounded up to nearest multiple of 8
  */
 //#region smoo/lmao!n/buffer-perf-cache-alignment
-export function getAlignedCapacity(elementCount: number): number {
+/** @checkfree */
+export function getAlignedCapacity(elementCount: number): NoThrow<CheckFree<Steady<number>>> {
+  if (Number.isInteger(elementCount) && elementCount >= 0 && elementCount <= 0x3fff_fff8) {
+    return (elementCount + 7) & ~7;
+  }
   return Math.ceil(elementCount / 8) * 8;
 }
 //#endregion smoo/lmao!n/buffer-perf-cache-alignment
@@ -36,8 +42,10 @@ export function getAlignedCapacity(elementCount: number): number {
  * @param bitmap - Null bitmap Uint8Array
  * @param idx - Index to mark as non-null
  */
-export function setNullBit(bitmap: Uint8Array, idx: number): void {
-  bitmap[idx >>> 3] |= 1 << (idx & 7);
+/** @checkfree */
+export function setNullBit(bitmap: Uint8Array, idx: number): NoThrow<CheckFree<Steady<void>>> {
+  const bIdx = idx >>> 3;
+  bitmap[bIdx] = (bitmap[bIdx] ?? 0) | (1 << (idx & 7));
 }
 
 /**
@@ -53,7 +61,8 @@ export function setNullBit(bitmap: Uint8Array, idx: number): void {
  * @param startIdx - First index to mark as non-null (inclusive)
  * @param endIdx - End index (exclusive)
  */
-export function fillNullBitmapRange(bitmap: Uint8Array, startIdx: number, endIdx: number): void {
+/** @checkfree */
+export function fillNullBitmapRange(bitmap: Uint8Array, startIdx: number, endIdx: number): CheckFree<Steady<void>> {
   if (startIdx >= endIdx) return;
 
   const startByte = startIdx >>> 3;
@@ -63,13 +72,13 @@ export function fillNullBitmapRange(bitmap: Uint8Array, startIdx: number, endIdx
     // Entire range fits in a single byte - mask both ends
     const startMask = 0xff << (startIdx & 7);
     const endMask = (endIdx & 7) === 0 ? 0xff : (1 << (endIdx & 7)) - 1;
-    bitmap[startByte] |= startMask & endMask;
+    bitmap[startByte] = (bitmap[startByte] ?? 0) | (startMask & endMask);
     return;
   }
 
   // Partial first byte (if not byte-aligned)
   if ((startIdx & 7) !== 0) {
-    bitmap[startByte] |= 0xff << (startIdx & 7);
+    bitmap[startByte] = (bitmap[startByte] ?? 0) | (0xff << (startIdx & 7));
   } else {
     bitmap[startByte] = 0xff;
   }
@@ -81,7 +90,7 @@ export function fillNullBitmapRange(bitmap: Uint8Array, startIdx: number, endIdx
 
   // Partial last byte (if not byte-aligned)
   if ((endIdx & 7) !== 0) {
-    bitmap[endByte] |= (1 << (endIdx & 7)) - 1;
+    bitmap[endByte] = (bitmap[endByte] ?? 0) | ((1 << (endIdx & 7)) - 1);
   } else {
     bitmap[endByte] = 0xff;
   }
@@ -98,7 +107,13 @@ export function fillNullBitmapRange(bitmap: Uint8Array, startIdx: number, endIdx
  * @param endIdx - End index (exclusive)
  * @param value - Boolean value to fill (true = set bits, false = clear bits)
  */
-export function fillBooleanBitmapRange(bitmap: Uint8Array, startIdx: number, endIdx: number, value: boolean): void {
+/** @checkfree */
+export function fillBooleanBitmapRange(
+  bitmap: Uint8Array,
+  startIdx: number,
+  endIdx: number,
+  value: boolean,
+): CheckFree<Steady<void>> {
   if (startIdx >= endIdx) return;
 
   const startByte = startIdx >>> 3;
@@ -111,9 +126,9 @@ export function fillBooleanBitmapRange(bitmap: Uint8Array, startIdx: number, end
     const endMask = (endIdx & 7) === 0 ? 0xff : (1 << (endIdx & 7)) - 1;
     const mask = startMask & endMask;
     if (value) {
-      bitmap[startByte] |= mask;
+      bitmap[startByte] = (bitmap[startByte] ?? 0) | mask;
     } else {
-      bitmap[startByte] &= ~mask;
+      bitmap[startByte] = (bitmap[startByte] ?? 0) & ~mask;
     }
     return;
   }
@@ -122,9 +137,9 @@ export function fillBooleanBitmapRange(bitmap: Uint8Array, startIdx: number, end
   if ((startIdx & 7) !== 0) {
     const mask = 0xff << (startIdx & 7);
     if (value) {
-      bitmap[startByte] |= mask;
+      bitmap[startByte] = (bitmap[startByte] ?? 0) | mask;
     } else {
-      bitmap[startByte] &= ~mask;
+      bitmap[startByte] = (bitmap[startByte] ?? 0) & ~mask;
     }
   } else {
     bitmap[startByte] = fillByte;
@@ -139,9 +154,9 @@ export function fillBooleanBitmapRange(bitmap: Uint8Array, startIdx: number, end
   if ((endIdx & 7) !== 0) {
     const mask = (1 << (endIdx & 7)) - 1;
     if (value) {
-      bitmap[endByte] |= mask;
+      bitmap[endByte] = (bitmap[endByte] ?? 0) | mask;
     } else {
-      bitmap[endByte] &= ~mask;
+      bitmap[endByte] = (bitmap[endByte] ?? 0) & ~mask;
     }
   } else {
     bitmap[endByte] = fillByte;

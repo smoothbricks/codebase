@@ -11,6 +11,7 @@
  * buffers; an event log renders it as layout rows.
  */
 
+import type { Acyclic } from '@smoothbricks/aspects';
 import type { SchemaResult } from './core.js';
 import { type Field, isField, typeDigest, typeText } from './field.js';
 import type { PhysicalType } from './physical.js';
@@ -41,8 +42,8 @@ export type ColumnFields<F, C> = {
   readonly [K in keyof F & string as K extends keyof C ? (C[K] extends string ? C[K] : never) : never]: F[K];
 };
 
-/** A library's field schema. */
-export interface FieldSchema<L extends string = string, F extends FieldRecord = FieldRecord> {
+/** Pure data surface of a library's field schema (method-free so scriptc closes ComposedPart in O(1) type steps). */
+export interface FieldSchemaData<L extends string = string, F extends FieldRecord = FieldRecord> extends Acyclic {
   readonly library: L;
   readonly fields: F;
   /**
@@ -50,6 +51,13 @@ export interface FieldSchema<L extends string = string, F extends FieldRecord = 
    * schema that only traces). A number is a field's durable identity: a rename changes no number.
    */
   readonly numbers: Readonly<Record<string, number>> | null;
+}
+
+/** A library's field schema. */
+export interface FieldSchema<L extends string = string, F extends FieldRecord = FieldRecord> extends FieldSchemaData<
+  L,
+  F
+> {
   /** Namespace every field: `<p>_<name>`. */
   prefix<P extends string>(p: P): MappedFields<L, F, PrefixedColumns<LocalColumns<F>, P>>;
   /** Name, share or drop single fields; the others keep their local names. */
@@ -58,17 +66,26 @@ export interface FieldSchema<L extends string = string, F extends FieldRecord = 
   numbered(published: PublishedFields): SchemaResult<FieldSchema<L, F>, readonly FieldListViolation[]>;
 }
 
+/** Pure data surface of a library's mapped fields (method-free so scriptc closes ComposedPart in O(1) type steps). */
+export interface MappedFieldsData<
+  L extends string = string,
+  F extends FieldRecord = FieldRecord,
+  C = Readonly<Record<string, string | null>>,
+> extends Acyclic {
+  readonly schema: FieldSchemaData<L, F>;
+  /** Field → column name, or `null`: the field has no column. Total over the schema's fields. */
+  readonly columns: C;
+  /** The fields whose column a `mapColumns` named. Only such fields may share a column. */
+  readonly named: ReadonlySet<string>;
+}
+
 /** A library's fields with their columns named: the composer's side of a schema. */
 export interface MappedFields<
   L extends string = string,
   F extends FieldRecord = FieldRecord,
   C = Readonly<Record<string, string | null>>,
-> {
+> extends MappedFieldsData<L, F, C> {
   readonly schema: FieldSchema<L, F>;
-  /** Field → column name, or `null`: the field has no column. Total over the schema's fields. */
-  readonly columns: C;
-  /** The fields whose column a `mapColumns` named. Only such fields may share a column. */
-  readonly named: ReadonlySet<string>;
   /** Prefix every current column: `.prefix('api').prefix('v1')` gives `v1_api_<name>`. */
   prefix<P extends string>(p: P): MappedFields<L, F, PrefixedColumns<C, P>>;
   /** Override single fields' columns. */
@@ -188,10 +205,10 @@ export function defineFields<const L extends string, const F extends FieldRecord
 // ---------------------------------------------------------------------------------------------------------------
 
 /** One library's part in a composition: its mapping, or the schema itself for local names. */
-export type ComposedPart = MappedFields<string, FieldRecord, Columns> | FieldSchema;
+export type ComposedPart = MappedFieldsData<string, FieldRecord, Columns> | FieldSchemaData;
 
 /** A field's identity: its library and its number there. The name is display. */
-export interface FieldIdentity {
+export interface FieldIdentity extends Acyclic {
   readonly library: string;
   readonly name: string;
   /** `null` for a library without a published field list. */
@@ -203,7 +220,7 @@ export interface ComposedField extends FieldIdentity {
   readonly part: number | 'composer';
 }
 
-export interface ComposedColumn {
+export interface ComposedColumn extends Acyclic {
   readonly name: string;
   readonly physical: PhysicalType;
   readonly typeText: string;
@@ -215,7 +232,7 @@ export interface ComposedColumn {
 }
 
 /** The columns of a composition, sorted by name. */
-export interface ComposedColumns {
+export interface ComposedColumns extends Acyclic {
   readonly columns: readonly ComposedColumn[];
 }
 
@@ -247,12 +264,12 @@ export type CompositionRefusal =
       readonly fields: readonly [ComposedField, ComposedField];
     };
 
-export interface ComposeOptions {
+export interface ComposeOptions extends Acyclic {
   /**
    * The composer's own schema. Its fields are columns under their local names, named by the composer: a library
    * field mapped onto one shares it.
    */
-  readonly composer?: FieldSchema;
+  readonly composer?: FieldSchemaData;
 }
 
 interface Placed {
@@ -277,7 +294,7 @@ export function composeColumns(
   const refusals: CompositionRefusal[] = [];
 
   const place = (
-    schema: FieldSchema,
+    schema: FieldSchemaData,
     columns: Columns,
     named: ReadonlySet<string> | 'all',
     part: number | 'composer',
@@ -382,7 +399,7 @@ export function fieldsMetadata(
 // ---------------------------------------------------------------------------------------------------------------
 
 /** An Arrow extension type: a name and its metadata, written in the column's Arrow field metadata. */
-export interface ArrowExtension {
+export interface ArrowExtension extends Acyclic {
   readonly name: string;
   readonly metadata: string;
 }

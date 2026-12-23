@@ -15,13 +15,14 @@
 
 import { SieveCache } from '@neophi/sieve-cache';
 import type { Utf8Encoder } from '@smoothbricks/arrow-builder';
+import type { Acyclic, CheckFree } from '@smoothbricks/aspects';
 
 const DEFAULT_UTF8_CACHE_SIZE = 4096;
 const EMPTY_UTF8_DATA = new Uint8Array(0);
 const EMPTY_UTF8_OFFSETS = new Int32Array(1);
 
-export type EncodedUtf8Batch = { readonly data: Uint8Array; readonly offsets: Int32Array };
-type Utf8CacheStats = { hits: number; misses: number; hitRate: number; size: number };
+export type EncodedUtf8Batch = Acyclic<{ readonly data: Uint8Array; readonly offsets: Int32Array }>;
+type Utf8CacheStats = Acyclic<{ hits: number; misses: number; hitRate: number; size: number }>;
 
 //#region smoo/lmao!n/buffer-perf-utf8-cache
 export class Utf8Cache implements Utf8Encoder {
@@ -92,11 +93,11 @@ export class Utf8Cache implements Utf8Encoder {
       if (joinedBytes.length === utf16Total) {
         return { data: joinedBytes, offsets };
       }
-      const encoded: Uint8Array[] = new Array(n);
+      const encoded: Uint8Array[] = [];
       let totalSize = 0;
       for (let i = 0; i < n; i++) {
         const bytes = this.encoder.encode(strings[i]);
-        encoded[i] = bytes;
+        encoded.push(bytes);
         totalSize += bytes.length;
         offsets[i + 1] = totalSize;
       }
@@ -107,13 +108,13 @@ export class Utf8Cache implements Utf8Encoder {
       return { data, offsets };
     }
 
-    const encoded: Uint8Array[] = new Array(n);
+    const encoded: Uint8Array[] = [];
     const offsets = new Int32Array(n + 1);
     let totalSize = 0;
 
     for (let i = 0; i < n; i++) {
       const bytes = this.encode(strings[i]);
-      encoded[i] = bytes;
+      encoded.push(bytes);
       totalSize += bytes.length;
       offsets[i + 1] = totalSize;
     }
@@ -148,7 +149,8 @@ export class Utf8Cache implements Utf8Encoder {
   }
 }
 
-export function createUtf8Cache(maxSize?: number): Utf8Cache {
+/** @checkfree */
+export function createUtf8Cache(maxSize?: number): CheckFree<Utf8Cache> {
   return new Utf8Cache(maxSize);
 }
 

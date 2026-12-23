@@ -1,3 +1,4 @@
+import type { CheckFree, NoThrow, Steady } from '@smoothbricks/aspects';
 /**
  * Capacity Tuning - Self-tuning buffer capacity based on utilization
  *
@@ -23,7 +24,6 @@
  * Stats are on SpanBufferClass.stats (static property), NOT on LogBinding.
  * This reduces per-instance memory and avoids sync bugs from having two stat objects.
  */
-
 import {
   GROW_THRESHOLD,
   MAX_CAPACITY,
@@ -42,7 +42,8 @@ import type { SpanBufferStats } from './spanBufferStats.js';
  * @param stats - SpanBufferStats from SpanBufferClass.stats
  * @internal
  */
-export function checkCapacityTuning(stats: SpanBufferStats): void {
+/** @checkfree */
+export function checkCapacityTuning(stats: SpanBufferStats): NoThrow<CheckFree<Steady<void>>> {
   shouldTuneCapacity(stats);
 }
 
@@ -73,7 +74,8 @@ function resetStats(stats: SpanBufferStats): void {
  * @param stats - SpanBufferStats from SpanBufferClass.stats
  * @internal Exported for testing
  */
-export function shouldTuneCapacity(stats: SpanBufferStats): void {
+/** @checkfree */
+export function shouldTuneCapacity(stats: SpanBufferStats): NoThrow<CheckFree<Steady<void>>> {
   if (stats.spansCreated < MIN_SPANS_FOR_TUNING) return;
 
   // Usable rows per span = capacity - 2 (rows 0-1 reserved for span-start/end)

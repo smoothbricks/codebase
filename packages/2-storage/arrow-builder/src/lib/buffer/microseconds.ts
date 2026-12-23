@@ -1,3 +1,5 @@
+import type { CheckFree, NoThrow, Steady } from '@smoothbricks/aspects';
+
 /**
  * Microseconds branded type for type-safe timestamp handling
  *
@@ -69,7 +71,8 @@ export namespace Microseconds {
    * const epochMicros = Microseconds.fromMillis(Date.now());
    * ```
    */
-  export function fromMillis(millis: number): Microseconds {
+  /** @checkfree */
+  export function fromMillis(millis: number): NoThrow<CheckFree<Steady<Microseconds>>> {
     return toMicroseconds(millis * 1000);
   }
 
@@ -90,7 +93,8 @@ export namespace Microseconds {
    * const hrtimeMicros = Microseconds.fromNanos(process.hrtime.bigint());
    * ```
    */
-  export function fromNanos(nanos: bigint): Microseconds {
+  /** @checkfree */
+  export function fromNanos(nanos: bigint): CheckFree<Steady<Microseconds>> {
     return toMicroseconds(Number(nanos / 1000n));
   }
 
@@ -112,7 +116,8 @@ export namespace Microseconds {
    * const delta = Microseconds.unsafe(end - start); // Already in microseconds
    * ```
    */
-  export function unsafe(value: number): Microseconds {
+  /** @checkfree */
+  export function unsafe(value: number): NoThrow<CheckFree<Steady<Microseconds>>> {
     return toMicroseconds(value);
   }
 
@@ -131,7 +136,8 @@ export namespace Microseconds {
    * const asMillis = Microseconds.toMillis(timestamp);
    * ```
    */
-  export function toMillis(micros: Microseconds): number {
+  /** @checkfree */
+  export function toMillis(micros: Microseconds): NoThrow<CheckFree<Steady<number>>> {
     return micros / 1000;
   }
 
@@ -160,11 +166,12 @@ export namespace Microseconds {
    * const timestamp = Microseconds.now(anchor.epoch, anchor.perf, Microseconds.fromMillis(performance.now()));
    * ```
    */
+  /** @checkfree */
   export function now(
     anchorEpochMicros: Microseconds,
     anchorPerfNow: Microseconds,
     perfNowMicros: Microseconds,
-  ): Microseconds {
+  ): NoThrow<CheckFree<Steady<Microseconds>>> {
     return unsafe(anchorEpochMicros + (perfNowMicros - anchorPerfNow));
   }
 }

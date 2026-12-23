@@ -24,6 +24,7 @@
  * @module nanoseconds
  */
 
+import type { CheckFree, NoThrow, Steady } from '@smoothbricks/aspects';
 import {
   EpochMillis,
   epochMillisToNanos,
@@ -47,7 +48,8 @@ export namespace Nanoseconds {
    * @param millis - Milliseconds (e.g., from `Date.now()`)
    * @returns Nanoseconds (last 6 digits are 000000)
    */
-  export function fromMillis(millis: number): Nanoseconds {
+  /** @checkfree */
+  export function fromMillis(millis: number): CheckFree<Steady<Nanoseconds>> {
     return epochMillisToNanos(EpochMillis(Math.trunc(millis)));
   }
 
@@ -56,7 +58,8 @@ export namespace Nanoseconds {
    *
    * @param value - Raw bigint in nanoseconds
    */
-  export function unsafe(value: bigint): Nanoseconds {
+  /** @checkfree */
+  export function unsafe(value: bigint): NoThrow<CheckFree<Steady<Nanoseconds>>> {
     return EpochNanos(value);
   }
 
@@ -66,7 +69,8 @@ export namespace Nanoseconds {
    * @param nanos - Nanoseconds value
    * @returns The millisecond the instant lies in
    */
-  export function toMillis(nanos: Nanoseconds): number {
+  /** @checkfree */
+  export function toMillis(nanos: Nanoseconds): CheckFree<Steady<number>> {
     return epochNanosToMillis(nanos);
   }
 
@@ -76,7 +80,8 @@ export namespace Nanoseconds {
    * @param nanos - Nanoseconds value
    * @returns The microsecond the instant lies in
    */
-  export function toMicros(nanos: Nanoseconds): bigint {
+  /** @checkfree */
+  export function toMicros(nanos: Nanoseconds): CheckFree<Steady<bigint>> {
     return epochNanosToMicros(nanos);
   }
 }

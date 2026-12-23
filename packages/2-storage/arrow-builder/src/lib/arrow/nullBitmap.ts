@@ -1,3 +1,5 @@
+import type { CheckFree, NoThrow, Steady } from '@smoothbricks/aspects';
+
 /**
  * Null bitmap utilities for Arrow-compatible columnar storage.
  *
@@ -6,7 +8,8 @@
  * - 0 = null
  */
 
-function popcount32Swar(v0: number): number {
+/** @checkfree */
+function popcount32Swar(v0: number): NoThrow<CheckFree<Steady<number>>> {
   let v = v0 >>> 0;
   v = (v - ((v >>> 1) & 0x55555555)) >>> 0;
   v = ((v & 0x33333333) + ((v >>> 2) & 0x33333333)) >>> 0;
@@ -16,7 +19,8 @@ function popcount32Swar(v0: number): number {
 /**
  * Count null values in a bitmap for the first `length` elements using 32-bit SWAR word popcount.
  */
-export function countNulls(nullBitmap: Uint8Array, length: number): number {
+/** @checkfree */
+export function countNulls(nullBitmap: Uint8Array, length: number): NoThrow<CheckFree<Steady<number>>> {
   if (length <= 0) return 0;
   const fullBytes = length >>> 3;
   const remBits = length & 7;
@@ -54,7 +58,8 @@ export function countNulls(nullBitmap: Uint8Array, length: number): number {
 /**
  * Check if a specific index is valid (not null) in a bitmap.
  */
-export function isValid(nullBitmap: Uint8Array, index: number): boolean {
+/** @checkfree */
+export function isValid(nullBitmap: Uint8Array, index: number): NoThrow<CheckFree<Steady<boolean>>> {
   const byteIdx = index >>> 3;
   const bitIdx = index & 7;
   return ((nullBitmap[byteIdx] ?? 0) & (1 << bitIdx)) !== 0;
@@ -63,14 +68,16 @@ export function isValid(nullBitmap: Uint8Array, index: number): boolean {
 /**
  * Set a bit to 1 (mark as valid/not null).
  */
-export function setBit(bitmap: Uint8Array, index: number): void {
+/** @checkfree */
+export function setBit(bitmap: Uint8Array, index: number): NoThrow<CheckFree<Steady<void>>> {
   bitmap[index >>> 3] = (bitmap[index >>> 3] ?? 0) | (1 << (index & 7));
 }
 
 /**
  * Clear a bit to 0 (mark as null).
  */
-export function clearBit(bitmap: Uint8Array, index: number): void {
+/** @checkfree */
+export function clearBit(bitmap: Uint8Array, index: number): NoThrow<CheckFree<Steady<void>>> {
   bitmap[index >>> 3] = (bitmap[index >>> 3] ?? 0) & ~(1 << (index & 7));
 }
 
@@ -78,7 +85,8 @@ export function clearBit(bitmap: Uint8Array, index: number): void {
  * Clear a range of bits (set them to 0 = null) in O(1) partial-byte mask + native `Uint8Array.fill(0)`
  * for both byte-aligned and unaligned bit offsets.
  */
-export function clearBitRange(bitmap: Uint8Array, startBit: number, count: number): void {
+/** @checkfree */
+export function clearBitRange(bitmap: Uint8Array, startBit: number, count: number): CheckFree<Steady<void>> {
   if (count <= 0) return;
 
   const endBit = startBit + count;
@@ -115,7 +123,8 @@ export function clearBitRange(bitmap: Uint8Array, startBit: number, count: numbe
  * Set a range of bits (set them to 1 = valid) in O(1) partial-byte mask + native `Uint8Array.fill(0xff)`
  * for both byte-aligned and unaligned bit offsets.
  */
-export function setBitRange(bitmap: Uint8Array, startBit: number, count: number): void {
+/** @checkfree */
+export function setBitRange(bitmap: Uint8Array, startBit: number, count: number): CheckFree<Steady<void>> {
   if (count <= 0) return;
 
   const endBit = startBit + count;
@@ -152,6 +161,7 @@ export function setBitRange(bitmap: Uint8Array, startBit: number, count: number)
  * Copy bits from source to destination bitmap using native `Uint8Array.set` when co-aligned
  * and 32-bit SWAR word shift-stitching when bit-misaligned. Safe on overlapping views of the same buffer.
  */
+/** @checkfree */
 export function copyBits(
   dest: Uint8Array,
   destOffset: number,
@@ -253,7 +263,8 @@ export function copyBits(
 /**
  * Create a new null bitmap with all bits set to valid (1).
  */
-export function createValidBitmap(length: number): Uint8Array {
+/** @checkfree */
+export function createValidBitmap(length: number): CheckFree<Uint8Array> {
   const bytes = Math.ceil(length / 8);
   const bitmap = new Uint8Array(bytes);
   bitmap.fill(0xff);
@@ -263,6 +274,7 @@ export function createValidBitmap(length: number): Uint8Array {
 /**
  * Create a new null bitmap with all bits set to null (0).
  */
-export function createNullBitmap(length: number): Uint8Array {
+/** @checkfree */
+export function createNullBitmap(length: number): CheckFree<Uint8Array> {
   return new Uint8Array(Math.ceil(length / 8));
 }

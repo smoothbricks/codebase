@@ -5,18 +5,18 @@
 // Compiled `WebAssembly.Module` instances are cached by exact byte content digest
 // (bounded LRU-style eviction) so repeated instantiation avoids recompilation.
 
-import type { Int32 } from '@smoothbricks/aspects';
+import type { Acyclic, Int32 } from '@smoothbricks/aspects';
 
 /** Exported ABI of the WASM32 scalar kernel module. */
 export interface WasmScalarKernelExports {
-  readonly align8Kernel: (n: Int32) => Int32;
-  readonly bitmapByteLenKernel: (rowCount: Int32) => Int32;
-  readonly isEndEntryTypeKernel: (entryType: Int32) => Int32;
-  readonly isFailedEntryTypeKernel: (entryType: Int32) => Int32;
-  readonly isNoteEntryTypeKernel: (entryType: Int32) => Int32;
+  readonly align8Kernel: (n: number) => number;
+  readonly bitmapByteLenKernel: (rowCount: number) => number;
+  readonly isEndEntryTypeKernel: (entryType: number) => number;
+  readonly isFailedEntryTypeKernel: (entryType: number) => number;
+  readonly isNoteEntryTypeKernel: (entryType: number) => number;
 }
 
-export interface WasmLoadError {
+export interface WasmLoadError extends Acyclic {
   readonly code: 'INVALID_WASM_MODULE' | 'MISSING_EXPORTS' | 'INVALID_EXPORTS';
   readonly message: string;
 }
@@ -81,7 +81,7 @@ function isCallable(value: unknown): value is (...args: never[]) => unknown {
 }
 
 type ReadExportResult =
-  | { readonly ok: true; readonly fn: (arg: Int32) => Int32 }
+  | { readonly ok: true; readonly fn: (arg: number) => number }
   | { readonly ok: false; readonly reason: 'missing' | 'invalid'; readonly detail: string };
 
 function readAndValidateI32Fn(exports: WebAssembly.Exports, name: string): ReadExportResult {

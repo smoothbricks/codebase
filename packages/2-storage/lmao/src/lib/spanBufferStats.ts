@@ -1,3 +1,4 @@
+import type { Acyclic } from '@smoothbricks/aspects';
 /**
  * SpanBufferStats - Self-tuning buffer statistics
  *
@@ -29,7 +30,7 @@
  * SpanBuffer class. All buffers from same context share these stats.
  */
 //#region smoo/lmao!n/spanbuffer-layout.stats
-export interface SpanBufferStats {
+export interface SpanBufferStats extends Acyclic {
   /** Current buffer capacity for new buffers (grows/shrinks based on utilization) */
   capacity: number;
 

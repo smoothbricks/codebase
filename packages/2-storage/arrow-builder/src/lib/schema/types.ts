@@ -5,6 +5,7 @@
  * names them, and `storageLaneOf` (typeGuards.ts) is the one mapping from a field to its lane.
  */
 
+import type { Acyclic } from '@smoothbricks/aspects';
 import type { EnumParams, Field, FieldHints, MaskTransform } from './field.js';
 
 /**
@@ -39,7 +40,7 @@ export type MaskableField<F extends Field> = LazyField<F> & {
 /**
  * Pre-computed UTF-8 bytes of an enum's variants, in ordinal order: the enum column's dictionary.
  */
-export interface EnumUtf8Precomputed {
+export interface EnumUtf8Precomputed extends Acyclic {
   /** UTF-8 bytes for each enum value, in order */
   readonly bytes: readonly Uint8Array[];
   /** Concatenated UTF-8 bytes for all enum values */

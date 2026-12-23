@@ -1,3 +1,5 @@
+import type { CheckFree, NoThrow, Steady } from '@smoothbricks/aspects';
+
 /**
  * StringInterner - Pre-encoded UTF-8 bytes keyed by JS string.
  *
@@ -16,7 +18,8 @@ const strings = new Map<string, Uint8Array>();
  * If already interned, returns cached bytes.
  * If not, encodes and caches.
  */
-export function intern(str: string): Uint8Array {
+/** @checkfree */
+export function intern(str: string): CheckFree<Uint8Array> {
   let utf8 = strings.get(str);
   if (!utf8) {
     utf8 = encoder.encode(str);
@@ -28,28 +31,32 @@ export function intern(str: string): Uint8Array {
 /**
  * Get pre-encoded UTF-8 if already interned, undefined otherwise.
  */
-export function getInterned(str: string): Uint8Array | undefined {
+/** @checkfree */
+export function getInterned(str: string): NoThrow<CheckFree<Steady<Uint8Array | undefined>>> {
   return strings.get(str);
 }
 
 /**
  * Check if a string is interned.
  */
-export function isInterned(str: string): boolean {
+/** @checkfree */
+export function isInterned(str: string): NoThrow<CheckFree<Steady<boolean>>> {
   return strings.has(str);
 }
 
 /**
  * Get the number of interned strings.
  */
-export function internedCount(): number {
+/** @checkfree */
+export function internedCount(): NoThrow<CheckFree<Steady<number>>> {
   return strings.size;
 }
 
 /**
  * Clear all interned strings (mainly for testing).
  */
-export function clearInterned(): void {
+/** @checkfree */
+export function clearInterned(): NoThrow<CheckFree<Steady<void>>> {
   strings.clear();
 }
 //#endregion smoo/lmao!n/buffer-perf-interner

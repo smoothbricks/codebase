@@ -7,6 +7,7 @@
  * 3. Determines index type (uint8/16/32) based on dictionary size
  */
 
+import type { Acyclic } from '@smoothbricks/aspects';
 import { type IntType, uint8, uint16, uint32 } from '@uwdata/flechette';
 import { getInterned } from './interner.js';
 import type { SortedArray } from './sorted.js';
@@ -35,7 +36,7 @@ export class FinalizedDictionary {
  * Entry with pre-encoded UTF-8 bytes for direct dictionary creation.
  * Using a class ensures consistent shape for V8 optimization.
  */
-export class PreEncodedEntry {
+export class PreEncodedEntry implements Acyclic {
   constructor(
     public readonly str: string,
     public readonly utf8: Uint8Array,
@@ -48,6 +49,7 @@ export class PreEncodedEntry {
  *
  * @param entries - SortedArray of {str, utf8} pairs (must be sorted and deduplicated)
  */
+/** @checkfree */
 export function createSortedDictionary(entries: SortedArray<PreEncodedEntry>): FinalizedDictionary {
   const uniqueCount = entries.length;
 
@@ -85,6 +87,7 @@ export function createSortedDictionary(entries: SortedArray<PreEncodedEntry>): F
  *
  * @param entries - Array of {str, utf8} pairs (assumed deduplicated)
  */
+/** @checkfree */
 export function createDictionary(entries: readonly PreEncodedEntry[]): FinalizedDictionary {
   const uniqueCount = entries.length;
 
@@ -116,7 +119,7 @@ export function createDictionary(entries: readonly PreEncodedEntry[]): Finalized
   return new FinalizedDictionary(data, offsets, indexMap, indexArrayCtor, arrowIndexType);
 }
 
-interface TrackedEntry {
+interface TrackedEntry extends Acyclic {
   /** Pre-encoded UTF-8 bytes (from interner or 2nd occurrence) */
   utf8?: Uint8Array;
   /** Byte length (always known) */

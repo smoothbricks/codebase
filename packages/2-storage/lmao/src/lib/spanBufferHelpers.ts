@@ -8,6 +8,7 @@
  * @smoothbricks/arrow-builder's bufferHelpers - they're Arrow concepts, not span-specific.
  */
 
+import type { CheckFree, Int32, NoThrow, Steady } from '@smoothbricks/aspects';
 import { copyThreadIdTo } from './threadId.js';
 
 //#region smoo/lmao!n/spanbuffer-layout.helpers
@@ -24,7 +25,8 @@ export const textEncoder = new TextEncoder();
  * @param offset - Byte offset to write at
  * @param spanId - 32-bit span ID
  */
-export function writeSpanId(identity: Uint8Array, offset: number, span_id: number): void {
+/** @checkfree */
+export function writeSpanId(identity: Uint8Array, offset: number, span_id: number): NoThrow<CheckFree<Steady<void>>> {
   identity[offset] = span_id & 0xff;
   identity[offset + 1] = (span_id >> 8) & 0xff;
   identity[offset + 2] = (span_id >> 16) & 0xff;
@@ -38,8 +40,14 @@ export function writeSpanId(identity: Uint8Array, offset: number, span_id: numbe
  * @param offset - Byte offset to read from
  * @returns 32-bit span ID
  */
-export function readSpanId(identity: Uint8Array, offset: number): number {
-  return identity[offset] | (identity[offset + 1] << 8) | (identity[offset + 2] << 16) | (identity[offset + 3] << 24);
+/** @checkfree */
+export function readSpanId(identity: Uint8Array, offset: number): NoThrow<CheckFree<Steady<Int32>>> {
+  return (
+    (identity[offset] ?? 0) |
+    ((identity[offset + 1] ?? 0) << 8) |
+    ((identity[offset + 2] ?? 0) << 16) |
+    ((identity[offset + 3] ?? 0) << 24)
+  );
 }
 
 /**
@@ -51,11 +59,12 @@ export function readSpanId(identity: Uint8Array, offset: number): number {
  * @param offset - Byte offset where length byte starts
  * @returns Decoded traceId string
  */
-export function decodeTraceId(identity: Uint8Array, offset: number): string {
-  const len = identity[offset];
+/** @checkfree */
+export function decodeTraceId(identity: Uint8Array, offset: number): NoThrow<CheckFree<string>> {
+  const len: Int32 = identity[offset] ?? 0;
   let str = '';
-  for (let i = 0; i < len; i++) {
-    str += String.fromCharCode(identity[offset + 1 + i]);
+  for (let i: Int32 = 0; i < len; i = (i + 1) | 0) {
+    str += String.fromCharCode(identity[offset + 1 + i] ?? 0);
   }
   return str;
 }

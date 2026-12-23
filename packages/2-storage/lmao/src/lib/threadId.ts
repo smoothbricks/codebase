@@ -1,3 +1,4 @@
+import type { CheckFree } from '@smoothbricks/aspects';
 /**
  * Thread ID - Process-level unique identifier for distributed span identification.
  *
@@ -33,15 +34,18 @@ function initThreadId(): Uint8Array {
   );
 }
 
+/** @checkfree */
 export function copyThreadIdTo(dest: Uint8Array, offset: number): void {
   dest.set(threadIdBytes ?? initThreadId(), offset);
 }
 
-export function getThreadId(): bigint {
+/** @checkfree */
+export function getThreadId(): CheckFree<bigint> {
   if (threadIdBigInt === null) initThreadId();
   return threadIdBigInt ?? 0n;
 }
 
+/** @checkfree */
 export function writeThreadIdToUint64Array(dest: BigUint64Array, index: number): void {
   if (threadIdBigInt === null) initThreadId();
   dest[index] = threadIdBigInt ?? 0n;
@@ -49,6 +53,7 @@ export function writeThreadIdToUint64Array(dest: BigUint64Array, index: number):
 //#endregion smoo/lmao!n/spanbuffer-layout.thread-id
 
 /** @internal */
+/** @checkfree */
 export function _resetThreadId(): void {
   threadIdBytes = null;
   threadIdBigInt = null;

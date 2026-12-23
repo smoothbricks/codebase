@@ -1,3 +1,4 @@
+import type { Acyclic, CheckFree, NoThrow } from '@smoothbricks/aspects';
 import type { ArrowIpcError } from '../arrow_ipc.js';
 
 // ── Core Column Sets & Constants (aligned with lmao-q) ───────────────────────
@@ -44,20 +45,23 @@ export type QueryErrorCode =
   | 'INVALID_REGEX'
   | 'INVALID_SINCE';
 
-export interface QueryError {
+export interface QueryError extends Acyclic {
   readonly code: QueryErrorCode;
   readonly message: string;
   readonly ipcError?: ArrowIpcError;
 }
 
-export type QueryResult<T> =
-  { readonly ok: true; readonly value: T } | { readonly ok: false; readonly error: QueryError };
+type QueryResultOk<T> = Acyclic<{ readonly ok: true; readonly value: T }>;
+type QueryResultErr = Acyclic<{ readonly ok: false; readonly error: QueryError }>;
+export type QueryResult<T> = QueryResultOk<T> | QueryResultErr;
 
-export function qOk<T>(value: T): QueryResult<T> {
+/** @checkfree */
+export function qOk<T>(value: T): NoThrow<CheckFree<QueryResult<T>>> {
   return { ok: true, value };
 }
 
-export function qErr<T>(code: QueryErrorCode, message: string, ipcError?: ArrowIpcError): QueryResult<T> {
+/** @checkfree */
+export function qErr<T>(code: QueryErrorCode, message: string, ipcError?: ArrowIpcError): CheckFree<QueryResult<T>> {
   return { ok: false, error: ipcError !== undefined ? { code, message, ipcError } : { code, message } };
 }
 
@@ -84,7 +88,8 @@ export interface QueryNeed {
  * Compute the Arrow column projection set for `need`, or `undefined` when all columns
  * must be decoded (when reading all attributes or when rendering warn/error templates).
  */
-export function readColumnsForNeed(need: QueryNeed): ReadonlySet<string> | undefined {
+/** @checkfree */
+export function readColumnsForNeed(need: QueryNeed): CheckFree<ReadonlySet<string> | undefined> {
   if (need.attributes === null) {
     return undefined;
   }

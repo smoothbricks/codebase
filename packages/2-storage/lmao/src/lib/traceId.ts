@@ -1,4 +1,4 @@
-import { encodeHexLower } from '@smoothbricks/aspects';
+import type { Acyclic, CheckFree, Int32, NoThrow, Steady } from '@smoothbricks/aspects';
 /**
  * TraceId - Branded string type for trace identification
  *
@@ -10,17 +10,27 @@ export const MAX_TRACE_ID_LENGTH = 128;
 
 export type TraceId = string & { readonly __brand: 'TraceId' };
 
+/** @checkfree */
 function brandTraceId<S extends string>(value: S): TraceId;
 function brandTraceId<S extends string>(value: S): string {
   return value;
 }
 
-const NON_ASCII_REGEX = /[^\x20-\x7E]/;
+/** @checkfree */
+function isPrintableAscii(value: string): NoThrow<CheckFree<Steady<boolean>>> {
+  const len: Int32 = value.length;
+  for (let i: Int32 = 0; i < len; i = (i + 1) | 0) {
+    const code: Int32 = value.charCodeAt(i);
+    if (code < 0x20 || code > 0x7e) return false;
+  }
+  return true;
+}
 
 /** 1-slot fast recognition for the most recently minted W3C trace ID. */
 let lastMintedTraceId: TraceId | undefined;
 
-export function createTraceId(value: string): TraceId {
+/** @checkfree */
+export function createTraceId(value: string): CheckFree<Steady<TraceId>> {
   const minted = lastMintedTraceId;
   if (minted !== undefined && value === minted) return minted;
   if (typeof value !== 'string') {
@@ -32,17 +42,18 @@ export function createTraceId(value: string): TraceId {
   if (value.length > MAX_TRACE_ID_LENGTH) {
     throw new Error(`TraceId cannot exceed ${MAX_TRACE_ID_LENGTH} characters`);
   }
-  if (NON_ASCII_REGEX.test(value)) {
+  if (!isPrintableAscii(value)) {
     throw new Error('TraceId must be ASCII printable characters only');
   }
   return brandTraceId(value);
 }
 
+/** @checkfree @establish Ascii, Utf8, NoC0Control, NonEmpty */
 export function isValidTraceId(value: unknown): value is TraceId {
   const minted = lastMintedTraceId;
   if (minted !== undefined && value === minted) return true;
   return (
-    typeof value === 'string' && value.length > 0 && value.length <= MAX_TRACE_ID_LENGTH && !NON_ASCII_REGEX.test(value)
+    typeof value === 'string' && value.length > 0 && value.length <= MAX_TRACE_ID_LENGTH && isPrintableAscii(value)
   );
 }
 
@@ -52,11 +63,13 @@ const HEX_PAIRS: readonly string[] = Array.from(
   (_, i) => `${HEX_DIGITS.charAt(i >>> 4)}${HEX_DIGITS.charAt(i & 15)}`,
 );
 
-function hexPairAt(bytes: Uint8Array, idx: number): string {
+/** @checkfree */
+function hexPairAt(bytes: Uint8Array, idx: number): NoThrow<CheckFree<Steady<string>>> {
   return HEX_PAIRS[bytes[idx] ?? 0] ?? '00';
 }
 
-function encode16BytesHexAt(bytes: Uint8Array, offset: number): TraceId {
+/** @checkfree */
+function encode16BytesHexAt(bytes: Uint8Array, offset: number): NoThrow<CheckFree<TraceId>> {
   const hex =
     hexPairAt(bytes, offset) +
     hexPairAt(bytes, offset + 1) +
@@ -77,9 +90,15 @@ function encode16BytesHexAt(bytes: Uint8Array, offset: number): TraceId {
   return brandTraceId(hex);
 }
 
-export function traceIdFromBytes(bytes: Uint8Array): TraceId {
-  if (bytes.byteLength >= 16) return encode16BytesHexAt(bytes, 0);
-  return brandTraceId(encodeHexLower(bytes));
+/** @checkfree */
+export function traceIdFromBytes(bytes: Uint8Array): NoThrow<CheckFree<TraceId>> {
+  const len: Int32 = bytes.byteLength;
+  if (len >= 16) return encode16BytesHexAt(bytes, 0);
+  let hex = '';
+  for (let i: Int32 = 0; i < len; i = (i + 1) | 0) {
+    hex += hexPairAt(bytes, i);
+  }
+  return brandTraceId(hex);
 }
 
 const fillRandomBytes: (bytes: Uint8Array) => Uint8Array = crypto.getRandomValues.bind(crypto);
@@ -93,7 +112,8 @@ const ENTROPY_POOL_BYTES = 4096;
 const ENTROPY_POOL = new Uint8Array(ENTROPY_POOL_BYTES);
 let entropyPoolOffset = ENTROPY_POOL_BYTES;
 
-export function generateTraceId(): TraceId {
+/** @checkfree */
+export function generateTraceId(): CheckFree<TraceId> {
   let offset = entropyPoolOffset;
   if (offset >= ENTROPY_POOL_BYTES) {
     fillRandomBytes(ENTROPY_POOL);
@@ -107,13 +127,18 @@ export function generateTraceId(): TraceId {
 //#endregion smoo/lmao!n/span-identity.trace-id
 
 //#region smoo/lmao!n/span-identity.external-correlation
-export interface SpanIdentity {
+export interface SpanIdentity extends Acyclic {
   readonly trace_id: TraceId;
   readonly span_id: number;
   readonly thread_id: bigint;
 }
 
-export function extractSpanIdentity(buffer: { trace_id: TraceId; span_id: number; thread_id: bigint }): SpanIdentity {
+/** @checkfree */
+export function extractSpanIdentity(buffer: {
+  trace_id: TraceId;
+  span_id: number;
+  thread_id: bigint;
+}): NoThrow<CheckFree<SpanIdentity>> {
   return {
     trace_id: buffer.trace_id,
     span_id: buffer.span_id,

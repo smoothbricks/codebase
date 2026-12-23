@@ -1,7 +1,7 @@
 // Flat columnar core-row writers, bitmap range clearers, and typed attribute column mutators.
 // Zero `node:*` imports.
 
-import type { Int32 } from '@smoothbricks/aspects';
+import type { Acyclic, Int32 } from '@smoothbricks/aspects';
 import {
   getValidityBitKernel,
   META_ROW_COUNT,
@@ -23,9 +23,9 @@ import {
   ATTR_TAG_U32,
 } from '../types.js';
 
-export interface ArenaSlabView {
+export interface ArenaSlabView extends Acyclic {
   readonly meta: Int32Array;
-  readonly capacity: Int32;
+  readonly capacity: number;
   readonly timestamps: BigInt64Array;
   readonly traceIdIds: Uint32Array;
   readonly threadIds: BigUint64Array;

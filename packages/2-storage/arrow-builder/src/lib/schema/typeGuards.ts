@@ -11,6 +11,7 @@ import type { BinaryEncoder, EnumField, EnumUtf8Precomputed, StorageLane } from 
  * The lane the buffer layer stores a field in, or `undefined` when it has none: a kind whose column the buffer
  * layer cannot hold yet. The caller that builds buffers refuses such a field by name.
  */
+/** @checkfree */
 export function storageLaneOf<T>(value: T): StorageLane | undefined {
   if (!isField(value)) return undefined;
   switch (value.kind) {
@@ -35,11 +36,13 @@ function isEnumParams(params: unknown): params is EnumParams {
 }
 
 /** Whether a value is an enum field. */
+/** @checkfree */
 export function isEnumField<T>(value: T): value is T & EnumField {
   return isField(value) && value.kind === 'enum' && isEnumParams(value.params);
 }
 
 /** An enum field's variants in ordinal order; `undefined` for anything else. */
+/** @checkfree */
 export function getEnumValues<T>(value: T): readonly string[] | undefined {
   return isEnumField(value) ? value.params.variants : undefined;
 }
@@ -68,6 +71,7 @@ function precomputeEnumUtf8(values: readonly string[]): EnumUtf8Precomputed {
  * The dictionary bytes of an enum field: its variants' UTF-8 in ordinal order. Derived from the declaration once
  * per variant list and kept for its life, so a flush copies ready bytes.
  */
+/** @checkfree */
 export function getEnumUtf8(value: unknown): EnumUtf8Precomputed | undefined {
   if (!isEnumField(value)) return undefined;
   const { variants } = value.params;
@@ -80,6 +84,7 @@ export function getEnumUtf8(value: unknown): EnumUtf8Precomputed | undefined {
 }
 
 /** The mask a field's column is written out through, if any. */
+/** @checkfree */
 export function getMaskTransform(value: unknown): MaskTransform | undefined {
   return isField(value) ? value.hints.mask : undefined;
 }
@@ -94,6 +99,7 @@ function bytesOf(field: Field, value: unknown): Uint8Array {
  * The encoder of a binary column whose values are not raw bytes: the field kind's own `encode`. `undefined` for a
  * raw `binary` field and for a field that is not a binary column.
  */
+/** @checkfree */
 export function getBinaryEncoder(value: unknown): BinaryEncoder | undefined {
   if (!isField(value) || value.kind === 'binary' || value.physical.type !== 'binary') return undefined;
   return { encode: (cell) => bytesOf(value, cell) };
@@ -104,6 +110,7 @@ function isMoneyParams(params: unknown): params is MoneyParams {
 }
 
 /** Whether a value is a money field, with the currency field it names. */
+/** @checkfree */
 export function isMoneyField(value: unknown): value is Field<number | bigint, 'money', MoneyParams> {
   return isField(value) && value.kind === 'money' && isMoneyParams(value.params);
 }
