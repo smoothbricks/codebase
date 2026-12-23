@@ -54,8 +54,10 @@ export function emitStsFunctions(prep: StsPreparedModule, meta: StsModuleMeta, u
     tagPredRules,
     nullaryEqRules,
     noThrowFns,
+    steadyFns,
     u32RetFns,
     fnReturnMaxBounds,
+    fnLoopVarBounds,
     emittedFns,
   } = prep;
   const tyCtx = { natRepr, isSts };
@@ -65,11 +67,15 @@ export function emitStsFunctions(prep: StsPreparedModule, meta: StsModuleMeta, u
   for (const f of emittedFns) {
     const exp = meta.exportedNames.has(f.name) ? 'export ' : '';
     const isNoThrow = noThrowFns.has(f.name);
+    const isSteady = steadyFns.has(f.name);
+    const useSteady = isSts && meta.aspectsImport !== undefined && isSteady;
     const checkFreeDoc = isNoThrow ? '/** @checkfree */\n' : '';
     const rawRet = stsTy(f.ret, tyCtx);
-    const retTy = isSts && isNoThrow ? `NoThrow<CheckFree<${rawRet}>>` : rawRet;
+    const innerRet = useSteady ? `Steady<${rawRet}>` : rawRet;
+    const retTy = isSts && isNoThrow ? `NoThrow<CheckFree<${innerRet}>>` : innerRet;
     const paramsStr = f.params.map((x) => `${x.name}: ${stsTy(x.ty, tyCtx)}`).join(', ');
-    const varMaxBounds = initialFnVarBounds(f);
+    const loopOverrides = fnLoopVarBounds.get(f.name);
+    const varMaxBounds = initialFnVarBounds(f, loopOverrides);
     const mustReturnU32 = f.ret.k === 'u32' || (f.ret.k === 'nat' && natRepr === 'u32');
 
     if (f.tailRecursive) {
@@ -78,7 +84,9 @@ export function emitStsFunctions(prep: StsPreparedModule, meta: StsModuleMeta, u
       if (f.additiveAcc !== undefined && isScalarAcc) {
         varMaxBounds.set(
           f.additiveAcc.name,
-          f.additiveAcc.ty.k === 'u32' || natRepr === 'u32' ? 0xffffffff : MAX_SAFE_NAT,
+          f.additiveAcc.ty.k === 'u32' || natRepr === 'u32'
+            ? 0xffffffff
+            : (loopOverrides?.get(f.additiveAcc.name) ?? MAX_SAFE_NAT),
         );
       }
       const norm = normalizeLoopU32Params(f, prep);

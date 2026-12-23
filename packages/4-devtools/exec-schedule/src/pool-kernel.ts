@@ -14,8 +14,9 @@ import type {
   NonEscaping as _AspectsNonEscaping,
   NonZero as _AspectsNonZero,
   NoThrow,
+  Steady,
 } from '@smoothbricks/aspects';
-export type { Acyclic, Immutable, Int32, NoThrow, CheckFree };
+export type { Acyclic, Immutable, Int32, NoThrow, CheckFree, Steady };
 export type BoundedInt<Min extends number, Max extends number> = AspectMarker<_AspectsBoundedInt<Min, Max>>;
 export type NonZero = AspectMarker<_AspectsNonZero>;
 export type NonEscaping = AspectMarker<_AspectsNonEscaping>;
@@ -101,16 +102,13 @@ function nat_add(a: number, b: number): number {
   if (!(s < 281474976710656)) throw new Error('Nat past 2^48');
   return s;
 }
-function nat_double(a: number): number {
-  return nat_add(a, a);
-}
 function nat_mul(a: number, b: number): number {
   const p = a * b;
   if (!(p < 281474976710656)) throw new Error('Nat past 2^48');
   return p;
 }
 /** @checkfree */
-function nat_div(a: number, b: number): NoThrow<CheckFree<number>> {
+function nat_div(a: number, b: number): NoThrow<CheckFree<Steady<number>>> {
   return b === 0 ? 0 : Math.floor(a / b);
 }
 export type CompileBudget = Acyclic<{
@@ -248,7 +246,7 @@ function list_append_Nat(a: List<number>, b: List<number>): NoThrow<CheckFree<Li
 }
 
 /** @checkfree */
-function list_last(xs_1212: List<number>, def_val_1213: number): NoThrow<CheckFree<number>> {
+function list_last(xs_1212: List<number>, def_val_1213: number): NoThrow<CheckFree<Steady<number>>> {
   tail: for (;;) {
     if ('head' in xs_1212) {
       const head_1576: number = xs_1212.head;
@@ -329,13 +327,14 @@ function lpt_makespan(walls_desc_713: List<number>, threads_714: number): number
   return list_last(lpt_free_after(walls_desc_713, replicate_zero(threads_714 > 1 ? threads_714 : 1)), 0);
 }
 
-function nat_list_len(xs_722: List<number>): number {
+/** @checkfree */
+function nat_list_len(xs_722: List<number>): NoThrow<CheckFree<Steady<number>>> {
   let __acc__: number = 0;
   tail: for (;;) {
     if ('head' in xs_722) {
       const tail_1602: List<number> = xs_722.tail;
       xs_722 = tail_1602;
-      __acc__ = nat_add(__acc__, 1);
+      __acc__ = __acc__ + 1;
       continue tail;
     } else {
       return __acc__;
@@ -359,7 +358,7 @@ function keeps_finishing_desc_go(
   ok_1617: boolean,
   hi_1618: number,
   idle_ms_1619: number,
-): NoThrow<CheckFree<boolean>> {
+): NoThrow<CheckFree<Steady<boolean>>> {
   tail: for (;;) {
     if ('head' in rest_1616) {
       const head_1975: number = rest_1616.head;
@@ -383,7 +382,7 @@ function keeps_finishing_desc_go(
 }
 
 /** @checkfree */
-function keeps_finishing_desc(ends_desc_783: List<number>, idle_ms_784: number): NoThrow<CheckFree<boolean>> {
+function keeps_finishing_desc(ends_desc_783: List<number>, idle_ms_784: number): NoThrow<CheckFree<Steady<boolean>>> {
   if ('head' in ends_desc_783) {
     const head_1610: number = ends_desc_783.head;
     const tail_1611: List<number> = ends_desc_783.tail;
@@ -467,13 +466,13 @@ function find_liveness_go(
       if (done_773) {
         return cur_776;
       } else {
-        const __v0: number = nat_add(cur_776, 1);
+        const __v0: number = cur_776 + 1;
         remaining_772 = pred_1288;
         done_773 = keeps_finishing_desc(
           lpt_ends_desc(walls_desc_774, replicate_zero(__v0 > 1 ? __v0 : 1), NIL),
           idle_ms_775,
         );
-        cur_776 = nat_add(cur_776, 1);
+        cur_776 = cur_776 + 1;
         continue tail;
       }
     }
@@ -538,7 +537,7 @@ function find_within_go(
           phase_752 = wall_757 > target_ms_755;
           hit_753 = wall_757 <= target_ms_755;
           best_t_758 = c1__ ? cur_756 : best_t_758;
-          cur_756 = wall_757 <= target_ms_755 ? cur_756 : nat_add(cur_756, 1);
+          cur_756 = wall_757 <= target_ms_755 ? cur_756 : cur_756 + 1;
           best_w_759 = c1__ ? wall_757 : best_w_759;
           has_best_760 = true;
           continue tail;
@@ -553,7 +552,7 @@ export function fewest_threads_within(walls_desc_683: List<number>, want_684: nu
     const __v0: number = want_684 > 1 ? want_684 : 1;
     const __v1: number = nat_list_len(walls_desc_683);
     return find_within_go(
-      nat_add(nat_double(__v0 < __v1 ? __v0 : __v1), 1),
+      (__v0 < __v1 ? __v0 : __v1) * 2 + 1,
       true,
       false,
       walls_desc_683,
@@ -576,7 +575,7 @@ function opt_floor(has_aging_1237: boolean, ws_1238: List<number>, cap_1239: num
       const __v0: number = cap_1239 > 1 ? cap_1239 : 1;
       const c1__: number = __v0 < c0__ ? __v0 : c0__;
       return find_within_go(
-        nat_add(nat_double(c1__), 1),
+        c1__ * 2 + 1,
         true,
         false,
         ws_1238,
@@ -633,12 +632,12 @@ export function whole_suite_minimum(
 }
 
 /** @checkfree */
-export function lease_remaining_ms(due_666: number, now_667: number): NoThrow<CheckFree<number>> {
+export function lease_remaining_ms(due_666: number, now_667: number): NoThrow<CheckFree<Steady<number>>> {
   return due_666 > now_667 ? due_666 - now_667 : 0;
 }
 
 /** @checkfree */
-export function lease_look_at(at_658: number, now_659: number, looked_660: number): NoThrow<CheckFree<number>> {
+export function lease_look_at(at_658: number, now_659: number, looked_660: number): NoThrow<CheckFree<Steady<number>>> {
   return (now_659 > looked_660 ? now_659 - looked_660 : 0) > 20000
     ? at_658 > (now_659 > 10000 ? now_659 - 10000 : 0)
       ? at_658
@@ -654,12 +653,12 @@ export function killed_from_outside(
   bounded_642: boolean,
   is_sigkill_643: boolean,
   code_644: number,
-): NoThrow<CheckFree<boolean>> {
+): NoThrow<CheckFree<Steady<boolean>>> {
   return !sent_signal_641 && !bounded_642 && (is_sigkill_643 || code_644 === 137);
 }
 
 /** @checkfree */
-function clamp_positive(value_822: number, ceiling_823: number): NoThrow<CheckFree<number>> {
+function clamp_positive(value_822: number, ceiling_823: number): NoThrow<CheckFree<Steady<number>>> {
   if (ceiling_823 === 0) {
     return 1 > value_822 ? 1 : value_822;
   } else {
@@ -681,7 +680,8 @@ export function compile_budget(cores_627: number, run_mem_mib_628: number): Comp
   }
 }
 
-function place_alone(queue_837: List<Ask>): number {
+/** @checkfree */
+function place_alone(queue_837: List<Ask>): NoThrow<CheckFree<Steady<number>>> {
   let __acc__: number = 0;
   tail: for (;;) {
     if ('head' in queue_837) {
@@ -690,7 +690,7 @@ function place_alone(queue_837: List<Ask>): number {
       const alone_1374: boolean = head_1358.alone;
       if (alone_1374) {
         queue_837 = tail_1359;
-        __acc__ = nat_add(__acc__, 1);
+        __acc__ = __acc__ + 1;
         continue tail;
       } else {
         return __acc__;
@@ -701,7 +701,8 @@ function place_alone(queue_837: List<Ask>): number {
   }
 }
 
-function place_leaf(queue_839: List<Ask>): number {
+/** @checkfree */
+function place_leaf(queue_839: List<Ask>): NoThrow<CheckFree<Steady<number>>> {
   let __acc__: number = 0;
   tail: for (;;) {
     if ('head' in queue_839) {
@@ -712,7 +713,7 @@ function place_leaf(queue_839: List<Ask>): number {
         return __acc__;
       } else {
         queue_839 = tail_1336;
-        __acc__ = nat_add(__acc__, 1);
+        __acc__ = __acc__ + 1;
         continue tail;
       }
     } else {
@@ -721,7 +722,8 @@ function place_leaf(queue_839: List<Ask>): number {
   }
 }
 
-function place_lend(queue_842: List<Ask>, new_left_843: number): number {
+/** @checkfree */
+function place_lend(queue_842: List<Ask>, new_left_843: number): NoThrow<CheckFree<Steady<number>>> {
   let __acc__: number = 0;
   tail: for (;;) {
     if ('head' in queue_842) {
@@ -733,7 +735,7 @@ function place_lend(queue_842: List<Ask>, new_left_843: number): number {
         return __acc__;
       } else {
         queue_842 = tail_1308;
-        __acc__ = nat_add(__acc__, 1);
+        __acc__ = __acc__ + 1;
         continue tail;
       }
     } else {
@@ -742,7 +744,13 @@ function place_lend(queue_842: List<Ask>, new_left_843: number): number {
   }
 }
 
-export function place_index(queue_615: List<Ask>, alone_616: boolean, lend_617: boolean, left_618: number): number {
+/** @checkfree */
+export function place_index(
+  queue_615: List<Ask>,
+  alone_616: boolean,
+  lend_617: boolean,
+  left_618: number,
+): NoThrow<CheckFree<Steady<number>>> {
   if (alone_616) {
     return place_alone(queue_615);
   } else {
@@ -945,7 +953,7 @@ export function release_holder(
 }
 
 /** @checkfree */
-function nat_in(x_1470: number, xs_1471: List<number>): NoThrow<CheckFree<boolean>> {
+function nat_in(x_1470: number, xs_1471: List<number>): NoThrow<CheckFree<Steady<boolean>>> {
   tail: for (;;) {
     if ('head' in xs_1471) {
       const head_1691: number = xs_1471.head;
@@ -963,7 +971,7 @@ function nat_in(x_1470: number, xs_1471: List<number>): NoThrow<CheckFree<boolea
 }
 
 /** @checkfree */
-function locks_disjoint(a_238: List<number>, b_239: List<number>): NoThrow<CheckFree<boolean>> {
+function locks_disjoint(a_238: List<number>, b_239: List<number>): NoThrow<CheckFree<Steady<boolean>>> {
   tail: for (;;) {
     if ('head' in a_238) {
       const head_1463: number = a_238.head;
@@ -980,7 +988,7 @@ function locks_disjoint(a_238: List<number>, b_239: List<number>): NoThrow<Check
   }
 }
 
-function charge_raw(mem_1208: MemoryModel, tokens_1209: number): number {
+function charge_raw(mem_1208: MemoryModel, tokens_1209: number): Steady<number> {
   switch (mem_1208.$) {
     case 'MemFlat': {
       const kib_1561: number = mem_1208.kib;
@@ -1012,7 +1020,7 @@ function charge_raw(mem_1208: MemoryModel, tokens_1209: number): number {
   }
 }
 
-export function charge_at(mem_6: MemoryModel, floor_kib_7: number, tokens_8: number): number {
+export function charge_at(mem_6: MemoryModel, floor_kib_7: number, tokens_8: number): Steady<number> {
   if (tokens_8 === 0) {
     return 0;
   } else {
@@ -1026,7 +1034,7 @@ export function tokens_fitting(
   floor_kib_46: number,
   most_47: number,
   room_kib_48: number,
-): number {
+): Steady<number> {
   if (most_47 === 0) {
     return 0;
   } else {
@@ -1174,13 +1182,15 @@ function admit_step(
   }
 }
 
-function first_wait(prev_1735: WaitReason, next_1736: WaitReason): WaitReason {
+/** @checkfree */
+function first_wait(prev_1735: WaitReason, next_1736: WaitReason): NoThrow<CheckFree<Steady<WaitReason>>> {
+  const __keep_prev_1735: WaitReason = prev_1735;
   switch (prev_1735.$) {
     case 'WaitNone': {
       return next_1736;
     }
     default: {
-      return prev_1735;
+      return __keep_prev_1735;
     }
   }
 }

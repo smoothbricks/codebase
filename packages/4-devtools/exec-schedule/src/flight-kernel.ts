@@ -14,8 +14,9 @@ import type {
   NonEscaping as _AspectsNonEscaping,
   NonZero as _AspectsNonZero,
   NoThrow,
+  Steady,
 } from '@smoothbricks/aspects';
-export type { Acyclic, Immutable, Int32, NoThrow, CheckFree };
+export type { Acyclic, Immutable, Int32, NoThrow, CheckFree, Steady };
 export type BoundedInt<Min extends number, Max extends number> = AspectMarker<_AspectsBoundedInt<Min, Max>>;
 export type NonZero = AspectMarker<_AspectsNonZero>;
 export type NonEscaping = AspectMarker<_AspectsNonEscaping>;
@@ -128,7 +129,7 @@ export function pool_begin_shutdown(state_128: PoolLifecycleState): NoThrow<Chec
 }
 
 /** @checkfree */
-export function pool_can_delete_dir(state_84: PoolLifecycleState): NoThrow<CheckFree<boolean>> {
+export function pool_can_delete_dir(state_84: PoolLifecycleState): NoThrow<CheckFree<Steady<boolean>>> {
   const closing_184: boolean = state_84.closing;
   const runningFlights_185: number = state_84.runningFlights;
   const activeReaders_186: number = state_84.activeReaders;

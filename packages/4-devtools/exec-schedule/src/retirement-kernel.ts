@@ -14,8 +14,9 @@ import type {
   NonEscaping as _AspectsNonEscaping,
   NonZero as _AspectsNonZero,
   NoThrow,
+  Steady,
 } from '@smoothbricks/aspects';
-export type { Acyclic, Immutable, Int32, NoThrow, CheckFree };
+export type { Acyclic, Immutable, Int32, NoThrow, CheckFree, Steady };
 export type BoundedInt<Min extends number, Max extends number> = AspectMarker<_AspectsBoundedInt<Min, Max>>;
 export type NonZero = AspectMarker<_AspectsNonZero>;
 export type NonEscaping = AspectMarker<_AspectsNonEscaping>;
@@ -84,7 +85,7 @@ export function decide_lock_retirement(
   observationGap_47: boolean,
   supervisorProved_48: boolean,
   guardAcknowledged_49: boolean,
-): NoThrow<CheckFree<RetirementVerdict>> {
+): NoThrow<CheckFree<Steady<RetirementVerdict>>> {
   if (inGroupSurvivors_45 === 0) {
     if (outsideGroupSurvivors_46 === 0) {
       if (observationGap_47) {
@@ -117,7 +118,7 @@ export function merge_observation_gap(
   priorGap_22: boolean,
   stepDecision_23: ChildExpansionDecision,
   probeFailed_24: boolean,
-): NoThrow<CheckFree<boolean>> {
+): NoThrow<CheckFree<Steady<boolean>>> {
   if (priorGap_22) {
     return true;
   } else {
@@ -141,7 +142,7 @@ export function evaluate_parent_expansion(
   preBirthOk_5: boolean,
   postBirth_6: ParentBirthStatus,
   hasChildren_7: boolean,
-): NoThrow<CheckFree<ChildExpansionDecision>> {
+): NoThrow<CheckFree<Steady<ChildExpansionDecision>>> {
   if (preBirthOk_5) {
     switch (postBirth_6.$) {
       case 'BirthUnchanged': {

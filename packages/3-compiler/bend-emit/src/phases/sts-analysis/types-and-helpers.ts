@@ -1,17 +1,18 @@
 // Scoped TypeScript (STS) & proven-kernel TS emit context types and checked runtime helpers.
+import type { Acyclic, CheckFree } from '@smoothbricks/aspects';
 import type { AdtTagPredRule, NullaryAdtEqRule } from '../interproc-superopt.js';
 import { type Expr, type NatBinOp, type NatUnOp, type Param, rtId, type Ty, tyName, type U32Op } from '../ir.js';
 
 export type StsNatRepr = 'u32' | 'u64' | 'f64';
 
-export interface StsCondInlineRule {
+export interface StsCondInlineRule extends Acyclic {
   readonly params: readonly Param[];
   readonly scrutIdx: number;
   readonly trueExpr: Expr;
   readonly falseExpr: Expr;
 }
 
-export interface StsExprInlineRule {
+export interface StsExprInlineRule extends Acyclic {
   readonly params: readonly Param[];
   readonly bodyExpr: Expr;
 }
@@ -68,12 +69,17 @@ export function stsTy(t: Ty, ctx: Pick<StsEmitCtx, 'natRepr' | 'isSts'>): string
   }
 }
 
-export function stsAmbientTypes(scriptcTypesImport: string, aspectsImport?: string, hasMemoryContracts = true): string {
+/** @checkfree */
+export function stsAmbientTypes(
+  scriptcTypesImport: string,
+  aspectsImport?: string,
+  hasMemoryContracts = true,
+): CheckFree<string> {
   const scImports = hasMemoryContracts ? 'Acyclic, Immutable, Int32, NoThrow' : 'Int32, NoThrow';
   if (aspectsImport !== undefined && scriptcTypesImport === aspectsImport) {
     return (
-      `import type { ${scImports}, AspectMarker, BoundedInt as _AspectsBoundedInt, CheckFree, NonEscaping as _AspectsNonEscaping, NonZero as _AspectsNonZero } from ${JSON.stringify(aspectsImport)};\n` +
-      `export type { ${scImports}, CheckFree };\n` +
+      `import type { ${scImports}, AspectMarker, BoundedInt as _AspectsBoundedInt, CheckFree, NonEscaping as _AspectsNonEscaping, NonZero as _AspectsNonZero, Steady } from ${JSON.stringify(aspectsImport)};\n` +
+      `export type { ${scImports}, CheckFree, Steady };\n` +
       'export type BoundedInt<Min extends number, Max extends number> = AspectMarker<_AspectsBoundedInt<Min, Max>>;\n' +
       'export type NonZero = AspectMarker<_AspectsNonZero>;\n' +
       'export type NonEscaping = AspectMarker<_AspectsNonEscaping>;\n' +
@@ -82,13 +88,14 @@ export function stsAmbientTypes(scriptcTypesImport: string, aspectsImport?: stri
   }
   const aspectDecls =
     aspectsImport !== undefined
-      ? `import type { AspectMarker, BoundedInt as _AspectsBoundedInt, CheckFree, NonEscaping as _AspectsNonEscaping, NonZero as _AspectsNonZero } from ${JSON.stringify(aspectsImport)};\n` +
-        'export type { CheckFree };\n' +
+      ? `import type { AspectMarker, BoundedInt as _AspectsBoundedInt, CheckFree, NonEscaping as _AspectsNonEscaping, NonZero as _AspectsNonZero, Steady } from ${JSON.stringify(aspectsImport)};\n` +
+        'export type { CheckFree, Steady };\n' +
         'export type BoundedInt<Min extends number, Max extends number> = AspectMarker<_AspectsBoundedInt<Min, Max>>;\n' +
         'export type NonZero = AspectMarker<_AspectsNonZero>;\n' +
         'export type NonEscaping = AspectMarker<_AspectsNonEscaping>;\n'
       : 'declare const ASPECT_BRAND: unique symbol;\n' +
         'export type CheckFree<T> = T;\n' +
+        'export type Steady<T> = T;\n' +
         'export type BoundedInt<Min extends number, Max extends number> = { readonly [ASPECT_BRAND]: { readonly BoundedInt: readonly [Min, Max] } };\n' +
         'export type NonZero = { readonly [ASPECT_BRAND]: { readonly NonZero: true } };\n' +
         'export type NonEscaping = { readonly [ASPECT_BRAND]: { readonly NonEscaping: true } };\n';
@@ -100,11 +107,18 @@ export function stsAmbientTypes(scriptcTypesImport: string, aspectsImport?: stri
   );
 }
 
-export function stsNatHelpers(ops: ReadonlySet<NatBinOp | NatUnOp>, natRepr: StsNatRepr, isSts: boolean): string {
+/** @checkfree */
+export function stsNatHelpers(
+  ops: ReadonlySet<NatBinOp | NatUnOp>,
+  natRepr: StsNatRepr,
+  isSts: boolean,
+  useSteady = false,
+): CheckFree<string> {
   const cf = isSts ? '/** @checkfree */\n' : '';
   const u32T = isSts ? 'UInt32' : 'number';
   const i32Decl = isSts ? ': Int32' : '';
-  const ret = (t: string): string => (isSts ? `NoThrow<CheckFree<${t}>>` : t);
+  const ret = (t: string): string =>
+    isSts ? (useSteady ? `NoThrow<CheckFree<Steady<${t}>>>` : `NoThrow<CheckFree<${t}>>`) : t;
   let o = '';
   if (natRepr === 'u32') {
     const rU = ret(u32T);
@@ -147,15 +161,25 @@ export function stsNatHelpers(ops: ReadonlySet<NatBinOp | NatUnOp>, natRepr: Sts
     if (ops.has('geom'))
       o += `${cf}function ${rtId('nat_geom')}(a: ${u32T}, b: ${u32T}): ${rU} { const k: ${u32T} = a >>> 0; let exp: ${u32T} = b >>> 0; if (exp === 0) return 0; if (k === 0) return 1; if (k === 1) return exp; if (k === 2) return exp >= 32 ? 4294967295 : (((1 << exp) - 1) >>> 0); let acc: ${u32T} = 0; let bsum: ${u32T} = 1; let bpow: ${u32T} = k; while (exp > 0) { if ((exp & 1) !== 0) acc = ((Math.imul(acc | 0, bpow | 0) >>> 0) + bsum) >>> 0; exp = exp >>> 1; if (exp > 0) { bsum = Math.imul(bsum | 0, (1 + bpow) | 0) >>> 0; bpow = Math.imul(bpow | 0, bpow | 0) >>> 0; } } return acc; }\n`;
     if (ops.has('popcount'))
-      o += `${cf}function ${rtId('nat_popcount')}(a: ${u32T}): ${rU} { let x = a >>> 0; x = (x - ((x >>> 1) & 0x55555555)) >>> 0; x = ((x & 0x33333333) + ((x >>> 2) & 0x33333333)) >>> 0; return (Math.imul(((x + (x >>> 4)) & 0x0f0f0f0f) >>> 0, 0x01010101) >>> 24); }\n`;
+      o += isSts
+        ? `${cf}function ${rtId('nat_popcount')}(a: ${u32T}): ${rU} { let x: Int32 = a | 0; x = (x - ((x >>> 1) & 0x55555555)) | 0; x = ((x & 0x33333333) + ((x >>> 2) & 0x33333333)) | 0; return (Math.imul((x + (x >>> 4)) & 0x0f0f0f0f, 0x01010101) >>> 24); }\n`
+        : `${cf}function ${rtId('nat_popcount')}(a: ${u32T}): ${rU} { let x = a >>> 0; x = (x - ((x >>> 1) & 0x55555555)) >>> 0; x = ((x & 0x33333333) + ((x >>> 2) & 0x33333333)) >>> 0; return (Math.imul(((x + (x >>> 4)) & 0x0f0f0f0f) >>> 0, 0x01010101) >>> 24); }\n`;
     if (ops.has('ctz_z0'))
-      o += `${cf}function ${rtId('nat_ctz_z0')}(a: ${u32T}): ${rU} { const x = a >>> 0; return x === 0 ? 0 : (31 - Math.clz32((x & (-x | 0)) >>> 0)); }\n`;
+      o += isSts
+        ? `${cf}function ${rtId('nat_ctz_z0')}(a: ${u32T}): ${rU} { const x: Int32 = a | 0; return x === 0 ? 0 : ((31 - Math.clz32(x & (-x | 0))) | 0); }\n`
+        : `${cf}function ${rtId('nat_ctz_z0')}(a: ${u32T}): ${rU} { const x = a >>> 0; return x === 0 ? 0 : (31 - Math.clz32((x & (-x | 0)) >>> 0)); }\n`;
     if (ops.has('ctz_z64'))
-      o += `${cf}function ${rtId('nat_ctz_z64')}(a: ${u32T}): ${rU} { const x = a >>> 0; return x === 0 ? 64 : (31 - Math.clz32((x & (-x | 0)) >>> 0)); }\n`;
+      o += isSts
+        ? `${cf}function ${rtId('nat_ctz_z64')}(a: ${u32T}): ${rU} { const x: Int32 = a | 0; return x === 0 ? 64 : ((31 - Math.clz32(x & (-x | 0))) | 0); }\n`
+        : `${cf}function ${rtId('nat_ctz_z64')}(a: ${u32T}): ${rU} { const x = a >>> 0; return x === 0 ? 64 : (31 - Math.clz32((x & (-x | 0)) >>> 0)); }\n`;
     if (ops.has('bit_len'))
-      o += `${cf}function ${rtId('nat_bit_len')}(a: ${u32T}): ${rU} { return (32 - Math.clz32(a >>> 0)) >>> 0; }\n`;
+      o += isSts
+        ? `${cf}function ${rtId('nat_bit_len')}(a: ${u32T}): ${rU} { return (32 - Math.clz32(a | 0)) | 0; }\n`
+        : `${cf}function ${rtId('nat_bit_len')}(a: ${u32T}): ${rU} { return (32 - Math.clz32(a >>> 0)) >>> 0; }\n`;
     if (ops.has('log2'))
-      o += `${cf}function ${rtId('nat_log2')}(a: ${u32T}): ${rU} { const x = a >>> 0; return x === 0 ? 0 : ((31 - Math.clz32(x)) >>> 0); }\n`;
+      o += isSts
+        ? `${cf}function ${rtId('nat_log2')}(a: ${u32T}): ${rU} { const x: Int32 = a | 0; return x === 0 ? 0 : ((31 - Math.clz32(x)) | 0); }\n`
+        : `${cf}function ${rtId('nat_log2')}(a: ${u32T}): ${rU} { const x = a >>> 0; return x === 0 ? 0 : ((31 - Math.clz32(x)) >>> 0); }\n`;
     return o;
   }
   const rN = ret('number');
@@ -208,17 +232,20 @@ export function stsNatHelpers(ops: ReadonlySet<NatBinOp | NatUnOp>, natRepr: Sts
   return o;
 }
 
+/** @checkfree */
 export function stsU32Helpers(
   ops: ReadonlySet<U32Op>,
   natRepr: StsNatRepr,
   usedDivMod: { readonly div: boolean; readonly divNz: boolean; readonly mod: boolean; readonly modNz: boolean },
   isSts: boolean,
-): string {
+  useSteady = false,
+): CheckFree<string> {
   const cf = isSts ? '/** @checkfree */\n' : '';
   const u32T = isSts ? 'UInt32' : 'number';
   const nzU32T = isSts ? 'UInt32 & NonZero' : 'number';
   const natTy = natRepr === 'u32' ? u32T : 'number';
-  const ret = (t: string): string => (isSts ? `NoThrow<CheckFree<${t}>>` : t);
+  const ret = (t: string): string =>
+    isSts ? (useSteady ? `NoThrow<CheckFree<Steady<${t}>>>` : `NoThrow<CheckFree<${t}>>`) : t;
   const rU = ret(u32T);
   const rN = ret(natTy);
   let o = '';
@@ -257,11 +284,17 @@ export function stsU32Helpers(
   if (ops.has('to_nat')) o += `${cf}function ${rtId('u32_to_nat')}(a: ${u32T}): ${rN} { return a >>> 0; }\n`;
   if (ops.has('from_nat')) o += `${cf}function ${rtId('u32_from_nat')}(n: ${natTy}): ${rU} { return n >>> 0; }\n`;
   if (ops.has('popcount'))
-    o += `${cf}function ${rtId('u32_popcount')}(a: ${u32T}): ${rN} { let x = a >>> 0; x = (x - ((x >>> 1) & 0x55555555)) >>> 0; x = ((x & 0x33333333) + ((x >>> 2) & 0x33333333)) >>> 0; return (Math.imul(((x + (x >>> 4)) & 0x0f0f0f0f) >>> 0, 0x01010101) >>> 24); }\n`;
+    o += isSts
+      ? `${cf}function ${rtId('u32_popcount')}(a: ${u32T}): ${rN} { let x: Int32 = a | 0; x = (x - ((x >>> 1) & 0x55555555)) | 0; x = ((x & 0x33333333) + ((x >>> 2) & 0x33333333)) | 0; return (Math.imul((x + (x >>> 4)) & 0x0f0f0f0f, 0x01010101) >>> 24); }\n`
+      : `${cf}function ${rtId('u32_popcount')}(a: ${u32T}): ${rN} { let x = a >>> 0; x = (x - ((x >>> 1) & 0x55555555)) >>> 0; x = ((x & 0x33333333) + ((x >>> 2) & 0x33333333)) >>> 0; return (Math.imul(((x + (x >>> 4)) & 0x0f0f0f0f) >>> 0, 0x01010101) >>> 24); }\n`;
   if (ops.has('ctz'))
-    o += `${cf}function ${rtId('u32_ctz')}(a: ${u32T}): ${rN} { const x = a >>> 0; return x === 0 ? 32 : (31 - Math.clz32((x & (-x | 0)) >>> 0)); }\n`;
+    o += isSts
+      ? `${cf}function ${rtId('u32_ctz')}(a: ${u32T}): ${rN} { const x: Int32 = a | 0; return x === 0 ? 32 : ((31 - Math.clz32(x & (-x | 0))) | 0); }\n`
+      : `${cf}function ${rtId('u32_ctz')}(a: ${u32T}): ${rN} { const x = a >>> 0; return x === 0 ? 32 : (31 - Math.clz32((x & (-x | 0)) >>> 0)); }\n`;
   if (ops.has('log2'))
-    o += `${cf}function ${rtId('u32_log2')}(a: ${u32T}): ${rN} { const x = a >>> 0; return x === 0 ? 0 : (31 - Math.clz32(x)); }\n`;
+    o += isSts
+      ? `${cf}function ${rtId('u32_log2')}(a: ${u32T}): ${rN} { const x: Int32 = a | 0; return x === 0 ? 0 : ((31 - Math.clz32(x)) | 0); }\n`
+      : `${cf}function ${rtId('u32_log2')}(a: ${u32T}): ${rN} { const x = a >>> 0; return x === 0 ? 0 : (31 - Math.clz32(x)); }\n`;
   return o;
 }
 

@@ -14,6 +14,8 @@ import { structuralNatTailOrPolyMulti, verifyMultiNatExprCandidate } from '../..
 import {
   computeFnNatReturnBounds,
   computeNoThrowFns,
+  computeSteadyFns,
+  computeStsLoopVarBounds,
   expandStsInlineCall,
   hoistStsTernaryOperands,
   inlineStsPureScalarFns,
@@ -28,8 +30,10 @@ export interface StsPreparedModule {
   readonly tagPredRules: ReadonlyMap<string, AdtTagPredRule>;
   readonly nullaryEqRules: ReadonlyMap<string, NullaryAdtEqRule>;
   readonly noThrowFns: ReadonlySet<string>;
+  readonly steadyFns: ReadonlySet<string>;
   readonly u32RetFns: ReadonlySet<string>;
   readonly fnReturnMaxBounds: ReadonlyMap<string, number>;
+  readonly fnLoopVarBounds: ReadonlyMap<string, ReadonlyMap<string, number>>;
   readonly emittedFns: readonly Fn[];
 }
 
@@ -70,13 +74,48 @@ export function prepareStsModule(
   const nullaryEqRules: ReadonlyMap<string, NullaryAdtEqRule> = collectNullaryAdtEqRules(preparedFns, tagPredRules);
   const inlineBoolCalls = new Set<string>([...tagPredRules.keys(), ...nullaryEqRules.keys()]);
   let condRules: Map<string, StsCondInlineRule> = new Map();
-  let fnReturnMaxBounds = computeFnNatReturnBounds(preparedFns, condRules);
-  let noThrowFns = computeNoThrowFns(preparedFns, natRepr, nullaryAdts, condRules, inlineBoolCalls, fnReturnMaxBounds);
+  let fnLoopVarBounds = computeStsLoopVarBounds(preparedFns, exportedNames, condRules, new Map());
+  let fnReturnMaxBounds = computeFnNatReturnBounds(preparedFns, condRules, fnLoopVarBounds);
+  fnLoopVarBounds = computeStsLoopVarBounds(preparedFns, exportedNames, condRules, fnReturnMaxBounds, fnLoopVarBounds);
+  fnReturnMaxBounds = computeFnNatReturnBounds(preparedFns, condRules, fnLoopVarBounds);
+  let noThrowFns = computeNoThrowFns(
+    preparedFns,
+    natRepr,
+    nullaryAdts,
+    condRules,
+    inlineBoolCalls,
+    fnReturnMaxBounds,
+    fnLoopVarBounds,
+  );
   condRules = collectCondInlineRules(preparedFns, (fn) => noThrowFns.has(fn.name));
   if (condRules.size > 0) {
-    fnReturnMaxBounds = computeFnNatReturnBounds(preparedFns, condRules);
-    noThrowFns = computeNoThrowFns(preparedFns, natRepr, nullaryAdts, condRules, inlineBoolCalls, fnReturnMaxBounds);
+    fnLoopVarBounds = computeStsLoopVarBounds(
+      preparedFns,
+      exportedNames,
+      condRules,
+      fnReturnMaxBounds,
+      fnLoopVarBounds,
+    );
+    fnReturnMaxBounds = computeFnNatReturnBounds(preparedFns, condRules, fnLoopVarBounds);
+    fnLoopVarBounds = computeStsLoopVarBounds(
+      preparedFns,
+      exportedNames,
+      condRules,
+      fnReturnMaxBounds,
+      fnLoopVarBounds,
+    );
+    fnReturnMaxBounds = computeFnNatReturnBounds(preparedFns, condRules, fnLoopVarBounds);
+    noThrowFns = computeNoThrowFns(
+      preparedFns,
+      natRepr,
+      nullaryAdts,
+      condRules,
+      inlineBoolCalls,
+      fnReturnMaxBounds,
+      fnLoopVarBounds,
+    );
   }
+  const steadyFns = computeSteadyFns(preparedFns, condRules, inlineBoolCalls);
 
   const hoistedFns = preparedFns.map((f) => hoistStsTernaryOperands(f, condRules));
   const fnByName = new Map(hoistedFns.map((f) => [f.name, f]));
@@ -172,8 +211,10 @@ export function prepareStsModule(
     tagPredRules,
     nullaryEqRules,
     noThrowFns,
+    steadyFns,
     u32RetFns,
     fnReturnMaxBounds,
+    fnLoopVarBounds,
     emittedFns,
   };
 }

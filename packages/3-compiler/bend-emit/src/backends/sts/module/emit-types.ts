@@ -55,8 +55,9 @@ export function assembleStsHeaderAndTypes(
       o += 'export const NIL: { readonly $: "Nil" } = { $: "Nil" };\n';
     }
   }
-  o += stsNatHelpers(usedHelpers.natOps, natRepr, isSts);
-  o += stsU32Helpers(usedHelpers.u32Ops, natRepr, usedHelpers, isSts);
+  const useSteady = meta.aspectsImport !== undefined;
+  o += stsNatHelpers(usedHelpers.natOps, natRepr, isSts, useSteady);
+  o += stsU32Helpers(usedHelpers.u32Ops, natRepr, usedHelpers, isSts, useSteady);
 
   const adtCtorCount = new Map<string, number>();
   for (const a of p.adts) {

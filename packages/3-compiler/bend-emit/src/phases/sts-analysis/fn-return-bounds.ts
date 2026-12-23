@@ -1,4 +1,5 @@
 // Interprocedural fixed-point upper-bound inference on scalar Nat/U32 function returns for STS/TS.
+import type { CheckFree } from '@smoothbricks/aspects';
 import { type Expr, type Fn, MAX_SAFE_NAT, type Stmt } from '../ir.js';
 import { initialFnVarBounds } from './nothrow-and-hoist.js';
 import {
@@ -96,22 +97,29 @@ function stmtReturnMaxBound(
   }
 }
 
+/** @checkfree */
 export function computeFnNatReturnBounds(
   fns: readonly Fn[],
   condRules: ReadonlyMap<string, StsCondInlineRule>,
-): Map<string, number> {
+  fnLoopVarBounds?: ReadonlyMap<string, ReadonlyMap<string, number>>,
+): CheckFree<Map<string, number>> {
   const bounds = new Map<string, number>();
   for (const f of fns) {
     if (f.ret.k === 'u32') bounds.set(f.name, 0xffffffff);
   }
-  const candidates = fns.filter(
-    (f) => f.ret.k === 'nat' && (!f.recursive || (f.tailRecursive && f.additiveAcc === undefined)),
-  );
+  const candidates = fns.filter((f) => f.ret.k === 'nat' && (!f.recursive || f.tailRecursive === true));
   const emptyCond = new Map<string, Expr>();
   for (let pass = 0; pass < 6; pass++) {
     let changed = false;
     for (const f of candidates) {
-      const inferred = stmtReturnMaxBound(f.body, f, initialFnVarBounds(f), emptyCond, condRules, bounds);
+      const inferred = stmtReturnMaxBound(
+        f.body,
+        f,
+        initialFnVarBounds(f, fnLoopVarBounds?.get(f.name)),
+        emptyCond,
+        condRules,
+        bounds,
+      );
       if (inferred === null || !Number.isFinite(inferred) || inferred >= MAX_SAFE_NAT) continue;
       const clamped = Math.max(0, Math.min(MAX_SAFE_NAT, Math.floor(inferred)));
       const prev = bounds.get(f.name);

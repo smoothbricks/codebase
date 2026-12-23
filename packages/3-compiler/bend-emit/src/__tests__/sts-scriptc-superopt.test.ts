@@ -131,7 +131,7 @@ def fold_sanity_law():
 
     // 3. Generalized NoThrow<CheckFree<...>> across ADT, List, TCO, and scalar Int32[] Right-Fold:
     expect(src).toMatch(/export function step_gate\([^)]*\): NoThrow<CheckFree<Decision>>/);
-    expect(src).toMatch(/export function sum_active\([^)]*\): NoThrow<CheckFree<UInt32>>/);
+    expect(src).toMatch(/export function sum_active\([^)]*\): NoThrow<CheckFree<Steady<UInt32>>>/);
     expect(src).toMatch(/export function xor_shift_fold\([^)]*\): NoThrow<CheckFree<UInt32>>/);
     expect(src).toMatch(/export function concat_u32\([^)]*\): NoThrow<CheckFree<List<UInt32>>>/);
     expect(src).toContain('const __rf_0: Int32[] = [];');
@@ -310,7 +310,7 @@ def parse_items_law():
     expect(u32Src).toContain('const __trmc_buf_0: Grant[] = [];');
 
     // 2. Interprocedural return-bound propagation promotes scaled_budget in f64 mode to NoThrow<CheckFree<number>> with zero nat_add/nat_mul 2^48 checks:
-    expect(f64Src).toMatch(/export function scaled_budget\([^)]*\): NoThrow<CheckFree<number>>/);
+    expect(f64Src).toMatch(/export function scaled_budget\([^)]*\): NoThrow<CheckFree<Steady<number>>>/);
     const f64ScaledBody = f64Src.split('export function scaled_budget(')[1]?.split('\n}\n')[0] ?? '';
     expect(f64ScaledBody).not.toContain('nat_add(');
     expect(f64ScaledBody).not.toContain('nat_mul(');

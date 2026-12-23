@@ -2,6 +2,7 @@
 import {
   type Expr,
   id,
+  MAX_SAFE_NAT,
   type RecordTrmcSpec,
   rtId,
   scheduleIrTcoMoves,
@@ -11,7 +12,7 @@ import {
   tyName,
 } from '../../../phases/ir.js';
 import { type MatchedRecordTrmcStep, matchOptionTrmcStep, matchRightFoldStep } from '../../../phases/loop-superopt.js';
-import { type StsEmitCtx, type StsNatRepr, stsTy } from '../../../phases/sts-analysis.js';
+import { type StsEmitCtx, stsNatMaxBound, type StsNatRepr, stsTy } from '../../../phases/sts-analysis.js';
 import { stsExpr, stsU32OperandWith } from '../emit-expr.js';
 
 export interface StsTrmcBufSpec {
@@ -111,11 +112,16 @@ export function stsEmitRecordTrmcStep(
   for (const af of spec.addFields) {
     const up = step.updates[af.idx];
     if (up?.k === 'add') {
+      const afVar = `__trmc_a_${af.idx}`;
+      const afBound = ctx.varMaxBounds.get(afVar) ?? MAX_SAFE_NAT;
+      const dBound = stsNatMaxBound(up.delta, ctx.varMaxBounds, ctx.condRules, ctx.fnReturnMaxBounds);
       if (af.scalarKind === 'u32' || ctx.natRepr === 'u32') {
-        code += `${ind}__trmc_a_${af.idx} = ((__trmc_a_${af.idx} + ${stsU32OperandWith(up.delta, ctx)}) >>> 0);\n`;
+        code += `${ind}${afVar} = ((${afVar} + ${stsU32OperandWith(up.delta, ctx)}) >>> 0);\n`;
+      } else if (afBound + dBound <= MAX_SAFE_NAT) {
+        code += `${ind}${afVar} = ${afVar} + ${stsExpr(up.delta, ctx)};\n`;
       } else {
         ctx.used.natOps.add('add');
-        code += `${ind}__trmc_a_${af.idx} = ${rtId('nat_add')}(__trmc_a_${af.idx}, ${stsExpr(up.delta, ctx)});\n`;
+        code += `${ind}${afVar} = ${rtId('nat_add')}(${afVar}, ${stsExpr(up.delta, ctx)});\n`;
       }
     }
   }

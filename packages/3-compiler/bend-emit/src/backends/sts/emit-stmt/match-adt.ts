@@ -1,3 +1,4 @@
+import type { Acyclic, CheckFree } from '@smoothbricks/aspects';
 // ADT and List pattern-match emission with O(1) shape-tag `in` narrowing and bound-site UInt32 coercion.
 import { adtCtors } from '../../../phases/frontend.js';
 import {
@@ -7,7 +8,10 @@ import {
   type Expr,
   refuse,
   type Stmt,
+  stmtReadsVar,
+  substExpr,
   type TcoCtx,
+  type Ty,
   tyName,
 } from '../../../phases/ir.js';
 import { expandStsInlineCall, type StsEmitCtx, type StsNatRepr, stsTy } from '../../../phases/sts-analysis.js';
@@ -23,7 +27,7 @@ const OBJECT_PROTO_PROPS = new Set([
   '__proto__',
 ]);
 
-interface CtorShapeDesc {
+interface CtorShapeDesc extends Acyclic {
   readonly name: string;
   readonly fields: readonly { readonly name: string }[];
 }
@@ -113,6 +117,32 @@ export function maxPathU32Coercions(
   return stmtCoercions(s);
 }
 
+/** @checkfree */
+function renameFreeVarStmt(st: Stmt, fromName: string, toName: string, varTy: Ty): CheckFree<Stmt> {
+  const subst = new Map<string, Expr>([[fromName, { k: 'var', n: toName, ty: varTy }]]);
+  const walk = (cur: Stmt): Stmt => {
+    switch (cur.k) {
+      case 'unreachable':
+        return cur;
+      case 'ret':
+        return { k: 'ret', e: substExpr(cur.e, subst) };
+      case 'let': {
+        const nextE = substExpr(cur.e, subst);
+        return cur.n === fromName ? { ...cur, e: nextE } : { ...cur, e: nextE, body: walk(cur.body) };
+      }
+      case 'match': {
+        const nextScrut = cur.scrut === fromName ? toName : cur.scrut;
+        const nextArms = cur.arms.map((a) =>
+          a.binds.some((b) => b.n === fromName) ? a : { ...a, body: walk(a.body) },
+        );
+        const nextDflt = cur.dflt !== null ? walk(cur.dflt) : null;
+        return { ...cur, scrut: nextScrut, arms: nextArms, dflt: nextDflt };
+      }
+    }
+  };
+  return walk(st);
+}
+
 export function stsEmitAdtOrListMatch(
   s: Stmt & { readonly k: 'match' },
   scrutExpr: string,
@@ -123,11 +153,13 @@ export function stsEmitAdtOrListMatch(
 ): string {
   const t = s.ty;
   const armMap = new Map<string, Arm>(s.arms.map((a) => [a.ctor, a]));
+  const keepVar = `__keep_${s.scrut}`;
+  let dfltStmt = s.dflt;
   const emitArmBody = (a: Arm | undefined, ind2: string, armCtx: StsEmitCtx): string =>
     a !== undefined
       ? emitStmt(a.body, ind2, tco, armCtx)
-      : s.dflt !== null
-        ? emitStmt(s.dflt, ind2, tco, armCtx)
+      : dfltStmt !== null
+        ? emitStmt(dfltStmt, ind2, tco, armCtx)
         : `${ind2}throw new Error("unreachable");\n`;
 
   if (t.k === 'adt') {
@@ -208,9 +240,17 @@ export function stsEmitAdtOrListMatch(
   }
 
   const collapse = t.k === 'adt' ? analyzeAdtMatchCollapse(s, ctors) : null;
+  const needKeepForCollapse =
+    ctx.isSts && ctors.length >= 3 && collapse !== null && stmtReadsVar(collapse.majorityStmt, s.scrut);
+  const needKeepForDflt =
+    ctx.isSts && ctors.length >= 3 && collapse === null && s.dflt !== null && stmtReadsVar(s.dflt, s.scrut);
+  if (needKeepForDflt && s.dflt !== null) {
+    dfltStmt = renameFreeVarStmt(s.dflt, s.scrut, keepVar, t);
+  }
   const iterCtors = collapse !== null ? collapse.explicitCtors : ctors;
   const useFinalDefault = ctx.isSts && collapse === null && isExhaustive && iterCtors.length >= 2;
-  let out = `${ind}switch (${scrutExpr}.$) {\n`;
+  let out = needKeepForCollapse || needKeepForDflt ? `${ind}const ${keepVar}: ${stsTy(t, ctx)} = ${scrutExpr};\n` : '';
+  out += `${ind}switch (${scrutExpr}.$) {\n`;
   iterCtors.forEach((c, ci) => {
     const a = armMap.get(c.name);
     const label = useFinalDefault && ci === iterCtors.length - 1 ? 'default' : `case "${c.name}"`;
@@ -219,7 +259,10 @@ export function stsEmitAdtOrListMatch(
     out += `${ind}  }\n`;
   });
   if (collapse !== null) {
-    out += `${ind}  default: {\n${emitStmt(collapse.majorityStmt, `${ind}    `, tco, ctx)}${ind}  }\n`;
+    const majStmt = needKeepForCollapse
+      ? renameFreeVarStmt(collapse.majorityStmt, s.scrut, keepVar, t)
+      : collapse.majorityStmt;
+    out += `${ind}  default: {\n${emitStmt(majStmt, `${ind}    `, tco, ctx)}${ind}  }\n`;
   }
   return `${out}${ind}}\n`;
 }
