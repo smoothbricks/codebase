@@ -32,11 +32,13 @@
   "exports": {
     "./package.json": "./package.json",
     ".": {
+      "scriptc": "./src/index.ts",
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js",
       "default": "./dist/index.js"
     },
     "./wire": {
+      "scriptc": "./src/wire.ts",
       "types": "./dist/wire.d.ts",
       "import": "./dist/wire.js",
       "default": "./dist/wire.js"
@@ -48,6 +50,7 @@
     "!**/*.tsbuildinfo"
   ],
   "dependencies": {
+    "@smoothbricks/aspects": "workspace:*",
     "tslib": "^2.9.1"
   },
   "peerDependencies": {

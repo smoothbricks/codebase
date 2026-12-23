@@ -4,6 +4,7 @@
  * Parses human-readable duration strings into milliseconds.
  */
 
+import type { CheckFree, Int32, NoThrow, Steady } from '@smoothbricks/aspects';
 import type { DurationString, Milliseconds } from './types.js';
 
 function invalidDuration(duration: string): never {
@@ -12,22 +13,25 @@ function invalidDuration(duration: string): never {
   );
 }
 
-function matchAsciiCi(str: string, start: number, targetLower: string): boolean {
-  if (str.length - start !== targetLower.length) return false;
-  for (let i = 0; i < targetLower.length; i++) {
-    if ((str.charCodeAt(start + i) | 0x20) !== targetLower.charCodeAt(i)) return false;
+/** @checkfree */
+function matchAsciiCi(str: string, start: Int32, targetLower: string): NoThrow<CheckFree<Steady<boolean>>> {
+  const tLen: Int32 = targetLower.length;
+  if (((str.length - start) | 0) !== tLen) return false;
+  for (let i: Int32 = 0; i < tLen; i = (i + 1) | 0) {
+    if ((str.charCodeAt((start + i) | 0) | 0x20) !== targetLower.charCodeAt(i)) return false;
   }
   return true;
 }
 
-function unitScaleMs(str: string, start: number): number {
-  const len = str.length - start;
+/** @checkfree */
+function unitScaleMs(str: string, start: Int32): NoThrow<CheckFree<Steady<Int32>>> {
+  const len: Int32 = (str.length - start) | 0;
   if (len <= 0) return -1;
-  const c0 = str.charCodeAt(start) | 0x20;
+  const c0: Int32 = str.charCodeAt(start) | 0x20;
   switch (c0) {
     case 0x6d: // 'm'
       if (len === 1) return 60_000;
-      if (len === 2 && (str.charCodeAt(start + 1) | 0x20) === 0x73) return 1; // 'ms'
+      if (len === 2 && (str.charCodeAt((start + 1) | 0) | 0x20) === 0x73) return 1; // 'ms'
       if (len === 3 && matchAsciiCi(str, start, 'min')) return 60_000;
       if (len === 6 && matchAsciiCi(str, start, 'minute')) return 60_000;
       if (len === 7 && matchAsciiCi(str, start, 'minutes')) return 60_000;
@@ -59,7 +63,8 @@ function unitScaleMs(str: string, start: number): number {
   }
 }
 
-function isUnicodeSpace(code: number): boolean {
+/** @checkfree */
+function isUnicodeSpace(code: number): NoThrow<CheckFree<Steady<boolean>>> {
   return (
     code === 0x20 ||
     (code >= 0x09 && code <= 0x0d) ||
@@ -80,42 +85,43 @@ function isUnicodeSpace(code: number): boolean {
  *
  * Supports: "N ms", "N milliseconds", "N seconds", "N minutes", "N hours", "N days", "N weeks"
  */
-export function parseDuration(duration: DurationString): Milliseconds {
-  const n = duration.length;
+/** @checkfree */
+export function parseDuration(duration: DurationString): CheckFree<Steady<Milliseconds>> {
+  const n: Int32 = duration.length;
   if (n < 2) invalidDuration(duration);
 
-  let i = 0;
+  let i: Int32 = 0;
   let intAcc = 0;
-  let intDigits = 0;
+  let intDigits: Int32 = 0;
   while (i < n) {
-    const d = duration.charCodeAt(i) - 0x30;
+    const d: Int32 = (duration.charCodeAt(i) - 0x30) | 0;
     if (d < 0 || d > 9) break;
     if (intDigits < 15) intAcc = intAcc * 10 + d;
-    intDigits++;
-    i++;
+    intDigits = (intDigits + 1) | 0;
+    i = (i + 1) | 0;
   }
   if (intDigits === 0) invalidDuration(duration);
 
   let hasDecimal = false;
   if (i < n && duration.charCodeAt(i) === 0x2e) {
     hasDecimal = true;
-    i++;
-    let fracDigits = 0;
+    i = (i + 1) | 0;
+    let fracDigits: Int32 = 0;
     while (i < n) {
-      const d = duration.charCodeAt(i) - 0x30;
+      const d: Int32 = (duration.charCodeAt(i) - 0x30) | 0;
       if (d < 0 || d > 9) break;
-      fracDigits++;
-      i++;
+      fracDigits = (fracDigits + 1) | 0;
+      i = (i + 1) | 0;
     }
     if (fracDigits === 0) invalidDuration(duration);
   }
 
-  const numEnd = i;
+  const numEnd: Int32 = i;
   while (i < n && isUnicodeSpace(duration.charCodeAt(i))) {
-    i++;
+    i = (i + 1) | 0;
   }
 
-  const scale = unitScaleMs(duration, i);
+  const scale: Int32 = unitScaleMs(duration, i);
   if (scale < 0) invalidDuration(duration);
 
   const value = !hasDecimal && intDigits <= 15 ? intAcc : Number.parseFloat(duration.slice(0, numEnd));

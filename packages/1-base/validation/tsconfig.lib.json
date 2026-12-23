@@ -9,5 +9,10 @@
     "types": []
   },
   "include": ["src/**/*.ts"],
-  "exclude": ["src/**/*.test.ts", "src/**/__tests__/**", "src/test-suite-tracer.ts"]
+  "exclude": ["src/**/*.test.ts", "src/**/__tests__/**", "src/test-suite-tracer.ts"],
+  "references": [
+    {
+      "path": "../aspects/tsconfig.lib.json"
+    }
+  ]
 }

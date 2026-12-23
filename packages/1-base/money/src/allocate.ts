@@ -10,6 +10,7 @@ import { type Amount, brandAmount } from './types.js';
  * Split `total` by non-negative integer weights.
  * @throws RangeError for no weights, a negative weight or weights summing to zero (programmer errors).
  */
+/** @checkfree */
 export function allocateProportional<C extends string>(
   total: Amount<C>,
   weights: readonly (number | bigint)[],

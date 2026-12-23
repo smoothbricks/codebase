@@ -12,6 +12,9 @@
   "exclude": ["src/**/*.test.ts", "src/**/__tests__/**", "src/test-suite-tracer.ts"],
   "references": [
     {
+      "path": "../aspects/tsconfig.lib.json"
+    },
+    {
       "path": "../time/tsconfig.lib.json"
     }
   ]

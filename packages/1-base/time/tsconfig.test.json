@@ -19,6 +19,9 @@
   ],
   "references": [
     {
+      "path": "../aspects/tsconfig.lib.json"
+    },
+    {
       "path": "../validation/tsconfig.lib.json"
     },
     {

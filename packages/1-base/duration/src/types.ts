@@ -1,3 +1,5 @@
+import type { CheckFree, NoThrow, Steady } from '@smoothbricks/aspects';
+
 /**
  * Duration Types
  *
@@ -48,24 +50,28 @@ function brandNumber(value: number): number {
 
 /** A span of time in bigint nanoseconds -- an Arrow `Duration(ns)` */
 export type DurationNanos = DurationBrand<bigint, 'ns'>;
-export function DurationNanos(value: bigint): DurationNanos {
+/** @checkfree */
+export function DurationNanos(value: bigint): NoThrow<CheckFree<Steady<DurationNanos>>> {
   return brandBigint<'ns'>(value);
 }
 
 /** A span of time in bigint microseconds -- an Arrow `Duration(us)` */
 export type DurationMicros = DurationBrand<bigint, 'us'>;
-export function DurationMicros(value: bigint): DurationMicros {
+/** @checkfree */
+export function DurationMicros(value: bigint): NoThrow<CheckFree<Steady<DurationMicros>>> {
   return brandBigint<'us'>(value);
 }
 
 /** A span of time in number milliseconds -- an Arrow `Duration(ms)` */
 export type DurationMillis = DurationBrand<number, 'ms'>;
-export function DurationMillis(value: number): DurationMillis {
+/** @checkfree */
+export function DurationMillis(value: number): NoThrow<CheckFree<Steady<DurationMillis>>> {
   return brandNumber<'ms'>(value);
 }
 
 /** A span of time in number seconds -- an Arrow `Duration(s)` */
 export type DurationSeconds = DurationBrand<number, 's'>;
-export function DurationSeconds(value: number): DurationSeconds {
+/** @checkfree */
+export function DurationSeconds(value: number): NoThrow<CheckFree<Steady<DurationSeconds>>> {
   return brandNumber<'s'>(value);
 }

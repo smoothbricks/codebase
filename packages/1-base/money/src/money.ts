@@ -3,7 +3,7 @@
  * that return a currency mismatch or an imbalance as a value.
  */
 
-import { addIntegers, sumIntegers } from './amount.js';
+import { addIntegers, compare, sumIntegers } from './amount.js';
 import { encodeCells } from './cell.js';
 import type { Currency, CurrencyRegistry } from './currencies.js';
 import type { MoneyViolation } from './errors.js';
@@ -13,6 +13,7 @@ import { err, ok, type Result } from './result.js';
 import { type Amount, brandAmount, brandMoney, type Money, moneyOfCode } from './types.js';
 
 /** A money value of a currency known in the type. */
+/** @checkfree */
 export function moneyOf<C extends string>(currency: Currency<C>, amount: Amount<C>): Money<C> {
   return brandMoney(currency.code, amount);
 }
@@ -21,6 +22,7 @@ export function moneyOf<C extends string>(currency: Currency<C>, amount: Amount<
  * The one door from data: a currency the registry accepts and an integer of its runtime units that a stored cell can
  * hold (spec §8). A non-integer number is refused as invalid text of the value.
  */
+/** @checkfree */
 export function money<Code extends string>(
   registry: CurrencyRegistry<Code>,
   code: string,
@@ -38,6 +40,7 @@ export function money<Code extends string>(
 }
 
 /** A money value from its wire form: a currency code and exact decimal text. */
+/** @checkfree */
 export function moneyFromWire<Code extends string>(
   registry: CurrencyRegistry<Code>,
   wire: { readonly currency: string; readonly amount: string },
@@ -50,6 +53,7 @@ export function moneyFromWire<Code extends string>(
 }
 
 /** The wire form of a money value: its code and its exact decimal text. */
+/** @checkfree */
 export function moneyToWire<Code extends string>(
   registry: CurrencyRegistry<Code>,
   value: Money<Code>,
@@ -64,12 +68,14 @@ function mismatch(op: string, left: string, right: string): Result<never, MoneyV
 }
 
 /** The sum of two money values of one currency. */
+/** @checkfree */
 export function addMoney<Code extends string>(a: Money<Code>, b: Money<Code>): Result<Money<Code>, MoneyViolation> {
   if (a.currency !== b.currency) return mismatch('addMoney', a.currency, b.currency);
   return ok(moneyOfCode<Code>(a.currency, addIntegers(a.amount, b.amount)));
 }
 
 /** The sum of money values, all of `currency`. */
+/** @checkfree */
 export function sumMoney<Code extends string>(
   currency: Code,
   values: readonly Money<Code>[],
@@ -83,12 +89,14 @@ export function sumMoney<Code extends string>(
 }
 
 /** -1, 0 or 1 as `a` is below, equal to or above `b`, of one currency. */
+/** @checkfree */
 export function compareMoney<Code extends string>(a: Money<Code>, b: Money<Code>): Result<-1 | 0 | 1, MoneyViolation> {
   if (a.currency !== b.currency) return mismatch('compareMoney', a.currency, b.currency);
-  return ok(a.amount < b.amount ? -1 : a.amount > b.amount ? 1 : 0);
+  return ok(compare(a.amount, b.amount));
 }
 
 /** Whether signed legs of one currency sum to zero; the imbalance is the refusal. */
+/** @checkfree */
 export function checkBalanced<C extends string>(
   currency: Currency<C>,
   legs: readonly Amount<C>[],

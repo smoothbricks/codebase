@@ -10,6 +10,7 @@ import { divideRounded, RoundingMode } from './rounding.js';
 import { type Amount, brandAmount } from './types.js';
 
 /** `value / 10^scale` as decimal text with at least `minFraction` fraction digits and no other trailing zero. */
+/** @checkfree */
 export function decimalText(value: number | bigint, scale: number, minFraction: number): string {
   const n = toBig(value);
   const negative = n < 0n;
@@ -23,6 +24,7 @@ export function decimalText(value: number | bigint, scale: number, minFraction: 
 }
 
 /** The exact amount: at least the currency's minor digits, and every nonzero digit to its runtime scale. */
+/** @checkfree */
 export function formatAmount<C extends string>(amount: Amount<C>, currency: Currency<C>): string {
   return decimalText(amount, currency.runtimeDecimals, currency.minorDecimals);
 }
@@ -31,6 +33,7 @@ export function formatAmount<C extends string>(amount: Amount<C>, currency: Curr
  * The amount's identity text (spec §5): every trailing fraction zero removed, so it does not depend on any scale.
  * Equality, dedup keys and content hashes use it with the currency id.
  */
+/** @checkfree */
 export function identityText<C extends string>(amount: Amount<C>, currency: Currency<C>): string {
   return decimalText(amount, currency.runtimeDecimals, 0);
 }
@@ -38,6 +41,7 @@ export function identityText<C extends string>(amount: Amount<C>, currency: Curr
 const DECIMAL = /^(-?)(0|[1-9][0-9]*)(?:\.([0-9]+))?$/;
 
 /** Exact decimal text of C into an amount; refuses other text and a nonzero digit past the runtime scale. */
+/** @checkfree */
 export function parseAmount<C extends string>(text: string, currency: Currency<C>): Result<Amount<C>, MoneyViolation> {
   const match = DECIMAL.exec(text);
   if (match === null) return err({ code: 'INVALID_TEXT', op: 'parseAmount', text });
@@ -62,6 +66,7 @@ export function parseAmount<C extends string>(text: string, currency: Currency<C
  * `Intl` does not know (a crypto asset) is formatted as a number followed by its code. Exact: the digits never pass
  * through a float.
  */
+/** @checkfree */
 export function formatAmountDisplay<C extends string>(
   amount: Amount<C>,
   currency: Currency<C>,

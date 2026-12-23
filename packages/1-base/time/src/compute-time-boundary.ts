@@ -4,35 +4,31 @@
  * Calendar/TZ math uses Date internally; the public contract is µs in / µs out.
  */
 
+import type { Acyclic, CheckFree, NoThrow, Steady } from '@smoothbricks/aspects';
 import { dateToMicros, dateToNanos, microsToDate, nanosToDate } from './conversions.js';
 import type { TimeBoundary } from './time-boundaries.js';
 import type { EpochMicros, EpochNanos } from './types.js';
 
 type NormalizedBoundary = 'EOD' | 'EOW' | 'EOM' | 'EOQ' | 'EOY';
-type LocalDate = { year: number; month: number; day: number };
+type LocalDate = Acyclic<{ readonly year: number; readonly month: number; readonly day: number }>;
 
-const LONG_TO_SHORT: Record<string, NormalizedBoundary> = {
-  'end of day': 'EOD',
-  'end of week': 'EOW',
-  'end of month': 'EOM',
-  'end of quarter': 'EOQ',
-  'end of year': 'EOY',
-};
-
-function normalize(boundary: TimeBoundary): NormalizedBoundary {
+/** @checkfree */
+function normalize(boundary: TimeBoundary): NoThrow<CheckFree<Steady<NormalizedBoundary>>> {
   switch (boundary) {
     case 'EOD':
-    case 'EOW':
-    case 'EOM':
-    case 'EOQ':
-    case 'EOY':
-      return boundary;
     case 'end of day':
+      return 'EOD';
+    case 'EOW':
     case 'end of week':
+      return 'EOW';
+    case 'EOM':
     case 'end of month':
+      return 'EOM';
+    case 'EOQ':
     case 'end of quarter':
-    case 'end of year':
-      return LONG_TO_SHORT[boundary];
+      return 'EOQ';
+    default:
+      return 'EOY';
   }
 }
 
@@ -199,7 +195,12 @@ function computeWithTimezone(now: Date, boundary: NormalizedBoundary, timezone: 
  * @param boundary - EOD / EOW / EOM / EOQ / EOY or long forms
  * @param timezone - Optional IANA timezone. UTC if omitted.
  */
-export function computeTimeBoundary(now: EpochMicros, boundary: TimeBoundary, timezone?: string): EpochMicros {
+/** @checkfree */
+export function computeTimeBoundary(
+  now: EpochMicros,
+  boundary: TimeBoundary,
+  timezone?: string,
+): CheckFree<EpochMicros> {
   return dateToMicros(boundaryDate(microsToDate(now), boundary, timezone));
 }
 
@@ -210,7 +211,12 @@ export function computeTimeBoundary(now: EpochMicros, boundary: TimeBoundary, ti
  * @param boundary - EOD / EOW / EOM / EOQ / EOY or long forms
  * @param timezone - Optional IANA timezone. UTC if omitted.
  */
-export function computeTimeBoundaryNanos(now: EpochNanos, boundary: TimeBoundary, timezone?: string): EpochNanos {
+/** @checkfree */
+export function computeTimeBoundaryNanos(
+  now: EpochNanos,
+  boundary: TimeBoundary,
+  timezone?: string,
+): CheckFree<EpochNanos> {
   return dateToNanos(boundaryDate(nanosToDate(now), boundary, timezone));
 }
 

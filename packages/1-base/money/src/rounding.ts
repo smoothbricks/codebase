@@ -2,10 +2,16 @@
  * The one rounding step (specs/money/00-money.md §6): a named mode, and the remainder returned beside the value.
  */
 
+import type { Acyclic, CheckFree } from '@smoothbricks/aspects';
 import { scaleUp } from './amount.js';
 import type { Currency } from './currencies.js';
 import { canonical, integer, pow10, toBig } from './integer.js';
 import { type Amount, type Basis, brandAmount, brandBasis, brandMinor, type Minor } from './types.js';
+
+interface BigDivision extends Acyclic {
+  quotient: bigint;
+  remainder: bigint;
+}
 
 export const RoundingMode = {
   /** Toward negative infinity. */
@@ -23,7 +29,8 @@ export const RoundingMode = {
 export type RoundingMode = (typeof RoundingMode)[keyof typeof RoundingMode];
 
 /** `n / 10^k` rounded by `mode`, with `n = quotient × 10^k + remainder` exactly. */
-export function divideRounded(n: bigint, k: number, mode: RoundingMode): { quotient: bigint; remainder: bigint } {
+/** @checkfree */
+export function divideRounded(n: bigint, k: number, mode: RoundingMode): CheckFree<BigDivision> {
   if (k === 0) return { quotient: n, remainder: 0n };
   const d = pow10(k);
   let q = n / d;
@@ -58,6 +65,7 @@ export function divideRounded(n: bigint, k: number, mode: RoundingMode): { quoti
 }
 
 /** A minor-unit amount from a payment rail or a document, in its one spelling. */
+/** @checkfree */
 export function minor<C extends string>(value: number | bigint): Minor<C> {
   return brandMinor<C>(integer(value, 'minor'));
 }
@@ -66,6 +74,7 @@ export function minor<C extends string>(value: number | bigint): Minor<C> {
  * The amount in C's minor units, rounded by `mode`; the remainder is in runtime units, so
  * `fromMinor(minor) + remainder = amount`.
  */
+/** @checkfree */
 export function toMinor<C extends string>(
   amount: Amount<C>,
   currency: Currency<C>,
@@ -76,11 +85,13 @@ export function toMinor<C extends string>(
 }
 
 /** A minor-unit amount in runtime units: exact. */
+/** @checkfree */
 export function fromMinor<C extends string>(value: Minor<C>, currency: Currency<C>): Amount<C> {
   return brandAmount<C>(scaleUp(value, currency.runtimeDecimals - currency.minorDecimals));
 }
 
 /** A basis value rounded to the runtime scale by `mode`; the remainder stays in basis units. */
+/** @checkfree */
 export function roundBasis<C extends string>(
   basis: Basis<C>,
   mode: RoundingMode,

@@ -1,3 +1,5 @@
+import type { Acyclic, CheckFree, NoThrow, Steady } from '@smoothbricks/aspects';
+
 /**
  * The money value types. A currency is a phantom type parameter, invariant: an operation on two amounts compiles only
  * when both have the same single currency (specs/money/00-money.md §3).
@@ -31,7 +33,7 @@ export type Basis<C extends string> = bigint & Invariant<typeof basisBrand, C>;
 export type Unit = string & { readonly [unitBrand]: true };
 
 /** A price: `value` of C per one `per`. */
-export interface Rate<C extends string> {
+export interface Rate<C extends string> extends Acyclic {
   readonly value: Basis<C>;
   readonly per: Unit;
 }
@@ -40,18 +42,22 @@ export interface Rate<C extends string> {
  * A money value: its currency and its amount. Distributive: a `Money` of a union of currencies is a union
  * discriminated by `currency`, so comparing `currency` to a code narrows the amount's type.
  */
-export type Money<C extends string> = C extends string ? { readonly currency: C; readonly amount: Amount<C> } : never;
+type MoneyRecord<C extends string> = Acyclic<{ readonly currency: C; readonly amount: Amount<C> }>;
+export type Money<C extends string> = C extends string ? MoneyRecord<C> : never;
 
+/** @checkfree */
 export function brandAmount<C extends string>(value: number | bigint): Amount<C>;
 export function brandAmount(value: number | bigint): number | bigint {
   return value;
 }
 
+/** @checkfree */
 export function brandMinor<C extends string>(value: number | bigint): Minor<C>;
 export function brandMinor(value: number | bigint): number | bigint {
   return value;
 }
 
+/** @checkfree */
 export function brandBasis<C extends string>(value: bigint): Basis<C>;
 export function brandBasis(value: bigint): bigint {
   return value;
@@ -61,23 +67,27 @@ export function brandBasis(value: bigint): bigint {
  * A money value rebuilt from a `Money<Code>`'s own currency and a new amount of it. TypeScript reads a generic
  * `Money<Code>`'s currency as `string`, so the currency is taken as data here and the caller keeps it from the same value.
  */
+/** @checkfree */
 export function moneyOfCode<Code extends string>(currency: string, amount: number | bigint): Money<Code>;
 export function moneyOfCode(currency: string, amount: number | bigint): { currency: string; amount: number | bigint } {
   return { currency, amount };
 }
 
+/** @checkfree */
 export function brandMoney<C extends string>(currency: C, amount: Amount<C>): Money<C>;
 export function brandMoney(currency: string, amount: number | bigint): { currency: string; amount: number | bigint } {
   return { currency, amount };
 }
 
 /** A rate denominator. */
-export function unit(label: string): Unit;
+/** @checkfree */
+export function unit(label: string): NoThrow<CheckFree<Steady<Unit>>>;
 export function unit(label: string): string {
   return label;
 }
 
 /** A price: `value` per one `per`. */
-export function rate<C extends string>(value: Basis<C>, per: Unit): Rate<C> {
+/** @checkfree */
+export function rate<C extends string>(value: Basis<C>, per: Unit): NoThrow<CheckFree<Rate<C>>> {
   return { value, per };
 }

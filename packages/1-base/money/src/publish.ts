@@ -4,6 +4,7 @@
  * forbids. The decisions are pure; `scripts/publish-currencies.ts` is the I/O shell.
  */
 
+import type { Acyclic, CheckFree, NoThrow } from '@smoothbricks/aspects';
 import { err, ok, type Result } from './result.js';
 
 export type CurrencyType = 'fiat' | 'crypto';
@@ -12,7 +13,7 @@ export type CurrencyType = 'fiat' | 'crypto';
 export type CanonicalPolicy = 'base' | 'minimal';
 
 /** One entry of the published list: plain data. */
-export interface PublishedCurrency {
+export interface PublishedCurrency extends Acyclic {
   readonly id: number;
   readonly code: string;
   readonly name: string;
@@ -26,7 +27,7 @@ export interface PublishedCurrency {
 }
 
 /** A currency of ISO 4217 list one with numeric minor units. */
-export interface IsoCurrency {
+export interface IsoCurrency extends Acyclic {
   readonly id: number;
   readonly code: string;
   readonly name: string;
@@ -74,7 +75,8 @@ export const CRYPTO_CURRENCIES: readonly PublishedCurrency[] = [
 ];
 
 /** The fiat entry of an ISO currency. */
-export function fiatEntry(iso: IsoCurrency): PublishedCurrency {
+/** @checkfree */
+export function fiatEntry(iso: IsoCurrency): NoThrow<CheckFree<PublishedCurrency>> {
   return {
     id: iso.id,
     code: iso.code,
@@ -120,7 +122,7 @@ export function parseIso4217(
 }
 
 /** Why a publish run is refused: a change the append-only rule forbids, or an entry the cell cannot address. */
-export interface ListViolation {
+export interface ListViolation extends Acyclic {
   readonly code:
     | 'ID_REUSED'
     | 'CODE_CHANGED'

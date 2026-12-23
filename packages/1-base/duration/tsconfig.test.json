@@ -19,6 +19,9 @@
   ],
   "references": [
     {
+      "path": "../aspects/tsconfig.lib.json"
+    },
+    {
       "path": "../time/tsconfig.lib.json"
     },
     {

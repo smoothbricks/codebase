@@ -4,6 +4,7 @@
  * currency id and a reader needs nothing but the cell to know the scale.
  */
 
+import type { Acyclic, CheckFree, Int32, NoThrow, Steady } from '@smoothbricks/aspects';
 import { addIntegers, scaleUp } from './amount.js';
 import type { Currency, CurrencyRegistry } from './currencies.js';
 import type { MoneyViolation } from './errors.js';
@@ -18,7 +19,7 @@ const WIDE_BIT = 0x4000_0000;
 const OFFSET_MIN = -32;
 
 /** A stored row of one currency field: its currency cell and one 64-bit amount cell per amount, a number while safe. */
-export interface StoredMoney {
+export interface StoredMoney extends Acyclic {
   readonly cell: number;
   readonly values: readonly (number | bigint)[];
 }
@@ -28,7 +29,8 @@ function cellOf(currency: Currency, scale: number): number {
 }
 
 /** The currency id a cell names, whatever its variant. */
-export function cellCurrencyId(cell: number): number {
+/** @checkfree */
+export function cellCurrencyId(cell: number): NoThrow<CheckFree<Steady<Int32>>> {
   return cell & ID_MASK;
 }
 
@@ -36,6 +38,7 @@ export function cellCurrencyId(cell: number): number {
  * The stored form of a row's amounts that share one currency field (spec §8): one currency cell, in the canonical
  * variant chosen over all of them, and their amount cells at its scale. Refuses a row no narrow variant holds.
  */
+/** @checkfree */
 export function encodeCells<C extends string>(
   currency: Currency<C>,
   amounts: readonly Amount<C>[],
@@ -89,6 +92,7 @@ function minimalScale(vs: readonly bigint[], base: number, runtime: number): num
 }
 
 /** The money value a stored pair holds, at its currency's current runtime scale: exact. */
+/** @checkfree */
 export function decodeCell<Code extends string>(
   registry: CurrencyRegistry<Code>,
   cell: number,
@@ -120,6 +124,7 @@ export function decodeCell<Code extends string>(
  * Per-currency totals from keyed sums over currency cells (spec §10): each variant group's sum is scaled to its
  * currency's runtime scale and the groups of one currency are added, exactly.
  */
+/** @checkfree */
 export function combineVariantSums<Code extends string>(
   registry: CurrencyRegistry<Code>,
   sums: Iterable<readonly [cell: number, sum: number | bigint]>,
@@ -141,12 +146,14 @@ export function combineVariantSums<Code extends string>(
 }
 
 /** A 64-bit cell read as two 32-bit words (little-endian: low word first), in its one spelling. */
+/** @checkfree */
 export function int64FromWords(lo: number, hi: number): number | bigint {
   if ((hi > -0x20_0000 && hi < 0x20_0000) || (hi === -0x20_0000 && lo !== 0)) return hi * 0x1_0000_0000 + lo;
   return canonical(BigInt.asIntN(64, (BigInt(hi) << 32n) | BigInt(lo)));
 }
 
 /** Writes a 64-bit cell as two 32-bit words at `index` of a word view of the column (low word first). */
+/** @checkfree */
 export function int64ToWords(value: number | bigint, words: Uint32Array, index: number): void {
   if (typeof value === 'number') {
     const hi = Math.floor(value / 0x1_0000_0000);

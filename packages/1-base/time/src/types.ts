@@ -1,3 +1,5 @@
+import type { CheckFree, NoThrow, Steady } from '@smoothbricks/aspects';
+
 /**
  * Branded timestamp types for compile-time safety between precision domains.
  *
@@ -24,7 +26,8 @@ function brandNumber(value: number): number {
 export type EpochMicros = Brand<bigint, 'EpochMicros'>;
 
 /** Constructor. Currency-style: `EpochMicros(value)` */
-export function EpochMicros(value: bigint): EpochMicros {
+/** @checkfree */
+export function EpochMicros(value: bigint): NoThrow<CheckFree<Steady<EpochMicros>>> {
   return brandBigint<'EpochMicros'>(value);
 }
 
@@ -32,14 +35,16 @@ export function EpochMicros(value: bigint): EpochMicros {
 export type EpochNanos = Brand<bigint, 'EpochNanos'>;
 
 /** Constructor */
-export function EpochNanos(value: bigint): EpochNanos {
+/** @checkfree */
+export function EpochNanos(value: bigint): NoThrow<CheckFree<Steady<EpochNanos>>> {
   return brandBigint<'EpochNanos'>(value);
 }
 /** Number milliseconds since epoch -- JS Date.getTime() domain */
 export type EpochMillis = Brand<number, 'EpochMillis'>;
 
 /** Constructor */
-export function EpochMillis(value: number): EpochMillis {
+/** @checkfree */
+export function EpochMillis(value: number): NoThrow<CheckFree<Steady<EpochMillis>>> {
   return brandNumber<'EpochMillis'>(value);
 }
 
@@ -47,6 +52,7 @@ export function EpochMillis(value: number): EpochMillis {
 export type EpochSeconds = Brand<number, 'EpochSeconds'>;
 
 /** Constructor */
-export function EpochSeconds(value: number): EpochSeconds {
+/** @checkfree */
+export function EpochSeconds(value: number): NoThrow<CheckFree<Steady<EpochSeconds>>> {
   return brandNumber<'EpochSeconds'>(value);
 }

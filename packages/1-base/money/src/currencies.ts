@@ -2,6 +2,7 @@
  * The canonical currency list and an embedder's accepted subset (specs/money/00-money.md §2).
  */
 
+import type { Acyclic, CheckFree, NoThrow, Steady } from '@smoothbricks/aspects';
 import { CURRENCY_LIST } from './currency-list.generated.js';
 import type { MoneyViolation } from './errors.js';
 import type { CanonicalPolicy, CurrencyType } from './publish.js';
@@ -11,7 +12,7 @@ import { err, ok, type Result } from './result.js';
 export type CurrencyCode = (typeof CURRENCY_LIST)[number]['code'];
 
 /** A currency of the list. */
-export interface Currency<Code extends string = string> {
+export interface Currency<Code extends string = string> extends Acyclic {
   /** ISO 4217 numeric code for fiat; this list's own range from 1000 for crypto. */
   readonly id: number;
   readonly code: Code;
@@ -32,7 +33,8 @@ export interface Currency<Code extends string = string> {
 }
 
 /** The scale of rate arithmetic: four digits finer than the runtime scale. */
-export function basisDecimals(currency: Currency): number {
+/** @checkfree */
+export function basisDecimals(currency: Currency): NoThrow<CheckFree<Steady<number>>> {
   return currency.runtimeDecimals + 4;
 }
 
@@ -43,11 +45,13 @@ const byId = new Map<number, Currency<CurrencyCode>>(listed.map((entry) => [entr
 /** The list, ordered by id. */
 export const CURRENCIES: readonly Currency<CurrencyCode>[] = listed;
 
+/** @checkfree */
 export function currencyByCode(code: string): Result<Currency<CurrencyCode>, MoneyViolation> {
   const found = byCode.get(code);
   return found === undefined ? err({ code: 'UNKNOWN_CURRENCY', op: 'currencyByCode', currency: code }) : ok(found);
 }
 
+/** @checkfree */
 export function currencyById(id: number): Result<Currency<CurrencyCode>, MoneyViolation> {
   const found = byId.get(id);
   return found === undefined ? err({ code: 'UNKNOWN_CURRENCY', op: 'currencyById', currency: id }) : ok(found);
@@ -65,6 +69,7 @@ export interface CurrencyRegistry<Code extends string> {
  * The subset of the list an embedder accepts.
  * @throws TypeError for a code the list does not hold, or one named twice (a programmer error at definition).
  */
+/** @checkfree */
 export function defineCurrencies<const Codes extends readonly CurrencyCode[]>(
   codes: Codes,
 ): CurrencyRegistry<Codes[number]> {

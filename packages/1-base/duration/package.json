@@ -31,6 +31,7 @@
   "exports": {
     "./package.json": "./package.json",
     ".": {
+      "scriptc": "./src/index.ts",
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js",
       "default": "./dist/index.js"
@@ -42,6 +43,7 @@
     "!**/*.tsbuildinfo"
   ],
   "dependencies": {
+    "@smoothbricks/aspects": "workspace:*",
     "@smoothbricks/time": "workspace:*",
     "tslib": "^2.9.1"
   },

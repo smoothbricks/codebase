@@ -5,6 +5,7 @@
  * the µs domain (duration ms × 1000) so decide clocks never drop to Date.
  */
 
+import type { CheckFree, Steady } from '@smoothbricks/aspects';
 import { EpochMicros, EpochNanos } from '@smoothbricks/time';
 import { parseDuration } from './parse-duration.js';
 import type { DurationString } from './types.js';
@@ -14,7 +15,8 @@ import type { DurationString } from './types.js';
  *
  * parseDuration is millisecond-valued; this scales the duration, not a timestamp.
  */
-export function durationToMicros(duration: DurationString): bigint {
+/** @checkfree */
+export function durationToMicros(duration: DurationString): CheckFree<Steady<bigint>> {
   return BigInt(Math.round(parseDuration(duration) * 1000));
 }
 
@@ -24,7 +26,8 @@ export function durationToMicros(duration: DurationString): bigint {
  * The duration is scaled in bigint from its microsecond value: a number holds nanoseconds exactly only up to about
  * 104 days.
  */
-export function durationToNanos(duration: DurationString): bigint {
+/** @checkfree */
+export function durationToNanos(duration: DurationString): CheckFree<Steady<bigint>> {
   return durationToMicros(duration) * 1000n;
 }
 /**
@@ -44,7 +47,8 @@ export function durationToNanos(duration: DurationString): bigint {
  * addDuration(new Date('2024-01-01T00:00:00Z'), '1 hour');
  * // Returns Date('2024-01-01T01:00:00Z')
  */
-export function addDuration(date: Date, duration: DurationString): Date;
+/** @checkfree */
+export function addDuration(date: Date, duration: DurationString): CheckFree<Date>;
 /**
  * Add a duration to a branded microsecond clock, staying in the µs domain.
  *
@@ -57,7 +61,7 @@ export function addDuration(date: Date, duration: DurationString): Date;
  * addDuration(EpochMicros(1_704_067_200_000_000n), '5 minutes');
  * // Returns EpochMicros(1_704_067_500_000_000n)
  */
-export function addDuration(now: EpochMicros, duration: DurationString): EpochMicros;
+export function addDuration(now: EpochMicros, duration: DurationString): CheckFree<Steady<EpochMicros>>;
 export function addDuration(base: Date | EpochMicros, duration: DurationString): Date | EpochMicros {
   if (typeof base === 'bigint') {
     return EpochMicros(base + durationToMicros(duration));
@@ -71,6 +75,7 @@ export function addDuration(base: Date | EpochMicros, duration: DurationString):
  * WHY its own function: a microsecond and a nanosecond clock are both a bigint at runtime, so an overload of
  * `addDuration` could not tell which unit to scale the duration to.
  */
-export function addDurationNanos(now: EpochNanos, duration: DurationString): EpochNanos {
+/** @checkfree */
+export function addDurationNanos(now: EpochNanos, duration: DurationString): CheckFree<Steady<EpochNanos>> {
   return EpochNanos(now + durationToNanos(duration));
 }

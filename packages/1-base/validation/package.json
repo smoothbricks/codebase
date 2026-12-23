@@ -9,6 +9,7 @@
   "main": "./dist/index.js",
   "module": "./dist/index.js",
   "dependencies": {
+    "@smoothbricks/aspects": "workspace:*",
     "@ttsc/unplugin": "0.40.1",
     "tslib": "^2.9.1",
     "ttsc": "github:vizanto/ttsc#d272400f15722ec85c150329918443d3ec2ebb72",
@@ -18,11 +19,13 @@
   "exports": {
     "./package.json": "./package.json",
     ".": {
+      "scriptc": "./src/index.ts",
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js",
       "default": "./dist/index.js"
     },
     "./testing": {
+      "scriptc": "./src/testing/index.ts",
       "types": "./dist/testing/index.d.ts",
       "import": "./dist/testing/index.js",
       "default": "./dist/testing/index.js"

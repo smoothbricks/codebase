@@ -22,7 +22,10 @@ export type TimeBoundary = (typeof TIME_BOUNDARIES)[number];
 
 const timeBoundarySet: ReadonlySet<string> = new Set(TIME_BOUNDARIES);
 
-/** @establish Narrows a string to a member of TIME_BOUNDARIES via O(1) Set lookup. */
+/**
+ * @checkfree
+ * @establish Narrows a string to a member of TIME_BOUNDARIES via O(1) Set lookup.
+ */
 export function isTimeBoundary(value: string): value is TimeBoundary {
   return timeBoundarySet.has(value);
 }
