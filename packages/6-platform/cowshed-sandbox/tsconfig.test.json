@@ -22,6 +22,9 @@
   "references": [
     {
       "path": "./tsconfig.lib.json"
+    },
+    {
+      "path": "../../1-base/aspects/tsconfig.lib.json"
     }
   ]
 }

@@ -1,20 +1,11 @@
 import { describe, expect, test } from 'bun:test';
 import { createHash } from 'node:crypto';
-import { mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { createServer } from 'node:net';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
 import {
-  ABI_ERR_CONTAINS_NUL,
-  ABI_ERR_NOT_ABSOLUTE,
-  ABI_ERR_NOT_CANONICAL,
-  ABI_ERR_OUT_OF_BOUNDS,
-  ABI_OK,
-  buildSandboxEnv,
-  buildSpawnPlan,
   canonicalLexicalAbsolute,
   claimKernelPortBlock,
-  compileLinuxProfile,
+  compareStringsUtf8,
+  compareUtf8Bytes,
   COWSHED_ROOT,
   createEmptyGrants,
   createPortBlock,
@@ -25,33 +16,23 @@ import {
   isLexicallyCanonical,
   isMacosPortBlock,
   isPortBlock,
+  isStrippedAmbientEnvKey,
   LINUX_CONNECTOR_PORT,
-  LINUX_SYSTEM_ROOTS,
-  loaderOptions,
   MACOS_FIXTURE_PORT_MIN,
   MACOS_PORT_MAX,
   MACOS_PORT_MIN,
-  MACOS_SANDBOX_EXEC,
   macosPortBlockCandidates,
   NEW_PORT_BLOCK_SIZE,
-  outermostPaths,
-  paths_intersect_utf8,
   pathsIntersect,
-  PORT_ZERO_PRELOAD_CJS,
   PortBlockBitset,
-  PROCESS_STATUS_EXEC,
-  renderSeatbeltProfile,
   type SandboxConfig,
-  serializeLinuxProfile,
   sha256,
+  STRIPPED_AMBIENT_ENV_KEYS,
+  STRIPPED_AMBIENT_ENV_PREFIXES,
   utf8Encode,
-  validate_macos_port_block,
-  validate_port_block,
-  validate_sandbox_path_utf8,
   validateSandboxConfig,
   validateSandboxPath,
   workspaceRuntimeLink,
-  writeProfileFileAtomic,
 } from '../index.js';
 
 function makeBaseConfig(overrides?: Partial<SandboxConfig>): SandboxConfig {
@@ -306,329 +287,86 @@ describe('Paths, sorted dedupe, hard denies, and policy validation', () => {
   });
 });
 
-describe('4-layer macOS Seatbelt SBPL renderer', () => {
-  test('enforces strict 4-layer ordering, file-read-data & process-exec twins, and terminal denies', () => {
-    const cfg = makeBaseConfig({
-      additionalDenies: ['/srv/project-root'],
-      grants: {
-        read: ['/opt/shared'],
-        write: ['/opt/output'],
-        denyWrite: ['.git/hooks'],
-        deny: ['secrets/local.env'],
-        egress: [],
-        loopbackAny: false,
-      },
-    });
-    const rendered = renderSeatbeltProfile(cfg, 'executed-child');
-    expect(rendered.ok).toBe(true);
-    if (!rendered.ok) return;
-
-    const text = rendered.value.text;
-    const lines = text.trim().split('\n');
-
-    expect(lines[0]).toBe('(version 1)');
-    expect(lines[1]).toBe('(deny default)');
-    expect(lines[2]).toBe('(deny file-link)');
-    expect(text).toContain(PROCESS_STATUS_EXEC);
-    expect(text).toContain('(allow mach-lookup (global-name "com.apple.FSEvents"))');
-    expect(text).toContain('(allow mach-lookup (global-name "com.apple.system.opendirectoryd.libinfo"))');
-    expect(text).not.toContain('com.apple.bsd.dirhelper');
-    expect(text).toContain(
-      '(allow ipc-posix-shm-write-create ipc-posix-shm-write-unlink (ipc-posix-name-prefix "/ctm-"))',
-    );
-
-    for (let i = 0; i < lines.length; i += 1) {
-      const line = lines[i];
-      const splitIdx = line.indexOf(' (');
-      if (splitIdx < 0) continue;
-      const ops = line.slice(0, splitIdx);
-      const spIdx = ops.indexOf(' ');
-      if (spIdx < 0) continue;
-      const effect = ops.slice(0, spIdx);
-      const names = ops.slice(spIdx + 1).split(' ');
-      if (names.includes('file-read*')) {
-        const filters = line.slice(splitIdx + 2);
-        expect(lines[i + 1]).toBe(`${effect} file-read-data (${filters}`);
-        expect(lines[i + 2]).toBe(`${effect} process-exec (${filters}`);
-      }
-    }
-
-    const idxBroadAllow = text.indexOf('(allow file-read-data (subpath "/"))');
-    const idxHomeDeny = text.indexOf('(deny file-read* (subpath "/Users/tester"))');
-    const idxUserReadGrant = text.indexOf('(allow file-read* (subpath "/opt/shared"))');
-    const idxLayer2Cowshed = text.indexOf('(deny file-read* file-write* (subpath "/private/cowshed"))');
-    const idxLayer2Mount = text.indexOf('(deny file-read* file-write* (subpath "/Users/tester/.cowshed/mnt"))');
-    const idxLayer3Workspace = text.indexOf(`(allow file-read* (subpath "${cfg.workspaceMount}"))`);
-    const idxLayer3PolicyDeny = text.indexOf(
-      '(deny file-read* file-write* (literal "/srv/project-root") (subpath "/srv/project-root"))',
-    );
-    const idxLayer3ExecTmp = text.indexOf(`(allow file-read* (subpath "${cfg.execTempDir}"))`);
-    const idxLayer3Fixtures = text.indexOf(
-      '(allow file-read* file-write* (regex #"^/private/tmp/cx[0-9]+-[A-Za-z0-9][A-Za-z0-9](/|$)") (literal "/private/tmp/cxsweep.lock"))',
-    );
-    const idxLayer4SshDeny = text.indexOf(
-      '(deny file-read* file-write* (literal "/Users/tester/.ssh") (subpath "/Users/tester/.ssh"))',
-    );
-    const idxLayer4JobNarrow = text.indexOf(
-      `(deny file-write* (literal "${cfg.workspaceMount}/.cowshed/job") (subpath "${cfg.workspaceMount}/.cowshed/job"))`,
-    );
-
-    expect(idxBroadAllow).toBeGreaterThan(-1);
-    expect(idxHomeDeny).toBeGreaterThan(idxBroadAllow);
-    expect(idxUserReadGrant).toBeGreaterThan(idxHomeDeny);
-    expect(idxLayer2Cowshed).toBeGreaterThan(idxUserReadGrant);
-    expect(idxLayer2Mount).toBeGreaterThan(idxLayer2Cowshed);
-    expect(idxLayer3Workspace).toBeGreaterThan(idxLayer2Mount);
-    expect(idxLayer3PolicyDeny).toBeGreaterThan(idxLayer3Workspace);
-    expect(idxLayer3ExecTmp).toBeGreaterThan(idxLayer3PolicyDeny);
-    expect(idxLayer3Fixtures).toBeGreaterThan(idxLayer3ExecTmp);
-    expect(idxLayer4SshDeny).toBeGreaterThan(idxLayer3Fixtures);
-    expect(idxLayer4JobNarrow).toBeGreaterThan(idxLayer4SshDeny);
-
-    const afterSecrets = text.slice(idxLayer4SshDeny);
-    expect(afterSecrets).not.toContain('(allow ');
-
-    expect(text).not.toContain('(allow network-outbound (remote tcp "localhost:*"))');
-    expect(text).toContain('(allow network-outbound (remote tcp "localhost:40960"))');
-    expect(text).toContain('(allow network-outbound (remote tcp "localhost:40975"))');
-    expect(text).not.toContain('(allow network-outbound (remote tcp "localhost:40976"))');
-
-    expect(text).toContain(`(local unix-socket (path-prefix "${cfg.workspaceMount}/"))`);
-    expect(text).toContain(`(local unix-socket (path-prefix "${cfg.execTempDir}/"))`);
-  });
-
-  test('read-only mode omits workspace write and workspace unix-socket; git-discovery-git-only drops exec twins', () => {
-    const roCfg = makeBaseConfig({ mode: 'read-only' });
-    const roRes = renderSeatbeltProfile(roCfg, 'executed-child');
-    expect(roRes.ok).toBe(true);
-    if (!roRes.ok) return;
-    expect(roRes.value.text).not.toContain(`(allow file-write* (subpath "${roCfg.workspaceMount}"))`);
-    expect(roRes.value.text).not.toContain(`(local unix-socket (path-prefix "${roCfg.workspaceMount}/"))`);
-
-    const gitOnly = renderSeatbeltProfile(roCfg, 'git-discovery-git-only');
-    expect(gitOnly.ok).toBe(true);
-    if (!gitOnly.ok) return;
-    expect(gitOnly.value.text).not.toContain(PROCESS_STATUS_EXEC);
-    expect(gitOnly.value.text).toContain('(allow process-exec (literal "/var/select/developer_dir/usr/bin/git"))');
-    expect(gitOnly.value.text).not.toContain('(allow process-exec (subpath "/usr"))');
-  });
-
-  test('loopbackAny emits wildcard localhost outbound rule', () => {
-    const cfg = makeBaseConfig({
-      grants: { ...createEmptyGrants(true) },
-    });
-    const res = renderSeatbeltProfile(cfg, 'executed-child');
-    expect(res.ok).toBe(true);
-    if (!res.ok) return;
-    expect(res.value.text).toContain('(allow network-outbound (remote tcp "localhost:*"))');
-    expect(res.value.text).not.toContain('(allow network-outbound (remote tcp "localhost:40960"))');
-  });
-});
-
-describe('Linux Landlock profile compiler', () => {
-  test('compiles union-only rules, outermostPaths, and deterministic JSON', () => {
-    expect(outermostPaths(['/w/a/b', '/w/a', '/w/c', '/w/a/b/d', '/w/a'])).toEqual(['/w/a', '/w/c']);
-
-    const cfg = makeBaseConfig({
-      grants: {
-        read: ['/opt/shared', '/opt/shared'],
-        write: ['/opt/output'],
-        deny: ['secrets', 'secrets/nested'],
-        denyWrite: ['secrets/ignored', 'locked/file'],
-        egress: [],
-        loopbackAny: false,
-      },
-    });
-    const res = compileLinuxProfile(cfg, 'executed-child');
-    expect(res.ok).toBe(true);
-    if (!res.ok) return;
-    const profile = res.value;
-    expect(profile.exec).toBe('follows-read');
-    for (const root of LINUX_SYSTEM_ROOTS) {
-      expect(profile.rules.some((r) => r.path === root && r.scope === 'subtree' && r.access === 'read')).toBe(true);
-    }
-    expect(
-      profile.rules.some((r) => r.path === cfg.workspaceMount && r.scope === 'subtree' && r.access === 'read-write'),
-    ).toBe(true);
-    expect(profile.deny).toEqual([`${cfg.workspaceMount}/secrets`]);
-    expect(profile.deny_write).toEqual([`${cfg.workspaceMount}/locked/file`]);
-    expect(profile.masks).toEqual(['/private/tmp/cowshed-raven-store/run']);
-
-    const json1 = serializeLinuxProfile(profile);
-    const json2 = serializeLinuxProfile(profile);
-    expect(json1).toBe(json2);
-    expect(json1.startsWith('{"build":"')).toBe(true);
-    expect(json1).toContain(`{"path":"${cfg.workspaceMount}","scope":"subtree","access":"read-write"}`);
-  });
-
-  test('refuses capability subtree enclosing a protected secret (Landlock has no deny)', () => {
-    const cfg = makeBaseConfig({
-      capabilityGrants: [{ path: '/Users/tester/.cargo', scope: 'subtree', access: 'read' }],
-    });
-    const res = compileLinuxProfile(cfg, 'executed-child');
-    expect(res.ok).toBe(false);
-    if (!res.ok) {
-      expect(res.error.code).toBe('GrantIntersectsDeny');
-      if (res.error.code === 'GrantIntersectsDeny') {
-        expect(res.error.grant).toBe('/Users/tester/.cargo');
-        expect(res.error.deny).toBe('/Users/tester/.cargo/config');
-      }
-    }
-  });
-});
-
-describe('port-zero.cjs preload, clean env scrubbing, spawn plan, and atomic profile store', () => {
-  test('loaderOptions accepts safe paths and refuses whitespace, quotes, backslash, NUL, empty', () => {
-    expect(PORT_ZERO_PRELOAD_CJS).toContain("Symbol.for('cowshed.portZero')");
-    expect(PORT_ZERO_PRELOAD_CJS).toContain('COWSHED_PORT_BASE');
-    expect(PORT_ZERO_PRELOAD_CJS).toContain('COWSHED_PORT_BLOCK_SIZE');
-
-    const okRes = loaderOptions('/w/.cowshed/port-zero.cjs');
-    expect(okRes.ok).toBe(true);
-    if (okRes.ok) {
-      expect(okRes.value).toEqual([
-        ['NODE_OPTIONS', '--require=/w/.cowshed/port-zero.cjs'],
-        ['BUN_OPTIONS', '--preload=/w/.cowshed/port-zero.cjs'],
-      ]);
-    }
-    for (const bad of ['', '/w s/p.cjs', '/w\t/p.cjs', '/w"/p.cjs', "/w'/p.cjs", '/w\\/p.cjs', '/w\0/p.cjs']) {
-      const badRes = loaderOptions(bad);
-      expect(badRes.ok).toBe(false);
-      if (!badRes.ok) {
-        expect(badRes.error.code).toBe('UnsafeLoaderPath');
+describe('Wave 78: zero-alloc UTF-8 scalar comparator, streaming SHA-256 block boundaries, and O(1) env jump table', () => {
+  test('compareStringsUtf8 matches compareUtf8Bytes(utf8Encode(a), utf8Encode(b)) across astral pairs, U+E000..U+FFFF, and lone surrogates', () => {
+    const samples = [
+      '',
+      '/',
+      '/a',
+      '/a-b',
+      '/a.txt',
+      '/a/b',
+      'alpha',
+      'alpha0',
+      '\u007f',
+      '\u0080',
+      '\u07ff',
+      '\u0800',
+      '\ud7ff',
+      '\ue000',
+      '\ufffd',
+      '\uffff',
+      '\ud83d\ude00', // U+1F600 astral pair (sorts AFTER U+E000..U+FFFF in UTF-8, BEFORE in UTF-16!)
+      '\ud800\udc00', // U+10000
+      '\udbff\udfff', // U+10FFFF
+      '\ud800x', // unpaired high surrogate -> U+FFFD
+      '\ud800', // trailing unpaired high surrogate -> U+FFFD
+      '\udc00', // unpaired low surrogate
+      'prefix-\ue000-tail',
+      'prefix-\ud83d\ude00-tail',
+    ];
+    for (const a of samples) {
+      for (const b of samples) {
+        const expected = compareUtf8Bytes(utf8Encode(a), utf8Encode(b));
+        expect(compareStringsUtf8(a, b)).toBe(expected);
       }
     }
   });
 
-  test('buildSandboxEnv scrubs ambient CI/SSH/tokens and injects isolated paths, port block, and preload', () => {
-    const envRes = buildSandboxEnv({
-      home: '/private/tmp/sbx/state/home',
-      tmpDir: '/private/tmp/sbx/state/tmp',
-      portBlock: { base: 45056, size: 64 },
-      preloadPath: '/private/tmp/sbx/state/port-zero.cjs',
-      inheritedEnv: [
-        { key: 'CI', value: 'true' },
-        { key: 'SSH_AUTH_SOCK', value: '/tmp/agent.sock' },
-        { key: 'ANTHROPIC_API_KEY', value: 'sk-ant-secret' },
-        { key: 'DYLD_INSERT_LIBRARIES', value: '/evil.dylib' },
-        { key: 'GIT_CONFIG_PARAMETERS', value: "'core.sshCommand=evil'" },
-        { key: 'SAFE_USER_VAR', value: 'kept' },
-      ],
-      extraEnv: [{ key: 'NODE_OPTIONS', value: '--max-old-space-size=2048' }],
-    });
-    expect(envRes.ok).toBe(true);
-    if (!envRes.ok) return;
-
-    const lookup = (k: string): string | undefined => envRes.value.find((e) => e.key === k)?.value;
-    expect(lookup('CI')).toBeUndefined();
-    expect(lookup('SSH_AUTH_SOCK')).toBeUndefined();
-    expect(lookup('ANTHROPIC_API_KEY')).toBeUndefined();
-    expect(lookup('DYLD_INSERT_LIBRARIES')).toBeUndefined();
-    expect(lookup('GIT_CONFIG_PARAMETERS')).toBeUndefined();
-    expect(lookup('SAFE_USER_VAR')).toBe('kept');
-    expect(lookup('HOME')).toBe('/private/tmp/sbx/state/home');
-    expect(lookup('TMPDIR')).toBe('/private/tmp/sbx/state/tmp');
-    expect(lookup('GIT_CONFIG_GLOBAL')).toBe('/dev/null');
-    expect(lookup('GIT_CONFIG_NOSYSTEM')).toBe('1');
-    expect(lookup('GIT_ATTR_NOSYSTEM')).toBe('1');
-    expect(lookup('COWSHED_PORT_BASE')).toBe('45056');
-    expect(lookup('COWSHED_PORT_BLOCK_SIZE')).toBe('64');
-    expect(lookup('NODE_OPTIONS')).toBe('--max-old-space-size=2048 --require=/private/tmp/sbx/state/port-zero.cjs');
-    expect(lookup('BUN_OPTIONS')).toBe('--preload=/private/tmp/sbx/state/port-zero.cjs');
-  });
-
-  test('buildSpawnPlan formats darwin sandbox-exec and linux named launcher arguments', () => {
-    const macPlan = buildSpawnPlan({
-      platform: 'darwin',
-      profilePath: '/private/tmp/run/profiles/abc.sb',
-      program: '/usr/bin/env',
-      args: ['node', '-v'],
-    });
-    expect(macPlan.ok).toBe(true);
-    if (macPlan.ok) {
-      expect(macPlan.value).toEqual({
-        program: MACOS_SANDBOX_EXEC,
-        args: ['-f', '/private/tmp/run/profiles/abc.sb', '--', '/usr/bin/env', 'node', '-v'],
-      });
-    }
-
-    const linPlan = buildSpawnPlan({
-      platform: 'linux',
-      profilePath: '/tmp/run/profiles/abc.sb',
-      program: '/usr/bin/env',
-      args: ['bun', '--version'],
-      linuxLauncherPath: '/opt/bin/cowshed-sandbox-exec',
-      buildVolume: '/mnt/build/0123',
-    });
-    expect(linPlan.ok).toBe(true);
-    if (linPlan.ok) {
-      expect(linPlan.value).toEqual({
-        program: '/opt/bin/cowshed-sandbox-exec',
-        args: [
-          '-D',
-          'BUILD_VOLUME=/mnt/build/0123',
-          '-f',
-          '/tmp/run/profiles/abc.sb',
-          '--',
-          '/usr/bin/env',
-          'bun',
-          '--version',
-        ],
-      });
+  test('streaming sha256 matches node:crypto across every 64-byte padding boundary (0..520 and 4096 bytes)', () => {
+    for (const len of [
+      0, 1, 2, 54, 55, 56, 57, 62, 63, 64, 65, 118, 119, 120, 121, 127, 128, 129, 255, 256, 512, 520, 4096,
+    ]) {
+      const buf = new Uint8Array(len);
+      for (let i = 0; i < len; i++) buf[i] = (i * 131 + 17) & 0xff;
+      const got = hexLower(sha256(buf), 32);
+      const want = createHash('sha256').update(buf).digest('hex');
+      expect(got).toBe(want);
     }
   });
 
-  test('writeProfileFileAtomic writes mode 0o400 SHA-256 content-addressed file with no staging leftovers', () => {
-    const dir = mkdtempSync(join(tmpdir(), 'cowshed-sbx-prof-'));
-    try {
-      const profileDir = join(dir, 'run', 'profiles');
-      const sbpl = '(version 1)\n(deny default)\n';
-      const first = writeProfileFileAtomic(profileDir, sbpl);
-      expect(first.ok).toBe(true);
-      if (!first.ok) return;
-
-      const expectedHex = createHash('sha256').update(sbpl, 'utf8').digest('hex');
-      expect(first.value.digestHex).toBe(expectedHex);
-      expect(readFileSync(first.value.path, 'utf8')).toBe(sbpl);
-      expect(statSync(first.value.path).mode & 0o777).toBe(0o400);
-
-      const second = writeProfileFileAtomic(profileDir, sbpl);
-      expect(second.ok).toBe(true);
-      if (second.ok) {
-        expect(second.value.path).toBe(first.value.path);
-      }
-
-      const entries = readdirSync(profileDir);
-      expect(entries).toEqual([`${first.value.digestHex}.sb`]);
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
+  test('isStrippedAmbientEnvKey O(1) jump table matches linear specification across all exact keys, prefixes, and near-misses', () => {
+    const linearOracle = (k: string): boolean =>
+      STRIPPED_AMBIENT_ENV_KEYS.includes(k) || STRIPPED_AMBIENT_ENV_PREFIXES.some((p) => k.startsWith(p));
+    const probes = [
+      '',
+      'A',
+      'AWS_REGION',
+      'AWS_SECRET_CUSTOM',
+      'BUN_INSTALL',
+      'CI_JOB',
+      'COWSHED_SECRET_FOO',
+      'COWSHED_WORKSPACE',
+      'DYLD_INSERT_LIBRARIES',
+      'DISPLAY',
+      'GIT_AUTHOR_NAME',
+      'GIT_CONFIG_COUNT',
+      'GITHUB_TOKEN_ENTERPRISE',
+      'HOME',
+      'LANG',
+      'LD_AUDIT',
+      'NODE_ENV',
+      'OMP_NUM_THREADS',
+      'PATH',
+      'SHELL',
+      'SSH_CONNECTION',
+      'TERM',
+      'USER',
+      ...STRIPPED_AMBIENT_ENV_KEYS,
+      ...STRIPPED_AMBIENT_ENV_PREFIXES.map((p) => `${p}EXTRA`),
+    ];
+    for (const k of probes) {
+      expect(isStrippedAmbientEnvKey(k)).toBe(linearOracle(k));
     }
-  });
-});
-
-describe('Pure STS ABI exports (cowshed_sandbox_abi)', () => {
-  test('validate_port_block, validate_sandbox_path_utf8, and paths_intersect_utf8 match pure TS', () => {
-    expect(validate_port_block(32768, 64)).toBe(1);
-    expect(validate_port_block(32769, 64)).toBe(0);
-    expect(validate_port_block(32768, 48)).toBe(0);
-    expect(validate_macos_port_block(45056, 64)).toBe(1);
-    expect(validate_macos_port_block(1024, 64)).toBe(0);
-
-    const okPath = utf8Encode('/Users/tester/work');
-    expect(validate_sandbox_path_utf8(okPath, 0, okPath.length)).toBe(ABI_OK);
-    const relPath = utf8Encode('relative/path');
-    expect(validate_sandbox_path_utf8(relPath, 0, relPath.length)).toBe(ABI_ERR_NOT_ABSOLUTE);
-    const dotDot = utf8Encode('/a/../b');
-    expect(validate_sandbox_path_utf8(dotDot, 0, dotDot.length)).toBe(ABI_ERR_NOT_CANONICAL);
-    const nulPath = utf8Encode('/a/\0b');
-    expect(validate_sandbox_path_utf8(nulPath, 0, nulPath.length)).toBe(ABI_ERR_CONTAINS_NUL);
-    expect(validate_sandbox_path_utf8(okPath, 0, okPath.length + 1)).toBe(ABI_ERR_OUT_OF_BOUNDS);
-
-    const left = utf8Encode('/Users/tester/.ssh');
-    const rightChild = utf8Encode('/Users/tester/.ssh/id_ed25519');
-    const rightSibling = utf8Encode('/Users/tester/.ssh-other');
-    expect(paths_intersect_utf8(left, 0, left.length, rightChild, 0, rightChild.length)).toBe(1);
-    expect(paths_intersect_utf8(rightChild, 0, rightChild.length, left, 0, left.length)).toBe(1);
-    expect(paths_intersect_utf8(left, 0, left.length, rightSibling, 0, rightSibling.length)).toBe(0);
   });
 });

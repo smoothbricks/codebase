@@ -3,7 +3,7 @@
 // git no-system config, port block, and Node/Bun port-zero loader options.
 // 100% pure static-tier STS, zero Node I/O, zero throws, zero Map/Set.
 
-import type { Int32 } from '@scriptc/types';
+import type { Acyclic, CheckFree, Int32, NoThrow, Steady } from '@smoothbricks/aspects';
 import { joinPosix, validateSandboxPath } from './paths_and_denies.js';
 import type { SandboxError } from './policy.js';
 import { isPortBlock, type PortBlock } from './port_block.js';
@@ -57,12 +57,12 @@ export const STRIPPED_AMBIENT_ENV_PREFIXES: readonly string[] = [
   'GITHUB_TOKEN',
 ];
 
-export interface EnvEntry {
+export interface EnvEntry extends Acyclic {
   readonly key: string;
   readonly value: string;
 }
 
-export interface SandboxEnvOptions {
+export interface SandboxEnvOptions extends Acyclic {
   readonly home: string;
   readonly tmpDir: string;
   readonly xdgConfigHome?: string;
@@ -79,27 +79,71 @@ export interface SandboxEnvOptions {
   readonly extraEnv?: readonly EnvEntry[];
 }
 
-export function isStrippedAmbientEnvKey(key: string): boolean {
-  for (let i: Int32 = 0; i < (STRIPPED_AMBIENT_ENV_KEYS.length | 0); i = (i + 1) | 0) {
-    if (STRIPPED_AMBIENT_ENV_KEYS[i] === key) {
-      return true;
-    }
+/**
+ * O(1) Int32 lead-byte jump table matching `STRIPPED_AMBIENT_ENV_KEYS` and `STRIPPED_AMBIENT_ENV_PREFIXES`.
+ *
+ * @checkfree
+ */
+export function isStrippedAmbientEnvKey(key: string): NoThrow<CheckFree<Steady<boolean>>> {
+  switch (key.charCodeAt(0) | 0) {
+    case 0x41: // 'A'
+      return (
+        key === 'AWS_ACCESS_KEY_ID' ||
+        key === 'AWS_SECRET_ACCESS_KEY' ||
+        key === 'AWS_SESSION_TOKEN' ||
+        key === 'AWS_PROFILE' ||
+        key === 'ANTHROPIC_API_KEY' ||
+        key.startsWith('AWS_SECRET_')
+      );
+    case 0x42: // 'B'
+      return key === 'BUN_OPTIONS';
+    case 0x43: // 'C'
+      return (
+        key === 'CI' ||
+        key === 'COWSHED_TOKEN' ||
+        key === 'COWSHED_PORT_BASE' ||
+        key === 'COWSHED_PORT_BLOCK_SIZE' ||
+        key.startsWith('COWSHED_SECRET_')
+      );
+    case 0x44: // 'D'
+      return key.startsWith('DYLD_');
+    case 0x47: // 'G'
+      return (
+        key === 'GITHUB_ACTIONS' ||
+        key === 'GPG_AGENT_INFO' ||
+        key === 'GH_TOKEN' ||
+        key === 'GEMINI_API_KEY' ||
+        key === 'GOOGLE_API_KEY' ||
+        key === 'GIT_ATTR_NOSYSTEM' ||
+        key === 'GIT_SSH' ||
+        key === 'GIT_SSH_COMMAND' ||
+        key === 'GIT_ASKPASS' ||
+        key.startsWith('GIT_CONFIG_') ||
+        key.startsWith('GITHUB_TOKEN')
+      );
+    case 0x4c: // 'L'
+      return key === 'LD_PRELOAD' || key === 'LD_LIBRARY_PATH';
+    case 0x4e: // 'N'
+      return key === 'NPM_TOKEN' || key === 'NODE_AUTH_TOKEN' || key === 'NODE_OPTIONS';
+    case 0x4f: // 'O'
+      return key === 'OPENAI_API_KEY';
+    case 0x53: // 'S'
+      return key === 'SSH_AUTH_SOCK' || key === 'SSH_AGENT_PID' || key === 'SSH_ASKPASS';
+    default:
+      return false;
   }
-  for (let i: Int32 = 0; i < (STRIPPED_AMBIENT_ENV_PREFIXES.length | 0); i = (i + 1) | 0) {
-    if (key.startsWith(STRIPPED_AMBIENT_ENV_PREFIXES[i])) {
-      return true;
-    }
-  }
-  return false;
 }
 
-interface IndexedEnvEntry {
+interface IndexedEnvEntry extends Acyclic {
   readonly key: string;
   readonly value: string;
   readonly seq: number;
 }
 
-function compareIndexedEnv(a: IndexedEnvEntry, b: IndexedEnvEntry): Int32 {
+const ENV_SHELL_GAPS = new Int32Array([701, 301, 132, 57, 23, 10, 4, 1]);
+
+/** @checkfree */
+function compareIndexedEnv(a: IndexedEnvEntry, b: IndexedEnvEntry): CheckFree<Steady<Int32>> {
   const kc = compareStringsUtf8(a.key, b.key);
   if (kc !== 0) return kc;
   return a.seq < b.seq ? -1 : a.seq > b.seq ? 1 : 0;
@@ -109,7 +153,27 @@ function compareIndexedEnv(a: IndexedEnvEntry, b: IndexedEnvEntry): Int32 {
  * Build a deterministic, sorted, clean environment variable list for a sandboxed child.
  * Last write wins on duplicate keys; sorted in ascending UTF-8 key order (zero Map/Set).
  */
-export function buildSandboxEnv(options: SandboxEnvOptions): Result<readonly EnvEntry[], SandboxError> {
+/** @checkfree */
+function sortIndexedEnvInPlace(items: IndexedEnvEntry[]): CheckFree<Steady<void>> {
+  const n: Int32 = items.length | 0;
+  if (n <= 1) return;
+  for (let gi: Int32 = 0; gi < 8; gi = (gi + 1) | 0) {
+    const gap: Int32 = ENV_SHELL_GAPS[gi] | 0;
+    if (gap >= n) continue;
+    for (let i: Int32 = gap; i < n; i = (i + 1) | 0) {
+      const temp = items[i];
+      let j: Int32 = i;
+      while (j >= gap && compareIndexedEnv(items[(j - gap) | 0], temp) > 0) {
+        items[j] = items[(j - gap) | 0];
+        j = (j - gap) | 0;
+      }
+      items[j] = temp;
+    }
+  }
+}
+
+/** @checkfree */
+export function buildSandboxEnv(options: SandboxEnvOptions): CheckFree<Result<readonly EnvEntry[], SandboxError>> {
   const homeCheck = validateSandboxPath(options.home);
   if (!homeCheck.ok) return homeCheck;
   const tmpCheck = validateSandboxPath(options.tmpDir);
@@ -141,7 +205,7 @@ export function buildSandboxEnv(options: SandboxEnvOptions): Result<readonly Env
   if (options.inheritedEnv !== undefined) {
     for (let i: Int32 = 0; i < (options.inheritedEnv.length | 0); i = (i + 1) | 0) {
       const entry = options.inheritedEnv[i];
-      if (!isStrippedAmbientEnvKey(entry.key)) {
+      if (entry !== undefined && !isStrippedAmbientEnvKey(entry.key)) {
         put(entry.key, entry.value);
       }
     }
@@ -194,7 +258,7 @@ export function buildSandboxEnv(options: SandboxEnvOptions): Result<readonly Env
     if (extraBunOptions !== undefined) put('BUN_OPTIONS', extraBunOptions);
   }
 
-  rawEntries.sort(compareIndexedEnv);
+  sortIndexedEnvInPlace(rawEntries);
   const sorted: EnvEntry[] = [];
   const total: Int32 = rawEntries.length | 0;
   for (let i: Int32 = 0; i < total; i = (i + 1) | 0) {

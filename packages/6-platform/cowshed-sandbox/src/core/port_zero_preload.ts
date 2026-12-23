@@ -2,7 +2,7 @@
 // Embeds the exact canonical `cowshed-core/src/port_zero.cjs` verbatim.
 // 100% pure static-tier STS, zero Node I/O, zero throws, zero Map/Set.
 
-import type { Int32 } from '@scriptc/types';
+import type { CheckFree, Int32, NoThrow, Steady } from '@smoothbricks/aspects';
 import type { UnsafeLoaderPathError } from './policy.js';
 import { err, ok, type Result } from './result.js';
 
@@ -15,7 +15,8 @@ export const PORT_ZERO_PRELOAD_CJS: string =
 
 export type LoaderOptionsPair = readonly [readonly ['NODE_OPTIONS', string], readonly ['BUN_OPTIONS', string]];
 
-function isAsciiWhitespace(code: Int32): boolean {
+/** @checkfree */
+function isAsciiWhitespace(code: Int32): NoThrow<CheckFree<Steady<boolean>>> {
   return (
     code === 0x20 || code === 0x09 || code === 0x0a || code === 0x0d || code === 0x0b || code === 0x0c || code === 0xa0
   );
@@ -25,7 +26,8 @@ function isAsciiWhitespace(code: Int32): boolean {
  * Validate a preload path for `NODE_OPTIONS` / `BUN_OPTIONS`: refuses empty, whitespace,
  * single quotes, double quotes, backslashes, and NUL bytes.
  */
-export function validateLoaderPath(preloadPath: string): Result<string, UnsafeLoaderPathError> {
+/** @checkfree */
+export function validateLoaderPath(preloadPath: string): NoThrow<CheckFree<Result<string, UnsafeLoaderPathError>>> {
   const len: Int32 = preloadPath.length | 0;
   if (len === 0) {
     return err({
@@ -51,7 +53,8 @@ export function validateLoaderPath(preloadPath: string): Result<string, UnsafeLo
  * Return the one-word loader options for Node and Bun:
  * `[['NODE_OPTIONS', `--require=${path}`], ['BUN_OPTIONS', `--preload=${path}`]]`.
  */
-export function loaderOptions(preloadPath: string): Result<LoaderOptionsPair, UnsafeLoaderPathError> {
+/** @checkfree */
+export function loaderOptions(preloadPath: string): CheckFree<Result<LoaderOptionsPair, UnsafeLoaderPathError>> {
   const check = validateLoaderPath(preloadPath);
   if (!check.ok) return check;
   return ok([
@@ -61,7 +64,8 @@ export function loaderOptions(preloadPath: string): Result<LoaderOptionsPair, Un
 }
 
 /** Append a loader option to an existing `NODE_OPTIONS` / `BUN_OPTIONS` string. */
-export function appendLoaderOption(existing: string | undefined, option: string): string {
+/** @checkfree */
+export function appendLoaderOption(existing: string | undefined, option: string): NoThrow<CheckFree<string>> {
   if (existing === undefined || existing.length === 0) {
     return option;
   }

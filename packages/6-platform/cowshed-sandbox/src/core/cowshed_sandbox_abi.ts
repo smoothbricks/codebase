@@ -1,7 +1,7 @@
 // Pure zero-allocation CheckFree Scoped TypeScript ABI for `@smoothbricks/cowshed-sandbox`.
 // Strictly CheckFree + NoThrow, zero module-level mutable state, zero heap allocations.
 
-import type { Int32, NoThrow } from '@scriptc/types';
+import type { CheckFree, Int32, NoThrow, Steady } from '@smoothbricks/aspects';
 
 export const ABI_MACOS_PORT_MIN: Int32 = 32768;
 export const ABI_MACOS_PORT_MAX: Int32 = 49151;
@@ -21,7 +21,7 @@ export const ABI_ERR_CONTAINS_NUL: Int32 = -4;
  *
  * @steady @checkfree @nothrow
  */
-export function validate_port_block(base: Int32, size: Int32): NoThrow<Int32> {
+export function validate_port_block(base: Int32, size: Int32): NoThrow<CheckFree<Steady<Int32>>> {
   const b: Int32 = base | 0;
   const s: Int32 = size | 0;
   if (b < 0 || b > 65535 || s < 2 || s > 65536) {
@@ -44,7 +44,7 @@ export function validate_port_block(base: Int32, size: Int32): NoThrow<Int32> {
  *
  * @steady @checkfree @nothrow
  */
-export function validate_macos_port_block(base: Int32, size: Int32): NoThrow<Int32> {
+export function validate_macos_port_block(base: Int32, size: Int32): NoThrow<CheckFree<Steady<Int32>>> {
   const b: Int32 = base | 0;
   const s: Int32 = size | 0;
   if (validate_port_block(b, s) === 0) {
@@ -62,7 +62,7 @@ export function validate_macos_port_block(base: Int32, size: Int32): NoThrow<Int
  *
  * @steady @checkfree @nothrow
  */
-export function validate_sandbox_path_utf8(buf: Uint8Array, off: Int32, len: Int32): NoThrow<Int32> {
+export function validate_sandbox_path_utf8(buf: Uint8Array, off: Int32, len: Int32): NoThrow<CheckFree<Steady<Int32>>> {
   const o: Int32 = off | 0;
   const l: Int32 = len | 0;
   const bufLen: Int32 = buf.length | 0;
@@ -124,7 +124,7 @@ function utf8StartsWithChecked(
   pfxBuf: Uint8Array,
   pfxOff: Int32,
   pfxLen: Int32,
-): NoThrow<Int32> {
+): NoThrow<CheckFree<Steady<Int32>>> {
   const po: Int32 = pathOff | 0;
   const pl: Int32 = pathLen | 0;
   const xo: Int32 = pfxOff | 0;
@@ -174,7 +174,7 @@ export function paths_intersect_utf8(
   rightBuf: Uint8Array,
   rightOff: Int32,
   rightLen: Int32,
-): NoThrow<Int32> {
+): NoThrow<CheckFree<Steady<Int32>>> {
   const lo: Int32 = leftOff | 0;
   const ll: Int32 = leftLen | 0;
   const ro: Int32 = rightOff | 0;

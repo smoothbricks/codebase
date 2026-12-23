@@ -2,8 +2,8 @@
 // and SHA-256 workspace runtime-link naming for `@smoothbricks/cowshed-sandbox`.
 // 100% pure static-tier STS, zero Node I/O, zero throws, zero Map/Set.
 
-import type { Int32 } from '@scriptc/types';
-import { compareStringsUtf8, err, hexLower, ok, type Result, utf8Encode } from './result.js';
+import type { Acyclic, CheckFree, Int32, NoThrow, Steady } from '@smoothbricks/aspects';
+import { err, hexLower, ok, type Result, sortStringsUtf8InPlace, utf8Encode } from './result.js';
 import { sha256 } from './sha256.js';
 
 /** Machine-global CoWShed evidence & store root. */
@@ -27,14 +27,15 @@ export const HOST_SECRET_LITERALS: readonly string[] = [
   '.gradle/gradle.properties',
 ];
 
-export interface InvalidPathError {
+export interface InvalidPathError extends Acyclic {
   readonly code: 'InvalidPath';
   readonly path: string;
   readonly reason: string;
   readonly message: string;
 }
 
-export function invalidPathErr(path: string, reason: string): InvalidPathError {
+/** @checkfree */
+export function invalidPathErr(path: string, reason: string): CheckFree<InvalidPathError> {
   return {
     code: 'InvalidPath',
     path,
@@ -44,7 +45,8 @@ export function invalidPathErr(path: string, reason: string): InvalidPathError {
 }
 
 /** Join two POSIX path segments without producing duplicate slashes. */
-export function joinPosix(base: string, rel: string): string {
+/** @checkfree */
+export function joinPosix(base: string, rel: string): CheckFree<string> {
   if (base.length === 0) return rel;
   if (rel.length === 0) return base;
   const baseEndsSlash = base.charCodeAt((base.length - 1) | 0) === 0x2f;
@@ -62,7 +64,8 @@ export function joinPosix(base: string, rel: string): string {
  * Resolve `.` and `..` lexically on an absolute POSIX path.
  * Returns `null` if `path` is relative, empty, contains NUL, or traverses above `/`.
  */
-export function canonicalLexicalAbsolute(path: string): string | null {
+/** @checkfree */
+export function canonicalLexicalAbsolute(path: string): CheckFree<string | null> {
   const len: Int32 = path.length | 0;
   if (len === 0 || path.charCodeAt(0) !== 0x2f) {
     return null;
@@ -106,7 +109,8 @@ export function canonicalLexicalAbsolute(path: string): string | null {
  * True iff `path` is absolute, NUL-free, has no trailing slash (except `/`),
  * no duplicate slashes, and no `.` or `..` segments.
  */
-export function isLexicallyCanonical(path: string): boolean {
+/** @checkfree */
+export function isLexicallyCanonical(path: string): NoThrow<CheckFree<Steady<boolean>>> {
   const len: Int32 = path.length | 0;
   if (len === 0 || path.charCodeAt(0) !== 0x2f) {
     return false;
@@ -143,16 +147,39 @@ export function isLexicallyCanonical(path: string): boolean {
 /**
  * Validate a sandbox path: must be absolute, lexically canonical, and NUL-free.
  */
-export function validateSandboxPath(path: string): Result<string, InvalidPathError> {
-  if (path.length === 0 || path.charCodeAt(0) !== 0x2f) {
+/** @checkfree */
+export function validateSandboxPath(path: string): CheckFree<Result<string, InvalidPathError>> {
+  const len: Int32 = path.length | 0;
+  if (len === 0 || (path.charCodeAt(0) | 0) !== 0x2f) {
     return err(invalidPathErr(path, 'path is not absolute'));
   }
-  for (let i: Int32 = 0; i < (path.length | 0); i = (i + 1) | 0) {
-    if (path.charCodeAt(i) === 0) {
+  if (len === 1) {
+    return ok(path);
+  }
+  let nonCanonical = (path.charCodeAt((len - 1) | 0) | 0) === 0x2f;
+  let segStart: Int32 = 1;
+  for (let i: Int32 = 1; i <= len; i = (i + 1) | 0) {
+    const ch: Int32 = i < len ? path.charCodeAt(i) | 0 : 0x2f;
+    if (ch === 0) {
       return err(invalidPathErr(path, 'path contains NUL'));
     }
+    if (ch === 0x2f) {
+      const segLen: Int32 = (i - segStart) | 0;
+      if (segLen === 0) {
+        nonCanonical = true;
+      } else if (segLen === 1 && (path.charCodeAt(segStart) | 0) === 0x2e) {
+        nonCanonical = true;
+      } else if (
+        segLen === 2 &&
+        (path.charCodeAt(segStart) | 0) === 0x2e &&
+        (path.charCodeAt((segStart + 1) | 0) | 0) === 0x2e
+      ) {
+        nonCanonical = true;
+      }
+      segStart = (i + 1) | 0;
+    }
   }
-  if (!isLexicallyCanonical(path)) {
+  if (nonCanonical) {
     return err(invalidPathErr(path, 'path is not canonical'));
   }
   return ok(path);
@@ -161,7 +188,8 @@ export function validateSandboxPath(path: string): Result<string, InvalidPathErr
 /**
  * Validate a workspace-relative deny path (non-empty, relative, no `.`, no `..`, no empty segments, no NUL).
  */
-export function validateRelativeDenyPath(relative: string): Result<string, InvalidPathError> {
+/** @checkfree */
+export function validateRelativeDenyPath(relative: string): CheckFree<Result<string, InvalidPathError>> {
   const len: Int32 = relative.length | 0;
   if (len === 0 || relative.charCodeAt(0) === 0x2f || relative.charCodeAt((len - 1) | 0) === 0x2f) {
     return err(invalidPathErr(relative, 'workspace deny must be relative without traversal'));
@@ -193,7 +221,8 @@ export function validateRelativeDenyPath(relative: string): Result<string, Inval
  * Component-wise path prefix check on canonical absolute POSIX paths.
  * `/a/b` starts with `/a` and `/`, while `/ab` does NOT start with `/a`.
  */
-export function pathStartsWith(path: string, prefix: string): boolean {
+/** @checkfree */
+export function pathStartsWith(path: string, prefix: string): CheckFree<Steady<boolean>> {
   if (prefix === '/') {
     return path.length > 0 && path.charCodeAt(0) === 0x2f;
   }
@@ -211,12 +240,14 @@ export function pathStartsWith(path: string, prefix: string): boolean {
 }
 
 /** True iff `left` equals, contains, or is contained by `right` (component-wise). */
-export function pathsIntersect(left: string, right: string): boolean {
+/** @checkfree */
+export function pathsIntersect(left: string, right: string): CheckFree<Steady<boolean>> {
   return pathStartsWith(left, right) || pathStartsWith(right, left);
 }
 
 /** Strip a component-wise prefix from `path`; returns `''` if equal, relative suffix if beneath, or `null`. */
-export function stripPathPrefix(path: string, prefix: string): string | null {
+/** @checkfree */
+export function stripPathPrefix(path: string, prefix: string): CheckFree<string | null> {
   if (!pathStartsWith(path, prefix)) {
     return null;
   }
@@ -230,7 +261,8 @@ export function stripPathPrefix(path: string, prefix: string): string | null {
 }
 
 /** Return the final path component, or `null` for `/`. */
-export function pathFileName(path: string): string | null {
+/** @checkfree */
+export function pathFileName(path: string): CheckFree<string | null> {
   const len: Int32 = path.length | 0;
   if (len === 0 || (len === 1 && path.charCodeAt(0) === 0x2f)) {
     return null;
@@ -256,7 +288,8 @@ export function pathFileName(path: string): string | null {
 }
 
 /** Return parent directory of a canonical absolute POSIX path, or `null` for `/`. */
-export function pathParent(path: string): string | null {
+/** @checkfree */
+export function pathParent(path: string): CheckFree<string | null> {
   const len: Int32 = path.length | 0;
   if (len === 0 || (len === 1 && path.charCodeAt(0) === 0x2f)) {
     return null;
@@ -280,7 +313,8 @@ export function pathParent(path: string): string | null {
 /**
  * Return `[path, parent, ..., '/']` in order matching Rust's `Path::ancestors()`.
  */
-export function pathAncestors(path: string): readonly string[] {
+/** @checkfree */
+export function pathAncestors(path: string): CheckFree<readonly string[]> {
   const out: string[] = [];
   let cur: string | null = path;
   while (cur !== null) {
@@ -294,7 +328,8 @@ export function pathAncestors(path: string): readonly string[] {
  * Deduplicate and sort `paths` in strict ascending UTF-8 lexicographical order
  * (zero `new Set`, zero `new Map`).
  */
-export function dedupeSortedPaths(paths: readonly string[]): readonly string[] {
+/** @checkfree */
+export function dedupeSortedPaths(paths: readonly string[]): CheckFree<readonly string[]> {
   const count: Int32 = paths.length | 0;
   if (count === 0) {
     return [];
@@ -306,7 +341,7 @@ export function dedupeSortedPaths(paths: readonly string[]): readonly string[] {
   for (let i: Int32 = 0; i < count; i = (i + 1) | 0) {
     sorted.push(paths[i]);
   }
-  sorted.sort(compareStringsUtf8);
+  sortStringsUtf8InPlace(sorted);
   const out: string[] = [sorted[0]];
   for (let i: Int32 = 1; i < count; i = (i + 1) | 0) {
     const cur = sorted[i];
@@ -318,12 +353,14 @@ export function dedupeSortedPaths(paths: readonly string[]): readonly string[] {
 }
 
 /** Default per-user workspace mount root beneath `hostHome`. */
-export function defaultMountRoot(hostHome: string): string {
+/** @checkfree */
+export function defaultMountRoot(hostHome: string): CheckFree<string> {
   return joinPosix(hostHome, '.cowshed/mnt');
 }
 
 /** CoWShed's own controller state directories beneath `hostHome` (never shared as caches). */
-export function controllerStatePaths(hostHome: string): readonly string[] {
+/** @checkfree */
+export function controllerStatePaths(hostHome: string): CheckFree<readonly string[]> {
   return [
     joinPosix(hostHome, 'Library/Application Support/dev.cowshed'),
     joinPosix(hostHome, 'Library/Caches/dev.cowshed'),
@@ -335,11 +372,12 @@ export function controllerStatePaths(hostHome: string): readonly string[] {
  * `COWSHED_ROOT`, `mountRoot`, all `HOST_SECRET_SUBPATHS`, all `HOST_SECRET_LITERALS`,
  * plus any `additionalDenies`. Every path is validated fail-closed.
  */
+/** @checkfree */
 export function hardDenies(
   hostHome: string,
   mountRoot: string,
   additionalDenies: readonly string[] = [],
-): Result<readonly string[], InvalidPathError> {
+): CheckFree<Result<readonly string[], InvalidPathError>> {
   const homeCheck = validateSandboxPath(hostHome);
   if (!homeCheck.ok) return homeCheck;
   const mountCheck = validateSandboxPath(mountRoot);
@@ -368,7 +406,8 @@ export function hardDenies(
  * Deterministic short runtime symlink path `/tmp/cs-<12 hex>` derived from SHA-256 of
  * `workspaceMount`, matching `cowshed-core/src/sandbox.rs::workspace_runtime_link` byte-for-byte.
  */
-export function workspaceRuntimeLink(workspaceMount: string): string {
+/** @checkfree */
+export function workspaceRuntimeLink(workspaceMount: string): CheckFree<string> {
   const digest = sha256(utf8Encode(workspaceMount));
   return `/tmp/cs-${hexLower(digest, 6)}`;
 }
@@ -377,7 +416,8 @@ export function workspaceRuntimeLink(workspaceMount: string): string {
  * Mode-specific runtime symlink path: read-only jobs append `-ro` so their generic rendezvous
  * directory stays isolated from read-write jobs.
  */
-export function sandboxRuntimeLink(workspaceMount: string, mode: 'read-only' | 'read-write'): string {
+/** @checkfree */
+export function sandboxRuntimeLink(workspaceMount: string, mode: 'read-only' | 'read-write'): CheckFree<string> {
   const base = workspaceRuntimeLink(workspaceMount);
   return mode === 'read-only' ? `${base}-ro` : base;
 }

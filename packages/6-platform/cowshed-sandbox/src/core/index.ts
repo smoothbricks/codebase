@@ -122,7 +122,18 @@ export {
   PORT_ZERO_PRELOAD_NAME,
   validateLoaderPath,
 } from './port_zero_preload.js';
-export { compareStringsUtf8, compareUtf8Bytes, err, hexLower, ok, type Result, utf8Encode } from './result.js';
+export {
+  compareStringsUtf8,
+  compareUtf8Bytes,
+  type ErrResult,
+  err,
+  hexLower,
+  type OkResult,
+  ok,
+  type Result,
+  sortStringsUtf8InPlace,
+  utf8Encode,
+} from './result.js';
 export {
   BUILD_VOLUME_PARAM,
   FIXTURE_PARENT,

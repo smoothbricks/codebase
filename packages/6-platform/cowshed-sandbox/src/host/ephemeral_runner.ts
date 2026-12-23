@@ -8,7 +8,7 @@ import { randomBytes } from 'node:crypto';
 import { chmodSync, mkdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
-import type { Int32 } from '@scriptc/types';
+import type { Acyclic, CheckFree, Int32, NoThrow } from '@smoothbricks/aspects';
 import { buildSandboxEnv, type EnvEntry } from '../core/environment_plan.js';
 import { compileLinuxProfile, serializeLinuxProfile } from '../core/landlock_linux.js';
 import { COWSHED_ROOT, defaultMountRoot, pathsIntersect } from '../core/paths_and_denies.js';
@@ -34,7 +34,7 @@ export type EphemeralSandboxError =
   | { readonly code: 'HostIoFailed'; readonly path: string; readonly message: string }
   | { readonly code: 'UnsupportedPlatform'; readonly platform: string; readonly message: string };
 
-export interface EphemeralTaskSandboxOptions {
+export interface EphemeralTaskSandboxOptions extends Acyclic {
   /** Base directory where `cs-sbx-<id>/` will be created (defaults to `os.tmpdir()`, or `/tmp` if inside `/private/cowshed`). */
   readonly sandboxBaseDir?: string;
   /** Optional explicit task id suffix (defaults to 8 random hex chars). */
@@ -99,7 +99,8 @@ export interface EphemeralTaskSandbox {
   cleanup(): Promise<void>;
 }
 
-export function envEntriesToObject(entries: readonly EnvEntry[]): Record<string, string> {
+/** @checkfree */
+export function envEntriesToObject(entries: readonly EnvEntry[]): NoThrow<CheckFree<Record<string, string>>> {
   const out: Record<string, string> = {};
   for (let i: Int32 = 0; i < (entries.length | 0); i = (i + 1) | 0) {
     const entry = entries[i];
@@ -342,7 +343,7 @@ export interface RunInCowshedSandboxOptions extends EphemeralTaskSandboxOptions 
   readonly sandbox?: EphemeralTaskSandbox;
 }
 
-export interface SandboxRunOutput {
+export interface SandboxRunOutput extends Acyclic {
   readonly exitCode: number | null;
   readonly signal: NodeJS.Signals | null;
   readonly stdout: string;

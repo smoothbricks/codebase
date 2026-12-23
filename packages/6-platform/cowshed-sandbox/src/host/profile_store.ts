@@ -3,16 +3,17 @@
 
 import { chmodSync, mkdirSync, renameSync, statSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import type { Acyclic } from '@smoothbricks/aspects';
 import { err, hexLower, ok, type Result, utf8Encode } from '../core/result.js';
 import { sha256 } from '../core/sha256.js';
 
-export interface ProfileStoreError {
+export interface ProfileStoreError extends Acyclic {
   readonly code: 'ProfileWriteFailed';
   readonly path: string;
   readonly message: string;
 }
 
-export interface StoredProfileFile {
+export interface StoredProfileFile extends Acyclic {
   readonly path: string;
   readonly digestHex: string;
 }

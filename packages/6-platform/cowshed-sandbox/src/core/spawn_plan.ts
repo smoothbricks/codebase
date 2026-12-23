@@ -2,7 +2,7 @@
 // Mirrors `cowshed-core/src/sandbox.rs` (`Launcher::launch_arguments`).
 // 100% pure static-tier STS, zero Node I/O, zero throws, zero Map/Set.
 
-import type { Int32 } from '@scriptc/types';
+import type { Acyclic, CheckFree, Int32 } from '@smoothbricks/aspects';
 import { invalidPathErr, pathParent, validateSandboxPath } from './paths_and_denies.js';
 import type { SandboxError } from './policy.js';
 import { err, ok, type Result } from './result.js';
@@ -13,7 +13,7 @@ export const LINUX_SANDBOX_EXEC_NAME = 'cowshed-sandbox-exec';
 
 export type SandboxPlatform = 'darwin' | 'linux';
 
-export interface SpawnPlanOptions {
+export interface SpawnPlanOptions extends Acyclic {
   readonly platform: SandboxPlatform;
   readonly profilePath: string;
   readonly program: string;
@@ -26,7 +26,7 @@ export interface SpawnPlanOptions {
   readonly linuxLauncherVerb?: string;
 }
 
-export interface SpawnPlan {
+export interface SpawnPlan extends Acyclic {
   readonly program: string;
   readonly args: readonly string[];
 }
@@ -34,7 +34,8 @@ export interface SpawnPlan {
 /**
  * Build the exact launcher program + argv wrapping `[program, ...args]` under `profilePath`.
  */
-export function buildSpawnPlan(options: SpawnPlanOptions): Result<SpawnPlan, SandboxError> {
+/** @checkfree */
+export function buildSpawnPlan(options: SpawnPlanOptions): CheckFree<Result<SpawnPlan, SandboxError>> {
   const profileCheck = validateSandboxPath(options.profilePath);
   if (!profileCheck.ok) return profileCheck;
 

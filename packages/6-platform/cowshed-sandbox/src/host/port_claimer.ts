@@ -4,6 +4,7 @@
 // processes can bind them via `port-zero.cjs` / `COWSHED_PORT_BASE`.
 
 import { createServer, type Server } from 'node:net';
+import type { Acyclic } from '@smoothbricks/aspects';
 import {
   macosPortBlockCandidates,
   NEW_PORT_BLOCK_SIZE,
@@ -14,7 +15,7 @@ import {
 } from '../core/port_block.js';
 import { err, ok, type Result } from '../core/result.js';
 
-export interface PortClaimError {
+export interface PortClaimError extends Acyclic {
   readonly code: 'PortBlocksExhausted' | 'PortBindFailed';
   readonly message: string;
   readonly port?: number;
@@ -26,7 +27,7 @@ export interface ClaimedPortBlock {
   release(): Promise<void>;
 }
 
-export interface ClaimPortBlockOptions {
+export interface ClaimPortBlockOptions extends Acyclic {
   /** Power-of-two block size (default `NEW_PORT_BLOCK_SIZE = 64`). */
   readonly size?: number;
   /** Scan from highest candidate down (defaults to `true` for `'fixture'`, `false` for `'host'`). */

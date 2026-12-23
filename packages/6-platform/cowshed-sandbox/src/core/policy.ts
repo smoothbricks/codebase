@@ -2,7 +2,7 @@
 // Mirrors `cowshed-core/src/sandbox.rs`.
 // 100% pure static-tier STS, zero Node I/O, zero throws, zero Map/Set.
 
-import type { Int32 } from '@scriptc/types';
+import type { Acyclic, CheckFree, Int32, NoThrow, Steady } from '@smoothbricks/aspects';
 import {
   controllerStatePaths,
   COWSHED_ROOT,
@@ -26,28 +26,28 @@ export type GrantAccess = 'read-metadata' | 'read' | 'read-write';
 
 export type GrantScope = 'literal' | 'subtree';
 
-export interface CapabilityGrant {
+export interface CapabilityGrant extends Acyclic {
   readonly path: string;
   readonly scope: GrantScope;
   readonly access: GrantAccess;
 }
 
-export interface SharedCacheGrant {
+export interface SharedCacheGrant extends Acyclic {
   readonly path: string;
   readonly access: GrantAccess;
 }
 
-export interface EgressGrant {
+export interface EgressGrant extends Acyclic {
   readonly host: string;
   readonly ports: readonly number[];
 }
 
-export interface ShedLink {
+export interface ShedLink extends Acyclic {
   readonly link: string;
   readonly target: string;
 }
 
-export interface SandboxGrants {
+export interface SandboxGrants extends Acyclic {
   readonly read: readonly string[];
   readonly write: readonly string[];
   /** Workspace-relative paths no job may write. */
@@ -60,7 +60,7 @@ export interface SandboxGrants {
   readonly loopbackAny: boolean;
 }
 
-export interface SandboxConfig {
+export interface SandboxConfig extends Acyclic {
   readonly home: string;
   /** Host-configured root containing every project workspace mount tree. */
   readonly mountRoot: string;
@@ -88,14 +88,14 @@ export interface SandboxConfig {
   readonly gitDeveloperDirResolved?: string;
 }
 
-export interface GrantIntersectsDenyError {
+export interface GrantIntersectsDenyError extends Acyclic {
   readonly code: 'GrantIntersectsDeny';
   readonly grant: string;
   readonly deny: string;
   readonly message: string;
 }
 
-export interface UnsafeLoaderPathError {
+export interface UnsafeLoaderPathError extends Acyclic {
   readonly code: 'UnsafeLoaderPath';
   readonly path: string;
   readonly message: string;
@@ -103,7 +103,8 @@ export interface UnsafeLoaderPathError {
 
 export type SandboxError = InvalidPortBlockError | InvalidPathError | GrantIntersectsDenyError | UnsafeLoaderPathError;
 
-export function grantIntersectsDenyErr(grant: string, deny: string): GrantIntersectsDenyError {
+/** @checkfree */
+export function grantIntersectsDenyErr(grant: string, deny: string): CheckFree<GrantIntersectsDenyError> {
   return {
     code: 'GrantIntersectsDeny',
     grant,
@@ -113,7 +114,7 @@ export function grantIntersectsDenyErr(grant: string, deny: string): GrantInters
 }
 
 /** Validated and normalized policy consumed by both the macOS SBPL and Linux Landlock compilers. */
-export interface ProfilePolicy {
+export interface ProfilePolicy extends Acyclic {
   readonly config: SandboxConfig;
   readonly role: SandboxProfileRole;
   readonly hardDenies: readonly string[];
@@ -122,7 +123,8 @@ export interface ProfilePolicy {
   readonly sockets: readonly string[];
 }
 
-export function createEmptyGrants(loopbackAny = false): SandboxGrants {
+/** @checkfree */
+export function createEmptyGrants(loopbackAny = false): NoThrow<CheckFree<SandboxGrants>> {
   return {
     read: [],
     write: [],
@@ -134,7 +136,8 @@ export function createEmptyGrants(loopbackAny = false): SandboxGrants {
 }
 
 /** Current port block (if any) followed by every retained port block. */
-export function heldPortBlocks(config: SandboxConfig): readonly PortBlock[] {
+/** @checkfree */
+export function heldPortBlocks(config: SandboxConfig): CheckFree<readonly PortBlock[]> {
   const out: PortBlock[] = [];
   if (config.portBlock !== undefined) {
     out.push(config.portBlock);
@@ -148,7 +151,8 @@ export function heldPortBlocks(config: SandboxConfig): readonly PortBlock[] {
   return out;
 }
 
-function validateAndNormalizePaths(paths: readonly string[]): Result<readonly string[], InvalidPathError> {
+/** @checkfree */
+function validateAndNormalizePaths(paths: readonly string[]): CheckFree<Result<readonly string[], InvalidPathError>> {
   for (let i: Int32 = 0; i < (paths.length | 0); i = (i + 1) | 0) {
     const check = validateSandboxPath(paths[i]);
     if (!check.ok) return check;
@@ -156,7 +160,8 @@ function validateAndNormalizePaths(paths: readonly string[]): Result<readonly st
   return ok(dedupeSortedPaths(paths));
 }
 
-function listContains(items: readonly string[], needle: string): boolean {
+/** @checkfree */
+function listContains(items: readonly string[], needle: string): CheckFree<Steady<boolean>> {
   for (let i: Int32 = 0; i < (items.length | 0); i = (i + 1) | 0) {
     if (items[i] === needle) return true;
   }
@@ -167,10 +172,11 @@ function listContains(items: readonly string[], needle: string): boolean {
  * Validate every path, port block, workspace-relative deny, and grant/deny intersection boundary
  * fail-closed, returning the normalized `ProfilePolicy`.
  */
+/** @checkfree */
 export function buildProfilePolicy(
   config: SandboxConfig,
   role: SandboxProfileRole = 'executed-child',
-): Result<ProfilePolicy, SandboxError> {
+): CheckFree<Result<ProfilePolicy, SandboxError>> {
   const homeCheck = validateSandboxPath(config.home);
   if (!homeCheck.ok) return homeCheck;
   const mountRootCheck = validateSandboxPath(config.mountRoot);
@@ -355,6 +361,7 @@ export function buildProfilePolicy(
 }
 
 /** Validate `SandboxConfig` for an executed child (fail-closed). */
-export function validateSandboxConfig(config: SandboxConfig): Result<ProfilePolicy, SandboxError> {
+/** @checkfree */
+export function validateSandboxConfig(config: SandboxConfig): CheckFree<Result<ProfilePolicy, SandboxError>> {
   return buildProfilePolicy(config, 'executed-child');
 }

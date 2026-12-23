@@ -2,7 +2,7 @@
 // Mirrors `cowshed-gateway-types/src/session.rs` and `cowshed-core/src/metadata.rs`.
 // 100% pure static-tier STS, zero throws, zero Map/Set.
 
-import type { Int32, NoThrow } from '@scriptc/types';
+import type { Acyclic, CheckFree, Int32, NoThrow, Steady } from '@smoothbricks/aspects';
 import { err, ok, type Result } from './result.js';
 
 /** Start of the macOS workspace port range (below the 49152..=65535 kernel ephemeral range). */
@@ -27,12 +27,12 @@ export const LINUX_CONNECTOR_PORT: Int32 = 7644;
 export type PortAllocation = 'host' | 'fixture';
 
 /** Contiguous power-of-two aligned port block `[base, base + size - 1]`. */
-export interface PortBlock {
+export interface PortBlock extends Acyclic {
   readonly base: number;
   readonly size: number;
 }
 
-export interface InvalidPortBlockError {
+export interface InvalidPortBlockError extends Acyclic {
   readonly code: 'InvalidPortBlock';
   readonly base: number;
   readonly size: number;
@@ -43,7 +43,8 @@ export interface InvalidPortBlockError {
  * Count trailing zero bits in a 32-bit integer (returns `0..32`).
  * Lowers directly to hardware `rbit+clz` / `tzcnt`.
  */
-export function ctz32(x: Int32): NoThrow<Int32> {
+/** @checkfree */
+export function ctz32(x: Int32): NoThrow<CheckFree<Steady<Int32>>> {
   const u: Int32 = x | 0;
   if (u === 0) {
     return 32;
@@ -55,7 +56,8 @@ export function ctz32(x: Int32): NoThrow<Int32> {
  * A port block is `size` contiguous ports from `base`, where `size` is a power of two >= 2,
  * `base` is aligned to `size`, and `base + size - 1 <= 65535`.
  */
-export function isPortBlock(base: number, size: number): boolean {
+/** @checkfree */
+export function isPortBlock(base: number, size: number): NoThrow<CheckFree<Steady<boolean>>> {
   if (!Number.isInteger(base) || !Number.isInteger(size)) {
     return false;
   }
@@ -74,7 +76,8 @@ export function isPortBlock(base: number, size: number): boolean {
 }
 
 /** A macOS workspace port block additionally lies inside `MACOS_PORT_MIN..=MACOS_PORT_MAX`. */
-export function isMacosPortBlock(base: number, size: number): boolean {
+/** @checkfree */
+export function isMacosPortBlock(base: number, size: number): NoThrow<CheckFree<Steady<boolean>>> {
   if (!isPortBlock(base, size)) {
     return false;
   }
@@ -83,7 +86,11 @@ export function isMacosPortBlock(base: number, size: number): boolean {
   return b >= MACOS_PORT_MIN && ((b + s - 1) | 0) <= MACOS_PORT_MAX;
 }
 
-export function createPortBlock(base: number, size: number): Result<PortBlock, InvalidPortBlockError> {
+/** @checkfree */
+export function createPortBlock(
+  base: number,
+  size: number,
+): NoThrow<CheckFree<Result<PortBlock, InvalidPortBlockError>>> {
   if (!isPortBlock(base, size)) {
     return err({
       code: 'InvalidPortBlock',
@@ -95,23 +102,31 @@ export function createPortBlock(base: number, size: number): Result<PortBlock, I
   return ok({ base: base | 0, size: size | 0 });
 }
 
-export function portBlockLast(block: PortBlock): Int32 {
+/** @checkfree */
+export function portBlockLast(block: PortBlock): NoThrow<CheckFree<Steady<Int32>>> {
   return (block.base + block.size - 1) | 0;
 }
 
-export function portBlockOverlaps(left: PortBlock, right: PortBlock): boolean {
+/** @checkfree */
+export function portBlockOverlaps(left: PortBlock, right: PortBlock): NoThrow<CheckFree<Steady<boolean>>> {
   return left.base <= portBlockLast(right) && right.base <= portBlockLast(left);
 }
 
-export function portAllocationStart(allocation: PortAllocation): NoThrow<Int32> {
+/** @checkfree */
+export function portAllocationStart(allocation: PortAllocation): NoThrow<CheckFree<Steady<Int32>>> {
   return allocation === 'host' ? MACOS_PORT_MIN : MACOS_FIXTURE_PORT_MIN;
 }
 
-export function portAllocationEnd(allocation: PortAllocation): NoThrow<Int32> {
+/** @checkfree */
+export function portAllocationEnd(allocation: PortAllocation): NoThrow<CheckFree<Steady<Int32>>> {
   return allocation === 'host' ? (MACOS_FIXTURE_PORT_MIN - 1) | 0 : MACOS_PORT_MAX;
 }
 
-export function portAllocationContains(allocation: PortAllocation, block: PortBlock): boolean {
+/** @checkfree */
+export function portAllocationContains(
+  allocation: PortAllocation,
+  block: PortBlock,
+): NoThrow<CheckFree<Steady<boolean>>> {
   if (!isMacosPortBlock(block.base, block.size)) {
     return false;
   }
@@ -120,7 +135,8 @@ export function portAllocationContains(allocation: PortAllocation, block: PortBl
   return block.base >= start && portBlockLast(block) <= end;
 }
 
-export function portBlockPorts(block: PortBlock): Result<readonly number[], InvalidPortBlockError> {
+/** @checkfree */
+export function portBlockPorts(block: PortBlock): CheckFree<Result<readonly number[], InvalidPortBlockError>> {
   if (!isPortBlock(block.base, block.size)) {
     return err({
       code: 'InvalidPortBlock',
@@ -141,10 +157,11 @@ export function portBlockPorts(block: PortBlock): Result<readonly number[], Inva
  * Every aligned block of `size` (default `NEW_PORT_BLOCK_SIZE = 64`) in the macOS allocation partition,
  * ordered lowest-base first.
  */
+/** @checkfree */
 export function macosPortBlockCandidates(
   allocation: PortAllocation,
   size: number = NEW_PORT_BLOCK_SIZE,
-): readonly PortBlock[] {
+): CheckFree<readonly PortBlock[]> {
   const start: Int32 = portAllocationStart(allocation);
   const end: Int32 = portAllocationEnd(allocation);
   const s: Int32 = size | 0;
@@ -177,12 +194,14 @@ export class PortBlockBitset {
   }
 
   /** Number of currently occupied slots. */
-  occupiedCount(): NoThrow<Int32> {
+  /** @checkfree */
+  occupiedCount(): NoThrow<CheckFree<Steady<Int32>>> {
     return this.occupied;
   }
 
   /** True if `slot` is in bounds and currently marked occupied. */
-  isOccupied(slot: number): NoThrow<boolean> {
+  /** @checkfree */
+  isOccupied(slot: number): NoThrow<CheckFree<Steady<boolean>>> {
     const s: Int32 = slot | 0;
     if (s < 0 || s >= this.capacity) {
       return false;
@@ -193,7 +212,8 @@ export class PortBlockBitset {
   }
 
   /** Mark `slot` as occupied. Returns `true` if it transitioned from free -> occupied. */
-  markOccupied(slot: number): NoThrow<boolean> {
+  /** @checkfree */
+  markOccupied(slot: number): NoThrow<CheckFree<Steady<boolean>>> {
     const s: Int32 = slot | 0;
     if (s < 0 || s >= this.capacity) {
       return false;
@@ -210,7 +230,8 @@ export class PortBlockBitset {
   }
 
   /** Release `slot`. Returns `true` if it transitioned from occupied -> free. */
-  release(slot: number): NoThrow<boolean> {
+  /** @checkfree */
+  release(slot: number): NoThrow<CheckFree<Steady<boolean>>> {
     const s: Int32 = slot | 0;
     if (s < 0 || s >= this.capacity) {
       return false;
@@ -230,7 +251,8 @@ export class PortBlockBitset {
    * Find the lowest-index free slot using `ctz32` on the inverted occupancy word, mark it occupied,
    * and return its slot index, or `-1` if all slots are occupied.
    */
-  allocateFirstFree(): NoThrow<Int32> {
+  /** @checkfree */
+  allocateFirstFree(): NoThrow<CheckFree<Steady<Int32>>> {
     const wordCount: Int32 = this.words.length | 0;
     for (let w: Int32 = 0; w < wordCount; w = (w + 1) | 0) {
       const occ: Int32 = this.words[w] | 0;
@@ -257,7 +279,8 @@ export class PortBlockBitset {
    * Find the highest-index free slot (scanning words from the top down), mark it occupied,
    * and return its slot index, or `-1` if all slots are occupied.
    */
-  allocateLastFree(): NoThrow<Int32> {
+  /** @checkfree */
+  allocateLastFree(): NoThrow<CheckFree<Steady<Int32>>> {
     const wordCount: Int32 = this.words.length | 0;
     for (let w: Int32 = (wordCount - 1) | 0; w >= 0; w = (w - 1) | 0) {
       const occ: Int32 = this.words[w] | 0;
@@ -281,7 +304,8 @@ export class PortBlockBitset {
   }
 
   /** Clear all occupancy bits. */
-  clear(): NoThrow<void> {
+  /** @checkfree */
+  clear(): NoThrow<CheckFree<Steady<void>>> {
     const wordCount: Int32 = this.words.length | 0;
     for (let w: Int32 = 0; w < wordCount; w = (w + 1) | 0) {
       this.words[w] = 0;

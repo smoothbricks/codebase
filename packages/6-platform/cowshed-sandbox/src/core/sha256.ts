@@ -1,9 +1,8 @@
 // Pure static-tier STS FIPS 180-4 SHA-256 for `@smoothbricks/cowshed-sandbox`.
-// Matches `cowshed-core`'s `Sha256Digest::compute` byte-for-byte for runtime links
-// (`/tmp/cs-<12 hex>`) and content-addressed `<sha256>.sb` profile files.
+// Streams full 64-byte blocks directly from `input` without copying the entire payload.
 // Zero Node I/O, zero throws, zero Map/Set.
 
-import type { Int32 } from '@scriptc/types';
+import type { CheckFree, Int32, NoThrow, Steady } from '@smoothbricks/aspects';
 
 const K = new Int32Array([
   0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5, 0xd807aa98,
@@ -16,32 +15,38 @@ const K = new Int32Array([
   0xc67178f2,
 ]);
 
-function rotr(x: Int32, n: Int32): Int32 {
+/** @checkfree */
+function rotr(x: Int32, n: Int32): NoThrow<CheckFree<Steady<Int32>>> {
   return (x >>> n) | (x << (32 - n)) | 0;
+}
+
+/** @checkfree */
+function writeWordBe(out: Uint8Array, base: Int32, word: Int32): NoThrow<CheckFree<Steady<void>>> {
+  out[base] = (word >>> 24) & 0xff;
+  out[(base + 1) | 0] = (word >>> 16) & 0xff;
+  out[(base + 2) | 0] = (word >>> 8) & 0xff;
+  out[(base + 3) | 0] = word & 0xff;
 }
 
 /**
  * Compute the 32-byte SHA-256 digest of `input`.
+ *
+ * @checkfree
  */
-export function sha256(input: Uint8Array): Uint8Array {
+export function sha256(input: Uint8Array): CheckFree<Uint8Array> {
   const len: Int32 = input.length | 0;
-  // Padded length is a multiple of 64 bytes with room for 0x80 and 8-byte big-endian bit length.
-  const paddedLen: Int32 = ((((len + 9 + 63) | 0) >> 6) << 6) | 0;
-  const padded = new Uint8Array(paddedLen);
-  for (let i: Int32 = 0; i < len; i = (i + 1) | 0) {
-    padded[i] = input[i];
+  const fullEnd: Int32 = (len & ~63) | 0;
+  const rem: Int32 = (len - fullEnd) | 0;
+  const tailLen: Int32 = rem < 56 ? 64 : 128;
+  const tail = new Uint8Array(tailLen);
+  for (let i: Int32 = 0; i < rem; i = (i + 1) | 0) {
+    tail[i] = input[(fullEnd + i) | 0];
   }
-  padded[len] = 0x80;
+  tail[rem] = 0x80;
   const bitLenHi: Int32 = (len >>> 29) | 0;
   const bitLenLo: Int32 = (len << 3) | 0;
-  padded[(paddedLen - 8) | 0] = (bitLenHi >>> 24) & 0xff;
-  padded[(paddedLen - 7) | 0] = (bitLenHi >>> 16) & 0xff;
-  padded[(paddedLen - 6) | 0] = (bitLenHi >>> 8) & 0xff;
-  padded[(paddedLen - 5) | 0] = bitLenHi & 0xff;
-  padded[(paddedLen - 4) | 0] = (bitLenLo >>> 24) & 0xff;
-  padded[(paddedLen - 3) | 0] = (bitLenLo >>> 16) & 0xff;
-  padded[(paddedLen - 2) | 0] = (bitLenLo >>> 8) & 0xff;
-  padded[(paddedLen - 1) | 0] = bitLenLo & 0xff;
+  writeWordBe(tail, (tailLen - 8) | 0, bitLenHi);
+  writeWordBe(tail, (tailLen - 4) | 0, bitLenLo);
 
   let h0: Int32 = 0x6a09e667 | 0;
   let h1: Int32 = 0xbb67ae85 | 0;
@@ -53,10 +58,14 @@ export function sha256(input: Uint8Array): Uint8Array {
   let h7: Int32 = 0x5be0cd19 | 0;
 
   const w = new Int32Array(64);
-  for (let off: Int32 = 0; off < paddedLen; off = (off + 64) | 0) {
+  const totalBlocks: Int32 = ((fullEnd >> 6) + (tailLen >> 6)) | 0;
+  for (let blk: Int32 = 0; blk < totalBlocks; blk = (blk + 1) | 0) {
+    const inFull = ((blk << 6) | 0) < fullEnd;
+    const src = inFull ? input : tail;
+    const off: Int32 = inFull ? (blk << 6) | 0 : ((blk << 6) - fullEnd) | 0;
     for (let i: Int32 = 0; i < 16; i = (i + 1) | 0) {
       const j: Int32 = (off + (i << 2)) | 0;
-      w[i] = (padded[j] << 24) | (padded[(j + 1) | 0] << 16) | (padded[(j + 2) | 0] << 8) | padded[(j + 3) | 0] | 0;
+      w[i] = (src[j] << 24) | (src[(j + 1) | 0] << 16) | (src[(j + 2) | 0] << 8) | src[(j + 3) | 0] | 0;
     }
     for (let i: Int32 = 16; i < 64; i = (i + 1) | 0) {
       const w15: Int32 = w[(i - 15) | 0] | 0;
@@ -104,14 +113,13 @@ export function sha256(input: Uint8Array): Uint8Array {
   }
 
   const out = new Uint8Array(32);
-  const words = new Int32Array([h0, h1, h2, h3, h4, h5, h6, h7]);
-  for (let i: Int32 = 0; i < 8; i = (i + 1) | 0) {
-    const word: Int32 = words[i] | 0;
-    const base: Int32 = (i << 2) | 0;
-    out[base] = (word >>> 24) & 0xff;
-    out[(base + 1) | 0] = (word >>> 16) & 0xff;
-    out[(base + 2) | 0] = (word >>> 8) & 0xff;
-    out[(base + 3) | 0] = word & 0xff;
-  }
+  writeWordBe(out, 0, h0);
+  writeWordBe(out, 4, h1);
+  writeWordBe(out, 8, h2);
+  writeWordBe(out, 12, h3);
+  writeWordBe(out, 16, h4);
+  writeWordBe(out, 20, h5);
+  writeWordBe(out, 24, h6);
+  writeWordBe(out, 28, h7);
   return out;
 }

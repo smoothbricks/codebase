@@ -426,7 +426,7 @@
       "name": "@smoothbricks/cowshed-sandbox",
       "version": "0.0.1",
       "dependencies": {
-        "@scriptc/types": "^0.4.17",
+        "@smoothbricks/aspects": "workspace:*",
       },
       "devDependencies": {
         "@types/node": "catalog:",
