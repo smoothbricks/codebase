@@ -52,7 +52,9 @@ export function createThreadSpanView<T extends LogSchema>(args: ThreadSpanViewAr
  * @establish Verifies the registered `THREAD_SPAN_VIEW` cross-realm prototype brand.
  */
 export function isThreadSpanView<V>(value: V): value is V & ThreadSpanView {
-  return value instanceof ThreadSpanView || Reflect.get(Object(value), THREAD_SPAN_VIEW) === true;
+  if (value instanceof ThreadSpanView) return true;
+  const target = Object(value);
+  return THREAD_SPAN_VIEW in target && Reflect.get(target, THREAD_SPAN_VIEW) === true;
 }
 
 export function requireThreadSpanView(value: AnySpanBuffer): ThreadSpanView {

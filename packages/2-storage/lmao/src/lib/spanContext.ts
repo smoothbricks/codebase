@@ -1,17 +1,12 @@
 /**
  * SpanContext - Context provided to op functions during span execution
  *
- * Per specs/lmao/01c_context_flow_and_op_wrappers.md and specs/lmao/01l_op_context_pattern.md:
- * - SpanContext combines built-in properties with user-extensible Extra
- * - Uses capability-specialized classes and frozen CallsitePlan dispatch
- * - Child spans inherit scoped attributes from parents
- *
- * Arity-specialized execution helpers and shared prototype base live in `./span-context/`:
+ * Arity-specialized execution helpers, layout cache, and shared prototype base live in `./span-context/`:
  * - `base-class.ts`: shared prototype `SpanContextBase` (`spanAuto0..8`, `spanSync0`, `span0..8`, getters)
+ * - `layout-cache.ts`: 1-slot MRU `(capabilities, keysRef)` layout cache & sorted-key canonicalizer
  * - `lifecycle.ts`: fixed-row span-start / span-retry / span-end writers
  * - `retry.ts`: retry trigger classification and backoff calculation
- * - `auto-execution.ts`: sync-first `spanAuto0..spanAuto8` execution
- * - `async-execution.ts`: `spanSync0` and sync-first `span0..span8` Promise execution
+ * - `auto-execution.ts` & `async-execution.ts`: sync-first execution loops
  */
 
 import type { TagWriter, WriterState } from './codegen/fixedPositionWriterGenerator.js';
@@ -51,16 +46,18 @@ import {
   runSpanSync0,
 } from './span-context/async-execution.js';
 import { SPAN_CONTEXT_MARKER, SpanContextBase, type SpanContextExecutionMethods } from './span-context/base-class.js';
+import {
+  createLayoutCacheEntry,
+  type LayoutCacheEntry,
+  lookupCachedLayout,
+  storeCachedLayout,
+} from './span-context/layout-cache.js';
 import { writeSpanEndBuffer, writeSpanStartBuffer } from './span-context/lifecycle.js';
 import { extractSpanIdentity } from './traceId.js';
 import type { LogBinding, SpanBuffer } from './types.js';
 import { isThreadSpanView } from './wasm/threadSpanView.js';
 
 export { SPAN_CONTEXT_MARKER };
-
-// =============================================================================
-// Type Exports
-// =============================================================================
 
 //#region smoo/lmao!n/codegen-spanlogger.ff
 export type SpanLoggerInternal<T extends LogSchema> = SpanLoggerImpl<T> & {
@@ -75,8 +72,8 @@ type SpanDispatchFn<Ctx extends OpContext, Args extends unknown[] = unknown[], S
 ) => Result<S, E> | Promise<Result<S, E>>;
 
 function isOpLike(value: unknown): value is Op<OpContext, unknown[], unknown, unknown> {
-  if (typeof value !== 'object' || value === null) return false;
   if (value instanceof Op) return true;
+  if (typeof value !== 'object' || value === null) return false;
   return (
     'fn' in value &&
     typeof value.fn === 'function' &&
@@ -92,7 +89,6 @@ function isOpLike(value: unknown): value is Op<OpContext, unknown[], unknown, un
 function isOpInstance<Ctx extends OpContext, S = unknown, E = unknown>(
   value: unknown,
 ): value is Op<Ctx, unknown[], S, E> {
-  if (typeof value !== 'object' || value === null) return false;
   return value instanceof Op || isOpLike(value);
 }
 
@@ -136,44 +132,42 @@ function createBoundSpanFn<Ctx extends OpContext>(host: SpanContextInstance<Ctx>
     _arg11?: unknown,
   ): Promise<Result<unknown, unknown>> {
     const len = arguments.length;
-    // Fast register paths for the dominant 0..2-arg Op and inline-fn callsites (zero arguments[] indexing)
     if (typeof nameOrLine === 'string') {
-      if (isOpInstance<Ctx>(_arg1)) {
-        const plan = _arg1.callsitePlan;
-        const rawCtx = plan.newCtx0(host);
-        const childCtx = rawCtx === host ? host : ensureContextCarrier(rawCtx, host);
-        if (len === 2) return runSpan0(host, 0, nameOrLine, childCtx, plan, _arg1.fn);
-        if (len === 3) return runSpan1(host, 0, nameOrLine, childCtx, plan, _arg1.fn, _arg2);
-        if (len === 4) return runSpan2(host, 0, nameOrLine, childCtx, plan, _arg1.fn, _arg2, _arg3);
-      } else if (isSpanDispatchFn<Ctx>(_arg1)) {
+      if (isSpanDispatchFn<Ctx>(_arg1)) {
         const plan = host._physicalLayoutPlan;
         const rawCtx = plan.newCtx0(host);
         const childCtx = rawCtx === host ? host : ensureContextCarrier(rawCtx, host);
         if (len === 2) return runSpan0(host, 0, nameOrLine, childCtx, plan, _arg1);
         if (len === 3) return runSpan1(host, 0, nameOrLine, childCtx, plan, _arg1, _arg2);
         if (len === 4) return runSpan2(host, 0, nameOrLine, childCtx, plan, _arg1, _arg2, _arg3);
-      }
-    } else if (typeof nameOrLine === 'number' && typeof _arg1 === 'string') {
-      if (isOpInstance<Ctx>(_arg2)) {
-        const plan = _arg2.callsitePlan;
+      } else if (isOpInstance<Ctx>(_arg1)) {
+        const plan = _arg1.callsitePlan;
         const rawCtx = plan.newCtx0(host);
         const childCtx = rawCtx === host ? host : ensureContextCarrier(rawCtx, host);
-        if (len === 3) return runSpan0(host, nameOrLine, _arg1, childCtx, plan, _arg2.fn);
-        if (len === 4) return runSpan1(host, nameOrLine, _arg1, childCtx, plan, _arg2.fn, _arg3);
-        if (len === 5) return runSpan2(host, nameOrLine, _arg1, childCtx, plan, _arg2.fn, _arg3, _arg4);
-      } else if (isSpanDispatchFn<Ctx>(_arg2)) {
+        if (len === 2) return runSpan0(host, 0, nameOrLine, childCtx, plan, _arg1.fn);
+        if (len === 3) return runSpan1(host, 0, nameOrLine, childCtx, plan, _arg1.fn, _arg2);
+        if (len === 4) return runSpan2(host, 0, nameOrLine, childCtx, plan, _arg1.fn, _arg2, _arg3);
+      }
+    } else if (typeof nameOrLine === 'number' && typeof _arg1 === 'string') {
+      if (isSpanDispatchFn<Ctx>(_arg2)) {
         const plan = host._physicalLayoutPlan;
         const rawCtx = plan.newCtx0(host);
         const childCtx = rawCtx === host ? host : ensureContextCarrier(rawCtx, host);
         if (len === 3) return runSpan0(host, nameOrLine, _arg1, childCtx, plan, _arg2);
         if (len === 4) return runSpan1(host, nameOrLine, _arg1, childCtx, plan, _arg2, _arg3);
         if (len === 5) return runSpan2(host, nameOrLine, _arg1, childCtx, plan, _arg2, _arg3, _arg4);
+      } else if (isOpInstance<Ctx>(_arg2)) {
+        const plan = _arg2.callsitePlan;
+        const rawCtx = plan.newCtx0(host);
+        const childCtx = rawCtx === host ? host : ensureContextCarrier(rawCtx, host);
+        if (len === 3) return runSpan0(host, nameOrLine, _arg1, childCtx, plan, _arg2.fn);
+        if (len === 4) return runSpan1(host, nameOrLine, _arg1, childCtx, plan, _arg2.fn, _arg3);
+        if (len === 5) return runSpan2(host, nameOrLine, _arg1, childCtx, plan, _arg2.fn, _arg3, _arg4);
       }
     }
     const hasLine = typeof nameOrLine === 'number';
     const spanLine = hasLine ? nameOrLine : 0;
     const spanName = hasLine ? requireStringArg(_arg1, 'span name') : nameOrLine;
-
     const checkIdx = hasLine ? 2 : 1;
     const maybeOverrides = arguments[checkIdx];
     const hasOverrides =
@@ -181,26 +175,23 @@ function createBoundSpanFn<Ctx extends OpContext>(host: SpanContextInstance<Ctx>
       maybeOverrides !== null &&
       !(maybeOverrides instanceof Op) &&
       !isOpLike(maybeOverrides);
-
     const fnIdx = checkIdx + (hasOverrides ? 1 : 0);
     const targetCandidate = arguments[fnIdx];
     let targetPlan: CallsitePlan<Ctx['logSchema'], Ctx>;
     let targetFn: SpanDispatchFn<Ctx>;
-    if (isOpInstance<Ctx>(targetCandidate)) {
-      targetPlan = targetCandidate.callsitePlan;
-      targetFn = targetCandidate.fn;
-    } else if (isSpanDispatchFn<Ctx>(targetCandidate)) {
+    if (isSpanDispatchFn<Ctx>(targetCandidate)) {
       targetPlan = host._physicalLayoutPlan;
       targetFn = targetCandidate;
+    } else if (isOpInstance<Ctx>(targetCandidate)) {
+      targetPlan = targetCandidate.callsitePlan;
+      targetFn = targetCandidate.fn;
     } else {
       throw new TypeError('span() expects an Op or function');
     }
-
     const childCtx = ensureContextCarrier(
       hasOverrides ? targetPlan.newCtx1(host, maybeOverrides) : targetPlan.newCtx0(host),
       host,
     );
-
     const argCount = len - fnIdx - 1;
     switch (argCount) {
       case 0:
@@ -320,12 +311,12 @@ function createBoundSpanSyncFn<Ctx extends OpContext>(host: SpanContextInstance<
     let targetPlan: CallsitePlan<Ctx['logSchema'], Ctx>;
     let targetFn: (ctx: SpanContext<Ctx>) => Result<S, E> | Promise<Result<S, E>>;
     const candidate: unknown = opOrFn;
-    if (isOpInstance<Ctx, S, E>(candidate)) {
-      targetPlan = candidate.callsitePlan;
-      targetFn = candidate.fn;
-    } else if (isSpanDispatchFn<Ctx, S, E>(candidate)) {
+    if (isSpanDispatchFn<Ctx, S, E>(candidate)) {
       targetPlan = host._physicalLayoutPlan;
       targetFn = candidate;
+    } else if (isOpInstance<Ctx, S, E>(candidate)) {
+      targetPlan = candidate.callsitePlan;
+      targetFn = candidate.fn;
     } else {
       throw new TypeError('span() expects an Op or function');
     }
@@ -348,10 +339,6 @@ export function writeSpanEnd<T extends LogSchema, S, E>(buffer: SpanBuffer<T>, r
   writeSpanEndBuffer(buffer, result);
 }
 
-// =============================================================================
-// SpanContext Class Types
-// =============================================================================
-
 //#region smoo/lmao!n/spancontext-type
 export type SpanContextClass<Ctx extends OpContext = OpContext> = new (
   buffer: SpanBuffer<Ctx['logSchema']>,
@@ -372,7 +359,6 @@ export type SpanContextInstance<Ctx extends OpContext> = SpanContext<Ctx> &
     _logBinding: LogBinding;
     _physicalLayoutPlan: CallsitePlan<Ctx['logSchema'], Ctx>;
 
-    // Internal methods
     _newCtx0(): object;
     _newCtx1(overrides: object): object;
     _spanPre(
@@ -387,20 +373,11 @@ export type SpanContextInstance<Ctx extends OpContext> = SpanContext<Ctx> &
   };
 //#endregion smoo/lmao!n/spancontext-type
 
-// =============================================================================
-// SpanContext Class Factory
-// =============================================================================
-
 interface CachedSpanContextCtor {
   readonly prototype: unknown;
 }
 
-interface SpanContextClassCacheEntry {
-  readonly byZeroKeyMask: Map<number, CachedSpanContextCtor>;
-  readonly byLayoutKey: Map<string, CachedSpanContextCtor>;
-}
-
-const spanContextClassCaches = new WeakMap<LogBinding, SpanContextClassCacheEntry>();
+const spanContextClassCaches = new WeakMap<LogBinding, LayoutCacheEntry<CachedSpanContextCtor>>();
 
 function isSpanContextClass<Ctx extends OpContext>(value: unknown): value is SpanContextClass<Ctx> {
   return typeof value === 'function';
@@ -432,22 +409,16 @@ export function createSpanContextClass<Ctx extends OpContext>(
 ): SpanContextClass<Ctx> {
   let cache = spanContextClassCaches.get(logBinding);
   if (cache === undefined) {
-    cache = { byZeroKeyMask: new Map(), byLayoutKey: new Map() };
+    cache = createLayoutCacheEntry();
     spanContextClassCaches.set(logBinding, cache);
   }
-  const userKeyCount = userContextKeys.length;
-  let canonicalUserContextKeys: readonly string[];
-  let cacheKey: string | undefined;
-  if (userKeyCount === 0) {
-    const cachedZero = cache.byZeroKeyMask.get(capabilities);
-    if (isSpanContextClass<Ctx>(cachedZero)) return cachedZero;
-    canonicalUserContextKeys = userContextKeys;
-  } else {
-    canonicalUserContextKeys = [...userContextKeys].sort();
-    cacheKey = `${capabilities}:${canonicalUserContextKeys.join('\u0000')}`;
-    const cached = cache.byLayoutKey.get(cacheKey);
-    if (isSpanContextClass<Ctx>(cached)) return cached;
-  }
+  const lookup = lookupCachedLayout(cache, capabilities, userContextKeys);
+  if (isSpanContextClass<Ctx>(lookup.hit)) return lookup.hit;
+  const canonicalUserContextKeys = lookup.canonicalKeys;
+  const userKeyCount = canonicalUserContextKeys.length;
+  const k0 = canonicalUserContextKeys[0];
+  const k1 = canonicalUserContextKeys[1];
+  const k2 = canonicalUserContextKeys[2];
 
   const hasTag = (capabilities & RUNTIME_HINT_TAG) !== 0;
   const hasLog = (capabilities & RUNTIME_HINT_LOG) !== 0;
@@ -510,16 +481,42 @@ export function createSpanContextClass<Ctx extends OpContext>(
 
       if (userKeyCount > 0) {
         if (contextOverrides === undefined) {
-          for (let i = 0; i < userKeyCount; i++) {
-            const key = canonicalUserContextKeys[i];
-            if (key === undefined) continue;
-            this[key] = contextSource?.[key];
+          if (userKeyCount === 1 && k0 !== undefined) {
+            this[k0] = contextSource !== undefined ? contextSource[k0] : undefined;
+          } else if (userKeyCount === 2 && k0 !== undefined && k1 !== undefined) {
+            if (contextSource === undefined) {
+              this[k0] = undefined;
+              this[k1] = undefined;
+            } else {
+              this[k0] = contextSource[k0];
+              this[k1] = contextSource[k1];
+            }
+          } else if (userKeyCount === 3 && k0 !== undefined && k1 !== undefined && k2 !== undefined) {
+            if (contextSource === undefined) {
+              this[k0] = undefined;
+              this[k1] = undefined;
+              this[k2] = undefined;
+            } else {
+              this[k0] = contextSource[k0];
+              this[k1] = contextSource[k1];
+              this[k2] = contextSource[k2];
+            }
+          } else if (contextSource === undefined) {
+            for (let i = 0; i < userKeyCount; i++) {
+              const key = canonicalUserContextKeys[i];
+              if (key !== undefined) this[key] = undefined;
+            }
+          } else {
+            for (let i = 0; i < userKeyCount; i++) {
+              const key = canonicalUserContextKeys[i];
+              if (key !== undefined) this[key] = contextSource[key];
+            }
           }
         } else {
           for (let i = 0; i < userKeyCount; i++) {
             const key = canonicalUserContextKeys[i];
             if (key === undefined) continue;
-            let value = contextSource?.[key];
+            let value = contextSource !== undefined ? contextSource[key] : undefined;
             if (Object.prototype.propertyIsEnumerable.call(contextOverrides, key)) {
               const overrideValue = contextOverrides[key];
               if (overrideValue !== undefined) value = overrideValue;
@@ -604,7 +601,7 @@ export function createSpanContextClass<Ctx extends OpContext>(
       let childFfSource:
         FlagEvaluator<Ctx> | (FeatureFlagEvaluator<Ctx> & InferFeatureFlagsWithContext<Ctx>) | undefined;
       if ((callsitePlan.capabilities & RUNTIME_HINT_FF) !== 0) {
-        const rawFf = Object.hasOwn(this, 'ff') ? this.ff : tracer.getFlagEvaluatorForContext();
+        const rawFf = hasFf && this.ff !== undefined ? this.ff : tracer.getFlagEvaluatorForContext();
         if (!isFlagEvaluatorForContext<Ctx>(rawFf)) {
           throw new TypeError('Span context requires a context evaluator');
         }
@@ -624,12 +621,12 @@ export function createSpanContextClass<Ctx extends OpContext>(
   }
 
   const SpanContextCtor: SpanContextClass<Ctx> = SpanContextImpl;
-  if (cacheKey === undefined) cache.byZeroKeyMask.set(capabilities, SpanContextCtor);
-  else cache.byLayoutKey.set(cacheKey, SpanContextCtor);
+  storeCachedLayout(cache, capabilities, userContextKeys, lookup.cacheKey, SpanContextCtor);
   return SpanContextCtor;
 }
 
 export function isSpanContext<Ctx extends OpContext>(value: unknown): value is SpanContext<Ctx> {
+  if (value instanceof SpanContextBase) return true;
   return (
     typeof value === 'object' &&
     value !== null &&
