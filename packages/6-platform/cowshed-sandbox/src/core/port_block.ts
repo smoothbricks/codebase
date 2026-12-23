@@ -207,6 +207,9 @@ export class PortBlockBitset {
       return false;
     }
     const wordIdx: Int32 = s >>> 5;
+    if (wordIdx < 0 || wordIdx >= this.words.length) {
+      return false;
+    }
     const bit: Int32 = 1 << (s & 31);
     return ((this.words[wordIdx] | 0) & bit) !== 0;
   }
@@ -219,6 +222,9 @@ export class PortBlockBitset {
       return false;
     }
     const wordIdx: Int32 = s >>> 5;
+    if (wordIdx < 0 || wordIdx >= this.words.length) {
+      return false;
+    }
     const bit: Int32 = 1 << (s & 31);
     const prev: Int32 = this.words[wordIdx] | 0;
     if ((prev & bit) !== 0) {
@@ -237,6 +243,9 @@ export class PortBlockBitset {
       return false;
     }
     const wordIdx: Int32 = s >>> 5;
+    if (wordIdx < 0 || wordIdx >= this.words.length) {
+      return false;
+    }
     const bit: Int32 = 1 << (s & 31);
     const prev: Int32 = this.words[wordIdx] | 0;
     if ((prev & bit) === 0) {
@@ -283,6 +292,7 @@ export class PortBlockBitset {
   allocateLastFree(): NoThrow<CheckFree<Steady<Int32>>> {
     const wordCount: Int32 = this.words.length | 0;
     for (let w: Int32 = (wordCount - 1) | 0; w >= 0; w = (w - 1) | 0) {
+      if (w < 0 || w >= this.words.length) continue;
       const occ: Int32 = this.words[w] | 0;
       let freeMask: Int32 = ~occ;
       const base: Int32 = (w << 5) | 0;

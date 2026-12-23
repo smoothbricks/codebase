@@ -157,7 +157,8 @@ function compareIndexedEnv(a: IndexedEnvEntry, b: IndexedEnvEntry): CheckFree<St
 function sortIndexedEnvInPlace(items: IndexedEnvEntry[]): CheckFree<Steady<void>> {
   const n: Int32 = items.length | 0;
   if (n <= 1) return;
-  for (let gi: Int32 = 0; gi < 8; gi = (gi + 1) | 0) {
+  for (let gi: Int32 = 0; gi < ENV_SHELL_GAPS.length; gi = (gi + 1) | 0) {
+    if (gi < 0 || gi >= ENV_SHELL_GAPS.length) break;
     const gap: Int32 = ENV_SHELL_GAPS[gi] | 0;
     if (gap >= n) continue;
     for (let i: Int32 = gap; i < n; i = (i + 1) | 0) {

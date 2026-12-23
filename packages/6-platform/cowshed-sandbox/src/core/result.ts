@@ -48,32 +48,59 @@ export function utf8Encode(text: string): CheckFree<Uint8Array> {
   for (let i: Int32 = 0; i < len; i = (i + 1) | 0) {
     const c: Int32 = text.charCodeAt(i) | 0;
     if (c < 0x80) {
-      out[pos] = c;
+      if (pos >= 0 && pos < out.length) {
+        out[pos] = c;
+      }
       pos = (pos + 1) | 0;
     } else if (c < 0x800) {
-      out[pos] = 0xc0 | (c >> 6);
-      out[(pos + 1) | 0] = 0x80 | (c & 0x3f);
+      const p1: Int32 = (pos + 1) | 0;
+      if (pos >= 0 && pos < out.length && p1 >= 0 && p1 < out.length) {
+        out[pos] = 0xc0 | (c >> 6);
+        out[p1] = 0x80 | (c & 0x3f);
+      }
       pos = (pos + 2) | 0;
     } else if (c >= 0xd800 && c <= 0xdbff && ((i + 1) | 0) < len) {
       const lo: Int32 = text.charCodeAt((i + 1) | 0) | 0;
       if (lo >= 0xdc00 && lo <= 0xdfff) {
         const cp: Int32 = (0x10000 + (((c - 0xd800) << 10) | (lo - 0xdc00))) | 0;
-        out[pos] = 0xf0 | (cp >> 18);
-        out[(pos + 1) | 0] = 0x80 | ((cp >> 12) & 0x3f);
-        out[(pos + 2) | 0] = 0x80 | ((cp >> 6) & 0x3f);
-        out[(pos + 3) | 0] = 0x80 | (cp & 0x3f);
+        const p1: Int32 = (pos + 1) | 0;
+        const p2: Int32 = (pos + 2) | 0;
+        const p3: Int32 = (pos + 3) | 0;
+        if (
+          pos >= 0 &&
+          pos < out.length &&
+          p1 >= 0 &&
+          p1 < out.length &&
+          p2 >= 0 &&
+          p2 < out.length &&
+          p3 >= 0 &&
+          p3 < out.length
+        ) {
+          out[pos] = 0xf0 | (cp >> 18);
+          out[p1] = 0x80 | ((cp >> 12) & 0x3f);
+          out[p2] = 0x80 | ((cp >> 6) & 0x3f);
+          out[p3] = 0x80 | (cp & 0x3f);
+        }
         pos = (pos + 4) | 0;
         i = (i + 1) | 0;
       } else {
-        out[pos] = 0xef;
-        out[(pos + 1) | 0] = 0xbf;
-        out[(pos + 2) | 0] = 0xbd;
+        const p1: Int32 = (pos + 1) | 0;
+        const p2: Int32 = (pos + 2) | 0;
+        if (pos >= 0 && pos < out.length && p1 >= 0 && p1 < out.length && p2 >= 0 && p2 < out.length) {
+          out[pos] = 0xef;
+          out[p1] = 0xbf;
+          out[p2] = 0xbd;
+        }
         pos = (pos + 3) | 0;
       }
     } else {
-      out[pos] = 0xe0 | (c >> 12);
-      out[(pos + 1) | 0] = 0x80 | ((c >> 6) & 0x3f);
-      out[(pos + 2) | 0] = 0x80 | (c & 0x3f);
+      const p1: Int32 = (pos + 1) | 0;
+      const p2: Int32 = (pos + 2) | 0;
+      if (pos >= 0 && pos < out.length && p1 >= 0 && p1 < out.length && p2 >= 0 && p2 < out.length) {
+        out[pos] = 0xe0 | (c >> 12);
+        out[p1] = 0x80 | ((c >> 6) & 0x3f);
+        out[p2] = 0x80 | (c & 0x3f);
+      }
       pos = (pos + 3) | 0;
     }
   }
@@ -90,6 +117,7 @@ export function compareUtf8Bytes(a: Uint8Array, b: Uint8Array): NoThrow<CheckFre
   const lb: Int32 = b.length | 0;
   const limit: Int32 = la < lb ? la : lb;
   for (let i: Int32 = 0; i < limit; i = (i + 1) | 0) {
+    if (i < 0 || i >= a.length || i >= b.length) break;
     const ba: Int32 = a[i] | 0;
     const bb: Int32 = b[i] | 0;
     if (ba !== bb) {
@@ -161,7 +189,8 @@ const SHELL_GAPS = new Int32Array([701, 301, 132, 57, 23, 10, 4, 1]);
 export function sortStringsUtf8InPlace(items: string[]): CheckFree<Steady<void>> {
   const n: Int32 = items.length | 0;
   if (n <= 1) return;
-  for (let gi: Int32 = 0; gi < 8; gi = (gi + 1) | 0) {
+  for (let gi: Int32 = 0; gi < SHELL_GAPS.length; gi = (gi + 1) | 0) {
+    if (gi < 0 || gi >= SHELL_GAPS.length) break;
     const gap: Int32 = SHELL_GAPS[gi] | 0;
     if (gap >= n) continue;
     for (let i: Int32 = gap; i < n; i = (i + 1) | 0) {
@@ -191,6 +220,7 @@ export function hexLower(bytes: Uint8Array, count: number = bytes.length): NoThr
   const limit: Int32 = c < (bytes.length | 0) ? c : bytes.length | 0;
   let out = '';
   for (let i: Int32 = 0; i < limit; i = (i + 1) | 0) {
+    if (i < 0 || i >= bytes.length) break;
     const b: Int32 = bytes[i] | 0;
     out += HEX_CHARS.charAt((b >>> 4) & 0xf) + HEX_CHARS.charAt(b & 0xf);
   }
