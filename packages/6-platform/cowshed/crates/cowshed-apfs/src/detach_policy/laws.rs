@@ -60,12 +60,7 @@ fn detach_policy_matches_model_on_corpus_and_seeded_draws() {
     assert!(stats.passed(), "model self-check failed: {stats:?}");
 
     for (intent, mode, dissented, expired) in model::corpus_detach_policy_check() {
-        let expected = to_code_action(&model::decide_dissent(
-            intent.clone(),
-            mode.clone(),
-            dissented,
-            expired,
-        ));
+        let expected = to_code_action(&model::decide_dissent(intent, mode, dissented, expired));
         let actual = decide_dissent(
             to_code_intent(&intent),
             to_code_mode(&mode),
@@ -81,12 +76,7 @@ fn detach_policy_matches_model_on_corpus_and_seeded_draws() {
         let mode = model::gen_Mode(&mut rng, model::PROP_LEN_DETACH_POLICY_CHECK);
         let dissented = model::gen_Bool(&mut rng, model::PROP_LEN_DETACH_POLICY_CHECK);
         let expired = model::gen_Bool(&mut rng, model::PROP_LEN_DETACH_POLICY_CHECK);
-        let expected = to_code_action(&model::decide_dissent(
-            intent.clone(),
-            mode.clone(),
-            dissented,
-            expired,
-        ));
+        let expected = to_code_action(&model::decide_dissent(intent, mode, dissented, expired));
         let actual = decide_dissent(
             to_code_intent(&intent),
             to_code_mode(&mode),

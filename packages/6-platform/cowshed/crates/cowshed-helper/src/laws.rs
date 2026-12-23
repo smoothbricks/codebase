@@ -25,6 +25,13 @@ fn items<T: Clone>(list: &Rc<List<T>>) -> Vec<T> {
     }
 }
 
+fn cat<T: Clone>(left: &Rc<List<T>>, right: &Rc<List<T>>) -> Rc<List<T>> {
+    match &**left {
+        List::Nil => Rc::clone(right),
+        List::Con(head, tail) => Rc::new(List::Con(head.clone(), cat(tail, right))),
+    }
+}
+
 fn list<T>(items: Vec<T>) -> Rc<List<T>> {
     items
         .into_iter()
@@ -96,7 +103,7 @@ fn arguments(verb: &Verb) -> Vec<String> {
 /// anywhere, mostly outside it. An empty name placed there is the root itself.
 fn placed(r: &R, verb: &Verb) -> Verb {
     let root = model::root_names(r.clone());
-    let below = |d: &Rc<List<u64>>| model::cat(root.clone(), d.clone());
+    let below = |d: &Rc<List<u64>>| cat(&root, d);
     match verb {
         Verb::VCheck => Verb::VCheck,
         Verb::VCreate(d) => Verb::VCreate(below(d)),
@@ -171,8 +178,8 @@ fn admitted_alike(r: &R, owner: &Owner, caller: u64, verb: &Verb) -> Result<(), 
     let names = admit(&root(r), &read(owner), uid).is_ok();
     let admits = names && plan(&root(r), &arguments(verb)).is_ok();
     let (model_names, model_admits) = (
-        model::names(owner.clone(), caller),
-        model::admits(r.clone(), owner.clone(), caller, verb.clone()),
+        model::names(*owner, caller),
+        model::admits(r.clone(), *owner, caller, verb.clone()),
     );
     if (names, admits) == (model_names, model_admits) {
         Ok(())
@@ -239,7 +246,7 @@ fn the_helper_promotes_only_a_build_dataset_as_the_model_does() {
                 vec![1, o, n, 3, id, 5],
                 vec![o, o, n, 3, id],
             ] {
-                let verb = Verb::VPromote(model::cat(model::root_names(r.clone()), list(tail)));
+                let verb = Verb::VPromote(cat(&model::root_names(r.clone()), &list(tail)));
                 promoted += usize::from(planned_alike(r, &verb).unwrap());
             }
         }
@@ -253,7 +260,7 @@ fn the_helper_promotes_only_a_build_dataset_as_the_model_does() {
 fn the_helper_admits_as_the_model_on_its_corpus() {
     let mut admitted = 0;
     for (r, owner, caller, verb) in model::corpus_admit_check() {
-        let (holds, value) = model::law_admit_check(r.clone(), owner.clone(), caller, verb.clone());
+        let (holds, value) = model::law_admit_check(r.clone(), owner, caller, verb.clone());
         assert!(
             holds,
             "the model breaks its own law on {}: {value}",
@@ -262,7 +269,7 @@ fn the_helper_admits_as_the_model_on_its_corpus() {
         let placed = placed(&r, &verb);
         admitted_alike(&r, &owner, caller, &verb).unwrap();
         admitted_alike(&r, &owner, caller, &placed).unwrap();
-        admitted += usize::from(model::admits(r.clone(), owner.clone(), caller, placed));
+        admitted += usize::from(model::admits(r.clone(), owner, caller, placed));
     }
     assert!(admitted > 0, "the corpus admits no verb");
 }

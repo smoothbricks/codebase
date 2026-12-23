@@ -403,7 +403,7 @@ fn variants(read: &Rc<List<Ev>>, reads: usize, u: u64) -> Vec<Rc<List<Ev>>> {
     ];
     for index in 0..5 {
         for wrong in [Owner::Read(if index == 0 { u + 1 } else { 1 }, true), {
-            let Owner::Read(value, _) = right(u)[index].clone() else {
+            let Owner::Read(value, _) = right(u)[index] else {
                 unreachable!("right evidence is read");
             };
             Owner::Read(value, false)

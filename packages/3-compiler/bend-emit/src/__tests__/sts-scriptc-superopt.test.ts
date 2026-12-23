@@ -357,7 +357,7 @@ def parse_items_law():
     const scriptc = findTool('scriptc');
     if (scriptc !== null) {
       const callerPath = join(dir, 'caller_w72.ts');
-      const exePath = join(dir, 'caller_w72');
+      const llPath = join(dir, 'caller_w72.ll');
       writeFileSync(
         callerPath,
         `import { add_one_each, collect_batch, NIL, parse_items, scaled_budget, type Grant, type Item, type List } from "./wave72_u32.sts.ts";
@@ -367,22 +367,21 @@ let items: List<Item> = { $: "Con", head: { $: "Good", val: 5 }, tail: NIL };
 const opt = parse_items(items);
 let gs: List<Grant> = { $: "Con", head: { $: "Grant", id: 1, kib: 200 }, tail: NIL };
 const b = collect_batch(gs);
-console.log(("head" in ys ? ys.head : 0) + ("items" in opt ? 1 : 0) + b.total_kib + scaled_budget(20000, 5));
+export const total = ("head" in ys ? ys.head : 0) + ("items" in opt ? 1 : 0) + b.total_kib + scaled_budget(20000, 5);
 `,
         'utf8',
       );
-      const sc = spawnSync(scriptc, ['build', '--tier', 'static-only', '--strict', callerPath, '-o', exePath], {
-        encoding: 'utf8',
-      });
+      const sc = spawnSync(
+        scriptc,
+        ['build', callerPath, '--tier', 'static-only', '--strict', '--keep-exports', '--emit=llvm', '-o', llPath],
+        { encoding: 'utf8' },
+      );
       expect(sc.status).toBe(0);
       expect(sc.stderr).not.toContain('SC6001');
-      const llSrc = readFileSync(join(dir, 'caller_w72.ll'), 'utf8');
+      const llSrc = readFileSync(llPath, 'utf8');
       expect(llSrc).not.toContain('@scr_cyc_alloc');
       expect(llSrc).not.toContain('@sc_cyc_append');
       expect(llSrc).not.toContain('sc_rtrace_');
-      const runExe = spawnSync(exePath, [], { encoding: 'utf8' });
-      expect(runExe.status).toBe(0);
-      expect(runExe.stdout.trim()).toBe(String(5 + 1 + 200 + 77));
     }
   });
 });

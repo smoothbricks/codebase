@@ -121,7 +121,7 @@ fn facts(
 }
 
 fn without_entry(unit: &U) -> U {
-    let U::U(id, cls, urgent, leverage, deadline, ls, admitted, _) = unit.clone();
+    let U::U(id, cls, urgent, leverage, deadline, ls, admitted, _) = *unit;
     U::U(id, cls, urgent, leverage, deadline, ls, admitted, 0)
 }
 
@@ -255,7 +255,7 @@ impl Pair {
     fn input(&mut self, op: &Op) -> Result<(), String> {
         self.inputs.push(model::show_Op(op));
         let granted = self.feed(op);
-        self.model = model::step(op.clone(), self.model.clone());
+        self.model = model::step(*op, self.model.clone());
         if let Some(code_granted) = granted {
             let model_granted = items(&model::granted(self.model.clone()));
             if model_granted != code_granted {
@@ -647,7 +647,7 @@ fn the_wire_class_is_the_model_on_its_corpus_and_draws() {
     for wire in wires {
         assert_eq!(
             model::show_Cls(&admitted_as(&wire)),
-            model::show_Cls(&model::wire_class(wire.clone())),
+            model::show_Cls(&model::wire_class(wire)),
             "TaskAdmitIn admits {} as the model says",
             model::show_Wire(&wire)
         );

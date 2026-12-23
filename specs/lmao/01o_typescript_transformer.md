@@ -208,8 +208,8 @@ A checker-proven literal span name lowers its name operand to the registered voc
 `plugin/driver/lmao.go:418-421`; the re-rooted form (§3) follows the same rule. A dynamic span name is not registered
 and keeps its string operand. The child context's source is exactly `callsitePlan.newCtx0(receiver)`: with no overrides
 the plan's factory returns the receiver itself (`packages/2-storage/lmao/src/lib/physicalLayoutPlan.ts:139`), and
-`_spanPre` builds the child `SpanContextClass` over it (`packages/2-storage/lmao/src/lib/spanContext.ts:1179-1216`). It
-is not a copied or merged object. Because `spanN` remains Promise-based, the lowered call preserves the public `span()`
+`_spanPre` builds the child `SpanContextClass` over it (`packages/2-storage/lmao/src/lib/spanContext.ts:337-379`). It is
+not a copied or merged object. Because `spanN` remains Promise-based, the lowered call preserves the public `span()`
 scheduling contract.
 
 #### Evaluation and safety bailouts
@@ -334,7 +334,7 @@ would change destructuring semantics:
 - no `span` binding exists.
 
 Soundness of the re-rooting: the runtime installs `span` as an own property holding a closure over `self`, never over
-`this` (`packages/2-storage/lmao/src/lib/spanContext.ts:895-1047`), so a callee-position `span(a, b)` is exactly
+`this` (`packages/2-storage/lmao/src/lib/spanContext.ts:299-316`), so a callee-position `span(a, b)` is exactly
 `ctx.span(a, b)`.
 
 A concise arrow body is converted to a block with an explicit `return` only when a rebinding statement must be

@@ -202,7 +202,7 @@ impl Pair {
                 None
             }
         };
-        self.model = model::step(op.clone(), self.model.clone());
+        self.model = model::step(*op, self.model.clone());
         let (model_queue, code_queue) = (self.model_queue(), self.code_queue());
         if let Some((model_answer, code_answer)) = answers
             && model_answer != code_answer

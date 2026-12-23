@@ -29,6 +29,13 @@ fn items<T: Clone>(list: &Rc<List<T>>) -> Vec<T> {
     }
 }
 
+fn cat<T: Clone>(left: &Rc<List<T>>, right: &Rc<List<T>>) -> Rc<List<T>> {
+    match &**left {
+        List::Nil => Rc::clone(right),
+        List::Con(head, tail) => Rc::new(List::Con(head.clone(), cat(tail, right))),
+    }
+}
+
 fn list<T>(items: Vec<T>) -> Rc<List<T>> {
     items
         .into_iter()
@@ -198,9 +205,9 @@ fn selected_alike_placed(
             vec![1, 5, 6, 2, 0],
             vec![5, 5, 6, 2],
         ] {
-            mains.push(Main::MPlace(model::cat(
-                model::root_names(r.clone()),
-                list(tail),
+            mains.push(Main::MPlace(cat(
+                &model::root_names(r.clone()),
+                &list(tail),
             )));
         }
     }

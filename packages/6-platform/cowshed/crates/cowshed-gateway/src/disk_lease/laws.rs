@@ -377,7 +377,7 @@ impl Pair {
                 self.now += 1;
             }
         }
-        self.model = model::step(op.clone(), self.model.clone());
+        self.model = model::step(*op, self.model.clone());
         let after = self.code_lg();
         let model_lg = model::lg(self.model.clone());
         if model_lg != after {
@@ -575,7 +575,7 @@ fn recorded_evictions_replay_through_the_model_and_ledger() {
         assert!(held >= 10, "an eviction before the bound: {line}");
         // the default cap of eight places and bound of ten seconds, a tick a second
         let mut pair = Pair::ticking(Duration::from_secs(1), 7, 9);
-        pair.input(&Op::DAsk(holder.clone(), Shr::SShared)).unwrap();
+        pair.input(&Op::DAsk(holder, Shr::SShared)).unwrap();
         pair.input(&Op::DAsk(waiting, Shr::SShared)).unwrap();
         pair.advance(9);
         pair.input(&Op::DExpire).unwrap();

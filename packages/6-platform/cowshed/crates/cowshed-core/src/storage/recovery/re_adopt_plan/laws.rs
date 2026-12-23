@@ -118,8 +118,7 @@ fn re_adopt_plan_matches_model_on_corpus_and_seeded_draws() {
     assert!(stats.passed(), "model self-check failed: {stats:?}");
 
     for (image_exists, record) in model::corpus_re_adopt_check() {
-        let expected =
-            to_code_empty_slot(&model::empty_build_slot_plan(image_exists, record.clone()));
+        let expected = to_code_empty_slot(&model::empty_build_slot_plan(image_exists, record));
         let actual = empty_build_slot_plan(image_exists, to_code_record_state(&record));
         assert_eq!(actual, expected);
     }
@@ -128,8 +127,7 @@ fn re_adopt_plan_matches_model_on_corpus_and_seeded_draws() {
     for _ in 0..model::PROPS_RE_ADOPT_CHECK {
         let image_exists = model::gen_Bool(&mut rng, model::PROP_LEN_RE_ADOPT_CHECK);
         let record = model::gen_RecordState(&mut rng, model::PROP_LEN_RE_ADOPT_CHECK);
-        let expected =
-            to_code_empty_slot(&model::empty_build_slot_plan(image_exists, record.clone()));
+        let expected = to_code_empty_slot(&model::empty_build_slot_plan(image_exists, record));
         let actual = empty_build_slot_plan(image_exists, to_code_record_state(&record));
         assert_eq!(actual, expected);
     }
