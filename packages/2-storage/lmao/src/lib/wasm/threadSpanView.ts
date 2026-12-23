@@ -48,13 +48,34 @@ export function createThreadSpanView<T extends LogSchema>(args: ThreadSpanViewAr
   );
 }
 
+let lastNonThreadProto: object | null = null;
+let lastThreadProto: object | null = null;
+
 /**
- * @establish Verifies the registered `THREAD_SPAN_VIEW` cross-realm prototype brand.
+ * @establish Verifies the registered `THREAD_SPAN_VIEW` cross-realm prototype brand
+ * with a 1-slot positive/negative prototype cache so hot JS `SpanBuffer` writes
+ * (`_appendWriterEntry`, `_spanPre`) short-circuit in 1 pointer comparison.
  */
 export function isThreadSpanView<V>(value: V): value is V & ThreadSpanView {
-  if (value instanceof ThreadSpanView) return true;
+  if (typeof value !== 'object' || value === null) return false;
+  const proto = Reflect.getPrototypeOf(value);
+  if (proto !== null && proto === lastNonThreadProto) return false;
+  if (proto !== null && proto === lastThreadProto) return true;
+  if (value instanceof ThreadSpanView) {
+    if (proto !== null && proto !== Object.prototype) lastThreadProto = proto;
+    return true;
+  }
   const target = Object(value);
-  return THREAD_SPAN_VIEW in target && Reflect.get(target, THREAD_SPAN_VIEW) === true;
+  if (THREAD_SPAN_VIEW in target && Reflect.get(target, THREAD_SPAN_VIEW) === true) {
+    if (proto !== null && proto !== Object.prototype && Reflect.get(proto, THREAD_SPAN_VIEW) === true) {
+      lastThreadProto = proto;
+    }
+    return true;
+  }
+  if (proto !== null && proto !== Object.prototype) {
+    lastNonThreadProto = proto;
+  }
+  return false;
 }
 
 export function requireThreadSpanView(value: AnySpanBuffer): ThreadSpanView {
