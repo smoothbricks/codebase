@@ -30,6 +30,7 @@ import {
   spliceBoolStmtIntoBranches,
   trySinkGuardedDemandLet,
 } from './bool-sinking.js';
+import { hoistCommonSingleCtorArmMatches } from './common-arm-hoist.js';
 import {
   createInitialRelContext,
   killAllBindsInRelContext,
@@ -589,5 +590,8 @@ export function simplifyCanonicalFn(f: Fn, fns?: ReadonlyMap<string, Fn>): Fn {
       }
     }
   };
-  return { ...f, body: simp(f.body, new Map(), new Map(), new Set([f.name]), createInitialRelContext(f)) };
+  return hoistCommonSingleCtorArmMatches({
+    ...f,
+    body: simp(f.body, new Map(), new Map(), new Set([f.name]), createInitialRelContext(f)),
+  });
 }

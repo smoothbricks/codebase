@@ -526,3 +526,122 @@ def guarded_rel_cse_smoke():
     expect(mod.guarded_rel_cse(64, 100, 40)).toBe(0);
   });
 });
+
+test('Wave 54: O(1) Peano 3-way trichotomy, common 1-ctor arm hoisting, alpha-eq guard fusion, and zero-String PartialEq Rust laws', async () => {
+  await withTempDir(async (dir) => {
+    const modelPath = join(dir, 'wave54.bend');
+    writeFileSync(
+      modelPath,
+      `import Base
+
+type Ord is Data:
+  KLt{}
+  KEq{}
+  KGt{}
+
+type Op is Data:
+  OInc{}
+  OReset{}
+  OAdd{+k: Nat}
+
+type St is Data:
+  St{+a: Nat, +b: Nat}
+
+def tri_cmp(a: Nat, b: Nat) -> Ord:
+  match a b:
+    case 0n 0n:
+      KEq{}
+    case 0n 1n+_:
+      KLt{}
+    case 1n+_ 0n:
+      KGt{}
+    case 1n+p 1n+q:
+      tri_cmp(p, q)
+
+def bad_cmp(a: Nat, b: Nat) -> Ord:
+  match a b:
+    case 0n 0n:
+      KEq{}
+    case 0n 1n+_:
+      KLt{}
+    case 1n+_ 0n:
+      KGt{}
+    case 1n++p 1n+_:
+      bad_cmp(p, p)
+
+def step_st(op: Op, +st: St) -> St:
+  match op:
+    case OInc{}:
+      match st:
+        case St{a, b}:
+          St{1n+a, b}
+    case OReset{}:
+      match st:
+        case St{_, b}:
+          St{0n, b}
+    case OAdd{_}:
+      match st:
+        case St{a, b}:
+          St{a, 1n+b}
+
+law tri_refl:
+  for a: Nat
+  {tri_cmp(a, a) == KEq{} : Ord}
+
+def tri_refl(a):
+  match a:
+    case 0n:
+      {==}
+    case 1n+p:
+      tri_refl(p)
+`,
+    );
+    const book = await checkBendFile(modelPath);
+    const rsMod = book.emit({
+      target: { kind: 'rust-module', modelName: 'wave54.bend', flags: ['--rust-module'] },
+      functions: ['tri_cmp', 'bad_cmp', 'step_st'],
+      laws: ['tri_refl'],
+    });
+    const tsMod = book.emit({
+      target: { kind: 'ts-module', modelName: 'wave54.bend', flags: ['--ts-module'] },
+      functions: ['tri_cmp', 'bad_cmp', 'step_st'],
+      claimMode: 'code-only',
+    });
+    if (rsMod.kind !== 'module' || tsMod.kind !== 'module') throw new Error('expected modules');
+
+    // 1. tri_cmp folded to O(1) non-recursive comparison; bad_cmp mutant stays a loop!
+    const rsTri = rsMod.source.split('pub fn tri_cmp(')[1]?.split('\n}\n')[0] ?? '';
+    expect(rsTri).not.toContain('loop');
+    expect(rsTri).toContain('Ord::KEq');
+    const rsBad = rsMod.source.split('pub fn bad_cmp(')[1]?.split('\n}\n')[0] ?? '';
+    expect(rsBad).toContain('loop');
+
+    // 2. step_st hoisted 1-ctor St::St destructuring once above match op!
+    const rsStep = rsMod.source.split('pub fn step_st(')[1]?.split('\n}\n')[0] ?? '';
+    expect((rsStep.match(/let St::St\(/g) ?? []).length).toBe(1);
+
+    // 3. O(1) execution at 5_000_000 on TS & Rust + PartialEq __eval_tri_refl
+    expect(rsMod.source).toContain('fn __eval_tri_refl');
+    const tsFile = join(dir, 'wave54.ts');
+    writeFileSync(tsFile, tsMod.source);
+    const loaded = await import(tsFile);
+    expect(loaded.tri_cmp(5_000_000, 4_999_999)).toEqual({ $: 'KGt' });
+    expect(loaded.tri_cmp(4_999_999, 5_000_000)).toEqual({ $: 'KLt' });
+    expect(loaded.tri_cmp(5_000_000, 5_000_000)).toEqual({ $: 'KEq' });
+
+    const rustc = findTool('rustc');
+    if (rustc !== null) {
+      const rsFile = join(dir, 'wave54.rs');
+      writeFileSync(
+        rsFile,
+        `${rsMod.source}\nfn main() { assert!(check_tri_refl_definedness().passed()); assert!(tri_cmp(5_000_000, 4_999_999) == Ord::KGt); }\n`,
+      );
+      const binFile = join(dir, 'wave54_bin');
+      const rc = spawnSync(rustc, ['--edition', '2024', '-D', 'warnings', rsFile, '-o', binFile], {
+        encoding: 'utf8',
+      });
+      if (rc.status !== 0) throw new Error(`rustc failed:\n${rc.stderr}`);
+      expect(spawnSync(binFile).status).toBe(0);
+    }
+  });
+});

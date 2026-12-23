@@ -28,6 +28,16 @@ fn nat_add(a: u64, b: u64) -> u64 {
     s
 }
 
+fn __show<T>(x: &T, wf: fn(&T, &mut String)) -> String {
+    let mut s = String::new();
+    wf(x, &mut s);
+    s
+}
+#[inline]
+fn __wc<T>(x: &T, out: &mut String, wf: fn(&T, &mut String)) {
+    out.push(',');
+    wf(x, out);
+}
 #[derive(Copy, Clone, PartialEq)]
 pub enum RT {
     RT(u64, bool),
@@ -37,18 +47,14 @@ pub fn write_RT(x: &RT, out: &mut String) {
         RT::RT(f0, f1) => {
             out.push_str("RT(");
             write_Nat(f0, out);
-            out.push(',');
-            write_Bool(f1, out);
+            __wc(f1, out, write_Bool);
             out.push(')');
         }
     }
 }
 pub fn show_RT(x: &RT) -> String {
-    let mut s = String::new();
-    write_RT(x, &mut s);
-    s
+    __show(x, write_RT)
 }
-
 #[derive(Clone, PartialEq)]
 pub enum RQ {
     RQ(u64, Rc<List<RT>>),
@@ -58,51 +64,14 @@ pub fn write_RQ(x: &RQ, out: &mut String) {
         RQ::RQ(f0, f1) => {
             out.push_str("RQ(");
             write_Nat(f0, out);
-            out.push(',');
-            write_ListRT(f1, out);
+            __wc(f1, out, write_ListRT);
             out.push(')');
         }
     }
 }
 pub fn show_RQ(x: &RQ) -> String {
-    let mut s = String::new();
-    write_RQ(x, &mut s);
-    s
+    __show(x, write_RQ)
 }
-
-#[derive(Copy, Clone, PartialEq)]
-pub enum IR {
-    IRUnbuilt(bool),
-    IRBuilding,
-    IRFree,
-    IRHeld,
-    IRClear,
-    IRRestarted,
-    IRDone,
-    IRRefused,
-}
-pub fn write_IR(x: &IR, out: &mut String) {
-    match x {
-        IR::IRUnbuilt(f0) => {
-            out.push_str("IRUnbuilt(");
-            write_Bool(f0, out);
-            out.push(')');
-        }
-        IR::IRBuilding => out.push_str("IRBuilding"),
-        IR::IRFree => out.push_str("IRFree"),
-        IR::IRHeld => out.push_str("IRHeld"),
-        IR::IRClear => out.push_str("IRClear"),
-        IR::IRRestarted => out.push_str("IRRestarted"),
-        IR::IRDone => out.push_str("IRDone"),
-        IR::IRRefused => out.push_str("IRRefused"),
-    }
-}
-pub fn show_IR(x: &IR) -> String {
-    let mut s = String::new();
-    write_IR(x, &mut s);
-    s
-}
-
 pub fn write_Nat(x: &u64, out: &mut String) {
     out.push_str(&x.to_string());
 }
@@ -115,70 +84,37 @@ pub fn show_Nat(x: &u64) -> String {
 pub fn show_Bool(x: &bool) -> String {
     x.to_string()
 }
-pub fn write_ListNat(x: &Rc<List<u64>>, out: &mut String) {
+fn __write_list<T>(x: &List<T>, out: &mut String, wf: fn(&T, &mut String)) {
     out.push('[');
-    let mut c: &List<u64> = &**x;
+    let mut c = x;
     let mut first = true;
     while let List::Con(h, t) = c {
         if !first {
             out.push(',');
         }
         first = false;
-        write_Nat(h, out);
+        wf(h, out);
         c = &**t;
     }
     out.push(']');
-}
-pub fn show_ListNat(x: &Rc<List<u64>>) -> String {
-    let mut s = String::new();
-    write_ListNat(x, &mut s);
-    s
 }
 pub fn write_ListRT(x: &Rc<List<RT>>, out: &mut String) {
-    out.push('[');
-    let mut c: &List<RT> = &**x;
-    let mut first = true;
-    while let List::Con(h, t) = c {
-        if !first {
-            out.push(',');
-        }
-        first = false;
-        write_RT(h, out);
-        c = &**t;
-    }
-    out.push(']');
+    __write_list(&**x, out, write_RT);
 }
 pub fn show_ListRT(x: &Rc<List<RT>>) -> String {
-    let mut s = String::new();
-    write_ListRT(x, &mut s);
-    s
+    __show(x, write_ListRT)
+}
+pub fn write_ListNat(x: &Rc<List<u64>>, out: &mut String) {
+    __write_list(&**x, out, write_Nat);
+}
+pub fn show_ListNat(x: &Rc<List<u64>>) -> String {
+    __show(x, write_ListNat)
 }
 pub fn write_ListRQ(x: &Rc<List<RQ>>, out: &mut String) {
-    out.push('[');
-    let mut c: &List<RQ> = &**x;
-    let mut first = true;
-    while let List::Con(h, t) = c {
-        if !first {
-            out.push(',');
-        }
-        first = false;
-        write_RQ(h, out);
-        c = &**t;
-    }
-    out.push(']');
+    __write_list(&**x, out, write_RQ);
 }
 pub fn show_ListRQ(x: &Rc<List<RQ>>) -> String {
-    let mut s = String::new();
-    write_ListRQ(x, &mut s);
-    s
-}
-
-pub fn blockers_if(n_45: u64, f_46: bool, rest_47: Rc<List<u64>>) -> Rc<List<u64>> {
-    if f_46 {
-        return rest_47;
-    } else {
-        return Rc::new(List::Con(n_45, rest_47));
-    }
+    __show(x, write_ListRQ)
 }
 
 #[inline]
@@ -196,17 +132,14 @@ fn __ro_blockers_q<'a>(mut ts_33: &'a List<RT>, rest_34: Rc<List<u64>>) -> Rc<Li
             List::Con(h__, t__) => {
                 let head_36: RT = *h__;
                 let tail_37: &'a List<RT> = &**t__;
-                match head_36 {
-                    RT::RT(num_40, fenced_41) => {
-                        if fenced_41 {
-                            ts_33 = tail_37;
-                            continue;
-                        } else {
-                            __trmc_acc.push(num_40);
-                            ts_33 = tail_37;
-                            continue;
-                        }
-                    }
+                let RT::RT(num_40, fenced_41) = head_36;
+                if fenced_41 {
+                    ts_33 = tail_37;
+                    continue;
+                } else {
+                    __trmc_acc.push(num_40);
+                    ts_33 = tail_37;
+                    continue;
                 }
             }
         }
@@ -231,20 +164,17 @@ fn __ro_blockers<'a>(mut qs_5: &'a List<RQ>) -> Rc<List<u64>> {
             List::Con(h__, t__) => {
                 let head_25: &'a RQ = h__;
                 let tail_26: &'a List<RQ> = &**t__;
-                match head_25 {
-                    RQ::RQ(_f0__, tickets_30) => {
-                        {
-                            let __src = __ro_blockers_q(&**tickets_30, Rc::new(List::Nil));
-                            let mut __c: &List<u64> = &*__src;
-                            while let List::Con(__h, __t) = __c {
-                                __trmc_acc.push(*__h);
-                                __c = &**__t;
-                            }
-                        }
-                        qs_5 = tail_26;
-                        continue;
+                let RQ::RQ(_f0__, tickets_30) = head_25;
+                {
+                    let __src = __ro_blockers_q(&**tickets_30, Rc::new(List::Nil));
+                    let mut __c: &List<u64> = &*__src;
+                    while let List::Con(__h, __t) = __c {
+                        __trmc_acc.push(*__h);
+                        __c = &**__t;
                     }
                 }
+                qs_5 = tail_26;
+                continue;
             }
         }
     }
@@ -253,28 +183,8 @@ pub fn blockers(qs_5: Rc<List<RQ>>) -> Rc<List<u64>> {
     __ro_blockers(&*qs_5)
 }
 
-pub fn fenced_now(p_53: IR, f_54: bool) -> bool {
-    match p_53 {
-        IR::IRClear => return f_54,
-        IR::IRRestarted => return f_54,
-        _ => return false,
-    }
-}
-
-pub fn read_of(b_56: bool) -> IR {
-    if b_56 {
-        return IR::IRRefused;
-    } else {
-        return IR::IRClear;
-    }
-}
-
 pub fn not(a_62: bool) -> bool {
-    if a_62 {
-        return false;
-    } else {
-        return true;
-    }
+    return if a_62 { false } else { true };
 }
 
 #[inline]
@@ -288,25 +198,12 @@ pub fn is_nil(xs_64: Rc<List<u64>>) -> bool {
     __ro_is_nil(&*xs_64)
 }
 
-#[inline]
-fn __ro_refuses<'a>(qs_58: &'a List<RQ>) -> bool {
-    return (!__ro_is_nil(&*(__ro_blockers(qs_58))));
-}
 pub fn refuses(qs_58: Rc<List<RQ>>) -> bool {
-    __ro_refuses(&*qs_58)
+    return (!__ro_is_nil(&*(__ro_blockers(&*qs_58))));
 }
 
 pub fn read_fences(qs_50: Rc<List<RQ>>) -> bool {
-    let __ms_0: IR = (if __ro_refuses(&*qs_50) {
-        IR::IRRefused
-    } else {
-        IR::IRClear
-    });
-    match __ms_0 {
-        IR::IRClear => return true,
-        IR::IRRestarted => return true,
-        _ => return false,
-    }
+    return __ro_is_nil(&*(__ro_blockers(&*qs_50)));
 }
 
 pub fn law_a_held_turn_refuses(
@@ -323,8 +220,18 @@ pub fn law_a_held_turn_refuses(
         n_1,
         __ro_blockers(&List::Con(RQ::RQ(r_0, t_2), qs_3)),
     ));
-    let sa = show_ListNat(&a);
-    (sa == show_ListNat(&b), sa)
+    (a == b, show_ListNat(&a))
+}
+fn __eval_a_held_turn_refuses(r_0: u64, n_1: u64, t_2: Rc<List<RT>>, qs_3: Rc<List<RQ>>) -> u8 {
+    let a = __ro_blockers(&List::Con(
+        RQ::RQ(r_0, Rc::new(List::Con(RT::RT(n_1, false), t_2.clone()))),
+        qs_3.clone(),
+    ));
+    let b = Rc::new(List::Con(
+        n_1,
+        __ro_blockers(&List::Con(RQ::RQ(r_0, t_2), qs_3)),
+    ));
+    u8::from(a == b)
 }
 
 pub fn law_a_fenced_turn_does_not_refuse(
@@ -338,8 +245,20 @@ pub fn law_a_fenced_turn_does_not_refuse(
         qs_16.clone(),
     ));
     let b = __ro_blockers(&List::Con(RQ::RQ(r_13, t_15), qs_16));
-    let sa = show_ListNat(&a);
-    (sa == show_ListNat(&b), sa)
+    (a == b, show_ListNat(&a))
+}
+fn __eval_a_fenced_turn_does_not_refuse(
+    r_13: u64,
+    n_14: u64,
+    t_15: Rc<List<RT>>,
+    qs_16: Rc<List<RQ>>,
+) -> u8 {
+    let a = __ro_blockers(&List::Con(
+        RQ::RQ(r_13, Rc::new(List::Con(RT::RT(n_14, true), t_15.clone()))),
+        qs_16.clone(),
+    ));
+    let b = __ro_blockers(&List::Con(RQ::RQ(r_13, t_15), qs_16));
+    u8::from(a == b)
 }
 
 pub struct Rng(pub u64);
@@ -352,80 +271,44 @@ impl Rng {
         z ^ (z >> 31)
     }
 }
+#[inline(always)]
+fn __gen_list<T>(r: &mut Rng, m: u64, mut gf: impl FnMut(&mut Rng, u64) -> T) -> Rc<List<T>> {
+    let k = (r.next() % (m + 1)) as usize;
+    if k == 0 {
+        return Rc::new(List::Nil);
+    }
+    let mut xs = Vec::with_capacity(k);
+    for _ in 0..k {
+        xs.push(gf(r, 3));
+    }
+    let mut l = Rc::new(List::Nil);
+    for x in xs.into_iter().rev() {
+        l = Rc::new(List::Con(x, l));
+    }
+    l
+}
 pub fn gen_Nat(r: &mut Rng, _m: u64) -> u64 {
     r.next() % 3
 }
 pub fn gen_Bool(r: &mut Rng, _m: u64) -> bool {
     r.next() % 2 == 0
 }
-pub fn gen_ListNat(r: &mut Rng, m: u64) -> Rc<List<u64>> {
-    let k = r.next() % (m + 1);
-    let mut xs = Vec::new();
-    for _ in 0..k {
-        xs.push(gen_Nat(r, 3));
-    }
-    let mut l: Rc<List<u64>> = Rc::new(List::Nil);
-    for x in xs.into_iter().rev() {
-        l = Rc::new(List::Con(x, l));
-    }
-    l
-}
 pub fn gen_ListRT(r: &mut Rng, m: u64) -> Rc<List<RT>> {
-    let k = r.next() % (m + 1);
-    let mut xs = Vec::new();
-    for _ in 0..k {
-        xs.push(gen_RT(r, 3));
-    }
-    let mut l: Rc<List<RT>> = Rc::new(List::Nil);
-    for x in xs.into_iter().rev() {
-        l = Rc::new(List::Con(x, l));
-    }
-    l
+    __gen_list(r, m, gen_RT)
+}
+pub fn gen_ListNat(r: &mut Rng, m: u64) -> Rc<List<u64>> {
+    __gen_list(r, m, gen_Nat)
 }
 pub fn gen_ListRQ(r: &mut Rng, m: u64) -> Rc<List<RQ>> {
-    let k = r.next() % (m + 1);
-    let mut xs = Vec::new();
-    for _ in 0..k {
-        xs.push(gen_RQ(r, 3));
-    }
-    let mut l: Rc<List<RQ>> = Rc::new(List::Nil);
-    for x in xs.into_iter().rev() {
-        l = Rc::new(List::Con(x, l));
-    }
-    l
+    __gen_list(r, m, gen_RQ)
 }
 pub fn gen_RT(r: &mut Rng, _m: u64) -> RT {
-    match r.next() % 1 {
-        _ => {
-            let f0 = gen_Nat(r, 3);
-            let f1 = gen_Bool(r, 3);
-            RT::RT(f0, f1)
-        }
-    }
+    let _ = r.next();
+    RT::RT(gen_Nat(r, 3), gen_Bool(r, 3))
 }
 pub fn gen_RQ(r: &mut Rng, _m: u64) -> RQ {
-    match r.next() % 1 {
-        _ => {
-            let f0 = gen_Nat(r, 3);
-            let f1 = gen_ListRT(r, 3);
-            RQ::RQ(f0, f1)
-        }
-    }
-}
-pub fn gen_IR(r: &mut Rng, _m: u64) -> IR {
-    match r.next() % 8 {
-        0 => {
-            let f0 = gen_Bool(r, 3);
-            IR::IRUnbuilt(f0)
-        }
-        1 => IR::IRBuilding,
-        2 => IR::IRFree,
-        3 => IR::IRHeld,
-        4 => IR::IRClear,
-        5 => IR::IRRestarted,
-        6 => IR::IRDone,
-        _ => IR::IRRefused,
-    }
+    let _ = r.next();
+    RQ::RQ(gen_Nat(r, 3), gen_ListRT(r, 3))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -442,9 +325,48 @@ impl LawStats {
     pub fn passed(&self) -> bool {
         self.failed == 0 && !self.is_vacuous()
     }
+    fn record(&mut self, code: u8) {
+        self.total += 1;
+        match code {
+            0 => {
+                self.failed += 1;
+                self.tested += 1;
+            }
+            2 => {
+                self.vacuous += 1;
+            }
+            _ => {
+                self.tested += 1;
+            }
+        }
+    }
+}
+#[inline(always)]
+fn __run_law<T>(
+    corpus: Vec<T>,
+    seed: u64,
+    props: u64,
+    eval: impl Fn(T) -> u8,
+    mut gf: impl FnMut(&mut Rng) -> T,
+) -> LawStats {
+    let mut s = LawStats {
+        total: 0,
+        tested: 0,
+        vacuous: 0,
+        failed: 0,
+    };
+    for t in corpus {
+        s.record(eval(t));
+    }
+    let mut r = Rng(seed);
+    for _ in 0..props {
+        s.record(eval(gf(&mut r)));
+    }
+    s
 }
 
-fn __clist_idx<T>(xs: &[u16], mk: fn(usize) -> T) -> Rc<List<T>> {
+#[inline(always)]
+fn __clist_idx<T>(xs: &[u16], mk: impl Fn(usize) -> T) -> Rc<List<T>> {
     let mut l = Rc::new(List::Nil);
     for &i in xs.iter().rev() {
         l = Rc::new(List::Con(mk(i as usize), l));
@@ -645,240 +567,136 @@ fn __cval_RQ(i: usize) -> RQ {
     }
 }
 
+const __CROWS_0: &[u16] = &[
+    0, 0, 0, 0, 0, 0, 1, 1, 0, 0, 3, 2, 0, 0, 4, 3, 0, 0, 5, 4, 0, 0, 6, 5, 0, 0, 7, 6, 0, 0, 8, 7,
+    0, 0, 9, 8, 0, 0, 10, 9, 0, 0, 11, 10, 0, 0, 12, 11, 0, 0, 13, 12, 0, 0, 14, 13, 0, 0, 15, 14,
+    0, 0, 16, 15, 0, 0, 17, 16, 0, 0, 18, 17, 0, 0, 19, 18, 0, 0, 20, 19, 0, 0, 21, 20, 0, 0, 22,
+    21, 0, 0, 23, 22, 0, 0, 24, 23, 0, 0, 25, 24, 0, 0, 26, 25, 0, 0, 27, 26, 0, 0, 28, 27, 0, 0,
+    29, 28, 0, 0, 30, 29, 0, 0, 31, 30, 0, 0, 32, 31, 0, 0, 33, 32, 0, 0, 34, 33, 0, 0, 35, 34, 0,
+    0, 36, 35, 0, 0, 37, 36, 0, 0, 38, 37, 0, 0, 39, 38, 0, 0, 40, 39, 0, 0, 41, 40, 0, 0, 42, 41,
+    0, 0, 43, 42, 0, 0, 44, 43, 0, 0, 45, 44, 0, 1, 1, 45, 0, 1, 2, 46, 0, 1, 46, 47, 0, 1, 47, 48,
+    0, 1, 48, 49, 0, 1, 49, 50, 0, 1, 50, 51, 0, 1, 51, 52, 0, 1, 52, 53, 0, 1, 53, 54, 0, 1, 54,
+    55, 0, 1, 13, 56, 0, 1, 14, 57, 0, 1, 55, 58, 0, 1, 56, 59, 0, 1, 57, 60, 0, 1, 58, 61, 0, 1,
+    59, 62, 0, 1, 60, 63, 0, 1, 61, 64, 0, 1, 62, 65, 0, 1, 63, 66, 0, 1, 24, 67, 0, 1, 25, 68, 0,
+    1, 64, 69, 0, 1, 65, 70, 0, 1, 66, 71, 0, 1, 67, 72, 0, 1, 68, 73, 0, 1, 69, 74, 0, 1, 70, 75,
+    0, 1, 71, 76, 0, 1, 72, 77, 0, 1, 73, 78, 0, 1, 36, 79, 0, 1, 37, 0, 0, 1, 74, 1, 0, 1, 75, 2,
+    0, 1, 76, 3, 0, 1, 77, 4, 0, 1, 78, 5, 0, 1, 79, 6, 0, 1, 80, 7, 0, 1, 81, 8, 0, 2, 0, 9, 0, 2,
+    2, 10, 0, 2, 46, 11, 0, 2, 4, 12, 0, 2, 5, 13, 0, 2, 6, 14, 0, 2, 7, 15, 0, 2, 8, 16, 0, 2, 9,
+    17, 0, 2, 10, 18, 0, 2, 11, 19, 0, 2, 12, 20, 0, 2, 82, 21, 0, 2, 55, 22, 0, 2, 15, 23, 0, 2,
+    16, 24, 0, 2, 17, 25, 0, 2, 18, 26, 0, 2, 19, 27, 0, 2, 20, 28, 0, 2, 21, 29, 0, 2, 22, 30, 0,
+    2, 23, 31, 0, 2, 83, 32, 0, 2, 64, 33, 0, 2, 65, 34, 0, 2, 27, 35, 0, 2, 28, 36, 0, 2, 29, 37,
+    0, 2, 30, 38, 0, 2, 31, 39, 0, 2, 32, 40, 0, 2, 33, 41, 0, 2, 34, 42, 0, 2, 35, 43, 0, 2, 84,
+    44, 0, 2, 74, 45, 0, 2, 38, 46, 0, 2, 39, 47, 0, 2, 40, 48, 0, 2, 41, 49, 0, 2, 42, 50, 0, 2,
+    43, 51, 0, 2, 44, 52, 0, 2, 45, 53, 1, 0, 1, 54, 1, 0, 3, 55, 1, 0, 4, 56, 1, 0, 5, 57, 1, 0,
+    48, 58, 1, 0, 49, 59, 1, 0, 50, 60, 1, 0, 51, 61, 1, 0, 52, 62, 1, 0, 53, 63, 1, 0, 54, 64, 1,
+    0, 13, 65, 1, 0, 14, 66, 1, 0, 15, 67, 1, 0, 16, 68, 1, 0, 57, 69, 1, 0, 58, 70, 1, 0, 59, 71,
+    1, 0, 60, 72, 1, 0, 61, 73, 1, 0, 62, 74, 1, 0, 63, 75, 1, 0, 24, 76, 1, 0, 25, 77, 1, 0, 26,
+    78, 1, 0, 27, 79, 1, 0, 28, 0, 1, 0, 67, 1, 1, 0, 68, 2, 1, 0, 69, 3, 1, 0, 70, 4, 1, 0, 71, 5,
+    1, 0, 72, 6, 1, 0, 73, 7, 1, 0, 36, 8, 1, 0, 37, 9, 1, 0, 38, 10, 1, 0, 39, 11, 1, 0, 76, 12,
+    1, 0, 77, 13, 1, 0, 78, 14, 1, 0, 79, 15, 1, 0, 80, 16, 1, 0, 81, 17, 1, 1, 0, 18, 1, 1, 2, 19,
+    1, 1, 46, 20, 1, 1, 47, 21, 1, 1, 48, 22, 1, 1, 6, 23, 1, 1, 7, 24, 1, 1, 8, 25, 1, 1, 9, 26,
+    1, 1, 10, 27, 1, 1, 11, 28, 1, 1, 12, 29, 1, 1, 82, 30, 1, 1, 55, 31, 1, 1, 56, 32, 1, 1, 57,
+    33, 1, 1, 58, 34, 1, 1, 18, 35, 1, 1, 19, 36, 1, 1, 20, 37, 1, 1, 21, 38, 1, 1, 22, 39, 1, 1,
+    23, 40, 1, 1, 83, 41, 1, 1, 64, 42, 1, 1, 65, 43, 1, 1, 66, 44, 1, 1, 67, 45, 1, 1, 29, 46, 1,
+    1, 30, 47, 1, 1, 31, 48, 1, 1, 32, 49, 1, 1, 33, 50, 1, 1, 34, 51, 1, 1, 35, 52, 1, 1, 84, 53,
+    1, 1, 74, 54, 1, 1, 75, 55, 1, 1, 76, 56, 1, 1, 77, 57, 1, 1, 41, 58, 1, 1, 42, 59, 1, 1, 43,
+    60, 1, 1, 44, 61, 1, 1, 45, 62, 1, 2, 1, 63, 1, 2, 3, 64, 1, 2, 4, 65, 1, 2, 5, 66, 1, 2, 6,
+    67, 1, 2, 7, 68, 1, 2, 50, 69, 1, 2, 51, 70, 1, 2, 52, 71, 1, 2, 53, 72, 1, 2, 54, 73, 1, 2,
+    13, 74, 1, 2, 14, 75, 1, 2, 15, 76, 1, 2, 16, 77, 1, 2, 17, 78, 1, 2, 18, 79, 1, 2, 19, 0, 1,
+    2, 60, 1, 1, 2, 61, 2, 1, 2, 62, 3, 1, 2, 63, 4, 1, 2, 24, 5, 1, 2, 25, 6, 1, 2, 26, 7, 1, 2,
+    27, 8, 1, 2, 28, 9, 1, 2, 29, 10, 1, 2, 30, 11, 1, 2, 69, 12, 1, 2, 70, 13, 1, 2, 71, 14, 1, 2,
+    72, 15, 1, 2, 73, 16, 1, 2, 36, 17, 1, 2, 37, 18, 1, 2, 38, 19, 1, 2, 39, 20, 1, 2, 40, 21, 1,
+    2, 41, 22, 1, 2, 78, 23, 1, 2, 79, 24, 1, 2, 80, 25, 1, 2, 81, 26, 2, 0, 0, 27, 2, 0, 2, 28, 2,
+    0, 46, 29, 2, 0, 47, 30, 2, 0, 48, 31, 2, 0, 49, 32, 2, 0, 50, 33, 2, 0, 51, 34, 2, 0, 9, 35,
+    2, 0, 10, 36, 2, 0, 11, 37, 2, 0, 12, 38, 2, 0, 82, 39, 2, 0, 55, 40, 2, 0, 56, 41, 2, 0, 57,
+    42, 2, 0, 58, 43, 2, 0, 59, 44, 2, 0, 60, 45, 2, 0, 20, 46, 2, 0, 21, 47, 2, 0, 22, 48, 2, 0,
+    23, 49, 2, 0, 83, 50, 2, 0, 64, 51, 2, 0, 65, 52, 2, 0, 66, 53, 2, 0, 67, 54, 2, 0, 68, 55, 2,
+    0, 69, 56, 2, 0, 70, 57, 2, 0, 32, 58, 2, 0, 33, 59, 2, 0, 34, 60, 2, 0, 35, 61, 2, 0, 84, 62,
+    2, 0, 74, 63, 2, 0, 75, 64, 2, 0, 76, 65, 2, 0, 77, 66, 2, 0, 78, 67, 2, 0, 79, 68, 2, 0, 43,
+    69, 2, 0, 44, 70, 2, 0, 45, 71, 2, 1, 1, 72, 2, 1, 3, 73, 2, 1, 4, 74, 2, 1, 5, 75, 2, 1, 6,
+    76, 2, 1, 7, 77, 2, 1, 8, 78, 2, 1, 9, 79, 2, 1, 10, 0, 2, 1, 53, 1, 2, 1, 54, 2, 2, 1, 13, 3,
+    2, 1, 14, 4, 2, 1, 15, 5, 2, 1, 16, 6, 2, 1, 17, 7, 2, 1, 18, 8, 2, 1, 19, 9, 2, 1, 20, 10, 2,
+    1, 21, 11, 2, 1, 62, 12, 2, 1, 63, 13, 2, 1, 24, 14, 2, 1, 25, 15, 2, 1, 26, 16, 2, 1, 27, 17,
+    2, 1, 28, 18, 2, 1, 29, 19, 2, 1, 30, 20, 2, 1, 31, 21, 2, 1, 32, 22, 2, 1, 71, 23, 2, 1, 72,
+    24, 2, 1, 73, 25, 2, 1, 36, 26, 2, 1, 37, 27, 2, 1, 38, 28, 2, 1, 39, 29, 2, 1, 40, 30, 2, 1,
+    41, 31, 2, 1, 42, 32, 2, 1, 43, 33, 2, 1, 44, 34, 2, 1, 81, 35, 2, 2, 0, 36, 2, 2, 2, 37, 2, 2,
+    46, 38, 2, 2, 47, 39, 2, 2, 48, 40, 2, 2, 49, 41, 2, 2, 50, 42, 2, 2, 51, 43, 2, 2, 52, 44, 2,
+    2, 53, 45, 2, 2, 11, 46, 2, 2, 12, 47, 2, 2, 82, 48, 2, 2, 55, 49, 2, 2, 56, 50, 2, 2, 57, 51,
+    2, 2, 58, 52, 2, 2, 59, 53, 2, 2, 60, 54, 2, 2, 61, 55, 2, 2, 62, 56, 2, 2, 63, 57, 2, 2, 23,
+    58, 2, 2, 83, 59, 2, 2, 64, 60, 2, 2, 65, 61, 2, 2, 66, 62, 2, 2, 67, 63, 2, 2, 68, 64, 2, 2,
+    69, 65, 2, 2, 70, 66, 2, 2, 71, 67, 2, 2, 72, 68, 2, 2, 34, 69, 2, 2, 35, 70, 2, 2, 84, 71, 2,
+    2, 74, 72, 2, 2, 75, 73, 2, 2, 76, 74, 2, 2, 77, 75, 2, 2, 78, 76, 2, 2, 79, 77, 2, 2, 80, 78,
+    2, 2, 81, 79,
+];
+
 /// a_held_turn_refuses (proven): 400 enumerated cases.
 pub fn corpus_a_held_turn_refuses() -> Vec<(u64, u64, Rc<List<RT>>, Rc<List<RQ>>)> {
-    const ROWS: &[u16] = &[
-        0, 0, 0, 0, 0, 0, 1, 1, 0, 0, 3, 2, 0, 0, 4, 3, 0, 0, 5, 4, 0, 0, 6, 5, 0, 0, 7, 6, 0, 0,
-        8, 7, 0, 0, 9, 8, 0, 0, 10, 9, 0, 0, 11, 10, 0, 0, 12, 11, 0, 0, 13, 12, 0, 0, 14, 13, 0,
-        0, 15, 14, 0, 0, 16, 15, 0, 0, 17, 16, 0, 0, 18, 17, 0, 0, 19, 18, 0, 0, 20, 19, 0, 0, 21,
-        20, 0, 0, 22, 21, 0, 0, 23, 22, 0, 0, 24, 23, 0, 0, 25, 24, 0, 0, 26, 25, 0, 0, 27, 26, 0,
-        0, 28, 27, 0, 0, 29, 28, 0, 0, 30, 29, 0, 0, 31, 30, 0, 0, 32, 31, 0, 0, 33, 32, 0, 0, 34,
-        33, 0, 0, 35, 34, 0, 0, 36, 35, 0, 0, 37, 36, 0, 0, 38, 37, 0, 0, 39, 38, 0, 0, 40, 39, 0,
-        0, 41, 40, 0, 0, 42, 41, 0, 0, 43, 42, 0, 0, 44, 43, 0, 0, 45, 44, 0, 1, 1, 45, 0, 1, 2,
-        46, 0, 1, 46, 47, 0, 1, 47, 48, 0, 1, 48, 49, 0, 1, 49, 50, 0, 1, 50, 51, 0, 1, 51, 52, 0,
-        1, 52, 53, 0, 1, 53, 54, 0, 1, 54, 55, 0, 1, 13, 56, 0, 1, 14, 57, 0, 1, 55, 58, 0, 1, 56,
-        59, 0, 1, 57, 60, 0, 1, 58, 61, 0, 1, 59, 62, 0, 1, 60, 63, 0, 1, 61, 64, 0, 1, 62, 65, 0,
-        1, 63, 66, 0, 1, 24, 67, 0, 1, 25, 68, 0, 1, 64, 69, 0, 1, 65, 70, 0, 1, 66, 71, 0, 1, 67,
-        72, 0, 1, 68, 73, 0, 1, 69, 74, 0, 1, 70, 75, 0, 1, 71, 76, 0, 1, 72, 77, 0, 1, 73, 78, 0,
-        1, 36, 79, 0, 1, 37, 0, 0, 1, 74, 1, 0, 1, 75, 2, 0, 1, 76, 3, 0, 1, 77, 4, 0, 1, 78, 5, 0,
-        1, 79, 6, 0, 1, 80, 7, 0, 1, 81, 8, 0, 2, 0, 9, 0, 2, 2, 10, 0, 2, 46, 11, 0, 2, 4, 12, 0,
-        2, 5, 13, 0, 2, 6, 14, 0, 2, 7, 15, 0, 2, 8, 16, 0, 2, 9, 17, 0, 2, 10, 18, 0, 2, 11, 19,
-        0, 2, 12, 20, 0, 2, 82, 21, 0, 2, 55, 22, 0, 2, 15, 23, 0, 2, 16, 24, 0, 2, 17, 25, 0, 2,
-        18, 26, 0, 2, 19, 27, 0, 2, 20, 28, 0, 2, 21, 29, 0, 2, 22, 30, 0, 2, 23, 31, 0, 2, 83, 32,
-        0, 2, 64, 33, 0, 2, 65, 34, 0, 2, 27, 35, 0, 2, 28, 36, 0, 2, 29, 37, 0, 2, 30, 38, 0, 2,
-        31, 39, 0, 2, 32, 40, 0, 2, 33, 41, 0, 2, 34, 42, 0, 2, 35, 43, 0, 2, 84, 44, 0, 2, 74, 45,
-        0, 2, 38, 46, 0, 2, 39, 47, 0, 2, 40, 48, 0, 2, 41, 49, 0, 2, 42, 50, 0, 2, 43, 51, 0, 2,
-        44, 52, 0, 2, 45, 53, 1, 0, 1, 54, 1, 0, 3, 55, 1, 0, 4, 56, 1, 0, 5, 57, 1, 0, 48, 58, 1,
-        0, 49, 59, 1, 0, 50, 60, 1, 0, 51, 61, 1, 0, 52, 62, 1, 0, 53, 63, 1, 0, 54, 64, 1, 0, 13,
-        65, 1, 0, 14, 66, 1, 0, 15, 67, 1, 0, 16, 68, 1, 0, 57, 69, 1, 0, 58, 70, 1, 0, 59, 71, 1,
-        0, 60, 72, 1, 0, 61, 73, 1, 0, 62, 74, 1, 0, 63, 75, 1, 0, 24, 76, 1, 0, 25, 77, 1, 0, 26,
-        78, 1, 0, 27, 79, 1, 0, 28, 0, 1, 0, 67, 1, 1, 0, 68, 2, 1, 0, 69, 3, 1, 0, 70, 4, 1, 0,
-        71, 5, 1, 0, 72, 6, 1, 0, 73, 7, 1, 0, 36, 8, 1, 0, 37, 9, 1, 0, 38, 10, 1, 0, 39, 11, 1,
-        0, 76, 12, 1, 0, 77, 13, 1, 0, 78, 14, 1, 0, 79, 15, 1, 0, 80, 16, 1, 0, 81, 17, 1, 1, 0,
-        18, 1, 1, 2, 19, 1, 1, 46, 20, 1, 1, 47, 21, 1, 1, 48, 22, 1, 1, 6, 23, 1, 1, 7, 24, 1, 1,
-        8, 25, 1, 1, 9, 26, 1, 1, 10, 27, 1, 1, 11, 28, 1, 1, 12, 29, 1, 1, 82, 30, 1, 1, 55, 31,
-        1, 1, 56, 32, 1, 1, 57, 33, 1, 1, 58, 34, 1, 1, 18, 35, 1, 1, 19, 36, 1, 1, 20, 37, 1, 1,
-        21, 38, 1, 1, 22, 39, 1, 1, 23, 40, 1, 1, 83, 41, 1, 1, 64, 42, 1, 1, 65, 43, 1, 1, 66, 44,
-        1, 1, 67, 45, 1, 1, 29, 46, 1, 1, 30, 47, 1, 1, 31, 48, 1, 1, 32, 49, 1, 1, 33, 50, 1, 1,
-        34, 51, 1, 1, 35, 52, 1, 1, 84, 53, 1, 1, 74, 54, 1, 1, 75, 55, 1, 1, 76, 56, 1, 1, 77, 57,
-        1, 1, 41, 58, 1, 1, 42, 59, 1, 1, 43, 60, 1, 1, 44, 61, 1, 1, 45, 62, 1, 2, 1, 63, 1, 2, 3,
-        64, 1, 2, 4, 65, 1, 2, 5, 66, 1, 2, 6, 67, 1, 2, 7, 68, 1, 2, 50, 69, 1, 2, 51, 70, 1, 2,
-        52, 71, 1, 2, 53, 72, 1, 2, 54, 73, 1, 2, 13, 74, 1, 2, 14, 75, 1, 2, 15, 76, 1, 2, 16, 77,
-        1, 2, 17, 78, 1, 2, 18, 79, 1, 2, 19, 0, 1, 2, 60, 1, 1, 2, 61, 2, 1, 2, 62, 3, 1, 2, 63,
-        4, 1, 2, 24, 5, 1, 2, 25, 6, 1, 2, 26, 7, 1, 2, 27, 8, 1, 2, 28, 9, 1, 2, 29, 10, 1, 2, 30,
-        11, 1, 2, 69, 12, 1, 2, 70, 13, 1, 2, 71, 14, 1, 2, 72, 15, 1, 2, 73, 16, 1, 2, 36, 17, 1,
-        2, 37, 18, 1, 2, 38, 19, 1, 2, 39, 20, 1, 2, 40, 21, 1, 2, 41, 22, 1, 2, 78, 23, 1, 2, 79,
-        24, 1, 2, 80, 25, 1, 2, 81, 26, 2, 0, 0, 27, 2, 0, 2, 28, 2, 0, 46, 29, 2, 0, 47, 30, 2, 0,
-        48, 31, 2, 0, 49, 32, 2, 0, 50, 33, 2, 0, 51, 34, 2, 0, 9, 35, 2, 0, 10, 36, 2, 0, 11, 37,
-        2, 0, 12, 38, 2, 0, 82, 39, 2, 0, 55, 40, 2, 0, 56, 41, 2, 0, 57, 42, 2, 0, 58, 43, 2, 0,
-        59, 44, 2, 0, 60, 45, 2, 0, 20, 46, 2, 0, 21, 47, 2, 0, 22, 48, 2, 0, 23, 49, 2, 0, 83, 50,
-        2, 0, 64, 51, 2, 0, 65, 52, 2, 0, 66, 53, 2, 0, 67, 54, 2, 0, 68, 55, 2, 0, 69, 56, 2, 0,
-        70, 57, 2, 0, 32, 58, 2, 0, 33, 59, 2, 0, 34, 60, 2, 0, 35, 61, 2, 0, 84, 62, 2, 0, 74, 63,
-        2, 0, 75, 64, 2, 0, 76, 65, 2, 0, 77, 66, 2, 0, 78, 67, 2, 0, 79, 68, 2, 0, 43, 69, 2, 0,
-        44, 70, 2, 0, 45, 71, 2, 1, 1, 72, 2, 1, 3, 73, 2, 1, 4, 74, 2, 1, 5, 75, 2, 1, 6, 76, 2,
-        1, 7, 77, 2, 1, 8, 78, 2, 1, 9, 79, 2, 1, 10, 0, 2, 1, 53, 1, 2, 1, 54, 2, 2, 1, 13, 3, 2,
-        1, 14, 4, 2, 1, 15, 5, 2, 1, 16, 6, 2, 1, 17, 7, 2, 1, 18, 8, 2, 1, 19, 9, 2, 1, 20, 10, 2,
-        1, 21, 11, 2, 1, 62, 12, 2, 1, 63, 13, 2, 1, 24, 14, 2, 1, 25, 15, 2, 1, 26, 16, 2, 1, 27,
-        17, 2, 1, 28, 18, 2, 1, 29, 19, 2, 1, 30, 20, 2, 1, 31, 21, 2, 1, 32, 22, 2, 1, 71, 23, 2,
-        1, 72, 24, 2, 1, 73, 25, 2, 1, 36, 26, 2, 1, 37, 27, 2, 1, 38, 28, 2, 1, 39, 29, 2, 1, 40,
-        30, 2, 1, 41, 31, 2, 1, 42, 32, 2, 1, 43, 33, 2, 1, 44, 34, 2, 1, 81, 35, 2, 2, 0, 36, 2,
-        2, 2, 37, 2, 2, 46, 38, 2, 2, 47, 39, 2, 2, 48, 40, 2, 2, 49, 41, 2, 2, 50, 42, 2, 2, 51,
-        43, 2, 2, 52, 44, 2, 2, 53, 45, 2, 2, 11, 46, 2, 2, 12, 47, 2, 2, 82, 48, 2, 2, 55, 49, 2,
-        2, 56, 50, 2, 2, 57, 51, 2, 2, 58, 52, 2, 2, 59, 53, 2, 2, 60, 54, 2, 2, 61, 55, 2, 2, 62,
-        56, 2, 2, 63, 57, 2, 2, 23, 58, 2, 2, 83, 59, 2, 2, 64, 60, 2, 2, 65, 61, 2, 2, 66, 62, 2,
-        2, 67, 63, 2, 2, 68, 64, 2, 2, 69, 65, 2, 2, 70, 66, 2, 2, 71, 67, 2, 2, 72, 68, 2, 2, 34,
-        69, 2, 2, 35, 70, 2, 2, 84, 71, 2, 2, 74, 72, 2, 2, 75, 73, 2, 2, 76, 74, 2, 2, 77, 75, 2,
-        2, 78, 76, 2, 2, 79, 77, 2, 2, 80, 78, 2, 2, 81, 79,
-    ];
-    ROWS.chunks_exact(4)
+    let __p2: [Rc<List<RT>>; 85] = std::array::from_fn(__cval_ListRT);
+    let __p3: [Rc<List<RQ>>; 80] = std::array::from_fn(__cval_ListRQ);
+    __CROWS_0
+        .chunks_exact(4)
         .map(|r| {
             (
                 r[0] as u64,
                 r[1] as u64,
-                __cval_ListRT(r[2] as usize),
-                __cval_ListRQ(r[3] as usize),
+                Rc::clone(&__p2[r[2] as usize]),
+                Rc::clone(&__p3[r[3] as usize]),
             )
         })
         .collect()
 }
-/// a_held_turn_refuses's seed and draw size: the same stream every target draws.
 pub const SEED_A_HELD_TURN_REFUSES: u64 = 1000003;
 pub const PROPS_A_HELD_TURN_REFUSES: u64 = 2000;
 pub const PROP_LEN_A_HELD_TURN_REFUSES: u64 = 24;
 pub fn check_a_held_turn_refuses_definedness() -> LawStats {
-    let mut s = LawStats {
-        total: 0,
-        tested: 0,
-        vacuous: 0,
-        failed: 0,
-    };
-    for (r_0, n_1, t_2, qs_3) in corpus_a_held_turn_refuses() {
-        let (ok, v) = law_a_held_turn_refuses(r_0, n_1, t_2, qs_3);
-        s.total += 1;
-        if !ok {
-            s.failed += 1;
-            s.tested += 1;
-        } else if v == "vacuous" {
-            s.vacuous += 1;
-        } else {
-            s.tested += 1;
-        }
-    }
-    let mut r = Rng(SEED_A_HELD_TURN_REFUSES);
-    for _ in 0..PROPS_A_HELD_TURN_REFUSES {
-        let r_0 = gen_Nat(&mut r, PROP_LEN_A_HELD_TURN_REFUSES);
-        let n_1 = gen_Nat(&mut r, PROP_LEN_A_HELD_TURN_REFUSES);
-        let t_2 = gen_ListRT(&mut r, PROP_LEN_A_HELD_TURN_REFUSES);
-        let qs_3 = gen_ListRQ(&mut r, PROP_LEN_A_HELD_TURN_REFUSES);
-        let (ok, v) = law_a_held_turn_refuses(r_0, n_1, t_2, qs_3);
-        s.total += 1;
-        if !ok {
-            s.failed += 1;
-            s.tested += 1;
-        } else if v == "vacuous" {
-            s.vacuous += 1;
-        } else {
-            s.tested += 1;
-        }
-    }
-    s
+    __run_law(
+        corpus_a_held_turn_refuses(),
+        SEED_A_HELD_TURN_REFUSES,
+        PROPS_A_HELD_TURN_REFUSES,
+        |(r_0, n_1, t_2, qs_3)| __eval_a_held_turn_refuses(r_0, n_1, t_2, qs_3),
+        |r| {
+            (
+                gen_Nat(r, PROP_LEN_A_HELD_TURN_REFUSES),
+                gen_Nat(r, PROP_LEN_A_HELD_TURN_REFUSES),
+                gen_ListRT(r, PROP_LEN_A_HELD_TURN_REFUSES),
+                gen_ListRQ(r, PROP_LEN_A_HELD_TURN_REFUSES),
+            )
+        },
+    )
 }
 
 /// a_fenced_turn_does_not_refuse (proven): 400 enumerated cases.
 pub fn corpus_a_fenced_turn_does_not_refuse() -> Vec<(u64, u64, Rc<List<RT>>, Rc<List<RQ>>)> {
-    const ROWS: &[u16] = &[
-        0, 0, 0, 0, 0, 0, 1, 1, 0, 0, 3, 2, 0, 0, 4, 3, 0, 0, 5, 4, 0, 0, 6, 5, 0, 0, 7, 6, 0, 0,
-        8, 7, 0, 0, 9, 8, 0, 0, 10, 9, 0, 0, 11, 10, 0, 0, 12, 11, 0, 0, 13, 12, 0, 0, 14, 13, 0,
-        0, 15, 14, 0, 0, 16, 15, 0, 0, 17, 16, 0, 0, 18, 17, 0, 0, 19, 18, 0, 0, 20, 19, 0, 0, 21,
-        20, 0, 0, 22, 21, 0, 0, 23, 22, 0, 0, 24, 23, 0, 0, 25, 24, 0, 0, 26, 25, 0, 0, 27, 26, 0,
-        0, 28, 27, 0, 0, 29, 28, 0, 0, 30, 29, 0, 0, 31, 30, 0, 0, 32, 31, 0, 0, 33, 32, 0, 0, 34,
-        33, 0, 0, 35, 34, 0, 0, 36, 35, 0, 0, 37, 36, 0, 0, 38, 37, 0, 0, 39, 38, 0, 0, 40, 39, 0,
-        0, 41, 40, 0, 0, 42, 41, 0, 0, 43, 42, 0, 0, 44, 43, 0, 0, 45, 44, 0, 1, 1, 45, 0, 1, 2,
-        46, 0, 1, 46, 47, 0, 1, 47, 48, 0, 1, 48, 49, 0, 1, 49, 50, 0, 1, 50, 51, 0, 1, 51, 52, 0,
-        1, 52, 53, 0, 1, 53, 54, 0, 1, 54, 55, 0, 1, 13, 56, 0, 1, 14, 57, 0, 1, 55, 58, 0, 1, 56,
-        59, 0, 1, 57, 60, 0, 1, 58, 61, 0, 1, 59, 62, 0, 1, 60, 63, 0, 1, 61, 64, 0, 1, 62, 65, 0,
-        1, 63, 66, 0, 1, 24, 67, 0, 1, 25, 68, 0, 1, 64, 69, 0, 1, 65, 70, 0, 1, 66, 71, 0, 1, 67,
-        72, 0, 1, 68, 73, 0, 1, 69, 74, 0, 1, 70, 75, 0, 1, 71, 76, 0, 1, 72, 77, 0, 1, 73, 78, 0,
-        1, 36, 79, 0, 1, 37, 0, 0, 1, 74, 1, 0, 1, 75, 2, 0, 1, 76, 3, 0, 1, 77, 4, 0, 1, 78, 5, 0,
-        1, 79, 6, 0, 1, 80, 7, 0, 1, 81, 8, 0, 2, 0, 9, 0, 2, 2, 10, 0, 2, 46, 11, 0, 2, 4, 12, 0,
-        2, 5, 13, 0, 2, 6, 14, 0, 2, 7, 15, 0, 2, 8, 16, 0, 2, 9, 17, 0, 2, 10, 18, 0, 2, 11, 19,
-        0, 2, 12, 20, 0, 2, 82, 21, 0, 2, 55, 22, 0, 2, 15, 23, 0, 2, 16, 24, 0, 2, 17, 25, 0, 2,
-        18, 26, 0, 2, 19, 27, 0, 2, 20, 28, 0, 2, 21, 29, 0, 2, 22, 30, 0, 2, 23, 31, 0, 2, 83, 32,
-        0, 2, 64, 33, 0, 2, 65, 34, 0, 2, 27, 35, 0, 2, 28, 36, 0, 2, 29, 37, 0, 2, 30, 38, 0, 2,
-        31, 39, 0, 2, 32, 40, 0, 2, 33, 41, 0, 2, 34, 42, 0, 2, 35, 43, 0, 2, 84, 44, 0, 2, 74, 45,
-        0, 2, 38, 46, 0, 2, 39, 47, 0, 2, 40, 48, 0, 2, 41, 49, 0, 2, 42, 50, 0, 2, 43, 51, 0, 2,
-        44, 52, 0, 2, 45, 53, 1, 0, 1, 54, 1, 0, 3, 55, 1, 0, 4, 56, 1, 0, 5, 57, 1, 0, 48, 58, 1,
-        0, 49, 59, 1, 0, 50, 60, 1, 0, 51, 61, 1, 0, 52, 62, 1, 0, 53, 63, 1, 0, 54, 64, 1, 0, 13,
-        65, 1, 0, 14, 66, 1, 0, 15, 67, 1, 0, 16, 68, 1, 0, 57, 69, 1, 0, 58, 70, 1, 0, 59, 71, 1,
-        0, 60, 72, 1, 0, 61, 73, 1, 0, 62, 74, 1, 0, 63, 75, 1, 0, 24, 76, 1, 0, 25, 77, 1, 0, 26,
-        78, 1, 0, 27, 79, 1, 0, 28, 0, 1, 0, 67, 1, 1, 0, 68, 2, 1, 0, 69, 3, 1, 0, 70, 4, 1, 0,
-        71, 5, 1, 0, 72, 6, 1, 0, 73, 7, 1, 0, 36, 8, 1, 0, 37, 9, 1, 0, 38, 10, 1, 0, 39, 11, 1,
-        0, 76, 12, 1, 0, 77, 13, 1, 0, 78, 14, 1, 0, 79, 15, 1, 0, 80, 16, 1, 0, 81, 17, 1, 1, 0,
-        18, 1, 1, 2, 19, 1, 1, 46, 20, 1, 1, 47, 21, 1, 1, 48, 22, 1, 1, 6, 23, 1, 1, 7, 24, 1, 1,
-        8, 25, 1, 1, 9, 26, 1, 1, 10, 27, 1, 1, 11, 28, 1, 1, 12, 29, 1, 1, 82, 30, 1, 1, 55, 31,
-        1, 1, 56, 32, 1, 1, 57, 33, 1, 1, 58, 34, 1, 1, 18, 35, 1, 1, 19, 36, 1, 1, 20, 37, 1, 1,
-        21, 38, 1, 1, 22, 39, 1, 1, 23, 40, 1, 1, 83, 41, 1, 1, 64, 42, 1, 1, 65, 43, 1, 1, 66, 44,
-        1, 1, 67, 45, 1, 1, 29, 46, 1, 1, 30, 47, 1, 1, 31, 48, 1, 1, 32, 49, 1, 1, 33, 50, 1, 1,
-        34, 51, 1, 1, 35, 52, 1, 1, 84, 53, 1, 1, 74, 54, 1, 1, 75, 55, 1, 1, 76, 56, 1, 1, 77, 57,
-        1, 1, 41, 58, 1, 1, 42, 59, 1, 1, 43, 60, 1, 1, 44, 61, 1, 1, 45, 62, 1, 2, 1, 63, 1, 2, 3,
-        64, 1, 2, 4, 65, 1, 2, 5, 66, 1, 2, 6, 67, 1, 2, 7, 68, 1, 2, 50, 69, 1, 2, 51, 70, 1, 2,
-        52, 71, 1, 2, 53, 72, 1, 2, 54, 73, 1, 2, 13, 74, 1, 2, 14, 75, 1, 2, 15, 76, 1, 2, 16, 77,
-        1, 2, 17, 78, 1, 2, 18, 79, 1, 2, 19, 0, 1, 2, 60, 1, 1, 2, 61, 2, 1, 2, 62, 3, 1, 2, 63,
-        4, 1, 2, 24, 5, 1, 2, 25, 6, 1, 2, 26, 7, 1, 2, 27, 8, 1, 2, 28, 9, 1, 2, 29, 10, 1, 2, 30,
-        11, 1, 2, 69, 12, 1, 2, 70, 13, 1, 2, 71, 14, 1, 2, 72, 15, 1, 2, 73, 16, 1, 2, 36, 17, 1,
-        2, 37, 18, 1, 2, 38, 19, 1, 2, 39, 20, 1, 2, 40, 21, 1, 2, 41, 22, 1, 2, 78, 23, 1, 2, 79,
-        24, 1, 2, 80, 25, 1, 2, 81, 26, 2, 0, 0, 27, 2, 0, 2, 28, 2, 0, 46, 29, 2, 0, 47, 30, 2, 0,
-        48, 31, 2, 0, 49, 32, 2, 0, 50, 33, 2, 0, 51, 34, 2, 0, 9, 35, 2, 0, 10, 36, 2, 0, 11, 37,
-        2, 0, 12, 38, 2, 0, 82, 39, 2, 0, 55, 40, 2, 0, 56, 41, 2, 0, 57, 42, 2, 0, 58, 43, 2, 0,
-        59, 44, 2, 0, 60, 45, 2, 0, 20, 46, 2, 0, 21, 47, 2, 0, 22, 48, 2, 0, 23, 49, 2, 0, 83, 50,
-        2, 0, 64, 51, 2, 0, 65, 52, 2, 0, 66, 53, 2, 0, 67, 54, 2, 0, 68, 55, 2, 0, 69, 56, 2, 0,
-        70, 57, 2, 0, 32, 58, 2, 0, 33, 59, 2, 0, 34, 60, 2, 0, 35, 61, 2, 0, 84, 62, 2, 0, 74, 63,
-        2, 0, 75, 64, 2, 0, 76, 65, 2, 0, 77, 66, 2, 0, 78, 67, 2, 0, 79, 68, 2, 0, 43, 69, 2, 0,
-        44, 70, 2, 0, 45, 71, 2, 1, 1, 72, 2, 1, 3, 73, 2, 1, 4, 74, 2, 1, 5, 75, 2, 1, 6, 76, 2,
-        1, 7, 77, 2, 1, 8, 78, 2, 1, 9, 79, 2, 1, 10, 0, 2, 1, 53, 1, 2, 1, 54, 2, 2, 1, 13, 3, 2,
-        1, 14, 4, 2, 1, 15, 5, 2, 1, 16, 6, 2, 1, 17, 7, 2, 1, 18, 8, 2, 1, 19, 9, 2, 1, 20, 10, 2,
-        1, 21, 11, 2, 1, 62, 12, 2, 1, 63, 13, 2, 1, 24, 14, 2, 1, 25, 15, 2, 1, 26, 16, 2, 1, 27,
-        17, 2, 1, 28, 18, 2, 1, 29, 19, 2, 1, 30, 20, 2, 1, 31, 21, 2, 1, 32, 22, 2, 1, 71, 23, 2,
-        1, 72, 24, 2, 1, 73, 25, 2, 1, 36, 26, 2, 1, 37, 27, 2, 1, 38, 28, 2, 1, 39, 29, 2, 1, 40,
-        30, 2, 1, 41, 31, 2, 1, 42, 32, 2, 1, 43, 33, 2, 1, 44, 34, 2, 1, 81, 35, 2, 2, 0, 36, 2,
-        2, 2, 37, 2, 2, 46, 38, 2, 2, 47, 39, 2, 2, 48, 40, 2, 2, 49, 41, 2, 2, 50, 42, 2, 2, 51,
-        43, 2, 2, 52, 44, 2, 2, 53, 45, 2, 2, 11, 46, 2, 2, 12, 47, 2, 2, 82, 48, 2, 2, 55, 49, 2,
-        2, 56, 50, 2, 2, 57, 51, 2, 2, 58, 52, 2, 2, 59, 53, 2, 2, 60, 54, 2, 2, 61, 55, 2, 2, 62,
-        56, 2, 2, 63, 57, 2, 2, 23, 58, 2, 2, 83, 59, 2, 2, 64, 60, 2, 2, 65, 61, 2, 2, 66, 62, 2,
-        2, 67, 63, 2, 2, 68, 64, 2, 2, 69, 65, 2, 2, 70, 66, 2, 2, 71, 67, 2, 2, 72, 68, 2, 2, 34,
-        69, 2, 2, 35, 70, 2, 2, 84, 71, 2, 2, 74, 72, 2, 2, 75, 73, 2, 2, 76, 74, 2, 2, 77, 75, 2,
-        2, 78, 76, 2, 2, 79, 77, 2, 2, 80, 78, 2, 2, 81, 79,
-    ];
-    ROWS.chunks_exact(4)
+    let __p2: [Rc<List<RT>>; 85] = std::array::from_fn(__cval_ListRT);
+    let __p3: [Rc<List<RQ>>; 80] = std::array::from_fn(__cval_ListRQ);
+    __CROWS_0
+        .chunks_exact(4)
         .map(|r| {
             (
                 r[0] as u64,
                 r[1] as u64,
-                __cval_ListRT(r[2] as usize),
-                __cval_ListRQ(r[3] as usize),
+                Rc::clone(&__p2[r[2] as usize]),
+                Rc::clone(&__p3[r[3] as usize]),
             )
         })
         .collect()
 }
-/// a_fenced_turn_does_not_refuse's seed and draw size: the same stream every target draws.
 pub const SEED_A_FENCED_TURN_DOES_NOT_REFUSE: u64 = 2000006;
 pub const PROPS_A_FENCED_TURN_DOES_NOT_REFUSE: u64 = 2000;
 pub const PROP_LEN_A_FENCED_TURN_DOES_NOT_REFUSE: u64 = 24;
 pub fn check_a_fenced_turn_does_not_refuse_definedness() -> LawStats {
-    let mut s = LawStats {
-        total: 0,
-        tested: 0,
-        vacuous: 0,
-        failed: 0,
-    };
-    for (r_13, n_14, t_15, qs_16) in corpus_a_fenced_turn_does_not_refuse() {
-        let (ok, v) = law_a_fenced_turn_does_not_refuse(r_13, n_14, t_15, qs_16);
-        s.total += 1;
-        if !ok {
-            s.failed += 1;
-            s.tested += 1;
-        } else if v == "vacuous" {
-            s.vacuous += 1;
-        } else {
-            s.tested += 1;
-        }
-    }
-    let mut r = Rng(SEED_A_FENCED_TURN_DOES_NOT_REFUSE);
-    for _ in 0..PROPS_A_FENCED_TURN_DOES_NOT_REFUSE {
-        let r_13 = gen_Nat(&mut r, PROP_LEN_A_FENCED_TURN_DOES_NOT_REFUSE);
-        let n_14 = gen_Nat(&mut r, PROP_LEN_A_FENCED_TURN_DOES_NOT_REFUSE);
-        let t_15 = gen_ListRT(&mut r, PROP_LEN_A_FENCED_TURN_DOES_NOT_REFUSE);
-        let qs_16 = gen_ListRQ(&mut r, PROP_LEN_A_FENCED_TURN_DOES_NOT_REFUSE);
-        let (ok, v) = law_a_fenced_turn_does_not_refuse(r_13, n_14, t_15, qs_16);
-        s.total += 1;
-        if !ok {
-            s.failed += 1;
-            s.tested += 1;
-        } else if v == "vacuous" {
-            s.vacuous += 1;
-        } else {
-            s.tested += 1;
-        }
-    }
-    s
+    __run_law(
+        corpus_a_fenced_turn_does_not_refuse(),
+        SEED_A_FENCED_TURN_DOES_NOT_REFUSE,
+        PROPS_A_FENCED_TURN_DOES_NOT_REFUSE,
+        |(r_13, n_14, t_15, qs_16)| __eval_a_fenced_turn_does_not_refuse(r_13, n_14, t_15, qs_16),
+        |r| {
+            (
+                gen_Nat(r, PROP_LEN_A_FENCED_TURN_DOES_NOT_REFUSE),
+                gen_Nat(r, PROP_LEN_A_FENCED_TURN_DOES_NOT_REFUSE),
+                gen_ListRT(r, PROP_LEN_A_FENCED_TURN_DOES_NOT_REFUSE),
+                gen_ListRQ(r, PROP_LEN_A_FENCED_TURN_DOES_NOT_REFUSE),
+            )
+        },
+    )
 }

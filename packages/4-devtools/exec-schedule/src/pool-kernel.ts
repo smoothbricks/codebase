@@ -483,30 +483,6 @@ export function suite_minimum(walls_desc_674: List<number>, want_675: number, id
   }
 }
 
-function opt_liveness(has_idle_1226: boolean, ws_1227: List<number>, cap_1228: number, idle_ms_1229: number): number {
-  if (has_idle_1226) {
-    switch (ws_1227.$) {
-      case 'Nil': {
-        return 1;
-      }
-      case 'Con': {
-        const __v0: number = cap_1228 > 1 ? cap_1228 : 1;
-        const __v1: number = nat_list_len(ws_1227);
-        const __v2: number = __v0 < __v1 ? __v0 : __v1;
-        return find_liveness_go(
-          __v2 > 0 ? __v2 - 1 : 0,
-          keeps_finishing_desc(lpt_ends_desc(ws_1227, replicate_zero(1), NIL), idle_ms_1229),
-          ws_1227,
-          idle_ms_1229,
-          1,
-        );
-      }
-    }
-  } else {
-    return 1;
-  }
-}
-
 function find_within_next_t(better_1261: boolean, cur_1262: number, best_t_1263: number): number {
   return better_1261 ? cur_1262 : best_t_1263;
 }
@@ -599,13 +575,13 @@ function opt_floor(has_aging_1237: boolean, ws_1238: List<number>, cap_1239: num
       case 'Con': {
         const c0__: number = nat_list_len(ws_1238);
         const __v0: number = cap_1239 > 1 ? cap_1239 : 1;
-        const __v1: number = cap_1239 > 1 ? cap_1239 : 1;
+        const c1__: number = __v0 < c0__ ? __v0 : c0__;
         return find_within_go(
-          nat_add(nat_double(__v0 < c0__ ? __v0 : c0__), 1),
+          nat_add(nat_double(c1__), 1),
           true,
           false,
           ws_1238,
-          nat_add(lpt_makespan(ws_1238, __v1 < c0__ ? __v1 : c0__), aging_ms_1240),
+          nat_add(lpt_makespan(ws_1238, c1__), aging_ms_1240),
           1,
           0,
           1,
@@ -635,10 +611,30 @@ export function whole_suite_minimum(
       if (want_699 <= 1) {
         return 1;
       } else {
-        const c0__: number = nat_list_len(walls_desc_698);
-        const __v0: number = opt_liveness(has_idle_700, walls_desc_698, want_699 < c0__ ? want_699 : c0__, idle_ms_701);
-        const __v1: number = opt_floor(has_aging_702, walls_desc_698, want_699 < c0__ ? want_699 : c0__, aging_ms_703);
-        return __v0 > __v1 ? __v0 : __v1;
+        if (has_idle_700) {
+          const c0__: number = nat_list_len(walls_desc_698);
+          const c1__: number = want_699 < c0__ ? want_699 : c0__;
+          const __v2: number = c1__ > 1 ? c1__ : 1;
+          const __v3: number = __v2 < c0__ ? __v2 : c0__;
+          const __v4: number = find_liveness_go(
+            __v3 > 0 ? __v3 - 1 : 0,
+            keeps_finishing_desc(lpt_ends_desc(walls_desc_698, replicate_zero(1), NIL), idle_ms_701),
+            walls_desc_698,
+            idle_ms_701,
+            1,
+          );
+          const __v5: number = opt_floor(has_aging_702, walls_desc_698, c1__, aging_ms_703);
+          return __v4 > __v5 ? __v4 : __v5;
+        } else {
+          const __v0: number = nat_list_len(walls_desc_698);
+          const __v1: number = opt_floor(
+            has_aging_702,
+            walls_desc_698,
+            want_699 < __v0 ? want_699 : __v0,
+            aging_ms_703,
+          );
+          return 1 > __v1 ? 1 : __v1;
+        }
       }
     }
   }
@@ -663,17 +659,13 @@ export function killed_from_outside(
   return !sent_signal_641 && !bounded_642 && (is_sigkill_643 || code_644 === 137);
 }
 
-function cap_ceiling(value_1305: number, ceiling_1306: number): number {
-  if (ceiling_1306 === 0) {
-    return value_1305;
-  } else {
-    return value_1305 < ceiling_1306 ? value_1305 : ceiling_1306;
-  }
-}
-
 function clamp_positive(value_822: number, ceiling_823: number): number {
-  const __v0: number = cap_ceiling(value_822, ceiling_823);
-  return 1 > __v0 ? 1 : __v0;
+  if (ceiling_823 === 0) {
+    return 1 > value_822 ? 1 : value_822;
+  } else {
+    const __v0: number = value_822 < ceiling_823 ? value_822 : ceiling_823;
+    return 1 > __v0 ? 1 : __v0;
+  }
 }
 
 export function compile_budget(cores_627: number, run_mem_mib_628: number): CompileBudget {
@@ -1027,8 +1019,8 @@ function charge_raw(mem_1208: MemoryModel, tokens_1209: number): number {
           if (measured_1565 === 0) {
             return 0;
           } else {
-            const pred_2139_m0_m1_m2: number = measured_1565 - 1;
-            return nat_div(nat_add(nat_mul(tokens_1209, peak_kib_1564), pred_2139_m0_m1_m2), measured_1565);
+            const __mp_0_m1_m2: number = measured_1565 - 1;
+            return nat_div(nat_add(nat_mul(tokens_1209, peak_kib_1564), __mp_0_m1_m2), measured_1565);
           }
         }
       }
@@ -1047,19 +1039,6 @@ export function charge_at(mem_6: MemoryModel, floor_kib_7: number, tokens_8: num
   } else {
     const __v0: number = charge_raw(mem_6, tokens_8);
     return __v0 > floor_kib_7 ? __v0 : floor_kib_7;
-  }
-}
-
-function decide_charge(
-  mem_2203: MemoryModel,
-  floor_kib_2204: number,
-  tokens_2205: number,
-  has_mem_2206: boolean,
-): number {
-  if (has_mem_2206) {
-    return charge_at(mem_2203, floor_kib_2204, tokens_2205);
-  } else {
-    return 0;
   }
 }
 
@@ -1087,24 +1066,27 @@ export function tokens_fitting(
             if (measured_1943_m2_m3 === 0) {
               return peak_kib_1942_m1_m2 <= room_kib_48 ? most_47 : 0;
             } else {
-              return peak_kib_1942_m1_m2 <= room_kib_48
-                ? Math.min(most_47, nat_div(nat_mul(room_kib_48, measured_1943_m2_m3), peak_kib_1942_m1_m2))
-                : 0;
+              if (peak_kib_1942_m1_m2 <= room_kib_48) {
+                const __v0: number = nat_div(nat_mul(room_kib_48, measured_1943_m2_m3), peak_kib_1942_m1_m2);
+                return most_47 < __v0 ? most_47 : __v0;
+              } else {
+                return 0;
+              }
             }
           }
         }
         case 'MemAffine': {
-          const base_kib_1954_m5_m6: number = mem_45.base_kib;
-          const per_job_kib_1955_m6_m7: number = mem_45.per_job_kib;
-          if (base_kib_1954_m5_m6 <= room_kib_48) {
-            if (per_job_kib_1955_m6_m7 === 0) {
+          const base_kib_1954_m6_m7: number = mem_45.base_kib;
+          const per_job_kib_1955_m7_m8: number = mem_45.per_job_kib;
+          if (base_kib_1954_m6_m7 <= room_kib_48) {
+            if (per_job_kib_1955_m7_m8 === 0) {
               return most_47;
             } else {
-              const __v0: number = nat_div(
-                room_kib_48 > base_kib_1954_m5_m6 ? room_kib_48 - base_kib_1954_m5_m6 : 0,
-                per_job_kib_1955_m6_m7,
+              const __v1: number = nat_div(
+                room_kib_48 > base_kib_1954_m6_m7 ? room_kib_48 - base_kib_1954_m6_m7 : 0,
+                per_job_kib_1955_m7_m8,
               );
-              return most_47 < __v0 ? most_47 : __v0;
+              return most_47 < __v1 ? most_47 : __v1;
             }
           } else {
             return 0;
@@ -1114,25 +1096,6 @@ export function tokens_fitting(
     } else {
       return 0;
     }
-  }
-}
-
-function decide_tokens(
-  mem_2185: MemoryModel,
-  floor_kib_2186: number,
-  most_2187: number,
-  room_kib_2188: number,
-  has_mem_2189: boolean,
-  oversized_2190: boolean,
-): number {
-  if (has_mem_2189) {
-    if (oversized_2190) {
-      return 1;
-    } else {
-      return tokens_fitting(mem_2185, floor_kib_2186, most_2187, room_kib_2188);
-    }
-  } else {
-    return most_2187;
   }
 }
 
@@ -1172,27 +1135,57 @@ function admit_step(
           if (__it_0_m1_m2_m3_m4_m5 === 0) {
             return { $: 'Stop', reason: __C_WaitReason_WaitCpu };
           } else {
-            const __it_0_m2_m3_m4_m5_m6_m7: number = decide_tokens(
-              memory_1075,
-              floor_kib_1076,
-              __it_0_m1_m2_m3_m4_m5,
-              cap_kib_251 > held_kib_252 ? cap_kib_251 - held_kib_252 : 0,
-              has_mem_250,
-              __it_0_m1_m2_m3,
-            );
-            return {
-              $: 'Take',
-              grant: {
-                $: 'Grant',
-                id: id_1073,
-                tokens: __it_0_m2_m3_m4_m5_m6_m7,
-                charge_kib: decide_charge(memory_1075, floor_kib_1076, __it_0_m2_m3_m4_m5_m6_m7, has_mem_250),
-                oversized: __it_0_m1_m2_m3,
-                locks: lock_set_1077,
-              },
-              stop_after: alone_1078 || __it_0_m1_m2_m3,
-              stop_reason: alone_1078 ? __C_WaitReason_WaitAlone : __C_WaitReason_WaitMemory,
-            };
+            if (has_mem_250) {
+              if (__it_0_m1_m2_m3) {
+                return {
+                  $: 'Take',
+                  grant: {
+                    $: 'Grant',
+                    id: id_1073,
+                    tokens: 1,
+                    charge_kib: charge_at(memory_1075, floor_kib_1076, 1),
+                    oversized: __it_0_m1_m2_m3,
+                    locks: lock_set_1077,
+                  },
+                  stop_after: alone_1078 || __it_0_m1_m2_m3,
+                  stop_reason: alone_1078 ? __C_WaitReason_WaitAlone : __C_WaitReason_WaitMemory,
+                };
+              } else {
+                const __it_0_m2_m4_m3_m4_m5_m6_m7: number = tokens_fitting(
+                  memory_1075,
+                  floor_kib_1076,
+                  __it_0_m1_m2_m3_m4_m5,
+                  cap_kib_251 > held_kib_252 ? cap_kib_251 - held_kib_252 : 0,
+                );
+                return {
+                  $: 'Take',
+                  grant: {
+                    $: 'Grant',
+                    id: id_1073,
+                    tokens: __it_0_m2_m4_m3_m4_m5_m6_m7,
+                    charge_kib: charge_at(memory_1075, floor_kib_1076, __it_0_m2_m4_m3_m4_m5_m6_m7),
+                    oversized: __it_0_m1_m2_m3,
+                    locks: lock_set_1077,
+                  },
+                  stop_after: alone_1078 || __it_0_m1_m2_m3,
+                  stop_reason: alone_1078 ? __C_WaitReason_WaitAlone : __C_WaitReason_WaitMemory,
+                };
+              }
+            } else {
+              return {
+                $: 'Take',
+                grant: {
+                  $: 'Grant',
+                  id: id_1073,
+                  tokens: __it_0_m1_m2_m3_m4_m5,
+                  charge_kib: 0,
+                  oversized: __it_0_m1_m2_m3,
+                  locks: lock_set_1077,
+                },
+                stop_after: alone_1078 || __it_0_m1_m2_m3,
+                stop_reason: alone_1078 ? __C_WaitReason_WaitAlone : __C_WaitReason_WaitMemory,
+              };
+            }
           }
         }
       }
@@ -1402,6 +1395,7 @@ function admit_after(
                 held_kib: nat_add(held_kib_1528, charge_kib_1885),
               };
             } else {
+              const c1__: List<number> = list_append_Nat(locks_1887, active_locks_1530);
               const __node_0: { $: 'Con'; head: Grant; tail: List<Grant> } = { $: 'Con', head: grant_1875, tail: NIL };
               if (__trmc_last_0 !== null) {
                 __trmc_last_0.tail = __node_0;
@@ -1417,13 +1411,13 @@ function admit_after(
                 cap_kib_1527,
                 nat_add(held_kib_1528, charge_kib_1885),
                 nat_add(holders_1529, 1),
-                list_append_Nat(locks_1887, active_locks_1530),
+                c1__,
                 lendable_1531,
               );
               free_1525 = free_1525 > tokens_1884 ? free_1525 - tokens_1884 : 0;
               held_kib_1528 = nat_add(held_kib_1528, charge_kib_1885);
               holders_1529 = nat_add(holders_1529, 1);
-              active_locks_1530 = list_append_Nat(locks_1887, active_locks_1530);
+              active_locks_1530 = c1__;
               continue tail;
             }
           }

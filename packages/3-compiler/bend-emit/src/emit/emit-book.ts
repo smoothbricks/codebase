@@ -31,10 +31,12 @@ import {
 import {
   BEND_REVISION,
   calls,
+  children,
   collectNatOps,
   collectU32Ops,
   type CompiledMachine,
   compilerState,
+  type Expr,
   type Fn,
   id,
   lawReachedFns,
@@ -498,7 +500,34 @@ export function emitBook(
           u32Ops: k.u32Ops,
         };
       })()
-    : prog;
+    : functions.length > 0 && laws.length > 0
+      ? (() => {
+          const collectExprCalls = (e: Expr, acc: Set<string>): void => {
+            if (e.k === 'call') acc.add(e.f);
+            for (const ch of children(e)) collectExprCalls(ch, acc);
+          };
+          const liveSeeds = new Set<string>([...functions, ...machineFns]);
+          for (const l of laws) {
+            for (const h of l.hyps) {
+              collectExprCalls(h.a, liveSeeds);
+              collectExprCalls(h.b, liveSeeds);
+            }
+            collectExprCalls(l.a, liveSeeds);
+            collectExprCalls(l.b, liveSeeds);
+          }
+          const mFns = pruneLiveLoweredFns(lowered, liveSeeds, true);
+          const mTypes = collectTypes({ fns: mFns, laws, cases });
+          return {
+            ...prog,
+            fns: mFns,
+            adts: mTypes.adts,
+            lists: mTypes.lists,
+            hasU32: mTypes.hasU32,
+            natOps: collectNatOps({ fns: mFns, laws }),
+            u32Ops: collectU32Ops({ fns: mFns, laws }),
+          };
+        })()
+      : prog;
 
   if (target.kind === 'go-module') {
     const source = emitGo(emitProg, `// ${model}// ${emittedBy}`);

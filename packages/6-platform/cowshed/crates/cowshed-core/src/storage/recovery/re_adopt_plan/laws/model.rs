@@ -28,6 +28,16 @@ fn nat_add(a: u64, b: u64) -> u64 {
     s
 }
 
+fn __show<T>(x: &T, wf: fn(&T, &mut String)) -> String {
+    let mut s = String::new();
+    wf(x, &mut s);
+    s
+}
+#[inline]
+fn __wc<T>(x: &T, out: &mut String, wf: fn(&T, &mut String)) {
+    out.push(',');
+    wf(x, out);
+}
 #[derive(Copy, Clone, PartialEq)]
 pub enum EmptySlotPlan {
     CreateEmpty,
@@ -46,11 +56,8 @@ pub fn write_EmptySlotPlan(x: &EmptySlotPlan, out: &mut String) {
     }
 }
 pub fn show_EmptySlotPlan(x: &EmptySlotPlan) -> String {
-    let mut s = String::new();
-    write_EmptySlotPlan(x, &mut s);
-    s
+    __show(x, write_EmptySlotPlan)
 }
-
 #[derive(Copy, Clone, PartialEq)]
 pub enum RecordState {
     RecAbsent,
@@ -67,11 +74,8 @@ pub fn write_RecordState(x: &RecordState, out: &mut String) {
     }
 }
 pub fn show_RecordState(x: &RecordState) -> String {
-    let mut s = String::new();
-    write_RecordState(x, &mut s);
-    s
+    __show(x, write_RecordState)
 }
-
 #[derive(Copy, Clone, PartialEq)]
 pub enum SwapPlan {
     SwapPublish,
@@ -88,11 +92,22 @@ pub fn write_SwapPlan(x: &SwapPlan, out: &mut String) {
     }
 }
 pub fn show_SwapPlan(x: &SwapPlan) -> String {
-    let mut s = String::new();
-    write_SwapPlan(x, &mut s);
-    s
+    __show(x, write_SwapPlan)
 }
-
+#[derive(Copy, Clone, PartialEq)]
+pub enum MainKind {
+    RetainedMain,
+    MissingMain,
+}
+pub fn write_MainKind(x: &MainKind, out: &mut String) {
+    match x {
+        MainKind::RetainedMain => out.push_str("RetainedMain"),
+        MainKind::MissingMain => out.push_str("MissingMain"),
+    }
+}
+pub fn show_MainKind(x: &MainKind) -> String {
+    __show(x, write_MainKind)
+}
 #[derive(Copy, Clone, PartialEq)]
 pub enum MissingBuildKind {
     MissingNone,
@@ -107,11 +122,8 @@ pub fn write_MissingBuildKind(x: &MissingBuildKind, out: &mut String) {
     }
 }
 pub fn show_MissingBuildKind(x: &MissingBuildKind) -> String {
-    let mut s = String::new();
-    write_MissingBuildKind(x, &mut s);
-    s
+    __show(x, write_MissingBuildKind)
 }
-
 #[derive(Copy, Clone, PartialEq)]
 pub enum PublishPlan {
     NothingToPublish,
@@ -132,28 +144,24 @@ pub fn write_PublishPlan(x: &PublishPlan, out: &mut String) {
     }
 }
 pub fn show_PublishPlan(x: &PublishPlan) -> String {
-    let mut s = String::new();
-    write_PublishPlan(x, &mut s);
-    s
+    __show(x, write_PublishPlan)
 }
-
 #[derive(Copy, Clone, PartialEq)]
-pub enum MainKind {
-    RetainedMain,
-    MissingMain,
+pub enum LinkedCount {
+    ZeroLinked,
+    OneLinked,
+    ManyLinked,
 }
-pub fn write_MainKind(x: &MainKind, out: &mut String) {
+pub fn write_LinkedCount(x: &LinkedCount, out: &mut String) {
     match x {
-        MainKind::RetainedMain => out.push_str("RetainedMain"),
-        MainKind::MissingMain => out.push_str("MissingMain"),
+        LinkedCount::ZeroLinked => out.push_str("ZeroLinked"),
+        LinkedCount::OneLinked => out.push_str("OneLinked"),
+        LinkedCount::ManyLinked => out.push_str("ManyLinked"),
     }
 }
-pub fn show_MainKind(x: &MainKind) -> String {
-    let mut s = String::new();
-    write_MainKind(x, &mut s);
-    s
+pub fn show_LinkedCount(x: &LinkedCount) -> String {
+    __show(x, write_LinkedCount)
 }
-
 #[derive(Copy, Clone, PartialEq)]
 pub enum MissingBuildPlan {
     NoBuild,
@@ -172,30 +180,8 @@ pub fn write_MissingBuildPlan(x: &MissingBuildPlan, out: &mut String) {
     }
 }
 pub fn show_MissingBuildPlan(x: &MissingBuildPlan) -> String {
-    let mut s = String::new();
-    write_MissingBuildPlan(x, &mut s);
-    s
+    __show(x, write_MissingBuildPlan)
 }
-
-#[derive(Copy, Clone, PartialEq)]
-pub enum LinkedCount {
-    ZeroLinked,
-    OneLinked,
-    ManyLinked,
-}
-pub fn write_LinkedCount(x: &LinkedCount, out: &mut String) {
-    match x {
-        LinkedCount::ZeroLinked => out.push_str("ZeroLinked"),
-        LinkedCount::OneLinked => out.push_str("OneLinked"),
-        LinkedCount::ManyLinked => out.push_str("ManyLinked"),
-    }
-}
-pub fn show_LinkedCount(x: &LinkedCount) -> String {
-    let mut s = String::new();
-    write_LinkedCount(x, &mut s);
-    s
-}
-
 #[derive(Copy, Clone, PartialEq)]
 pub enum IntentState {
     NoIntent,
@@ -212,11 +198,8 @@ pub fn write_IntentState(x: &IntentState, out: &mut String) {
     }
 }
 pub fn show_IntentState(x: &IntentState) -> String {
-    let mut s = String::new();
-    write_IntentState(x, &mut s);
-    s
+    __show(x, write_IntentState)
 }
-
 #[derive(Copy, Clone, PartialEq)]
 pub enum EntryAction {
     ResumeRecorded,
@@ -229,11 +212,8 @@ pub fn write_EntryAction(x: &EntryAction, out: &mut String) {
     }
 }
 pub fn show_EntryAction(x: &EntryAction) -> String {
-    let mut s = String::new();
-    write_EntryAction(x, &mut s);
-    s
+    __show(x, write_EntryAction)
 }
-
 pub fn write_Nat(x: &u64, out: &mut String) {
     out.push_str(&x.to_string());
 }
@@ -248,11 +228,7 @@ pub fn show_Bool(x: &bool) -> String {
 }
 
 pub fn and(a_4: bool, b_5: bool) -> bool {
-    if a_4 {
-        return b_5;
-    } else {
-        return false;
-    }
+    return if a_4 { b_5 } else { false };
 }
 
 pub fn is_create_or_mount(p_11: EmptySlotPlan) -> bool {
@@ -302,114 +278,15 @@ pub fn build_swap_plan(staged_exists_16: bool, published_exists_17: bool) -> Swa
         } else {
             return SwapPlan::SwapPublish;
         }
+    } else if published_exists_17 {
+        return SwapPlan::SwapAlreadyPublished;
     } else {
-        if published_exists_17 {
-            return SwapPlan::SwapAlreadyPublished;
-        } else {
-            return SwapPlan::SwapRefuseMissing;
-        }
-    }
-}
-
-pub fn publish_missing_build(missing_build_48: MissingBuildKind) -> PublishPlan {
-    match missing_build_48 {
-        MissingBuildKind::MissingNone => return PublishPlan::NothingToPublish,
-        MissingBuildKind::MissingEmpty => return PublishPlan::PublishMissingEmpty,
-        MissingBuildKind::MissingKept => return PublishPlan::SeedMissingKept,
-    }
-}
-
-pub fn publish_missing(
-    missing_build_28: MissingBuildKind,
-    has_recorded_build_29: bool,
-    has_claim_30: bool,
-) -> PublishPlan {
-    if has_recorded_build_29 {
-        return PublishPlan::RefuseClaimMismatch;
-    } else {
-        if has_claim_30 {
-            return PublishPlan::RefuseClaimMismatch;
-        } else {
-            match missing_build_28 {
-                MissingBuildKind::MissingNone => return PublishPlan::NothingToPublish,
-                MissingBuildKind::MissingEmpty => return PublishPlan::PublishMissingEmpty,
-                MissingBuildKind::MissingKept => return PublishPlan::SeedMissingKept,
-            }
-        }
-    }
-}
-
-pub fn publish_retained_with_build_if(available_54: bool) -> PublishPlan {
-    if available_54 {
-        return PublishPlan::PublishReplacement;
-    } else {
-        return PublishPlan::DiscardAndPublishEmpty;
+        return SwapPlan::SwapRefuseMissing;
     }
 }
 
 pub fn or(a_57: bool, b_58: bool) -> bool {
-    if a_57 {
-        return true;
-    } else {
-        return b_58;
-    }
-}
-
-pub fn publish_retained_with_build(
-    retained_present_51: bool,
-    replacement_published_52: bool,
-) -> PublishPlan {
-    if (retained_present_51 || replacement_published_52) {
-        return PublishPlan::PublishReplacement;
-    } else {
-        return PublishPlan::DiscardAndPublishEmpty;
-    }
-}
-
-pub fn publish_retained_claim(
-    claim_matches_44: bool,
-    retained_present_45: bool,
-    replacement_published_46: bool,
-) -> PublishPlan {
-    if claim_matches_44 {
-        if (retained_present_45 || replacement_published_46) {
-            return PublishPlan::PublishReplacement;
-        } else {
-            return PublishPlan::DiscardAndPublishEmpty;
-        }
-    } else {
-        return PublishPlan::RefuseClaimMismatch;
-    }
-}
-
-pub fn publish_retained(
-    has_recorded_build_36: bool,
-    has_claim_37: bool,
-    claim_matches_38: bool,
-    retained_present_39: bool,
-    replacement_published_40: bool,
-) -> PublishPlan {
-    if has_recorded_build_36 {
-        if has_claim_37 {
-            if claim_matches_38 {
-                if (retained_present_39 || replacement_published_40) {
-                    return PublishPlan::PublishReplacement;
-                } else {
-                    return PublishPlan::DiscardAndPublishEmpty;
-                }
-            } else {
-                return PublishPlan::RefuseClaimMismatch;
-            }
-        } else {
-            return PublishPlan::RefuseClaimMismatch;
-        }
-    } else {
-        if has_claim_37 {
-            return PublishPlan::RefuseClaimMismatch;
-        } else {
-            return PublishPlan::NothingToPublish;
-        }
-    }
+    return if a_57 { true } else { b_58 };
 }
 
 pub fn retained_build_publication_plan(
@@ -424,54 +301,32 @@ pub fn retained_build_publication_plan(
     match main_18 {
         MainKind::RetainedMain => {
             if has_recorded_build_20 {
-                if has_claim_21 {
-                    if claim_matches_22 {
-                        if (retained_present_23 || replacement_published_24) {
-                            return PublishPlan::PublishReplacement;
-                        } else {
-                            return PublishPlan::DiscardAndPublishEmpty;
-                        }
+                if (has_claim_21) && (claim_matches_22) {
+                    if (retained_present_23 || replacement_published_24) {
+                        return PublishPlan::PublishReplacement;
                     } else {
-                        return PublishPlan::RefuseClaimMismatch;
+                        return PublishPlan::DiscardAndPublishEmpty;
                     }
                 } else {
                     return PublishPlan::RefuseClaimMismatch;
                 }
+            } else if has_claim_21 {
+                return PublishPlan::RefuseClaimMismatch;
             } else {
-                if has_claim_21 {
-                    return PublishPlan::RefuseClaimMismatch;
-                } else {
-                    return PublishPlan::NothingToPublish;
-                }
+                return PublishPlan::NothingToPublish;
             }
         }
         MainKind::MissingMain => {
-            if has_recorded_build_20 {
+            if (has_recorded_build_20) || (has_claim_21) {
                 return PublishPlan::RefuseClaimMismatch;
             } else {
-                if has_claim_21 {
-                    return PublishPlan::RefuseClaimMismatch;
-                } else {
-                    match missing_build_19 {
-                        MissingBuildKind::MissingNone => return PublishPlan::NothingToPublish,
-                        MissingBuildKind::MissingEmpty => return PublishPlan::PublishMissingEmpty,
-                        MissingBuildKind::MissingKept => return PublishPlan::SeedMissingKept,
-                    }
+                match missing_build_19 {
+                    MissingBuildKind::MissingNone => return PublishPlan::NothingToPublish,
+                    MissingBuildKind::MissingEmpty => return PublishPlan::PublishMissingEmpty,
+                    MissingBuildKind::MissingKept => return PublishPlan::SeedMissingKept,
                 }
             }
         }
-    }
-}
-
-pub fn missing_build_zero(recorded_build_64: bool, path_lingers_65: bool) -> MissingBuildPlan {
-    if recorded_build_64 {
-        if path_lingers_65 {
-            return MissingBuildPlan::RefuseConflict;
-        } else {
-            return MissingBuildPlan::PublishEmpty;
-        }
-    } else {
-        return MissingBuildPlan::NoBuild;
     }
 }
 
@@ -507,9 +362,13 @@ pub fn re_adopt_entry(state_66: IntentState) -> EntryAction {
 pub fn law_re_adopt_check(image_exists_0: bool, record_1: RecordState) -> (bool, String) {
     let a = (is_foreign_or_unowned(image_exists_0, record_1)
         && is_create_or_mount(empty_build_slot_plan(image_exists_0, record_1)));
-    let b = false;
-    let sa = show_Bool(&a);
-    (sa == show_Bool(&b), sa)
+    (!a, show_Bool(&a))
+}
+fn __eval_re_adopt_check(image_exists_0: bool, record_1: RecordState) -> u8 {
+    u8::from(
+        !(is_foreign_or_unowned(image_exists_0, record_1)
+            && is_create_or_mount(empty_build_slot_plan(image_exists_0, record_1))),
+    )
 }
 
 pub struct Rng(pub u64);
@@ -553,6 +412,12 @@ pub fn gen_SwapPlan(r: &mut Rng, _m: u64) -> SwapPlan {
         _ => SwapPlan::SwapRefuseMissing,
     }
 }
+pub fn gen_MainKind(r: &mut Rng, _m: u64) -> MainKind {
+    match r.next() % 2 {
+        0 => MainKind::RetainedMain,
+        _ => MainKind::MissingMain,
+    }
+}
 pub fn gen_MissingBuildKind(r: &mut Rng, _m: u64) -> MissingBuildKind {
     match r.next() % 3 {
         0 => MissingBuildKind::MissingNone,
@@ -570,10 +435,11 @@ pub fn gen_PublishPlan(r: &mut Rng, _m: u64) -> PublishPlan {
         _ => PublishPlan::RefuseClaimMismatch,
     }
 }
-pub fn gen_MainKind(r: &mut Rng, _m: u64) -> MainKind {
-    match r.next() % 2 {
-        0 => MainKind::RetainedMain,
-        _ => MainKind::MissingMain,
+pub fn gen_LinkedCount(r: &mut Rng, _m: u64) -> LinkedCount {
+    match r.next() % 3 {
+        0 => LinkedCount::ZeroLinked,
+        1 => LinkedCount::OneLinked,
+        _ => LinkedCount::ManyLinked,
     }
 }
 pub fn gen_MissingBuildPlan(r: &mut Rng, _m: u64) -> MissingBuildPlan {
@@ -583,13 +449,6 @@ pub fn gen_MissingBuildPlan(r: &mut Rng, _m: u64) -> MissingBuildPlan {
         2 => MissingBuildPlan::PublishEmpty,
         3 => MissingBuildPlan::RefuseConflict,
         _ => MissingBuildPlan::RefuseIntegrity,
-    }
-}
-pub fn gen_LinkedCount(r: &mut Rng, _m: u64) -> LinkedCount {
-    match r.next() % 3 {
-        0 => LinkedCount::ZeroLinked,
-        1 => LinkedCount::OneLinked,
-        _ => LinkedCount::ManyLinked,
     }
 }
 pub fn gen_IntentState(r: &mut Rng, _m: u64) -> IntentState {
@@ -621,6 +480,44 @@ impl LawStats {
     pub fn passed(&self) -> bool {
         self.failed == 0 && !self.is_vacuous()
     }
+    fn record(&mut self, code: u8) {
+        self.total += 1;
+        match code {
+            0 => {
+                self.failed += 1;
+                self.tested += 1;
+            }
+            2 => {
+                self.vacuous += 1;
+            }
+            _ => {
+                self.tested += 1;
+            }
+        }
+    }
+}
+#[inline(always)]
+fn __run_law<T>(
+    corpus: Vec<T>,
+    seed: u64,
+    props: u64,
+    eval: impl Fn(T) -> u8,
+    mut gf: impl FnMut(&mut Rng) -> T,
+) -> LawStats {
+    let mut s = LawStats {
+        total: 0,
+        tested: 0,
+        vacuous: 0,
+        failed: 0,
+    };
+    for t in corpus {
+        s.record(eval(t));
+    }
+    let mut r = Rng(seed);
+    for _ in 0..props {
+        s.record(eval(gf(&mut r)));
+    }
+    s
 }
 
 /// re_adopt_check (proven): 8 enumerated cases.
@@ -636,43 +533,20 @@ pub fn corpus_re_adopt_check() -> Vec<(bool, RecordState)> {
         (true, RecordState::RecForeign),
     ]
 }
-/// re_adopt_check's seed and draw size: the same stream every target draws.
 pub const SEED_RE_ADOPT_CHECK: u64 = 1000003;
 pub const PROPS_RE_ADOPT_CHECK: u64 = 2000;
 pub const PROP_LEN_RE_ADOPT_CHECK: u64 = 24;
 pub fn check_re_adopt_check_definedness() -> LawStats {
-    let mut s = LawStats {
-        total: 0,
-        tested: 0,
-        vacuous: 0,
-        failed: 0,
-    };
-    for (image_exists_0, record_1) in corpus_re_adopt_check() {
-        let (ok, v) = law_re_adopt_check(image_exists_0, record_1);
-        s.total += 1;
-        if !ok {
-            s.failed += 1;
-            s.tested += 1;
-        } else if v == "vacuous" {
-            s.vacuous += 1;
-        } else {
-            s.tested += 1;
-        }
-    }
-    let mut r = Rng(SEED_RE_ADOPT_CHECK);
-    for _ in 0..PROPS_RE_ADOPT_CHECK {
-        let image_exists_0 = gen_Bool(&mut r, PROP_LEN_RE_ADOPT_CHECK);
-        let record_1 = gen_RecordState(&mut r, PROP_LEN_RE_ADOPT_CHECK);
-        let (ok, v) = law_re_adopt_check(image_exists_0, record_1);
-        s.total += 1;
-        if !ok {
-            s.failed += 1;
-            s.tested += 1;
-        } else if v == "vacuous" {
-            s.vacuous += 1;
-        } else {
-            s.tested += 1;
-        }
-    }
-    s
+    __run_law(
+        corpus_re_adopt_check(),
+        SEED_RE_ADOPT_CHECK,
+        PROPS_RE_ADOPT_CHECK,
+        |(image_exists_0, record_1)| __eval_re_adopt_check(image_exists_0, record_1),
+        |r| {
+            (
+                gen_Bool(r, PROP_LEN_RE_ADOPT_CHECK),
+                gen_RecordState(r, PROP_LEN_RE_ADOPT_CHECK),
+            )
+        },
+    )
 }

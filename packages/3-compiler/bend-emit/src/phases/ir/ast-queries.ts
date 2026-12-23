@@ -247,3 +247,58 @@ export function isSelfTailRecursive(f: Fn): boolean {
   };
   return check(f.body) && sawTail;
 }
+
+export interface BoolIfDecomposition {
+  readonly condExpr: Expr;
+  readonly letName: string | null;
+  readonly matchStmt: Stmt & { readonly k: 'match' };
+  readonly tArm: Stmt;
+  readonly fArm: Stmt;
+}
+
+function countVarInExpr(e: Expr, target: string): number {
+  if (e.k === 'var') return e.n === target ? 1 : 0;
+  let total = 0;
+  for (const c of children(e)) total += countVarInExpr(c, target);
+  return total;
+}
+
+function substLocalInExpr(e: Expr, target: string, repl: Expr): Expr {
+  if (e.k === 'var') return e.n === target ? repl : e;
+  return withChildren(e, (c) => substLocalInExpr(c, target, repl));
+}
+
+export function extractBoolIfStmt(s: Stmt): BoolIfDecomposition | null {
+  if (s.k === 'let' && (s.ty.k === 'nat' || s.ty.k === 'u32' || s.ty.k === 'bool')) {
+    const inner = extractBoolIfStmt(s.body);
+    if (
+      inner !== null &&
+      !stmtReadsVar(inner.tArm, s.n) &&
+      !stmtReadsVar(inner.fArm, s.n) &&
+      countVarInExpr(inner.condExpr, s.n) <= 1
+    ) {
+      return {
+        condExpr: substLocalInExpr(inner.condExpr, s.n, s.e),
+        letName: inner.letName,
+        matchStmt: inner.matchStmt,
+        tArm: inner.tArm,
+        fArm: inner.fArm,
+      };
+    }
+  }
+  if (s.k === 'let' && s.ty.k === 'bool' && s.body.k === 'match' && s.body.ty.k === 'bool' && s.body.scrut === s.n) {
+    const tArm = s.body.arms.find((a) => a.ctor === 'True')?.body ?? s.body.dflt;
+    const fArm = s.body.arms.find((a) => a.ctor === 'False')?.body ?? s.body.dflt;
+    if (tArm !== null && fArm !== null && !stmtReadsVar(tArm, s.n) && !stmtReadsVar(fArm, s.n)) {
+      return { condExpr: s.e, letName: s.n, matchStmt: s.body, tArm, fArm };
+    }
+  }
+  if (s.k === 'match' && s.ty.k === 'bool') {
+    const tArm = s.arms.find((a) => a.ctor === 'True')?.body ?? s.dflt;
+    const fArm = s.arms.find((a) => a.ctor === 'False')?.body ?? s.dflt;
+    if (tArm !== null && fArm !== null) {
+      return { condExpr: { k: 'var', n: s.scrut, ty: s.ty }, letName: null, matchStmt: s, tArm, fArm };
+    }
+  }
+  return null;
+}

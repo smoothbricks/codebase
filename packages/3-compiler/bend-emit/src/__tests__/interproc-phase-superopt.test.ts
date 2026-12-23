@@ -968,7 +968,8 @@ def borrow_vs_move_law(b):
 
     // 3. Constructor borrow-before-move hoisting + un-eta move-match destructures update_ledger with 0 clones!
     const rsLedger = rsEm.source.split('pub fn update_ledger(')[1]?.split('\n}\n')[0] ?? '';
-    expect(rsLedger).toContain('match l_');
+    expect(rsLedger).toMatch(/let Ledger::Ledger\(.*\) = l_|match l_/);
+    expect(rsLedger).not.toContain('= &l_');
     expect(rsLedger).not.toContain('match &l_');
     expect(rsLedger).not.toContain('.clone()');
 
@@ -1327,7 +1328,7 @@ def probe_nil(x):
     expect(rsEdit).not.toContain('__t1');
 
     // 2. Copy-only un-eta guard preserves `match &h` in edit_rec instead of unpacking unused payload field
-    expect(rsEdit).toMatch(/match &head_\d+/);
+    expect(rsEdit).toMatch(/(?:match |= )&head_\d+/);
     expect(rsEdit).toMatch(/Rec::Rec\(f0__, _f1__, _f2__\)/);
     expect(rsEdit).not.toContain('f2__.clone()');
 

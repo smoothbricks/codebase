@@ -28,6 +28,16 @@ fn nat_add(a: u64, b: u64) -> u64 {
     s
 }
 
+fn __show<T>(x: &T, wf: fn(&T, &mut String)) -> String {
+    let mut s = String::new();
+    wf(x, &mut s);
+    s
+}
+#[inline]
+fn __wc<T>(x: &T, out: &mut String, wf: fn(&T, &mut String)) {
+    out.push(',');
+    wf(x, out);
+}
 #[derive(Copy, Clone, PartialEq)]
 pub enum CapacityPlan {
     KeepCurrent,
@@ -44,11 +54,8 @@ pub fn write_CapacityPlan(x: &CapacityPlan, out: &mut String) {
     }
 }
 pub fn show_CapacityPlan(x: &CapacityPlan) -> String {
-    let mut s = String::new();
-    write_CapacityPlan(x, &mut s);
-    s
+    __show(x, write_CapacityPlan)
 }
-
 #[derive(Copy, Clone, PartialEq)]
 pub enum ResizeDecision {
     RefuseNotGrowing,
@@ -67,11 +74,8 @@ pub fn write_ResizeDecision(x: &ResizeDecision, out: &mut String) {
     }
 }
 pub fn show_ResizeDecision(x: &ResizeDecision) -> String {
-    let mut s = String::new();
-    write_ResizeDecision(x, &mut s);
-    s
+    __show(x, write_ResizeDecision)
 }
-
 pub fn write_Nat(x: &u64, out: &mut String) {
     out.push_str(&x.to_string());
 }
@@ -86,42 +90,11 @@ pub fn show_Bool(x: &bool) -> String {
 }
 
 pub fn and(a_4: bool, b_5: bool) -> bool {
-    if a_4 {
-        return b_5;
-    } else {
-        return false;
-    }
+    return if a_4 { b_5 } else { false };
 }
 
 pub fn ge(a_8: u64, b_9: u64) -> bool {
     return (a_8 >= b_9);
-}
-
-pub fn adopted_capacity_of(landing_25: u64, plan_26: CapacityPlan) -> u64 {
-    match plan_26 {
-        CapacityPlan::KeepCurrent => return landing_25,
-        CapacityPlan::GrowToTarget(target_32) => return target_32,
-    }
-}
-
-pub fn adoption_capacity_plan_if(grow_35: bool, target_36: u64) -> CapacityPlan {
-    if grow_35 {
-        return CapacityPlan::GrowToTarget(target_36);
-    } else {
-        return CapacityPlan::KeepCurrent;
-    }
-}
-
-pub fn not(a_43: bool) -> bool {
-    if a_43 {
-        return false;
-    } else {
-        return true;
-    }
-}
-
-pub fn lt(a_39: u64, b_40: u64) -> bool {
-    return (a_39 < b_40);
 }
 
 pub fn adoption_capacity_plan(landing_29: u64, target_30: u64) -> CapacityPlan {
@@ -133,23 +106,11 @@ pub fn adoption_capacity_plan(landing_29: u64, target_30: u64) -> CapacityPlan {
 }
 
 pub fn adopted_capacity(landing_12: u64, target_13: u64) -> u64 {
-    let __ms_0: CapacityPlan = adoption_capacity_plan(landing_12, target_13);
-    match __ms_0 {
-        CapacityPlan::KeepCurrent => return landing_12,
-        CapacityPlan::GrowToTarget(target_32_m1) => return target_32_m1,
-    }
-}
-
-pub fn resize_plan_if(grow_52: bool, busy_53: bool, requested_54: u64) -> ResizeDecision {
-    if grow_52 {
-        if busy_53 {
-            return ResizeDecision::RefuseBusy;
-        } else {
-            return ResizeDecision::ResizeGrow(requested_54);
-        }
+    return if (landing_12 < target_13) {
+        target_13
     } else {
-        return ResizeDecision::RefuseNotGrowing;
-    }
+        landing_12
+    };
 }
 
 pub fn resize_plan(current_46: u64, requested_47: u64, busy_48: bool) -> ResizeDecision {
@@ -167,9 +128,11 @@ pub fn resize_plan(current_46: u64, requested_47: u64, busy_48: bool) -> ResizeD
 pub fn law_capacity_policy_check(landing_0: u64, target_1: u64) -> (bool, String) {
     let __law_cse_0: u64 = adopted_capacity(landing_0, target_1);
     let a = (ge(__law_cse_0, landing_0) && ge(__law_cse_0, target_1));
-    let b = true;
-    let sa = show_Bool(&a);
-    (sa == show_Bool(&b), sa)
+    (a, show_Bool(&a))
+}
+fn __eval_capacity_policy_check(landing_0: u64, target_1: u64) -> u8 {
+    let __law_cse_0: u64 = adopted_capacity(landing_0, target_1);
+    u8::from((ge(__law_cse_0, landing_0) && ge(__law_cse_0, target_1)))
 }
 
 pub struct Rng(pub u64);
@@ -191,20 +154,14 @@ pub fn gen_Bool(r: &mut Rng, _m: u64) -> bool {
 pub fn gen_CapacityPlan(r: &mut Rng, _m: u64) -> CapacityPlan {
     match r.next() % 2 {
         0 => CapacityPlan::KeepCurrent,
-        _ => {
-            let f0 = gen_Nat(r, 3);
-            CapacityPlan::GrowToTarget(f0)
-        }
+        _ => CapacityPlan::GrowToTarget(gen_Nat(r, 3)),
     }
 }
 pub fn gen_ResizeDecision(r: &mut Rng, _m: u64) -> ResizeDecision {
     match r.next() % 3 {
         0 => ResizeDecision::RefuseNotGrowing,
         1 => ResizeDecision::RefuseBusy,
-        _ => {
-            let f0 = gen_Nat(r, 3);
-            ResizeDecision::ResizeGrow(f0)
-        }
+        _ => ResizeDecision::ResizeGrow(gen_Nat(r, 3)),
     }
 }
 
@@ -222,6 +179,44 @@ impl LawStats {
     pub fn passed(&self) -> bool {
         self.failed == 0 && !self.is_vacuous()
     }
+    fn record(&mut self, code: u8) {
+        self.total += 1;
+        match code {
+            0 => {
+                self.failed += 1;
+                self.tested += 1;
+            }
+            2 => {
+                self.vacuous += 1;
+            }
+            _ => {
+                self.tested += 1;
+            }
+        }
+    }
+}
+#[inline(always)]
+fn __run_law<T>(
+    corpus: Vec<T>,
+    seed: u64,
+    props: u64,
+    eval: impl Fn(T) -> u8,
+    mut gf: impl FnMut(&mut Rng) -> T,
+) -> LawStats {
+    let mut s = LawStats {
+        total: 0,
+        tested: 0,
+        vacuous: 0,
+        failed: 0,
+    };
+    for t in corpus {
+        s.record(eval(t));
+    }
+    let mut r = Rng(seed);
+    for _ in 0..props {
+        s.record(eval(gf(&mut r)));
+    }
+    s
 }
 
 /// capacity_policy_check (proven): 9 enumerated cases.
@@ -238,43 +233,20 @@ pub fn corpus_capacity_policy_check() -> Vec<(u64, u64)> {
         (2u64, 2u64),
     ]
 }
-/// capacity_policy_check's seed and draw size: the same stream every target draws.
 pub const SEED_CAPACITY_POLICY_CHECK: u64 = 1000003;
 pub const PROPS_CAPACITY_POLICY_CHECK: u64 = 2000;
 pub const PROP_LEN_CAPACITY_POLICY_CHECK: u64 = 24;
 pub fn check_capacity_policy_check_definedness() -> LawStats {
-    let mut s = LawStats {
-        total: 0,
-        tested: 0,
-        vacuous: 0,
-        failed: 0,
-    };
-    for (landing_0, target_1) in corpus_capacity_policy_check() {
-        let (ok, v) = law_capacity_policy_check(landing_0, target_1);
-        s.total += 1;
-        if !ok {
-            s.failed += 1;
-            s.tested += 1;
-        } else if v == "vacuous" {
-            s.vacuous += 1;
-        } else {
-            s.tested += 1;
-        }
-    }
-    let mut r = Rng(SEED_CAPACITY_POLICY_CHECK);
-    for _ in 0..PROPS_CAPACITY_POLICY_CHECK {
-        let landing_0 = gen_Nat(&mut r, PROP_LEN_CAPACITY_POLICY_CHECK);
-        let target_1 = gen_Nat(&mut r, PROP_LEN_CAPACITY_POLICY_CHECK);
-        let (ok, v) = law_capacity_policy_check(landing_0, target_1);
-        s.total += 1;
-        if !ok {
-            s.failed += 1;
-            s.tested += 1;
-        } else if v == "vacuous" {
-            s.vacuous += 1;
-        } else {
-            s.tested += 1;
-        }
-    }
-    s
+    __run_law(
+        corpus_capacity_policy_check(),
+        SEED_CAPACITY_POLICY_CHECK,
+        PROPS_CAPACITY_POLICY_CHECK,
+        |(landing_0, target_1)| __eval_capacity_policy_check(landing_0, target_1),
+        |r| {
+            (
+                gen_Nat(r, PROP_LEN_CAPACITY_POLICY_CHECK),
+                gen_Nat(r, PROP_LEN_CAPACITY_POLICY_CHECK),
+            )
+        },
+    )
 }

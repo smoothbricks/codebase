@@ -5,6 +5,7 @@ import {
   type AdtTy,
   compilerState,
   type Fn,
+  id,
   type NatBinOp,
   rtId,
   type TcoCtx,
@@ -139,4 +140,32 @@ export function rsTcoCtxForFn(f: Fn): RsTcoCtx | null {
     return { name: f.name, params: f.params, rightFold: f.rightFold, recordRetTy: rsTy(f.ret) };
   }
   return null;
+}
+
+export function rsZeroCloneDup(ty: Ty, refExpr: string, depth = 0): string {
+  if (rsIsCopyTy(ty)) return `*(${refExpr})`;
+  if (ty.k === 'list' || (ty.k === 'adt' && compilerState.recursiveAdts.has(tyName(ty)))) {
+    return `Rc::clone(${refExpr})`;
+  }
+  if (ty.k === 'adt') {
+    const n = tyName(ty);
+    const cs = adtCtors(ty);
+    if (cs.length === 1 && cs[0] !== undefined) {
+      const c = cs[0];
+      if (c.fields.length === 0) return `${n}::${id(c.name)}`;
+      const binds = c.fields.map((_, i) => `__df${depth}_${i}`);
+      const dups = c.fields.map((f, i) => rsZeroCloneDup(f.ty, `__df${depth}_${i}`, depth + 1));
+      return `{ let ${n}::${id(c.name)}(${binds.join(', ')}) = ${refExpr}; ${n}::${id(c.name)}(${dups.join(', ')}) }`;
+    }
+    const arms = cs
+      .map((c) => {
+        if (c.fields.length === 0) return `${n}::${id(c.name)} => ${n}::${id(c.name)}`;
+        const binds = c.fields.map((_, i) => `__df${depth}_${i}`);
+        const dups = c.fields.map((f, i) => rsZeroCloneDup(f.ty, `__df${depth}_${i}`, depth + 1));
+        return `${n}::${id(c.name)}(${binds.join(', ')}) => ${n}::${id(c.name)}(${dups.join(', ')})`;
+      })
+      .join(', ');
+    return `match ${refExpr} { ${arms} }`;
+  }
+  return `*(${refExpr})`;
 }

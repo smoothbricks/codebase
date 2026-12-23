@@ -4,6 +4,7 @@ import {
   type Arm,
   BOOL,
   type Expr,
+  exprStructEqGeneral,
   type Fn,
   isExhaustiveBoolMatch,
   isExhaustiveNatMatch,
@@ -15,6 +16,108 @@ import {
   stmtConstBool,
   stmtReadsVar,
 } from '../ir.js';
+
+function isClosedConstExpr(e: Expr): boolean {
+  switch (e.k) {
+    case 'nat':
+    case 'u32':
+    case 'bool':
+    case 'nil':
+      return true;
+    case 'cons':
+      return isClosedConstExpr(e.h) && isClosedConstExpr(e.t);
+    case 'ctor':
+      return e.args.every(isClosedConstExpr);
+    default:
+      return false;
+  }
+}
+
+function stmtClosedConstExpr(s: Stmt | undefined): Expr | null {
+  if (s === undefined) return null;
+  if (s.k === 'ret') return isClosedConstExpr(s.e) ? s.e : null;
+  if (s.k === 'match' && isExhaustiveNatMatch(s)) {
+    const z = stmtClosedConstExpr(s.arms.find((x) => x.ctor === 'Zero')?.body);
+    const sc = stmtClosedConstExpr(s.arms.find((x) => x.ctor === 'Succ')?.body);
+    if (z !== null && sc !== null && exprStructEqGeneral(z, sc)) return z;
+  }
+  return null;
+}
+
+function natTrichotomyBody(f: Fn): Stmt | null {
+  const [a, b] = f.params;
+  if (f.params.length !== 2 || a === undefined || b === undefined) return null;
+  if (a.ty.k !== 'nat' || b.ty.k !== 'nat' || f.ret.k === 'bool') return null;
+  if (f.body.k !== 'match' || !isExhaustiveNatMatch(f.body)) return null;
+  const firstIsA = f.body.scrut === a.name;
+  const firstIsB = f.body.scrut === b.name;
+  if (!firstIsA && !firstIsB) return null;
+  const second = firstIsA ? b : a;
+  const arm = (st: Stmt | undefined, scrut: string, ctor: string): Arm | undefined =>
+    st?.k === 'match' && st.scrut === scrut && isExhaustiveNatMatch(st)
+      ? st.arms.find((x) => x.ctor === ctor)
+      : undefined;
+  const zeroBody = f.body.arms.find((x) => x.ctor === 'Zero')?.body;
+  const succArm = f.body.arms.find((x) => x.ctor === 'Succ');
+  const pFirst = succArm?.binds[0];
+  if (zeroBody === undefined || succArm === undefined || pFirst === undefined) return null;
+  let vz0 = stmtClosedConstExpr(zeroBody);
+  let vzS = vz0;
+  if (vz0 === null) {
+    vz0 = stmtClosedConstExpr(arm(zeroBody, second.name, 'Zero')?.body);
+    vzS = stmtClosedConstExpr(arm(zeroBody, second.name, 'Succ')?.body);
+  }
+  const vSz = stmtClosedConstExpr(arm(succArm.body, second.name, 'Zero')?.body);
+  const bothArm = arm(succArm.body, second.name, 'Succ');
+  const pSecond = bothArm?.binds[0];
+  const rec = bothArm?.body;
+  if (
+    vz0 === null ||
+    vzS === null ||
+    vSz === null ||
+    pSecond === undefined ||
+    pFirst.n === pSecond.n ||
+    rec?.k !== 'ret'
+  )
+    return null;
+  const want0 = firstIsA ? pFirst.n : pSecond.n;
+  const want1 = firstIsA ? pSecond.n : pFirst.n;
+  const descends =
+    rec.e.k === 'call' &&
+    rec.e.f === f.name &&
+    rec.e.args.length === 2 &&
+    rec.e.args[0]?.k === 'var' &&
+    rec.e.args[0].n === want0 &&
+    rec.e.args[1]?.k === 'var' &&
+    rec.e.args[1].n === want1;
+  if (!descends) return null;
+  const cEq = vz0;
+  const cLt = firstIsA ? vzS : vSz;
+  const cGt = firstIsA ? vSz : vzS;
+  const va: Expr = { k: 'var', n: a.name, ty: NAT };
+  const vb: Expr = { k: 'var', n: b.name, ty: NAT };
+  const mkIf = (tmp: string, op: Rel, tE: Expr, fS: Stmt): Stmt => ({
+    k: 'let',
+    n: tmp,
+    ty: BOOL,
+    e: { k: 'cmp', op, ty: 'nat', a: va, b: vb },
+    body: {
+      k: 'match',
+      scrut: tmp,
+      ty: BOOL,
+      arms: [
+        { ctor: 'True', binds: [], body: { k: 'ret', e: tE } },
+        { ctor: 'False', binds: [], body: fS },
+      ],
+      dflt: null,
+    },
+  });
+  if (exprStructEqGeneral(cEq, cLt) && exprStructEqGeneral(cLt, cGt)) return { k: 'ret', e: cEq };
+  if (exprStructEqGeneral(cEq, cLt)) return mkIf('__tri_le', '<=', cEq, { k: 'ret', e: cGt });
+  if (exprStructEqGeneral(cEq, cGt)) return mkIf('__tri_ge', '>=', cEq, { k: 'ret', e: cLt });
+  if (exprStructEqGeneral(cLt, cGt)) return mkIf('__tri_eq', '==', cEq, { k: 'ret', e: cLt });
+  return mkIf('__tri_eq', '==', cEq, mkIf('__tri_lt', '<', cLt, { k: 'ret', e: cGt }));
+}
 
 export function natRelation(f: Fn): Rel | undefined {
   const [a, b] = f.params;
@@ -352,6 +455,11 @@ export function lowerNatRelation(fns: ReadonlyMap<string, Fn>, f: Fn): Fn {
         }
       }
     }
+  }
+
+  const triBody = natTrichotomyBody(f);
+  if (triBody !== null) {
+    return { ...f, recursive: false, tailRecursive: false, body: triBody };
   }
 
   const op = natRelation(f);

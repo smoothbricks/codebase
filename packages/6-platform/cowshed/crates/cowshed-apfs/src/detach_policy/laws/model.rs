@@ -31,6 +31,16 @@ fn nat_max(a: u64, b: u64) -> u64 {
     if a < b { b } else { a }
 }
 
+fn __show<T>(x: &T, wf: fn(&T, &mut String)) -> String {
+    let mut s = String::new();
+    wf(x, &mut s);
+    s
+}
+#[inline]
+fn __wc<T>(x: &T, out: &mut String, wf: fn(&T, &mut String)) {
+    out.push(',');
+    wf(x, out);
+}
 #[derive(Copy, Clone, PartialEq)]
 pub enum DissentAction {
     ReturnError,
@@ -45,11 +55,8 @@ pub fn write_DissentAction(x: &DissentAction, out: &mut String) {
     }
 }
 pub fn show_DissentAction(x: &DissentAction) -> String {
-    let mut s = String::new();
-    write_DissentAction(x, &mut s);
-    s
+    __show(x, write_DissentAction)
 }
-
 #[derive(Copy, Clone, PartialEq)]
 pub enum Intent {
     WhenIdle,
@@ -64,11 +71,8 @@ pub fn write_Intent(x: &Intent, out: &mut String) {
     }
 }
 pub fn show_Intent(x: &Intent) -> String {
-    let mut s = String::new();
-    write_Intent(x, &mut s);
-    s
+    __show(x, write_Intent)
 }
-
 #[derive(Copy, Clone, PartialEq)]
 pub enum Mode {
     Normal,
@@ -81,11 +85,8 @@ pub fn write_Mode(x: &Mode, out: &mut String) {
     }
 }
 pub fn show_Mode(x: &Mode) -> String {
-    let mut s = String::new();
-    write_Mode(x, &mut s);
-    s
+    __show(x, write_Mode)
 }
-
 pub fn write_Nat(x: &u64, out: &mut String) {
     out.push_str(&x.to_string());
 }
@@ -100,76 +101,21 @@ pub fn show_Bool(x: &bool) -> String {
 }
 
 pub fn and(a_14: bool, b_15: bool) -> bool {
-    if a_14 {
-        return b_15;
-    } else {
-        return false;
-    }
+    return if a_14 { b_15 } else { false };
 }
 
 pub fn eq_bool(a_18: bool, b_19: bool) -> bool {
-    if a_18 {
-        if b_19 {
-            return true;
-        } else {
-            return false;
-        }
+    return if a_18 {
+        b_19
     } else {
-        if b_19 {
-            return false;
-        } else {
-            return true;
-        }
-    }
+        if b_19 { false } else { true }
+    };
 }
 
 pub fn forces(a_21: DissentAction) -> bool {
     match a_21 {
         DissentAction::ForceOnce => return true,
         _ => return false,
-    }
-}
-
-pub fn decide_dissent_normal(intent_75: Intent, expired_76: bool) -> DissentAction {
-    match intent_75 {
-        Intent::WhenIdle => return DissentAction::ReturnError,
-        Intent::WithinGrace => {
-            if expired_76 {
-                return DissentAction::ReturnError;
-            } else {
-                return DissentAction::SleepAndRetry;
-            }
-        }
-        Intent::Release => {
-            if expired_76 {
-                return DissentAction::ForceOnce;
-            } else {
-                return DissentAction::SleepAndRetry;
-            }
-        }
-    }
-}
-
-pub fn decide_dissent_mode(intent_70: Intent, mode_71: Mode, expired_72: bool) -> DissentAction {
-    match mode_71 {
-        Mode::Normal => match intent_70 {
-            Intent::WhenIdle => return DissentAction::ReturnError,
-            Intent::WithinGrace => {
-                if expired_72 {
-                    return DissentAction::ReturnError;
-                } else {
-                    return DissentAction::SleepAndRetry;
-                }
-            }
-            Intent::Release => {
-                if expired_72 {
-                    return DissentAction::ForceOnce;
-                } else {
-                    return DissentAction::SleepAndRetry;
-                }
-            }
-        },
-        Mode::ForceAfterGrace => return DissentAction::ReturnError,
     }
 }
 
@@ -220,19 +166,11 @@ pub fn is_normal(mode_37: Mode) -> bool {
 }
 
 pub fn or(a_44: bool, b_45: bool) -> bool {
-    if a_44 {
-        return true;
-    } else {
-        return b_45;
-    }
+    return if a_44 { true } else { b_45 };
 }
 
 pub fn not(a_47: bool) -> bool {
-    if a_47 {
-        return false;
-    } else {
-        return true;
-    }
+    return if a_47 { false } else { true };
 }
 
 pub fn is_when_idle(intent_49: Intent) -> bool {
@@ -245,13 +183,6 @@ pub fn is_when_idle(intent_49: Intent) -> bool {
 pub fn is_return_error(a_51: DissentAction) -> bool {
     match a_51 {
         DissentAction::ReturnError => return true,
-        _ => return false,
-    }
-}
-
-pub fn is_within_grace(intent_60: Intent) -> bool {
-    match intent_60 {
-        Intent::WithinGrace => return true,
         _ => return false,
     }
 }
@@ -270,10 +201,9 @@ pub fn detach_policy_ok(
             ((intent_8 == Intent::Release)
                 && ((mode_9 == Mode::Normal) && (dissented_10 && expired_11))),
         ) {
-            if (intent_8 == Intent::WithinGrace) {
-                return (!c1__);
-            } else {
-                return true;
+            match intent_8 {
+                Intent::WithinGrace => return (!c1__),
+                _ => return true,
             }
         } else {
             return false;
@@ -290,14 +220,6 @@ pub fn sleeps(a_77: DissentAction) -> bool {
     }
 }
 
-pub fn ge(a_83: u64, b_84: u64) -> bool {
-    return (a_83 >= b_84);
-}
-
-pub fn max_nat(a_87: u64, b_88: u64) -> u64 {
-    return nat_max(a_87, b_88);
-}
-
 pub fn grace_expired(polled_78: u64, elapsed_79: u64, total_80: u64) -> bool {
     return (nat_max(polled_78, elapsed_79) >= total_80);
 }
@@ -309,9 +231,15 @@ pub fn law_detach_policy_check(
     expired_3: bool,
 ) -> (bool, String) {
     let a = detach_policy_ok(intent_0, mode_1, dissented_2, expired_3);
-    let b = true;
-    let sa = show_Bool(&a);
-    (sa == show_Bool(&b), sa)
+    (a, show_Bool(&a))
+}
+fn __eval_detach_policy_check(
+    intent_0: Intent,
+    mode_1: Mode,
+    dissented_2: bool,
+    expired_3: bool,
+) -> u8 {
+    u8::from(detach_policy_ok(intent_0, mode_1, dissented_2, expired_3))
 }
 
 pub struct Rng(pub u64);
@@ -365,6 +293,44 @@ impl LawStats {
     pub fn passed(&self) -> bool {
         self.failed == 0 && !self.is_vacuous()
     }
+    fn record(&mut self, code: u8) {
+        self.total += 1;
+        match code {
+            0 => {
+                self.failed += 1;
+                self.tested += 1;
+            }
+            2 => {
+                self.vacuous += 1;
+            }
+            _ => {
+                self.tested += 1;
+            }
+        }
+    }
+}
+#[inline(always)]
+fn __run_law<T>(
+    corpus: Vec<T>,
+    seed: u64,
+    props: u64,
+    eval: impl Fn(T) -> u8,
+    mut gf: impl FnMut(&mut Rng) -> T,
+) -> LawStats {
+    let mut s = LawStats {
+        total: 0,
+        tested: 0,
+        vacuous: 0,
+        failed: 0,
+    };
+    for t in corpus {
+        s.record(eval(t));
+    }
+    let mut r = Rng(seed);
+    for _ in 0..props {
+        s.record(eval(gf(&mut r)));
+    }
+    s
 }
 
 /// detach_policy_check (proven): 24 enumerated cases.
@@ -396,45 +362,24 @@ pub fn corpus_detach_policy_check() -> Vec<(Intent, Mode, bool, bool)> {
         (Intent::Release, Mode::ForceAfterGrace, true, true),
     ]
 }
-/// detach_policy_check's seed and draw size: the same stream every target draws.
 pub const SEED_DETACH_POLICY_CHECK: u64 = 1000003;
 pub const PROPS_DETACH_POLICY_CHECK: u64 = 2000;
 pub const PROP_LEN_DETACH_POLICY_CHECK: u64 = 24;
 pub fn check_detach_policy_check_definedness() -> LawStats {
-    let mut s = LawStats {
-        total: 0,
-        tested: 0,
-        vacuous: 0,
-        failed: 0,
-    };
-    for (intent_0, mode_1, dissented_2, expired_3) in corpus_detach_policy_check() {
-        let (ok, v) = law_detach_policy_check(intent_0, mode_1, dissented_2, expired_3);
-        s.total += 1;
-        if !ok {
-            s.failed += 1;
-            s.tested += 1;
-        } else if v == "vacuous" {
-            s.vacuous += 1;
-        } else {
-            s.tested += 1;
-        }
-    }
-    let mut r = Rng(SEED_DETACH_POLICY_CHECK);
-    for _ in 0..PROPS_DETACH_POLICY_CHECK {
-        let intent_0 = gen_Intent(&mut r, PROP_LEN_DETACH_POLICY_CHECK);
-        let mode_1 = gen_Mode(&mut r, PROP_LEN_DETACH_POLICY_CHECK);
-        let dissented_2 = gen_Bool(&mut r, PROP_LEN_DETACH_POLICY_CHECK);
-        let expired_3 = gen_Bool(&mut r, PROP_LEN_DETACH_POLICY_CHECK);
-        let (ok, v) = law_detach_policy_check(intent_0, mode_1, dissented_2, expired_3);
-        s.total += 1;
-        if !ok {
-            s.failed += 1;
-            s.tested += 1;
-        } else if v == "vacuous" {
-            s.vacuous += 1;
-        } else {
-            s.tested += 1;
-        }
-    }
-    s
+    __run_law(
+        corpus_detach_policy_check(),
+        SEED_DETACH_POLICY_CHECK,
+        PROPS_DETACH_POLICY_CHECK,
+        |(intent_0, mode_1, dissented_2, expired_3)| {
+            __eval_detach_policy_check(intent_0, mode_1, dissented_2, expired_3)
+        },
+        |r| {
+            (
+                gen_Intent(r, PROP_LEN_DETACH_POLICY_CHECK),
+                gen_Mode(r, PROP_LEN_DETACH_POLICY_CHECK),
+                gen_Bool(r, PROP_LEN_DETACH_POLICY_CHECK),
+                gen_Bool(r, PROP_LEN_DETACH_POLICY_CHECK),
+            )
+        },
+    )
 }

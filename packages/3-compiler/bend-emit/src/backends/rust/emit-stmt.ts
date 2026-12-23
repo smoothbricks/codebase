@@ -4,10 +4,12 @@ import {
   analyzeAdtMatchCollapse,
   type Arm,
   compilerState,
+  extractBoolIfStmt,
   id,
   refuse,
   type Stmt,
   stmtReadsVar,
+  stmtStructEq,
   tyName,
 } from '../../phases/ir.js';
 import { matchRecordTrmcStmt } from '../../phases/loop-superopt.js';
@@ -42,9 +44,89 @@ export function rsStmt(
   moveSet: ReadonlySet<string> = new Set(),
   scope: RsScope = EMPTY_RS_SCOPE,
 ): string {
+  const isRecTrmc = (st: Stmt): boolean =>
+    tco?.recordTrmc !== undefined && matchRecordTrmcStmt(st, tco.name, tco.recordTrmc) !== null;
   if (tco?.recordTrmc !== undefined) {
     const recStep = matchRecordTrmcStmt(s, tco.name, tco.recordTrmc);
     if (recStep !== null) return rsEmitRecordTrmcStep(recStep, tco.recordTrmc, tco, ind, moveSet, scope);
+  }
+  const bif = extractBoolIfStmt(s);
+  if (bif !== null) {
+    const rem0 = rsBuildRemMoves([bif.condExpr], bif.matchStmt, tco, scope, undefined, bif.letName ?? undefined);
+    const movedNow = [...rem0.keys()];
+    const conds: string[] = [rsExpr(bif.condExpr, moveSet, rem0, scope)];
+    let curT = bif.tArm;
+    let curF = bif.fArm;
+    let joinOp: '&&' | '||' = '&&';
+    if (movedNow.length === 0) {
+      for (;;) {
+        if (isRecTrmc(curT)) break;
+        const inner = extractBoolIfStmt(curT);
+        if (inner === null || !stmtStructEq(inner.fArm, curF)) break;
+        const remI = rsBuildRemMoves(
+          [inner.condExpr],
+          inner.matchStmt,
+          tco,
+          scope,
+          undefined,
+          inner.letName ?? undefined,
+        );
+        if (remI.size > 0) break;
+        conds.push(rsExpr(inner.condExpr, moveSet, remI, scope));
+        curT = inner.tArm;
+      }
+      if (conds.length === 1) {
+        for (;;) {
+          if (isRecTrmc(curF)) break;
+          const inner = extractBoolIfStmt(curF);
+          if (inner === null || !stmtStructEq(inner.tArm, curT)) break;
+          const remI = rsBuildRemMoves(
+            [inner.condExpr],
+            inner.matchStmt,
+            tco,
+            scope,
+            undefined,
+            inner.letName ?? undefined,
+          );
+          if (remI.size > 0) break;
+          joinOp = '||';
+          conds.push(rsExpr(inner.condExpr, moveSet, remI, scope));
+          curF = inner.fArm;
+        }
+      }
+    }
+    const condStr = conds.length === 1 ? (conds[0] ?? 'false') : conds.map((c) => `(${c})`).join(` ${joinOp} `);
+    const nextMove = new Set(moveSet);
+    const nextOwned = new Set(scope.ownedVars);
+    for (const mv of movedNow) {
+      nextMove.delete(mv);
+      nextOwned.delete(mv);
+    }
+    const nextScope: RsScope = { ...scope, ownedVars: nextOwned };
+    const tCode = rsStmt(curT, `${ind}  `, tco, nextMove, nextScope);
+    if (!isRecTrmc(curF) && extractBoolIfStmt(curF) !== null) {
+      const fCode = rsStmt(curF, ind, tco, nextMove, nextScope);
+      if (fCode.startsWith(`${ind}if `)) {
+        return `${ind}if ${condStr} {\n${tCode}${ind}} else ${fCode.slice(ind.length)}`;
+      }
+    }
+    const fBodyCode = rsStmt(curF, `${ind}  `, tco, nextMove, nextScope);
+    const tTrim = tCode.trim();
+    const fTrim = fBodyCode.trim();
+    if (
+      !tTrim.includes('\n') &&
+      !fTrim.includes('\n') &&
+      tTrim.startsWith('return ') &&
+      tTrim.endsWith(';') &&
+      fTrim.startsWith('return ') &&
+      fTrim.endsWith(';')
+    ) {
+      const tVal = tTrim.slice(7, -1);
+      const fVal = fTrim.slice(7, -1);
+      const oneLine = `${ind}return if ${condStr} { ${tVal} } else { ${fVal} };`;
+      if (oneLine.length <= 96) return `${oneLine}\n`;
+    }
+    return `${ind}if ${condStr} {\n${tCode}${ind}} else {\n${fBodyCode}${ind}}\n`;
   }
   switch (s.k) {
     case 'ret': {
@@ -54,23 +136,6 @@ export function rsStmt(
       return `${ind}return ${rsExpr(s.e, moveSet, rem, scope)};\n`;
     }
     case 'let': {
-      if (s.ty.k === 'bool' && s.body.k === 'match' && s.body.ty.k === 'bool' && s.body.scrut === s.n) {
-        const tArm = s.body.arms.find((a) => a.ctor === 'True')?.body ?? s.body.dflt;
-        const fArm = s.body.arms.find((a) => a.ctor === 'False')?.body ?? s.body.dflt;
-        if (tArm !== null && fArm !== null && !stmtReadsVar(tArm, s.n) && !stmtReadsVar(fArm, s.n)) {
-          const rem = rsBuildRemMoves([s.e], s.body, tco, scope, undefined, s.n);
-          const movedNow = [...rem.keys()];
-          const cond = rsExpr(s.e, moveSet, rem, scope);
-          const nextMove = new Set(moveSet);
-          const nextOwned = new Set(scope.ownedVars);
-          for (const mv of movedNow) {
-            nextMove.delete(mv);
-            nextOwned.delete(mv);
-          }
-          const nextScope: RsScope = { ...scope, ownedVars: nextOwned };
-          return `${ind}if ${cond} {\n${rsStmt(tArm, `${ind}  `, tco, nextMove, nextScope)}${ind}} else {\n${rsStmt(fArm, `${ind}  `, tco, nextMove, nextScope)}${ind}}\n`;
-        }
-      }
       // Single-use owned `let`-before-`ret` sink/inline when `s.e` moves a var `v` that `s.body` only borrows.
       if (
         s.body.k === 'ret' &&
@@ -371,8 +436,10 @@ export function rsStmt(
           ? s.scrut
           : `&${s.scrut}`;
       const collapse = analyzeAdtMatchCollapse(s, ctors);
+      const isSingleCtorLet = ctors.length === 1 && collapse === null;
+      const bindInd = isSingleCtorLet ? ind : `${ind}    `;
       const iterCtors = collapse !== null ? collapse.explicitCtors : ctors;
-      let out = `${ind}match ${target} {\n`;
+      let out = isSingleCtorLet ? '' : `${ind}match ${target} {\n`;
       for (const c of iterCtors) {
         const a = arm(c.name);
         const aBody = a?.body ?? s.dflt ?? undefined;
@@ -407,12 +474,12 @@ export function rsStmt(
                 patNames.set(i, b.n);
               } else {
                 patNames.set(i, `f${i}__`);
-                bindDecls += `${ind}    let ${b.n}: ${rsTy(b.ty)} = f${i}__;\n`;
+                bindDecls += `${bindInd}let ${b.n}: ${rsTy(b.ty)} = f${i}__;\n`;
               }
             } else if (rsIsCopyTy(b.ty)) {
               armOwned.add(b.n);
               patNames.set(i, `f${i}__`);
-              bindDecls += `${ind}    let ${b.n}: ${rsTy(b.ty)} = *f${i}__;\n`;
+              bindDecls += `${bindInd}let ${b.n}: ${rsTy(b.ty)} = *f${i}__;\n`;
             } else if (!scope.mutatedParams.has(b.n) && rsCanBindAsRef(aBody, b.n, tco, scope.selfRoSlots)) {
               armRefVars.add(b.n);
               armRefRoots.set(b.n, scrutRoot);
@@ -422,13 +489,13 @@ export function rsStmt(
                 patNames.set(i, b.n);
               } else {
                 patNames.set(i, `f${i}__`);
-                bindDecls += `${ind}    let ${b.n}: &${extLt}${rsTy(b.ty)} = f${i}__;\n`;
+                bindDecls += `${bindInd}let ${b.n}: &${extLt}${rsTy(b.ty)} = f${i}__;\n`;
               }
             } else {
               armOwned.add(b.n);
               if (rsCountVarUsesStmt(aBody, b.n, tco) === 1) armMoves.add(b.n);
               patNames.set(i, `f${i}__`);
-              bindDecls += `${ind}    let ${b.n}: ${rsTy(b.ty)} = f${i}__.clone();\n`;
+              bindDecls += `${bindInd}let ${b.n}: ${rsTy(b.ty)} = f${i}__.clone();\n`;
             }
           }
         });
@@ -441,11 +508,11 @@ export function rsStmt(
           sliceVars: armSliceVars,
           extRoots: armExtRoots,
         };
-        out += formatMatchArm(
-          `${an}::${id(c.name)}${fs.length ? `(${fs.join(', ')})` : ''}`,
-          bindDecls,
-          body(a, `${ind}    `, armMoves, armScope),
-        );
+        const patStr = `${an}::${id(c.name)}${fs.length ? `(${fs.join(', ')})` : ''}`;
+        if (isSingleCtorLet) {
+          return `${ind}let ${patStr} = ${target};\n${bindDecls}${body(a, ind, armMoves, armScope)}`;
+        }
+        out += formatMatchArm(patStr, bindDecls, body(a, `${ind}    `, armMoves, armScope));
       }
       if (collapse !== null) {
         const dfltMoves = new Set(moveSet);

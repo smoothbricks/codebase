@@ -39,6 +39,7 @@ import {
 } from './analysis.js';
 import { emitRustCorpus, emitRustGenerators } from './corpus.js';
 import { rsEmitFunction, rsExpr } from './emit-fn.js';
+import { rsZeroCloneDup } from './types.js';
 
 function rsShow(t: Ty, x: string): string {
   return `show_${tyName(t)}(&${x})`;
@@ -134,6 +135,14 @@ export function emitRust(p: Program, module: string | null = null): string {
       if (!isCopyTyWith(e.el, copyAdts)) allAppendElemCopy = false;
     }
     if (e.k === 'call') {
+      if (nullaryEqs.has(e.f) && e.args.length === 2) {
+        for (const ch of e.args) scanExprCalls(ch);
+        return;
+      }
+      if (tagPreds.has(e.f) && e.args.length === 1) {
+        for (const ch of e.args) scanExprCalls(ch);
+        return;
+      }
       const exp = expandCondInlineCall(e, conds);
       if (exp !== null) {
         scanExprCalls(exp.cond);
@@ -145,7 +154,23 @@ export function emitRust(p: Program, module: string | null = null): string {
     }
     for (const ch of children(e)) scanExprCalls(ch);
   };
-  for (const fn of p.fns) {
+  const fnByName = new Map(p.fns.map((f) => [f.name, f]));
+  const scanQueue: string[] = p.fns.map((f) => f.name);
+  for (const l of p.laws) {
+    for (const h of l.hyps) {
+      scanExprCalls(h.a);
+      scanExprCalls(h.b);
+    }
+    scanExprCalls(l.a);
+    scanExprCalls(l.b);
+  }
+  const visitedFns = new Set<string>();
+  while (scanQueue.length > 0) {
+    const fnKey = scanQueue.pop();
+    if (fnKey === undefined || visitedFns.has(fnKey)) continue;
+    visitedFns.add(fnKey);
+    const fn = fnByName.get(fnKey);
+    if (fn === undefined) continue;
     const tco = rsTcoCtxForFn(fn);
     const scanStmt = (st: typeof fn.body): void => {
       if (tco?.recordTrmc !== undefined) {
@@ -193,6 +218,9 @@ export function emitRust(p: Program, module: string | null = null): string {
         if (tco?.rightFold !== undefined && tco.recordRetTy !== undefined) {
           const step = matchRightFoldStep(st.e, tco.name, tco.rightFold);
           if (step !== null) {
+            if (tco.rightFold.k === 'call') {
+              if (roParams.has(tco.rightFold.stepFn)) roWorkerFns.add(tco.rightFold.stepFn);
+            }
             for (const ce of step.capturedExprs) scanExprCalls(ce);
             for (const a of step.selfArgs) scanExprCalls(a);
             return;
@@ -203,14 +231,7 @@ export function emitRust(p: Program, module: string | null = null): string {
     };
     scanStmt(fn.body);
   }
-  for (const l of p.laws) {
-    for (const h of l.hyps) {
-      scanExprCalls(h.a);
-      scanExprCalls(h.b);
-    }
-    scanExprCalls(l.a);
-    scanExprCalls(l.b);
-  }
+
   setActiveRsRules({
     conds,
     tagPreds,
@@ -235,6 +256,10 @@ export function emitRust(p: Program, module: string | null = null): string {
     o += `fn ${rtId('list_append')}<T: ${bound}>(a: &List<T>, b: Rc<List<T>>) -> Rc<List<T>> {\n  if matches!(a, List::Nil) { return b; }\n  let mut xs = Vec::new(); let mut c: &List<T> = a;\n  while let List::Con(h, t) = c { xs.push(${elemCopy}); c = &**t; }\n  let mut r = b; for h in xs.into_iter().rev() { r = Rc::new(List::Con(h, r)); } r\n}\n`;
   }
   o += '\n';
+  if (p.adts.length > 0 || p.lists.length > 0) {
+    o +=
+      "fn __show<T>(x: &T, wf: fn(&T, &mut String)) -> String { let mut s = String::new(); wf(x, &mut s); s }\n#[inline] fn __wc<T>(x: &T, out: &mut String, wf: fn(&T, &mut String)) { out.push(','); wf(x, out); }\n";
+  }
   for (const a of p.adts) {
     const an = tyName(a);
     const rty = rsTy(a);
@@ -244,16 +269,16 @@ export function emitRust(p: Program, module: string | null = null): string {
     o += `${deriveTrait}\npub enum ${an} { ${ctors
       .map((c) => (c.fields.length ? `${id(c.name)}(${c.fields.map((f) => rsTy(f.ty)).join(', ')})` : id(c.name)))
       .join(', ')} }\n`;
-    o += `pub fn write_${an}(x: &${rty}, out: &mut String) {\n  match ${isRec ? '&**x' : 'x'} {\n${ctors
+    o += `pub fn write_${an}(x: &${rty}, out: &mut String) { match ${isRec ? '&**x' : 'x'} { ${ctors
       .map((c) => {
         const fs = c.fields.map((_, i) => `f${i}`);
         const body = fs.length
-          ? `{ out.push_str("${c.name}("); ${c.fields.map((f, i) => `${i ? `out.push(','); ` : ''}write_${tyName(f.ty)}(f${i}, out);`).join(' ')} out.push(')'); }`
+          ? `{ out.push_str("${c.name}("); ${c.fields.map((f, i) => (i ? `__wc(f${i}, out, write_${tyName(f.ty)});` : `write_${tyName(f.ty)}(f${i}, out);`)).join(' ')} out.push(')'); }`
           : `out.push_str("${c.name}"),`;
-        return `    ${an}::${id(c.name)}${fs.length ? `(${fs.join(', ')})` : ''} => ${body}\n`;
+        return `${an}::${id(c.name)}${fs.length ? `(${fs.join(', ')})` : ''} => ${body}`;
       })
-      .join('')}  }\n}\n`;
-    o += `pub fn show_${an}(x: &${rty}) -> String { let mut s = String::new(); write_${an}(x, &mut s); s }\n\n`;
+      .join(' ')} } }\n`;
+    o += `pub fn show_${an}(x: &${rty}) -> String { __show(x, write_${an}) }\n`;
   }
   o +=
     'pub fn write_Nat(x: &u64, out: &mut String) { out.push_str(&x.to_string()); }\npub fn write_Bool(x: &bool, out: &mut String) { out.push_str(if *x { "true" } else { "false" }); }\n';
@@ -262,15 +287,19 @@ export function emitRust(p: Program, module: string | null = null): string {
     o +=
       'pub fn write_U32(x: &u32, out: &mut String) { out.push_str(&x.to_string()); }\npub fn show_U32(x: &u32) -> String { x.to_string() }\n';
   }
-  for (const l of p.lists) {
-    if (l.k !== 'list') continue;
-    o += `pub fn write_${tyName(l)}(x: &Rc<List<${rsTy(l.el)}>>, out: &mut String) {\n  out.push('['); let mut c: &List<${rsTy(l.el)}> = &**x; let mut first = true;\n  while let List::Con(h, t) = c { if !first { out.push(','); } first = false; write_${tyName(l.el)}(h, out); c = &**t; }\n  out.push(']');\n}\n`;
-    o += `pub fn show_${tyName(l)}(x: &Rc<List<${rsTy(l.el)}>>) -> String { let mut s = String::new(); write_${tyName(l)}(x, &mut s); s }\n`;
+  const listTys: (Ty & { readonly k: 'list' })[] = [];
+  for (const l of p.lists) if (l.k === 'list') listTys.push(l);
+  if (listTys.length > 0) {
+    o +=
+      "fn __write_list<T>(x: &List<T>, out: &mut String, wf: fn(&T, &mut String)) { out.push('['); let mut c = x; let mut first = true; while let List::Con(h, t) = c { if !first { out.push(','); } first = false; wf(h, out); c = &**t; } out.push(']'); }\n";
+  }
+  for (const l of listTys) {
+    o += `pub fn write_${tyName(l)}(x: &Rc<List<${rsTy(l.el)}>>, out: &mut String) { __write_list(&**x, out, write_${tyName(l.el)}); }\n`;
+    o += `pub fn show_${tyName(l)}(x: &Rc<List<${rsTy(l.el)}>>) -> String { __show(x, write_${tyName(l)}) }\n`;
   }
   for (const f of p.fns) {
     o += rsEmitFunction(f);
   }
-  const fnByName = new Map(p.fns.map((f) => [f.name, f]));
   const emptyMoveSet: ReadonlySet<string> = new Set();
   for (const l of p.laws) {
     let lawA = l.a;
@@ -321,76 +350,94 @@ export function emitRust(p: Program, module: string | null = null): string {
       lawB = replaceExpr(lawB);
     }
 
-    const lawOwned = new Set(l.params.filter((x) => !rsIsCopyTy(x.ty)).map((x) => x.name));
-    for (const c of cseLets) {
-      if (!rsIsCopyTy(c.ty)) lawOwned.add(c.name);
-    }
-    const lawScope: RsScope = { ...EMPTY_RS_SCOPE, ownedVars: lawOwned };
-    const bIsDirectParamBorrow = lawB.k === 'var' && lawOwned.has(lawB.n) && rsCountRawOwnedExpr(lawA, lawB.n) > 0;
-    const aIsDirectParamBorrow =
-      !bIsDirectParamBorrow && lawA.k === 'var' && lawOwned.has(lawA.n) && rsCountRawOwnedExpr(lawB, lawA.n) > 0;
-    let evalBFirst = false;
-    let aBorrowsMovedByB = false;
-    const trackedLawVars = [
-      ...l.params.map((x) => ({ name: x.name, ty: x.ty })),
-      ...cseLets.map((c) => ({ name: c.name, ty: c.ty })),
-    ];
-    for (const param of trackedLawVars) {
-      if (rsIsCopyTy(param.ty)) continue;
-      const aOwned =
-        aIsDirectParamBorrow && param.name === (lawA.k === 'var' ? lawA.n : '')
-          ? 0
-          : rsCountRawOwnedExpr(lawA, param.name);
-      const bOwned =
-        bIsDirectParamBorrow && param.name === (lawB.k === 'var' ? lawB.n : '')
-          ? 0
-          : rsCountRawOwnedExpr(lawB, param.name);
-      if (aOwned === 0 && exprReadsVar(lawA, param.name) && bOwned > 0) aBorrowsMovedByB = true;
-      if (bOwned === 0 && exprReadsVar(lawB, param.name) && aOwned > 0) evalBFirst = true;
-    }
-    if (aBorrowsMovedByB) evalBFirst = false;
-    const lawExprs: Expr[] = [];
-    for (const h of l.hyps) {
-      lawExprs.push(h.a, h.b);
-    }
-    for (const c of cseLets) {
-      lawExprs.push(c.expr);
-    }
-    if (bIsDirectParamBorrow) {
-      lawExprs.push(lawA);
-    } else if (aIsDirectParamBorrow) {
-      lawExprs.push(lawB);
-    } else if (evalBFirst) {
-      lawExprs.push(lawB, lawA);
-    } else {
-      lawExprs.push(lawA, lawB);
-    }
-    const lawRem = rsBuildRemMoves(lawExprs, 'exit', null, lawScope);
-    o += `\npub fn law_${id(l.name)}(${l.params.map((x) => `${x.name}: ${rsTy(x.ty)}`).join(', ')}) -> (bool, String) {\n`;
-    for (const h of l.hyps)
-      o += `  if ${rsShow(h.ty, `(${rsExpr(h.a, emptyMoveSet, lawRem, lawScope)})`)} != ${rsShow(h.ty, `(${rsExpr(h.b, emptyMoveSet, lawRem, lawScope)})`)} { return (true, "vacuous".to_string()); }\n`;
-    for (const c of cseLets) {
-      o += `  let ${c.name}: ${rsTy(c.ty)} = ${rsExpr(c.expr, emptyMoveSet, lawRem, lawScope)};\n`;
-    }
-    if (bIsDirectParamBorrow && lawB.k === 'var') {
-      const sbCode = rsShow(l.ty, lawB.n);
-      const aCode = rsExpr(lawA, emptyMoveSet, lawRem, lawScope);
-      o += `  let sb = ${sbCode};\n  let a = ${aCode};\n  let sa = ${rsShow(l.ty, 'a')};\n  (sa == sb, sa)\n}\n`;
-    } else if (aIsDirectParamBorrow && lawA.k === 'var') {
-      const saCode = rsShow(l.ty, lawA.n);
-      const bCode = rsExpr(lawB, emptyMoveSet, lawRem, lawScope);
-      o += `  let sa = ${saCode};\n  let b = ${bCode};\n  (sa == ${rsShow(l.ty, 'b')}, sa)\n}\n`;
-    } else {
-      if (evalBFirst) {
-        const bCode = rsExpr(lawB, emptyMoveSet, lawRem, lawScope);
-        const aCode = rsExpr(lawA, emptyMoveSet, lawRem, lawScope);
-        o += `  let b = ${bCode};\n  let a = ${aCode};\n`;
-      } else {
-        const aCode = rsExpr(lawA, emptyMoveSet, lawRem, lawScope);
-        const bCode = rsExpr(lawB, emptyMoveSet, lawRem, lawScope);
-        o += `  let a = ${aCode};\n  let b = ${bCode};\n`;
+    const buildLawBody = (asCodeOnly: boolean): string => {
+      const lawOwned = new Set(l.params.filter((x) => !rsIsCopyTy(x.ty)).map((x) => x.name));
+      for (const c of cseLets) {
+        if (!rsIsCopyTy(c.ty)) lawOwned.add(c.name);
       }
-      o += `  let sa = ${rsShow(l.ty, 'a')};\n  (sa == ${rsShow(l.ty, 'b')}, sa)\n}\n`;
+      const lawScope: RsScope = { ...EMPTY_RS_SCOPE, ownedVars: lawOwned };
+      const bIsDirectParamBorrow = lawB.k === 'var' && lawOwned.has(lawB.n) && rsCountRawOwnedExpr(lawA, lawB.n) > 0;
+      const aIsDirectParamBorrow =
+        !bIsDirectParamBorrow && lawA.k === 'var' && lawOwned.has(lawA.n) && rsCountRawOwnedExpr(lawB, lawA.n) > 0;
+      let evalBFirst = false;
+      let aBorrowsMovedByB = false;
+      const trackedLawVars = [
+        ...l.params.map((x) => ({ name: x.name, ty: x.ty })),
+        ...cseLets.map((c) => ({ name: c.name, ty: c.ty })),
+      ];
+      for (const param of trackedLawVars) {
+        if (rsIsCopyTy(param.ty)) continue;
+        const aOwned =
+          aIsDirectParamBorrow && param.name === (lawA.k === 'var' ? lawA.n : '')
+            ? 0
+            : rsCountRawOwnedExpr(lawA, param.name);
+        const bOwned =
+          bIsDirectParamBorrow && param.name === (lawB.k === 'var' ? lawB.n : '')
+            ? 0
+            : rsCountRawOwnedExpr(lawB, param.name);
+        if (aOwned === 0 && exprReadsVar(lawA, param.name) && bOwned > 0) aBorrowsMovedByB = true;
+        if (bOwned === 0 && exprReadsVar(lawB, param.name) && aOwned > 0) evalBFirst = true;
+      }
+      if (aBorrowsMovedByB) evalBFirst = false;
+      const lawExprs: Expr[] = [];
+      for (const h of l.hyps) lawExprs.push(h.a, h.b);
+      for (const c of cseLets) lawExprs.push(c.expr);
+      if (bIsDirectParamBorrow) lawExprs.push(lawA);
+      else if (aIsDirectParamBorrow) lawExprs.push(lawB);
+      else if (evalBFirst) lawExprs.push(lawB, lawA);
+      else lawExprs.push(lawA, lawB);
+      const lawRem = rsBuildRemMoves(lawExprs, 'exit', null, lawScope);
+      let body = '';
+      const vacRet = asCodeOnly ? '2u8' : '(true, "vacuous".to_string())';
+      for (const h of l.hyps) {
+        body += `  if (${rsExpr(h.a, emptyMoveSet, lawRem, lawScope)}) != (${rsExpr(h.b, emptyMoveSet, lawRem, lawScope)}) { return ${vacRet}; }\n`;
+      }
+      for (const c of cseLets) {
+        body += `  let ${c.name}: ${rsTy(c.ty)} = ${rsExpr(c.expr, emptyMoveSet, lawRem, lawScope)};\n`;
+      }
+      if (bIsDirectParamBorrow && lawB.k === 'var') {
+        const aCode = rsExpr(lawA, emptyMoveSet, lawRem, lawScope);
+        body += `  let __b_hold = ${rsZeroCloneDup(l.ty, `&${lawB.n}`)};\n  let a = ${aCode};\n`;
+        body += asCodeOnly ? '  u8::from(a == __b_hold)\n' : `  (a == __b_hold, ${rsShow(l.ty, 'a')})\n`;
+      } else if (aIsDirectParamBorrow && lawA.k === 'var') {
+        const bCode = rsExpr(lawB, emptyMoveSet, lawRem, lawScope);
+        body += `  let __a_hold = ${rsZeroCloneDup(l.ty, `&${lawA.n}`)};\n  let b = ${bCode};\n`;
+        body += asCodeOnly ? '  u8::from(__a_hold == b)\n' : `  (__a_hold == b, ${rsShow(l.ty, '__a_hold')})\n`;
+      } else {
+        if (evalBFirst) {
+          const bCode = rsExpr(lawB, emptyMoveSet, lawRem, lawScope);
+          const aCode = rsExpr(lawA, emptyMoveSet, lawRem, lawScope);
+          body += `  let b = ${bCode};\n  let a = ${aCode};\n`;
+        } else if (lawB.k === 'bool') {
+          const aCode = rsExpr(lawA, emptyMoveSet, lawRem, lawScope);
+          if (asCodeOnly) {
+            body += lawB.v ? `  u8::from(${aCode})\n` : `  u8::from(!(${aCode}))\n`;
+          } else {
+            body += `  let a = ${aCode};\n  (${lawB.v ? 'a' : '!a'}, ${rsShow(l.ty, 'a')})\n`;
+          }
+          return body;
+        } else if (
+          asCodeOnly &&
+          (lawB.k === 'nat' || lawB.k === 'u32' || (lawB.k === 'ctor' && lawB.args.length === 0))
+        ) {
+          const aCode = rsExpr(lawA, emptyMoveSet, lawRem, lawScope);
+          const bCode = rsExpr(lawB, emptyMoveSet, lawRem, lawScope);
+          body += `  u8::from((${aCode}) == ${bCode})\n`;
+          return body;
+        } else {
+          const aCode = rsExpr(lawA, emptyMoveSet, lawRem, lawScope);
+          const bCode = rsExpr(lawB, emptyMoveSet, lawRem, lawScope);
+          body += `  let a = ${aCode};\n  let b = ${bCode};\n`;
+        }
+        body += asCodeOnly ? '  u8::from(a == b)\n' : `  (a == b, ${rsShow(l.ty, 'a')})\n`;
+      }
+      return body;
+    };
+
+    const paramSig = l.params.map((x) => `${x.name}: ${rsTy(x.ty)}`).join(', ');
+    o += `\npub fn law_${id(l.name)}(${paramSig}) -> (bool, String) {\n${buildLawBody(false)}}\n`;
+    if (module !== null) {
+      o += `fn __eval_${id(l.name)}(${paramSig}) -> u8 {\n${buildLawBody(true)}}\n`;
     }
   }
   if (module !== null) return o + emitRustCorpus(p);

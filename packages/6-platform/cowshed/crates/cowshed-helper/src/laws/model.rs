@@ -44,6 +44,16 @@ fn list_append<T: Copy>(a: &List<T>, b: Rc<List<T>>) -> Rc<List<T>> {
     r
 }
 
+fn __show<T>(x: &T, wf: fn(&T, &mut String)) -> String {
+    let mut s = String::new();
+    wf(x, &mut s);
+    s
+}
+#[inline]
+fn __wc<T>(x: &T, out: &mut String, wf: fn(&T, &mut String)) {
+    out.push(',');
+    wf(x, out);
+}
 #[derive(Copy, Clone, PartialEq)]
 pub enum Owner {
     Unread,
@@ -55,18 +65,14 @@ pub fn write_Owner(x: &Owner, out: &mut String) {
         Owner::Read(f0, f1) => {
             out.push_str("Read(");
             write_Nat(f0, out);
-            out.push(',');
-            write_Bool(f1, out);
+            __wc(f1, out, write_Bool);
             out.push(')');
         }
     }
 }
 pub fn show_Owner(x: &Owner) -> String {
-    let mut s = String::new();
-    write_Owner(x, &mut s);
-    s
+    __show(x, write_Owner)
 }
-
 #[derive(Clone, PartialEq)]
 pub enum Plan {
     Refused,
@@ -83,11 +89,8 @@ pub fn write_Plan(x: &Plan, out: &mut String) {
     }
 }
 pub fn show_Plan(x: &Plan) -> String {
-    let mut s = String::new();
-    write_Plan(x, &mut s);
-    s
+    __show(x, write_Plan)
 }
-
 #[derive(Clone, PartialEq)]
 pub enum R {
     R(u64, Rc<List<u64>>),
@@ -97,18 +100,14 @@ pub fn write_R(x: &R, out: &mut String) {
         R::R(f0, f1) => {
             out.push_str("R(");
             write_Nat(f0, out);
-            out.push(',');
-            write_ListNat(f1, out);
+            __wc(f1, out, write_ListNat);
             out.push(')');
         }
     }
 }
 pub fn show_R(x: &R) -> String {
-    let mut s = String::new();
-    write_R(x, &mut s);
-    s
+    __show(x, write_R)
 }
-
 #[derive(Clone, PartialEq)]
 pub enum Verb {
     VCheck,
@@ -135,17 +134,14 @@ pub fn write_Verb(x: &Verb, out: &mut String) {
         Verb::VClone(f0, f1, f2) => {
             out.push_str("VClone(");
             write_ListNat(f0, out);
-            out.push(',');
-            write_Nat(f1, out);
-            out.push(',');
-            write_ListNat(f2, out);
+            __wc(f1, out, write_Nat);
+            __wc(f2, out, write_ListNat);
             out.push(')');
         }
         Verb::VSnapshot(f0, f1) => {
             out.push_str("VSnapshot(");
             write_ListNat(f0, out);
-            out.push(',');
-            write_Nat(f1, out);
+            __wc(f1, out, write_Nat);
             out.push(')');
         }
         Verb::VDestroy(f0) => {
@@ -156,26 +152,21 @@ pub fn write_Verb(x: &Verb, out: &mut String) {
         Verb::VDestroySnap(f0, f1, f2) => {
             out.push_str("VDestroySnap(");
             write_ListNat(f0, out);
-            out.push(',');
-            write_Nat(f1, out);
-            out.push(',');
-            write_Bool(f2, out);
+            __wc(f1, out, write_Nat);
+            __wc(f2, out, write_Bool);
             out.push(')');
         }
         Verb::VRename(f0, f1) => {
             out.push_str("VRename(");
             write_ListNat(f0, out);
-            out.push(',');
-            write_ListNat(f1, out);
+            __wc(f1, out, write_ListNat);
             out.push(')');
         }
         Verb::VRenameSnap(f0, f1, f2) => {
             out.push_str("VRenameSnap(");
             write_ListNat(f0, out);
-            out.push(',');
-            write_Nat(f1, out);
-            out.push(',');
-            write_Nat(f2, out);
+            __wc(f1, out, write_Nat);
+            __wc(f2, out, write_Nat);
             out.push(')');
         }
         Verb::VPromote(f0) => {
@@ -191,8 +182,7 @@ pub fn write_Verb(x: &Verb, out: &mut String) {
         Verb::VUnmount(f0, f1) => {
             out.push_str("VUnmount(");
             write_ListNat(f0, out);
-            out.push(',');
-            write_Bool(f1, out);
+            __wc(f1, out, write_Bool);
             out.push(')');
         }
         Verb::VSet(f0) => {
@@ -203,11 +193,8 @@ pub fn write_Verb(x: &Verb, out: &mut String) {
     }
 }
 pub fn show_Verb(x: &Verb) -> String {
-    let mut s = String::new();
-    write_Verb(x, &mut s);
-    s
+    __show(x, write_Verb)
 }
-
 pub fn write_Nat(x: &u64, out: &mut String) {
     out.push_str(&x.to_string());
 }
@@ -220,63 +207,39 @@ pub fn show_Nat(x: &u64) -> String {
 pub fn show_Bool(x: &bool) -> String {
     x.to_string()
 }
-pub fn write_ListListNat(x: &Rc<List<Rc<List<u64>>>>, out: &mut String) {
+fn __write_list<T>(x: &List<T>, out: &mut String, wf: fn(&T, &mut String)) {
     out.push('[');
-    let mut c: &List<Rc<List<u64>>> = &**x;
+    let mut c = x;
     let mut first = true;
     while let List::Con(h, t) = c {
         if !first {
             out.push(',');
         }
         first = false;
-        write_ListNat(h, out);
+        wf(h, out);
         c = &**t;
     }
     out.push(']');
+}
+pub fn write_ListListNat(x: &Rc<List<Rc<List<u64>>>>, out: &mut String) {
+    __write_list(&**x, out, write_ListNat);
 }
 pub fn show_ListListNat(x: &Rc<List<Rc<List<u64>>>>) -> String {
-    let mut s = String::new();
-    write_ListListNat(x, &mut s);
-    s
+    __show(x, write_ListListNat)
 }
 pub fn write_ListNat(x: &Rc<List<u64>>, out: &mut String) {
-    out.push('[');
-    let mut c: &List<u64> = &**x;
-    let mut first = true;
-    while let List::Con(h, t) = c {
-        if !first {
-            out.push(',');
-        }
-        first = false;
-        write_Nat(h, out);
-        c = &**t;
-    }
-    out.push(']');
+    __write_list(&**x, out, write_Nat);
 }
 pub fn show_ListNat(x: &Rc<List<u64>>) -> String {
-    let mut s = String::new();
-    write_ListNat(x, &mut s);
-    s
+    __show(x, write_ListNat)
 }
 
 pub fn and(a_20: bool, b_21: bool) -> bool {
-    if a_20 {
-        return b_21;
-    } else {
-        return false;
-    }
+    return if a_20 { b_21 } else { false };
 }
 
 pub fn not(a_31: bool) -> bool {
-    if a_31 {
-        return false;
-    } else {
-        return true;
-    }
-}
-
-pub fn same(a_44: u64, b_45: u64) -> bool {
-    return (a_44 == b_45);
+    return if a_31 { false } else { true };
 }
 
 pub fn names(o_34: Owner, c_35: u64) -> bool {
@@ -290,14 +253,6 @@ pub fn planned(p_51: Plan) -> bool {
     match p_51 {
         Plan::Refused => return false,
         Plan::Runs(_f0__) => return true,
-    }
-}
-
-pub fn guard(ok_83: bool, ns_84: Rc<List<Rc<List<u64>>>>) -> Plan {
-    if ok_83 {
-        return Plan::Runs(ns_84);
-    } else {
-        return Plan::Refused;
     }
 }
 
@@ -356,21 +311,14 @@ pub fn all_below(root_4: Rc<List<u64>>, ds_5: Rc<List<Rc<List<u64>>>>) -> bool {
     __ro_all_below(&*root_4, &*ds_5)
 }
 
-pub fn cat(xs_72: Rc<List<u64>>, ys_73: Rc<List<u64>>) -> Rc<List<u64>> {
-    return list_append(&*xs_72, ys_73);
-}
-
 #[inline]
 fn __ro_root_names<'a>(r_7: &'a R) -> Rc<List<u64>> {
-    match r_7 {
-        R::R(f0__, parents_69) => {
-            let pool_68: u64 = *f0__;
-            return Rc::new(List::Con(
-                pool_68,
-                list_append(&**parents_69, Rc::new(List::Con(0u64, Rc::new(List::Nil)))),
-            ));
-        }
-    }
+    let R::R(f0__, parents_69) = r_7;
+    let pool_68: u64 = *f0__;
+    return Rc::new(List::Con(
+        pool_68,
+        list_append(&**parents_69, Rc::new(List::Con(0u64, Rc::new(List::Nil)))),
+    ));
 }
 pub fn root_names(r_7: R) -> Rc<List<u64>> {
     __ro_root_names(&r_7)
@@ -501,24 +449,21 @@ pub fn shape(root_94: Rc<List<u64>>, v_95: Verb) -> bool {
 
 #[inline]
 fn __ro_plan<'a>(root_12: &'a R, v_13: Verb) -> Plan {
-    match root_12 {
-        R::R(f0__, __rp_1_1) => {
-            let __rp_1_0: u64 = *f0__;
-            let c0__: Rc<List<u64>> = Rc::new(List::Con(
-                __rp_1_0,
-                list_append(&**__rp_1_1, Rc::new(List::Con(0u64, Rc::new(List::Nil)))),
-            ));
-            if __ro_shape(&*c0__, &v_13) {
-                let c1__: Rc<List<Rc<List<u64>>>> = args(v_13);
-                if __ro_all_below(&*c0__, &*c1__) {
-                    return Plan::Runs(c1__);
-                } else {
-                    return Plan::Refused;
-                }
-            } else {
-                return Plan::Refused;
-            }
-        }
+    let R::R(f0__, __rp_1_1) = root_12;
+    let __rp_1_0: u64 = *f0__;
+    let c0__: Rc<List<u64>> = Rc::new(List::Con(
+        __rp_1_0,
+        list_append(&**__rp_1_1, Rc::new(List::Con(0u64, Rc::new(List::Nil)))),
+    ));
+    if __ro_shape(&*c0__, &v_13) {
+        let c1__: Rc<List<Rc<List<u64>>>> = args(v_13);
+        return if __ro_all_below(&*c0__, &*c1__) {
+            Plan::Runs(c1__)
+        } else {
+            Plan::Refused
+        };
+    } else {
+        return Plan::Refused;
     }
 }
 pub fn plan(root_12: R, v_13: Verb) -> Plan {
@@ -527,14 +472,15 @@ pub fn plan(root_12: R, v_13: Verb) -> Plan {
 
 #[inline]
 fn __ro_admits<'a>(root_26: &'a R, o_27: Owner, c_28: u64, v_29: Verb) -> bool {
-    if names(o_27, c_28) {
-        let __ms_1: Plan = __ro_plan(root_26, v_29);
-        match __ms_1 {
-            Plan::Refused => return false,
-            Plan::Runs(_f0__) => return true,
+    match o_27 {
+        Owner::Unread => return false,
+        Owner::Read(value_38_m1, local_39_m2) => {
+            if (local_39_m2 && (value_38_m1 == c_28)) {
+                return matches!(&(__ro_plan(root_26, v_29)), Plan::Runs(..));
+            } else {
+                return false;
+            }
         }
-    } else {
-        return false;
     }
 }
 pub fn admits(root_26: R, o_27: Owner, c_28: u64, v_29: Verb) -> bool {
@@ -553,16 +499,21 @@ pub fn law_a_plan_stays_below_its_root(root_0: R, v_1: Verb) -> (bool, String) {
         &*(__ro_root_names(&root_0)),
         &*(named(__ro_plan(&root_0, v_1))),
     );
-    let b = true;
-    let sa = show_Bool(&a);
-    (sa == show_Bool(&b), sa)
+    (a, show_Bool(&a))
+}
+fn __eval_a_plan_stays_below_its_root(root_0: R, v_1: Verb) -> u8 {
+    u8::from(__ro_all_below(
+        &*(__ro_root_names(&root_0)),
+        &*(named(__ro_plan(&root_0, v_1))),
+    ))
 }
 
 pub fn law_admit_check(root_14: R, o_15: Owner, c_16: u64, v_17: Verb) -> (bool, String) {
     let a = (__ro_admits(&root_14, o_15, c_16, v_17) && (!names(o_15, c_16)));
-    let b = false;
-    let sa = show_Bool(&a);
-    (sa == show_Bool(&b), sa)
+    (!a, show_Bool(&a))
+}
+fn __eval_admit_check(root_14: R, o_15: Owner, c_16: u64, v_17: Verb) -> u8 {
+    u8::from(!(__ro_admits(&root_14, o_15, c_16, v_17) && (!names(o_15, c_16))))
 }
 
 pub struct Rng(pub u64);
@@ -575,6 +526,22 @@ impl Rng {
         z ^ (z >> 31)
     }
 }
+#[inline(always)]
+fn __gen_list<T>(r: &mut Rng, m: u64, mut gf: impl FnMut(&mut Rng, u64) -> T) -> Rc<List<T>> {
+    let k = (r.next() % (m + 1)) as usize;
+    if k == 0 {
+        return Rc::new(List::Nil);
+    }
+    let mut xs = Vec::with_capacity(k);
+    for _ in 0..k {
+        xs.push(gf(r, 3));
+    }
+    let mut l = Rc::new(List::Nil);
+    for x in xs.into_iter().rev() {
+        l = Rc::new(List::Con(x, l));
+    }
+    l
+}
 pub fn gen_Nat(r: &mut Rng, _m: u64) -> u64 {
     r.next() % 3
 }
@@ -582,113 +549,41 @@ pub fn gen_Bool(r: &mut Rng, _m: u64) -> bool {
     r.next() % 2 == 0
 }
 pub fn gen_ListListNat(r: &mut Rng, m: u64) -> Rc<List<Rc<List<u64>>>> {
-    let k = r.next() % (m + 1);
-    let mut xs = Vec::new();
-    for _ in 0..k {
-        xs.push(gen_ListNat(r, 3));
-    }
-    let mut l: Rc<List<Rc<List<u64>>>> = Rc::new(List::Nil);
-    for x in xs.into_iter().rev() {
-        l = Rc::new(List::Con(x, l));
-    }
-    l
+    __gen_list(r, m, gen_ListNat)
 }
 pub fn gen_ListNat(r: &mut Rng, m: u64) -> Rc<List<u64>> {
-    let k = r.next() % (m + 1);
-    let mut xs = Vec::new();
-    for _ in 0..k {
-        xs.push(gen_Nat(r, 3));
-    }
-    let mut l: Rc<List<u64>> = Rc::new(List::Nil);
-    for x in xs.into_iter().rev() {
-        l = Rc::new(List::Con(x, l));
-    }
-    l
+    __gen_list(r, m, gen_Nat)
 }
 pub fn gen_Owner(r: &mut Rng, _m: u64) -> Owner {
     match r.next() % 2 {
         0 => Owner::Unread,
-        _ => {
-            let f0 = gen_Nat(r, 3);
-            let f1 = gen_Bool(r, 3);
-            Owner::Read(f0, f1)
-        }
+        _ => Owner::Read(gen_Nat(r, 3), gen_Bool(r, 3)),
     }
 }
 pub fn gen_Plan(r: &mut Rng, _m: u64) -> Plan {
     match r.next() % 2 {
         0 => Plan::Refused,
-        _ => {
-            let f0 = gen_ListListNat(r, 3);
-            Plan::Runs(f0)
-        }
+        _ => Plan::Runs(gen_ListListNat(r, 3)),
     }
 }
 pub fn gen_R(r: &mut Rng, _m: u64) -> R {
-    match r.next() % 1 {
-        _ => {
-            let f0 = gen_Nat(r, 3);
-            let f1 = gen_ListNat(r, 3);
-            R::R(f0, f1)
-        }
-    }
+    let _ = r.next();
+    R::R(gen_Nat(r, 3), gen_ListNat(r, 3))
 }
 pub fn gen_Verb(r: &mut Rng, _m: u64) -> Verb {
     match r.next() % 12 {
         0 => Verb::VCheck,
-        1 => {
-            let f0 = gen_ListNat(r, 3);
-            Verb::VCreate(f0)
-        }
-        2 => {
-            let f0 = gen_ListNat(r, 3);
-            let f1 = gen_Nat(r, 3);
-            let f2 = gen_ListNat(r, 3);
-            Verb::VClone(f0, f1, f2)
-        }
-        3 => {
-            let f0 = gen_ListNat(r, 3);
-            let f1 = gen_Nat(r, 3);
-            Verb::VSnapshot(f0, f1)
-        }
-        4 => {
-            let f0 = gen_ListNat(r, 3);
-            Verb::VDestroy(f0)
-        }
-        5 => {
-            let f0 = gen_ListNat(r, 3);
-            let f1 = gen_Nat(r, 3);
-            let f2 = gen_Bool(r, 3);
-            Verb::VDestroySnap(f0, f1, f2)
-        }
-        6 => {
-            let f0 = gen_ListNat(r, 3);
-            let f1 = gen_ListNat(r, 3);
-            Verb::VRename(f0, f1)
-        }
-        7 => {
-            let f0 = gen_ListNat(r, 3);
-            let f1 = gen_Nat(r, 3);
-            let f2 = gen_Nat(r, 3);
-            Verb::VRenameSnap(f0, f1, f2)
-        }
-        8 => {
-            let f0 = gen_ListNat(r, 3);
-            Verb::VPromote(f0)
-        }
-        9 => {
-            let f0 = gen_ListNat(r, 3);
-            Verb::VMount(f0)
-        }
-        10 => {
-            let f0 = gen_ListNat(r, 3);
-            let f1 = gen_Bool(r, 3);
-            Verb::VUnmount(f0, f1)
-        }
-        _ => {
-            let f0 = gen_ListNat(r, 3);
-            Verb::VSet(f0)
-        }
+        1 => Verb::VCreate(gen_ListNat(r, 3)),
+        2 => Verb::VClone(gen_ListNat(r, 3), gen_Nat(r, 3), gen_ListNat(r, 3)),
+        3 => Verb::VSnapshot(gen_ListNat(r, 3), gen_Nat(r, 3)),
+        4 => Verb::VDestroy(gen_ListNat(r, 3)),
+        5 => Verb::VDestroySnap(gen_ListNat(r, 3), gen_Nat(r, 3), gen_Bool(r, 3)),
+        6 => Verb::VRename(gen_ListNat(r, 3), gen_ListNat(r, 3)),
+        7 => Verb::VRenameSnap(gen_ListNat(r, 3), gen_Nat(r, 3), gen_Nat(r, 3)),
+        8 => Verb::VPromote(gen_ListNat(r, 3)),
+        9 => Verb::VMount(gen_ListNat(r, 3)),
+        10 => Verb::VUnmount(gen_ListNat(r, 3), gen_Bool(r, 3)),
+        _ => Verb::VSet(gen_ListNat(r, 3)),
     }
 }
 
@@ -706,6 +601,44 @@ impl LawStats {
     pub fn passed(&self) -> bool {
         self.failed == 0 && !self.is_vacuous()
     }
+    fn record(&mut self, code: u8) {
+        self.total += 1;
+        match code {
+            0 => {
+                self.failed += 1;
+                self.tested += 1;
+            }
+            2 => {
+                self.vacuous += 1;
+            }
+            _ => {
+                self.tested += 1;
+            }
+        }
+    }
+}
+#[inline(always)]
+fn __run_law<T>(
+    corpus: Vec<T>,
+    seed: u64,
+    props: u64,
+    eval: impl Fn(T) -> u8,
+    mut gf: impl FnMut(&mut Rng) -> T,
+) -> LawStats {
+    let mut s = LawStats {
+        total: 0,
+        tested: 0,
+        vacuous: 0,
+        failed: 0,
+    };
+    for t in corpus {
+        s.record(eval(t));
+    }
+    let mut r = Rng(seed);
+    for _ in 0..props {
+        s.record(eval(gf(&mut r)));
+    }
+    s
 }
 
 fn __clist_val<T: Copy>(xs: &[T]) -> Rc<List<T>> {
@@ -869,6 +802,8 @@ fn __cval_Owner(i: usize) -> Owner {
 
 /// a_plan_stays_below_its_root (proven): 400 enumerated cases.
 pub fn corpus_a_plan_stays_below_its_root() -> Vec<(R, Verb)> {
+    let __p0: [R; 9] = std::array::from_fn(__cval_R);
+    let __p1: [Verb; 112] = std::array::from_fn(__cval_Verb);
     const ROWS: &[u16] = &[
         0, 0, 0, 1, 0, 2, 0, 3, 0, 4, 0, 5, 0, 6, 0, 7, 0, 8, 0, 9, 0, 10, 0, 11, 0, 12, 0, 13, 0,
         14, 0, 15, 0, 16, 0, 17, 0, 18, 0, 19, 0, 20, 0, 21, 0, 22, 0, 23, 0, 24, 0, 25, 0, 26, 0,
@@ -903,52 +838,64 @@ pub fn corpus_a_plan_stays_below_its_root() -> Vec<(R, Verb)> {
         8, 111, 8, 80, 8, 96, 8, 82, 8, 97, 8, 84, 8, 98, 8, 86, 8, 99, 8, 88,
     ];
     ROWS.chunks_exact(2)
-        .map(|r| (__cval_R(r[0] as usize), __cval_Verb(r[1] as usize)))
+        .map(|r| {
+            (
+                {
+                    let R::R(__df0_0, __df0_1) = &__p0[r[0] as usize];
+                    R::R(*(__df0_0), Rc::clone(__df0_1))
+                },
+                match &__p1[r[1] as usize] {
+                    Verb::VCheck => Verb::VCheck,
+                    Verb::VCreate(__df0_0) => Verb::VCreate(Rc::clone(__df0_0)),
+                    Verb::VClone(__df0_0, __df0_1, __df0_2) => {
+                        Verb::VClone(Rc::clone(__df0_0), *(__df0_1), Rc::clone(__df0_2))
+                    }
+                    Verb::VSnapshot(__df0_0, __df0_1) => {
+                        Verb::VSnapshot(Rc::clone(__df0_0), *(__df0_1))
+                    }
+                    Verb::VDestroy(__df0_0) => Verb::VDestroy(Rc::clone(__df0_0)),
+                    Verb::VDestroySnap(__df0_0, __df0_1, __df0_2) => {
+                        Verb::VDestroySnap(Rc::clone(__df0_0), *(__df0_1), *(__df0_2))
+                    }
+                    Verb::VRename(__df0_0, __df0_1) => {
+                        Verb::VRename(Rc::clone(__df0_0), Rc::clone(__df0_1))
+                    }
+                    Verb::VRenameSnap(__df0_0, __df0_1, __df0_2) => {
+                        Verb::VRenameSnap(Rc::clone(__df0_0), *(__df0_1), *(__df0_2))
+                    }
+                    Verb::VPromote(__df0_0) => Verb::VPromote(Rc::clone(__df0_0)),
+                    Verb::VMount(__df0_0) => Verb::VMount(Rc::clone(__df0_0)),
+                    Verb::VUnmount(__df0_0, __df0_1) => {
+                        Verb::VUnmount(Rc::clone(__df0_0), *(__df0_1))
+                    }
+                    Verb::VSet(__df0_0) => Verb::VSet(Rc::clone(__df0_0)),
+                },
+            )
+        })
         .collect()
 }
-/// a_plan_stays_below_its_root's seed and draw size: the same stream every target draws.
 pub const SEED_A_PLAN_STAYS_BELOW_ITS_ROOT: u64 = 1000003;
 pub const PROPS_A_PLAN_STAYS_BELOW_ITS_ROOT: u64 = 2000;
 pub const PROP_LEN_A_PLAN_STAYS_BELOW_ITS_ROOT: u64 = 24;
 pub fn check_a_plan_stays_below_its_root_definedness() -> LawStats {
-    let mut s = LawStats {
-        total: 0,
-        tested: 0,
-        vacuous: 0,
-        failed: 0,
-    };
-    for (root_0, v_1) in corpus_a_plan_stays_below_its_root() {
-        let (ok, v) = law_a_plan_stays_below_its_root(root_0, v_1);
-        s.total += 1;
-        if !ok {
-            s.failed += 1;
-            s.tested += 1;
-        } else if v == "vacuous" {
-            s.vacuous += 1;
-        } else {
-            s.tested += 1;
-        }
-    }
-    let mut r = Rng(SEED_A_PLAN_STAYS_BELOW_ITS_ROOT);
-    for _ in 0..PROPS_A_PLAN_STAYS_BELOW_ITS_ROOT {
-        let root_0 = gen_R(&mut r, PROP_LEN_A_PLAN_STAYS_BELOW_ITS_ROOT);
-        let v_1 = gen_Verb(&mut r, PROP_LEN_A_PLAN_STAYS_BELOW_ITS_ROOT);
-        let (ok, v) = law_a_plan_stays_below_its_root(root_0, v_1);
-        s.total += 1;
-        if !ok {
-            s.failed += 1;
-            s.tested += 1;
-        } else if v == "vacuous" {
-            s.vacuous += 1;
-        } else {
-            s.tested += 1;
-        }
-    }
-    s
+    __run_law(
+        corpus_a_plan_stays_below_its_root(),
+        SEED_A_PLAN_STAYS_BELOW_ITS_ROOT,
+        PROPS_A_PLAN_STAYS_BELOW_ITS_ROOT,
+        |(root_0, v_1)| __eval_a_plan_stays_below_its_root(root_0, v_1),
+        |r| {
+            (
+                gen_R(r, PROP_LEN_A_PLAN_STAYS_BELOW_ITS_ROOT),
+                gen_Verb(r, PROP_LEN_A_PLAN_STAYS_BELOW_ITS_ROOT),
+            )
+        },
+    )
 }
 
 /// admit_check (proven): 400 enumerated cases.
 pub fn corpus_admit_check() -> Vec<(R, Owner, u64, Verb)> {
+    let __p0: [R; 9] = std::array::from_fn(__cval_R);
+    let __p3: [Verb; 112] = std::array::from_fn(__cval_Verb);
     const ROWS: &[u16] = &[
         0, 0, 0, 0, 0, 0, 0, 21, 0, 0, 0, 42, 0, 0, 1, 63, 0, 0, 1, 84, 0, 0, 2, 16, 0, 0, 2, 37,
         0, 1, 0, 58, 0, 1, 0, 79, 0, 1, 1, 89, 0, 1, 1, 110, 0, 1, 2, 9, 0, 1, 2, 30, 0, 2, 0, 6,
@@ -1012,53 +959,58 @@ pub fn corpus_admit_check() -> Vec<(R, Owner, u64, Verb)> {
     ROWS.chunks_exact(4)
         .map(|r| {
             (
-                __cval_R(r[0] as usize),
+                {
+                    let R::R(__df0_0, __df0_1) = &__p0[r[0] as usize];
+                    R::R(*(__df0_0), Rc::clone(__df0_1))
+                },
                 __cval_Owner(r[1] as usize),
                 r[2] as u64,
-                __cval_Verb(r[3] as usize),
+                match &__p3[r[3] as usize] {
+                    Verb::VCheck => Verb::VCheck,
+                    Verb::VCreate(__df0_0) => Verb::VCreate(Rc::clone(__df0_0)),
+                    Verb::VClone(__df0_0, __df0_1, __df0_2) => {
+                        Verb::VClone(Rc::clone(__df0_0), *(__df0_1), Rc::clone(__df0_2))
+                    }
+                    Verb::VSnapshot(__df0_0, __df0_1) => {
+                        Verb::VSnapshot(Rc::clone(__df0_0), *(__df0_1))
+                    }
+                    Verb::VDestroy(__df0_0) => Verb::VDestroy(Rc::clone(__df0_0)),
+                    Verb::VDestroySnap(__df0_0, __df0_1, __df0_2) => {
+                        Verb::VDestroySnap(Rc::clone(__df0_0), *(__df0_1), *(__df0_2))
+                    }
+                    Verb::VRename(__df0_0, __df0_1) => {
+                        Verb::VRename(Rc::clone(__df0_0), Rc::clone(__df0_1))
+                    }
+                    Verb::VRenameSnap(__df0_0, __df0_1, __df0_2) => {
+                        Verb::VRenameSnap(Rc::clone(__df0_0), *(__df0_1), *(__df0_2))
+                    }
+                    Verb::VPromote(__df0_0) => Verb::VPromote(Rc::clone(__df0_0)),
+                    Verb::VMount(__df0_0) => Verb::VMount(Rc::clone(__df0_0)),
+                    Verb::VUnmount(__df0_0, __df0_1) => {
+                        Verb::VUnmount(Rc::clone(__df0_0), *(__df0_1))
+                    }
+                    Verb::VSet(__df0_0) => Verb::VSet(Rc::clone(__df0_0)),
+                },
             )
         })
         .collect()
 }
-/// admit_check's seed and draw size: the same stream every target draws.
 pub const SEED_ADMIT_CHECK: u64 = 2000006;
 pub const PROPS_ADMIT_CHECK: u64 = 2000;
 pub const PROP_LEN_ADMIT_CHECK: u64 = 24;
 pub fn check_admit_check_definedness() -> LawStats {
-    let mut s = LawStats {
-        total: 0,
-        tested: 0,
-        vacuous: 0,
-        failed: 0,
-    };
-    for (root_14, o_15, c_16, v_17) in corpus_admit_check() {
-        let (ok, v) = law_admit_check(root_14, o_15, c_16, v_17);
-        s.total += 1;
-        if !ok {
-            s.failed += 1;
-            s.tested += 1;
-        } else if v == "vacuous" {
-            s.vacuous += 1;
-        } else {
-            s.tested += 1;
-        }
-    }
-    let mut r = Rng(SEED_ADMIT_CHECK);
-    for _ in 0..PROPS_ADMIT_CHECK {
-        let root_14 = gen_R(&mut r, PROP_LEN_ADMIT_CHECK);
-        let o_15 = gen_Owner(&mut r, PROP_LEN_ADMIT_CHECK);
-        let c_16 = gen_Nat(&mut r, PROP_LEN_ADMIT_CHECK);
-        let v_17 = gen_Verb(&mut r, PROP_LEN_ADMIT_CHECK);
-        let (ok, v) = law_admit_check(root_14, o_15, c_16, v_17);
-        s.total += 1;
-        if !ok {
-            s.failed += 1;
-            s.tested += 1;
-        } else if v == "vacuous" {
-            s.vacuous += 1;
-        } else {
-            s.tested += 1;
-        }
-    }
-    s
+    __run_law(
+        corpus_admit_check(),
+        SEED_ADMIT_CHECK,
+        PROPS_ADMIT_CHECK,
+        |(root_14, o_15, c_16, v_17)| __eval_admit_check(root_14, o_15, c_16, v_17),
+        |r| {
+            (
+                gen_R(r, PROP_LEN_ADMIT_CHECK),
+                gen_Owner(r, PROP_LEN_ADMIT_CHECK),
+                gen_Nat(r, PROP_LEN_ADMIT_CHECK),
+                gen_Verb(r, PROP_LEN_ADMIT_CHECK),
+            )
+        },
+    )
 }

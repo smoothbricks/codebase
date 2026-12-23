@@ -916,12 +916,12 @@ export function step_admission_wait(wait_65: AdmWait, ev_66: AdmEvent): AdmWait 
       const waited_ms_344: number = wait_65.waited_ms;
       switch (ev_66.$) {
         case 'AdmSnap': {
-          const at_778_m1: number = ev_66.at;
-          const waiting_779_m2: boolean = ev_66.waiting;
-          if (waiting_779_m2) {
+          const at_778_m2: number = ev_66.at;
+          const waiting_779_m3: boolean = ev_66.waiting;
+          if (waiting_779_m3) {
             switch (since_343.$) {
               case 'OptNone': {
-                return { $: 'AdmObserving', since: { $: 'OptSome', v: at_778_m1 }, waited_ms: waited_ms_344 };
+                return { $: 'AdmObserving', since: { $: 'OptSome', v: at_778_m2 }, waited_ms: waited_ms_344 };
               }
               case 'OptSome': {
                 return wait_65;
@@ -933,11 +933,11 @@ export function step_admission_wait(wait_65: AdmWait, ev_66: AdmEvent): AdmWait 
                 return { $: 'AdmObserving', since: __C_OptNat_OptNone, waited_ms: waited_ms_344 };
               }
               case 'OptSome': {
-                const v_1044_m1_m4: number = since_343.v;
+                const v_1044_m6_m5: number = since_343.v;
                 return {
                   $: 'AdmObserving',
                   since: __C_OptNat_OptNone,
-                  waited_ms: nat_add(waited_ms_344, at_778_m1 > v_1044_m1_m4 ? at_778_m1 - v_1044_m1_m4 : 0),
+                  waited_ms: nat_add(waited_ms_344, at_778_m2 > v_1044_m6_m5 ? at_778_m2 - v_1044_m6_m5 : 0),
                 };
               }
             }
@@ -945,7 +945,18 @@ export function step_admission_wait(wait_65: AdmWait, ev_66: AdmEvent): AdmWait 
         }
         case 'AdmStop': {
           const at_770_m0: number = ev_66.at;
-          return { $: 'AdmStopped', waited_ms: admission_wait_ms(wait_65, at_770_m0) };
+          switch (since_343.$) {
+            case 'OptNone': {
+              return { $: 'AdmStopped', waited_ms: waited_ms_344 };
+            }
+            case 'OptSome': {
+              const v_337_m4_m7_m1: number = since_343.v;
+              return {
+                $: 'AdmStopped',
+                waited_ms: nat_add(waited_ms_344, at_770_m0 > v_337_m4_m7_m1 ? at_770_m0 - v_337_m4_m7_m1 : 0),
+              };
+            }
+          }
         }
       }
     }

@@ -210,40 +210,149 @@ export function exprStructEqGeneral(a: Expr, b: Expr): boolean {
   return false;
 }
 
-export function stmtStructEq(a: Stmt, b: Stmt): boolean {
+function varAlphaEq(
+  va: string,
+  vb: string,
+  envA: ReadonlyMap<string, number>,
+  envB: ReadonlyMap<string, number>,
+): boolean {
+  const ia = envA.get(va);
+  const ib = envB.get(vb);
+  if (ia !== undefined || ib !== undefined) return ia !== undefined && ia === ib;
+  return va === vb;
+}
+
+function exprAlphaEq(a: Expr, b: Expr, envA: ReadonlyMap<string, number>, envB: ReadonlyMap<string, number>): boolean {
+  if (envA.size === 0 && envB.size === 0) return exprStructEqGeneral(a, b);
+  if (a.k !== b.k) return false;
+  switch (a.k) {
+    case 'var':
+      return b.k === 'var' && sameTy(a.ty, b.ty) && varAlphaEq(a.n, b.n, envA, envB);
+    case 'nat':
+      return b.k === 'nat' && a.v === b.v;
+    case 'u32':
+      return b.k === 'u32' && a.v >>> 0 === b.v >>> 0;
+    case 'bool':
+      return b.k === 'bool' && a.v === b.v;
+    case 'nil':
+      return b.k === 'nil' && sameTy(a.el, b.el);
+    case 'natbin':
+      return (
+        b.k === 'natbin' && a.op === b.op && exprAlphaEq(a.a, b.a, envA, envB) && exprAlphaEq(a.b, b.b, envA, envB)
+      );
+    case 'u32bin':
+      return (
+        b.k === 'u32bin' && a.op === b.op && exprAlphaEq(a.a, b.a, envA, envB) && exprAlphaEq(a.b, b.b, envA, envB)
+      );
+    case 'u32shift':
+      return (
+        b.k === 'u32shift' && a.op === b.op && exprAlphaEq(a.a, b.a, envA, envB) && exprAlphaEq(a.b, b.b, envA, envB)
+      );
+    case 'cmp':
+      return (
+        b.k === 'cmp' &&
+        a.op === b.op &&
+        a.ty === b.ty &&
+        exprAlphaEq(a.a, b.a, envA, envB) &&
+        exprAlphaEq(a.b, b.b, envA, envB)
+      );
+    case 'natun':
+      return b.k === 'natun' && a.op === b.op && exprAlphaEq(a.a, b.a, envA, envB);
+    case 'u32un':
+      return b.k === 'u32un' && a.op === b.op && exprAlphaEq(a.a, b.a, envA, envB);
+    case 'u32tonat':
+      return b.k === 'u32tonat' && a.op === b.op && exprAlphaEq(a.a, b.a, envA, envB);
+    case 'u32fromnat':
+    case 'booltonat':
+      return (b.k === 'u32fromnat' || b.k === 'booltonat') && exprAlphaEq(a.a, b.a, envA, envB);
+    case 'cons':
+      return (
+        b.k === 'cons' && sameTy(a.el, b.el) && exprAlphaEq(a.h, b.h, envA, envB) && exprAlphaEq(a.t, b.t, envA, envB)
+      );
+    case 'append':
+      return (
+        b.k === 'append' && sameTy(a.el, b.el) && exprAlphaEq(a.a, b.a, envA, envB) && exprAlphaEq(a.b, b.b, envA, envB)
+      );
+    case 'ctor':
+      return (
+        b.k === 'ctor' &&
+        a.ctor === b.ctor &&
+        sameTy(a.ty, b.ty) &&
+        a.args.length === b.args.length &&
+        a.args.every((ai, i) => b.args[i] !== undefined && exprAlphaEq(ai, b.args[i], envA, envB))
+      );
+    case 'call':
+      return (
+        b.k === 'call' &&
+        a.f === b.f &&
+        a.args.length === b.args.length &&
+        a.args.every((ai, i) => b.args[i] !== undefined && exprAlphaEq(ai, b.args[i], envA, envB))
+      );
+  }
+}
+
+function stmtAlphaEq(
+  a: Stmt,
+  b: Stmt,
+  envA: ReadonlyMap<string, number>,
+  envB: ReadonlyMap<string, number>,
+  depth: number,
+): boolean {
   if (a.k !== b.k) return false;
   switch (a.k) {
     case 'unreachable':
       return true;
     case 'ret':
-      return b.k === 'ret' && exprStructEqGeneral(a.e, b.e);
-    case 'let':
+      return b.k === 'ret' && exprAlphaEq(a.e, b.e, envA, envB);
+    case 'let': {
+      if (b.k !== 'let' || !sameTy(a.ty, b.ty) || !exprAlphaEq(a.e, b.e, envA, envB)) return false;
+      const nextA = new Map(envA);
+      nextA.set(a.n, depth);
+      const nextB = new Map(envB);
+      nextB.set(b.n, depth);
+      return stmtAlphaEq(a.body, b.body, nextA, nextB, depth + 1);
+    }
+    case 'match': {
+      if (
+        b.k !== 'match' ||
+        !varAlphaEq(a.scrut, b.scrut, envA, envB) ||
+        !sameTy(a.ty, b.ty) ||
+        a.arms.length !== b.arms.length
+      ) {
+        return false;
+      }
+      for (let idx = 0; idx < a.arms.length; idx++) {
+        const arm = a.arms[idx];
+        const other = b.arms[idx];
+        if (
+          arm === undefined ||
+          other === undefined ||
+          arm.ctor !== other.ctor ||
+          arm.binds.length !== other.binds.length
+        ) {
+          return false;
+        }
+        const armA = new Map(envA);
+        const armB = new Map(envB);
+        for (let bi = 0; bi < arm.binds.length; bi++) {
+          const ba = arm.binds[bi];
+          const bb = other.binds[bi];
+          if (ba === undefined || bb === undefined || !sameTy(ba.ty, bb.ty)) return false;
+          armA.set(ba.n, depth + bi);
+          armB.set(bb.n, depth + bi);
+        }
+        if (!stmtAlphaEq(arm.body, other.body, armA, armB, depth + arm.binds.length)) return false;
+      }
       return (
-        b.k === 'let' &&
-        a.n === b.n &&
-        sameTy(a.ty, b.ty) &&
-        exprStructEqGeneral(a.e, b.e) &&
-        stmtStructEq(a.body, b.body)
+        (a.dflt === null && b.dflt === null) ||
+        (a.dflt !== null && b.dflt !== null && stmtAlphaEq(a.dflt, b.dflt, envA, envB, depth))
       );
-    case 'match':
-      return (
-        b.k === 'match' &&
-        a.scrut === b.scrut &&
-        sameTy(a.ty, b.ty) &&
-        a.arms.length === b.arms.length &&
-        a.arms.every((arm, idx) => {
-          const other = b.arms[idx];
-          return (
-            other !== undefined &&
-            arm.ctor === other.ctor &&
-            arm.binds.length === other.binds.length &&
-            arm.binds.every((bd, bi) => other.binds[bi]?.n === bd.n) &&
-            stmtStructEq(arm.body, other.body)
-          );
-        }) &&
-        ((a.dflt === null && b.dflt === null) || (a.dflt !== null && b.dflt !== null && stmtStructEq(a.dflt, b.dflt)))
-      );
+    }
   }
+}
+
+export function stmtStructEq(a: Stmt, b: Stmt): boolean {
+  return stmtAlphaEq(a, b, new Map(), new Map(), 0);
 }
 
 const TEMP_PREFIX_UID_RE = /^__(?:rp|sp|ca|bc|it|m[alctfnzsp])_(\d+)(?:_|$)/;
