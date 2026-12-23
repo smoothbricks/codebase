@@ -1,28 +1,12 @@
 /// <reference types="node" />
 
 /**
- * vitest integration for LMAO trace-testing.
+ * vitest integration for LMAO trace-testing (`./vitest-harness/*`).
  *
  * Same architecture as bun-harness: one root trace per test run,
  * each it() creates a child span, describe path written to `describe` schema column.
  *
  * Supports lifecycle tracer outputs (SQLite, stdio, or both via CompositeTracer).
- *
- * @example
- * ```typescript
- * // vitest.config.ts
- * export default defineConfig({
- *   test: { setupFiles: ['./test-setup.ts'] },
- * });
- *
- * // test-setup.ts
- * import { createNodeSQLiteDatabase, defaultTraceDbPath } from '@smoothbricks/lmao/sqlite/node';
- * import { initTraceTestRun } from '@smoothbricks/lmao/testing/vitest';
- * initTraceTestRun(myOpContext, { sqlite: { dbPath: defaultTraceDbPath(), createDatabase: createNodeSQLiteDatabase } });
- *
- * // my-test.test.ts
- * import { describe, it, expect, useTestSpan } from '@smoothbricks/lmao/testing/vitest';
- * ```
  *
  * @module testing/vitest
  */
@@ -37,277 +21,37 @@ import {
   expect as _expect,
   it as _it,
 } from 'vitest';
-import { JsBufferStrategy } from '../JsBufferStrategy.js';
 import type { SpanContext } from '../opContext/spanContextTypes.js';
 import type { OpContextBinding, OpContextOf } from '../opContext/types.js';
 import { S } from '../schema/builder.js';
 import { extendSchema } from '../schema/extend.js';
 import { isSpanContext } from '../spanContext.js';
-import type { AsyncSQLiteDatabase, SyncSQLiteDatabase } from '../sqlite/sqlite-db.js';
+import { TRACE_DB_DIRECTORY, TRACE_DB_FILENAME } from '../sqlite/trace-db-path.js';
 import { Tracer } from '../tracer.js';
-import { createTraceRoot } from '../traceRoot.universal.js';
-import { CompositeTracer } from '../tracers/CompositeTracer.js';
-import { SQLiteAsyncTracer, SQLiteTracer } from '../tracers/SQLiteTracer.js';
-import { StdioTracer } from '../tracers/StdioTracer.js';
-import { TestTracer } from '../tracers/TestTracer.js';
+import {
+  closeTracer,
+  createRootTracer,
+  isVerboseTraceEnabled,
+  vitestHarnessDebug,
+} from './vitest-harness/env-and-tracer.js';
+import {
+  isPromiseLike,
+  type VitestBodyRunner,
+  wrapVitestRegistration,
+  writeDescribeTag,
+} from './vitest-harness/registration.js';
+import type {
+  ActiveVitestTestTracer,
+  InitTraceTestRunOptions,
+  SpanContextStore,
+  VitestDescribe,
+  VitestIt,
+  VitestModuleShape,
+} from './vitest-harness/types.js';
 
-function readGlobalValue(key: string): unknown {
-  return Reflect.get(globalThis, key);
-}
-
-function readProcessEnv(name: string): string | undefined {
-  const processValue = Reflect.get(globalThis, 'process');
-  if (typeof processValue !== 'object' || processValue === null) {
-    return undefined;
-  }
-
-  const env = Reflect.get(processValue, 'env');
-  if (typeof env !== 'object' || env === null) {
-    return undefined;
-  }
-
-  const value = Reflect.get(env, name);
-  return typeof value === 'string' ? value : undefined;
-}
-
-function isVitestHarnessDebugEnabled(): boolean {
-  const globalDebug = readGlobalValue('__LMAO_VITEST_DEBUG__');
-  if (globalDebug === true) {
-    return true;
-  }
-
-  const injectedDebug = readGlobalValue('__LMAO_VITEST_DEBUG_ENV__');
-  if (injectedDebug === '1' || injectedDebug === 'true') {
-    return true;
-  }
-
-  const envDebug = readProcessEnv('LMAO_VITEST_DEBUG');
-  return envDebug === '1' || envDebug === 'true';
-}
-
-function vitestHarnessDebug(message: string, data?: unknown): void {
-  if (!isVitestHarnessDebugEnabled()) {
-    return;
-  }
-
-  if (data === undefined) {
-    console.error(`[lmao/vitest-harness] ${message}`);
-    return;
-  }
-
-  console.error(`[lmao/vitest-harness] ${message}`, data);
-}
+export type { VitestDescribe, VitestIt, VitestModuleShape };
 
 type SpanCtx<B extends OpContextBinding> = SpanContext<OpContextOf<B>>;
-export type VitestDescribe = typeof _describe;
-export type VitestIt = typeof _it;
-// Injection requires only registration functions. T carries the framework's
-// concrete overloads through every proxy; never[] permits no untyped calls.
-export type VitestModuleShape = Record<'describe' | 'it' | 'test', (...args: never[]) => unknown>;
-
-/** Decorate registration without restating Vitest's overloads or rebuilding its chain context. */
-function wrapVitestRegistration<F extends object>(
-  original: F,
-  wrapBody: (name: string) => (body: () => unknown) => unknown,
-  wrapSuite: typeof wrapBody = wrapBody,
-): F {
-  return new Proxy(original, {
-    apply(target, receiver: unknown, args: unknown[]) {
-      if (typeof target !== 'function') throw new Error('Vitest registration is not callable');
-      const index = typeof args[1] === 'function' ? 1 : typeof args[2] === 'function' ? 2 : -1;
-      const callback = args[index];
-      if (typeof callback === 'function') {
-        // Capture describe ancestry at registration, but pass the framework's row/context arguments at execution.
-        const name = args[0];
-        const run = wrapBody(typeof name === 'function' ? name.name : String(name));
-        args[index] = new Proxy(callback, {
-          apply(body, thisArg: unknown, params: unknown[]) {
-            // Each/concurrent invocations need their own closure, not a shared argument slot.
-            return run(() => Reflect.apply(body, thisArg, params));
-          },
-          get(body, key) {
-            // Vitest discovers fixture dependencies by parsing callback.toString().
-            return key === 'toString' ? body.toString.bind(body) : Reflect.get(body, key);
-          },
-        });
-      }
-      return Reflect.apply(target, receiver, args);
-    },
-    get(target, key) {
-      const member: unknown = Reflect.get(target, key);
-      if (typeof member !== 'function') return member;
-      switch (key) {
-        case 'each':
-        case 'for':
-        case 'skipIf':
-        case 'runIf':
-        case 'extend':
-          return new Proxy(member, {
-            apply(factory, _receiver: unknown, args: unknown[]) {
-              const registration: unknown = Reflect.apply(factory, target, args);
-              return typeof registration === 'function'
-                ? wrapVitestRegistration(registration, wrapBody, wrapSuite)
-                : registration;
-            },
-          });
-        case 'skip':
-        case 'only':
-        case 'todo':
-        case 'concurrent':
-        case 'sequential':
-        case 'shuffle':
-        case 'fails':
-          return wrapVitestRegistration(member, wrapBody, wrapSuite);
-        case 'describe':
-        case 'suite':
-          return wrapVitestRegistration(member, wrapSuite);
-        default:
-          return member;
-      }
-    },
-  });
-}
-
-type SpanContextStore<Ctx> = {
-  run<R>(ctx: Ctx, fn: () => R): R;
-  getStore(): Ctx | undefined;
-};
-
-function writeDescribeTag(tag: unknown, describePath: string | null): void {
-  if (!describePath || typeof tag !== 'object' || tag === null) {
-    return;
-  }
-
-  const describeWriter = Reflect.get(tag, 'describe');
-  if (typeof describeWriter === 'function') {
-    describeWriter.call(tag, describePath);
-    return;
-  }
-
-  const batchWriter = Reflect.get(tag, 'with');
-  if (typeof batchWriter === 'function') {
-    batchWriter.call(tag, { describe: describePath });
-  }
-}
-
-type SQLiteRuntimeConfig = {
-  /**
-   * The sink's path: `defaultTraceDbPath()` or `traceDbPath(packageRoot)` from `@smoothbricks/lmao/sqlite/node`.
-   * The caller resolves it because this module also loads inside workerd, which has no filesystem to find the
-   * checkout root in.
-   */
-  dbPath: string;
-} & (
-  | {
-      /**
-       * Node/bun style synchronous SQLite driver (for example better-sqlite3). Workers share one sink, so it must
-       * already be WAL when its path appears: `createNodeSQLiteDatabase` from `@smoothbricks/lmao/sqlite/node` does
-       * that, and `openWalDatabase` from the same entry does it for any other driver. This module leaves it to the
-       * caller because it also loads inside workerd, where its sink is the async driver.
-       */
-      createDatabase: (path: string) => SyncSQLiteDatabase;
-      createAsyncDatabase?: never;
-    }
-  | {
-      /** Async SQLite driver (for example Cloudflare D1 adapter). */
-      createAsyncDatabase: (path: string) => AsyncSQLiteDatabase | Promise<AsyncSQLiteDatabase>;
-      createDatabase?: never;
-    }
-);
-
-type InitTraceTestRunOptions = {
-  /**
-   * Optional SQLite persistence target.
-   *
-   * Omit this to run traced tests without DB persistence.
-   */
-  sqlite?: SQLiteRuntimeConfig;
-  /** Optional verbose stdout tracing; defaults to env flag detection. */
-  verbose?: boolean;
-};
-
-type TracerFactoryOptions<B extends OpContextBinding> = {
-  binding: B;
-  sqlite: InitTraceTestRunOptions['sqlite'];
-  verbose: boolean;
-};
-
-function isTruthyEnvFlag(value: unknown): boolean {
-  return value === true || value === '1' || value === 'true';
-}
-
-function isVerboseTraceEnabled(explicitVerbose: boolean | undefined): boolean {
-  if (explicitVerbose !== undefined) {
-    return explicitVerbose;
-  }
-
-  const globalVerbose = readGlobalValue('__LMAO_TEST_TRACE_VERBOSE__');
-  if (isTruthyEnvFlag(globalVerbose)) {
-    return true;
-  }
-
-  const injectedVerbose = readGlobalValue('__LMAO_TEST_TRACE_VERBOSE_ENV__');
-  if (isTruthyEnvFlag(injectedVerbose)) {
-    return true;
-  }
-
-  return isTruthyEnvFlag(readProcessEnv('LMAO_TEST_TRACE_VERBOSE'));
-}
-
-function createRootTracer<B extends OpContextBinding>({
-  binding,
-  sqlite,
-  verbose,
-}: TracerFactoryOptions<B>): Tracer<B> {
-  const tracerOptions = {
-    bufferStrategy: new JsBufferStrategy<B['logBinding']['logSchema']>(),
-    createTraceRoot,
-  } as const;
-
-  let sqliteTracer: Tracer<B> | null = null;
-  if (sqlite?.createAsyncDatabase) {
-    sqliteTracer = new SQLiteAsyncTracer(binding, {
-      ...tracerOptions,
-      db: sqlite.createAsyncDatabase(sqlite.dbPath),
-    });
-  } else if (sqlite?.createDatabase) {
-    const db = sqlite.createDatabase(sqlite.dbPath);
-    sqliteTracer = new SQLiteTracer(binding, {
-      ...tracerOptions,
-      db,
-    });
-  }
-
-  if (sqliteTracer) {
-    if (verbose) {
-      const stdioTracer = new StdioTracer(binding, {
-        ...tracerOptions,
-      });
-      return new CompositeTracer(binding, {
-        ...tracerOptions,
-        delegates: [stdioTracer, sqliteTracer],
-      });
-    }
-    return sqliteTracer;
-  }
-
-  if (verbose) {
-    return new StdioTracer(binding, {
-      ...tracerOptions,
-    });
-  }
-
-  return new TestTracer(binding, {
-    ...tracerOptions,
-  });
-}
-
-async function closeTracer<B extends OpContextBinding>(tracer: Tracer<B>): Promise<void> {
-  const close = Reflect.get(tracer, 'close');
-  if (typeof close === 'function') {
-    await close.call(tracer);
-  }
-}
 
 type VitestHarnessConfig<B extends OpContextBinding> = {
   binding: B;
@@ -329,23 +73,14 @@ export type VitestTestSuiteTracer<B extends OpContextBinding> = {
   setupVitestTestSuiteTracing(): void;
 };
 
-type ActiveVitestTestTracer = {
-  initTraceTestRun(options?: InitTraceTestRunOptions): void;
-  useTestSpan(): unknown;
-  getTracer(): unknown;
-  createVitestMock<T extends VitestModuleShape>(vitestModule: T): T;
-  describe: VitestDescribe;
-  it: VitestIt;
-};
-
 let _activeSuiteTracer: ActiveVitestTestTracer | null = null;
 
 function createActiveVitestTestTracer<B extends OpContextBinding>(tracer: VitestTestTracer<B>): ActiveVitestTestTracer {
   return {
-    initTraceTestRun: (options) => tracer.initTraceTestRun(options),
-    useTestSpan: () => tracer.useTestSpan(),
-    getTracer: () => tracer.getTracer(),
-    createVitestMock: (vitestModule) => tracer.createVitestMock(vitestModule),
+    initTraceTestRun: tracer.initTraceTestRun,
+    useTestSpan: tracer.useTestSpan,
+    getTracer: tracer.getTracer,
+    createVitestMock: tracer.createVitestMock,
     describe: tracer.describe,
     it: tracer.it,
   };
@@ -366,7 +101,7 @@ export function makeVitestTestSuiteTracer<B extends OpContextBinding>(
   const useTestTracer = makeVitestTestTracer(config);
   return {
     useTestTracer,
-    useTestSpan: () => useTestTracer.useTestSpan(),
+    useTestSpan: useTestTracer.useTestSpan,
     setupVitestTestSuiteTracing: () => installVitestTestTracing(useTestTracer, options),
   };
 }
@@ -393,11 +128,10 @@ export function makeVitestTestTracer<B extends OpContextBinding>(config: VitestH
 
   function createExtendedBinding(): B {
     const extendedSchema = extendSchema(binding.logBinding.logSchema, { describe: S.category() });
-    const extendedBinding: B = {
+    return {
       ...binding,
       logBinding: { ...binding.logBinding, logSchema: extendedSchema },
     };
-    return extendedBinding;
   }
 
   function initTraceTestRun(options?: InitTraceTestRunOptions): void {
@@ -412,7 +146,6 @@ export function makeVitestTestTracer<B extends OpContextBinding>(config: VitestH
       verboseTrace,
     });
 
-    // Extend user's schema with `describe` column for test grouping.
     const extendedBinding = createExtendedBinding();
 
     tracer = createRootTracer({
@@ -423,7 +156,7 @@ export function makeVitestTestTracer<B extends OpContextBinding>(config: VitestH
     vitestHarnessDebug('created root tracer for vitest harness');
 
     const activeTracer = tracer;
-    rootTracePromise = activeTracer.trace('test-run', (ctx: SpanCtx<B>) => {
+    rootTracePromise = activeTracer.trace('test-run', (ctx) => {
       rootCtx = ctx;
       vitestHarnessDebug('root test-run span started', { trace_id: ctx.buffer.trace_id });
       return new Promise<void>((resolve) => {
@@ -478,26 +211,42 @@ export function makeVitestTestTracer<B extends OpContextBinding>(config: VitestH
     return tracer;
   }
 
-  function wrapDescribe(name: string): (body: () => unknown) => Promise<unknown> {
+  function wrapDescribe(name: string): VitestBodyRunner {
     const parent = describePath;
-    return async (body) => {
+    const nextPath = parent ? `${parent} > ${name}` : name;
+    return (body) => {
       const previous = describePath;
-      describePath = parent ? `${parent} > ${name}` : name;
+      describePath = nextPath;
+      let isAsync = false;
       try {
-        return await body();
+        const result = body();
+        if (result instanceof Promise) {
+          isAsync = true;
+          return result.finally(() => {
+            describePath = previous;
+          });
+        }
+        return result;
       } finally {
-        describePath = previous;
+        if (!isAsync) {
+          describePath = previous;
+        }
       }
     };
   }
 
-  function wrapTest(name: string): (body: () => unknown) => unknown {
+  function wrapTest(name: string): VitestBodyRunner {
     const path = describePath;
     return (body) =>
-      getRootCtx().span(name, async (ctx) => {
-        writeDescribeTag(ctx.tag, path);
-        await spanStore.run(ctx, body);
-        return ctx.ok(undefined);
+      getRootCtx().span(name, (ctx) => {
+        if (path !== null) {
+          writeDescribeTag(ctx.tag, path);
+        }
+        const out = spanStore.run(ctx, body);
+        if (out instanceof Promise) {
+          return out.then(() => ctx.ok(undefined));
+        }
+        return isPromiseLike(out) ? Promise.resolve(out).then(() => ctx.ok(undefined)) : ctx.ok(undefined);
       });
   }
 
@@ -527,7 +276,6 @@ function requireActiveSuiteTracer(message: string): ActiveVitestTestTracer {
   if (!_activeSuiteTracer) {
     throw new Error(message);
   }
-
   return _activeSuiteTracer;
 }
 
@@ -554,22 +302,7 @@ export function getTracer(): Tracer<OpContextBinding> {
   return tracer;
 }
 
-/**
- * Create a vitest mock replacement that wraps it()/test()/describe() with trace spans.
- *
- * Call this from a vitest setupFile via vi.mock:
- * ```typescript
- * vi.mock('vitest', async (importOriginal) => {
- *   const [mod, { createVitestMock }] = await Promise.all([
- *     importOriginal(),
- *     import('@smoothbricks/lmao/testing/vitest'),
- *   ]);
- *   return createVitestMock(mod);
- * });
- * ```
- *
- * @param vitestModule - The original vitest namespace from importOriginal()
- */
+/** Create a vitest mock replacement that wraps it()/test()/describe() with trace spans. */
 export function createVitestMock<T extends VitestModuleShape>(vitestModule: T): T {
   return requireActiveSuiteTracer('Call initTraceTestRun() before createVitestMock()').createVitestMock(vitestModule);
 }
@@ -602,14 +335,12 @@ export const it: VitestIt = new Proxy(_it, {
   },
 });
 
-// Setup files name the sink's directory and file from here; its path comes from `@smoothbricks/lmao/sqlite/node`,
-// which resolves it under a directory project walkers and watchers ignore.
-export { TRACE_DB_DIRECTORY, TRACE_DB_FILENAME } from '../sqlite/trace-db-path.js';
-// Re-export everything else unchanged
 export {
   _afterAll as afterAll,
   _afterEach as afterEach,
   _beforeAll as beforeAll,
   _beforeEach as beforeEach,
   _expect as expect,
+  TRACE_DB_DIRECTORY,
+  TRACE_DB_FILENAME,
 };
