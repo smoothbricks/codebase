@@ -69,6 +69,8 @@ const TERMINATION_SIGNALS = ['SIGINT', 'SIGTERM', 'SIGHUP'] as const satisfies r
 
 interface Run {
   readonly command: string;
+  readonly shellTemplate: string | undefined;
+  readonly shellArgs: readonly string[] | undefined;
   readonly output: string[];
   pid: number | undefined;
   verdict: Verdict | null;
@@ -91,13 +93,21 @@ function judge(run: Run, cwd: string): Promise<Verdict> {
     };
     let child: ChildProcessByStdio<null, Readable, Readable>;
     try {
-      child = spawn(run.command, {
-        cwd,
-        shell: true,
-        stdio: ['ignore', 'pipe', 'pipe'],
-        detached: OWN_GROUP,
-        windowsHide: true,
-      });
+      child =
+        run.shellTemplate !== undefined && run.shellArgs !== undefined
+          ? spawn('/bin/sh', ['-c', run.shellTemplate, 'sh', ...run.shellArgs], {
+              cwd,
+              stdio: ['ignore', 'pipe', 'pipe'],
+              detached: OWN_GROUP,
+              windowsHide: true,
+            })
+          : spawn(run.command, {
+              cwd,
+              shell: true,
+              stdio: ['ignore', 'pipe', 'pipe'],
+              detached: OWN_GROUP,
+              windowsHide: true,
+            });
     } catch (error) {
       close({ kind: 'unjudged', cause: `it never ran: ${error instanceof Error ? error.message : String(error)}` });
       return;
@@ -112,10 +122,20 @@ function judge(run: Run, cwd: string): Promise<Verdict> {
   });
 }
 
-/** A command as it will run: the text the shell gets, or why it needs no run. */
+/**
+ * A command as it will run: the full expanded text for verdicts/output blocks, optional POSIX positional-arg
+ * template + file list so large file lists never hit Linux's single-argument 128 KiB MAX_ARG_STRLEN (E2BIG),
+ * or why it needs no run.
+ */
 interface Planned {
   readonly command: string;
+  readonly shellTemplate?: string;
+  readonly shellArgs?: readonly string[];
   readonly noRun?: string;
+}
+
+function tokenCount(text: string, token: string): number {
+  return text.split(token).length - 1;
 }
 
 /**
@@ -167,7 +187,13 @@ async function planCommands(options: AllVerdictsOptions, root: string): Promise<
 
   return options.commands.map((command): Planned => {
     let resolved = command;
-    if (resolved.includes(ESLINT_SOURCES_TOKEN)) {
+    let shellTemplate: string | undefined;
+    let shellArgs: readonly string[] | undefined;
+    const canUsePositionalArgs = OWN_GROUP && !/\$[@*#0-9]/.test(command);
+    const eslintCount = tokenCount(command, ESLINT_SOURCES_TOKEN);
+    const tidyCount = tokenCount(command, TIDY_SOURCES_TOKEN);
+
+    if (eslintCount > 0) {
       if (eslintFiles === undefined || expandEslint === undefined) {
         throw new Error(`internal error: ${ESLINT_SOURCES_TOKEN} was not resolved`);
       }
@@ -175,20 +201,29 @@ async function planCommands(options: AllVerdictsOptions, root: string): Promise<
         return { command, noRun: `no ESLint sources under ${options.eslintProjectRoot}: nothing to lint` };
       }
       resolved = expandEslint(resolved, eslintFiles);
+      if (canUsePositionalArgs && eslintCount === 1 && tidyCount === 0) {
+        shellTemplate = command.replace(ESLINT_SOURCES_TOKEN, () => '"$@"');
+        shellArgs = eslintFiles;
+      }
     }
-    if (resolved.includes(TIDY_SOURCES_TOKEN)) {
+    if (tidyCount > 0) {
       if (expandTidy === undefined || options.tidyProjectRoot === undefined) {
         throw new Error(`internal error: ${TIDY_SOURCES_TOKEN} was not resolved`);
       }
-      if (tidyFiles === null || tidyFiles === undefined) {
-        resolved = expandTidy(resolved, [options.tidyProjectRoot]);
-      } else if (tidyFiles.length === 0) {
+      const targetTidyFiles = tidyFiles === null || tidyFiles === undefined ? [options.tidyProjectRoot] : tidyFiles;
+      if (targetTidyFiles.length === 0) {
         return { command, noRun: `no tidy sources under ${options.tidyProjectRoot}: nothing to check` };
-      } else {
-        resolved = expandTidy(resolved, tidyFiles);
+      }
+      resolved = expandTidy(resolved, targetTidyFiles);
+      if (canUsePositionalArgs && tidyCount === 1 && eslintCount === 0) {
+        shellTemplate = command.replace(TIDY_SOURCES_TOKEN, () => '"$@"');
+        shellArgs = targetTidyFiles;
       }
     }
-    return { command: resolved };
+    return {
+      command: resolved,
+      ...(shellTemplate !== undefined && shellArgs !== undefined ? { shellTemplate, shellArgs } : {}),
+    };
   });
 }
 
@@ -218,8 +253,10 @@ export default async function allVerdictsExecutor(
     );
     return { success: false };
   }
-  const runs = planned.map(({ command, noRun }): Run => ({
+  const runs = planned.map(({ command, shellTemplate, shellArgs, noRun }): Run => ({
     command,
+    shellTemplate,
+    shellArgs,
     output: noRun === undefined ? [] : [`${noRun}\n`],
     pid: undefined,
     verdict: noRun === undefined ? null : { kind: 'pass' },

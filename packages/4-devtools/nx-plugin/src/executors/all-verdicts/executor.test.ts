@@ -123,6 +123,20 @@ describe('all-verdicts executor', () => {
       expect(stdout, stderr).toContain(`${project}/src/ok.ts`);
       expect(stdout, stderr).not.toContain('broken.yml');
       expect(code, stderr).toBe(0);
+
+      // Exceed Linux's 131,072-byte single-argument MAX_ARG_STRLEN limit (~150 KiB expanded command) so {tidySources}
+      // passes paths as discrete argv words rather than failing with spawn E2BIG.
+      const deepDir = `${project}/src/${'segment_'.repeat(8)}leaf`;
+      await mkdir(join(root, deepDir), { recursive: true });
+      await Promise.all(
+        Array.from({ length: 1600 }, (_, i) =>
+          writeFile(join(root, deepDir, `module_${String(i).padStart(4, '0')}.ts`), 'export const v = 1;\n'),
+        ),
+      );
+      const countCmd = "printf '%s\\n' {tidySources} | wc -l";
+      const large = await startExecutor(root, [countCmd], '.', { tidyProjectRoot: project }).finished;
+      expect(large.code, large.stderr).toBe(0);
+      expect(large.stdout.trim(), large.stderr).toContain('1601');
     }));
 
   it('reports a command a signal ended UNJUDGED by name, beside the verdicts of the rest', () =>
