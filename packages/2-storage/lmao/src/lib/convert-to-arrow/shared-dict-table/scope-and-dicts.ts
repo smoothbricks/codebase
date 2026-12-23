@@ -52,6 +52,9 @@ export interface StringDictColumnPlan {
   readonly maskTransform: ((value: string) => string) | undefined;
   readonly originalToMasked: Map<string, string> | undefined;
   dict: FinalizedDictionary | undefined;
+  rawToIndex: ReadonlyMap<string, number> | undefined;
+  hasAnyValidRow: boolean;
+  allRowsValid: boolean;
 }
 
 export function widthSlotForCount(uniqueCount: number): IndexWidthSlot {
@@ -199,6 +202,9 @@ export function createStringDictColumnPlan(
     maskTransform,
     originalToMasked: maskTransform ? new Map<string, string>() : undefined,
     dict: undefined,
+    rawToIndex: undefined,
+    hasAnyValidRow: false,
+    allRowsValid: true,
   };
 }
 
@@ -222,47 +228,82 @@ export function populateStringDictPlans(
   emptyScopedBuffers: readonly AnySpanBuffer[] | undefined,
   remaps: RemapsByBuffer | undefined,
 ): void {
+  const hasRemaps = remaps !== undefined;
   for (let p = 0; p < plans.length; p++) {
     const plan = plans[p];
     if (plan === undefined) continue;
     const { fieldName, builder, maskTransform, originalToMasked } = plan;
     let lastRaw: string | undefined;
+    let lastScopeObj: object | undefined;
+    let lastScopeVal: string | undefined;
+    let hasAnyValidRow = false;
+    let allRowsValid = true;
 
     for (let b = 0; b < allBuffers.length; b++) {
       const buffer = allBuffers[b];
       if (buffer === undefined) continue;
       const count = buffer._writeIndex;
-      const sourceName = resolveBufferSourceName(buffer, fieldName, remaps);
+      const sourceName = hasRemaps ? resolveBufferSourceName(buffer, fieldName, remaps) : fieldName;
       const col = buffer.getColumnIfAllocated(sourceName);
+      const scopeObj: object | undefined = buffer._scopeValues;
+      let rawScope: string | undefined;
+      if (scopeObj !== undefined) {
+        if (!hasRemaps && scopeObj === lastScopeObj) {
+          rawScope = lastScopeVal;
+        } else {
+          rawScope = getStringScopeValue(buffer, sourceName);
+          if (!hasRemaps) {
+            lastScopeObj = scopeObj;
+            lastScopeVal = rawScope;
+          }
+        }
+      }
+      let bufHasNullSlot = false;
 
       if (Array.isArray(col)) {
         if (maskTransform !== undefined && originalToMasked !== undefined) {
           for (let i = 0; i < count; i++) {
             const v: unknown = col[i];
-            if (typeof v === 'string' && v !== lastRaw) {
-              lastRaw = v;
-              addMaskedString(builder, maskTransform, originalToMasked, v);
+            if (typeof v === 'string') {
+              hasAnyValidRow = true;
+              if (v !== lastRaw) {
+                lastRaw = v;
+                addMaskedString(builder, maskTransform, originalToMasked, v);
+              }
+            } else {
+              bufHasNullSlot = true;
             }
           }
         } else {
           for (let i = 0; i < count; i++) {
             const v: unknown = col[i];
-            if (typeof v === 'string' && v !== lastRaw) {
-              lastRaw = v;
-              builder.add(v);
+            if (typeof v === 'string') {
+              hasAnyValidRow = true;
+              if (v !== lastRaw) {
+                lastRaw = v;
+                builder.add(v);
+              }
+            } else {
+              bufHasNullSlot = true;
             }
           }
         }
+      } else if (count > 0) {
+        bufHasNullSlot = true;
       }
 
-      const rawScope = getStringScopeValue(buffer, sourceName);
-      if (rawScope !== undefined && rawScope !== lastRaw) {
-        lastRaw = rawScope;
-        if (maskTransform !== undefined && originalToMasked !== undefined) {
-          addMaskedString(builder, maskTransform, originalToMasked, rawScope);
-        } else {
-          builder.add(rawScope);
+      if (rawScope !== undefined) {
+        if (count > 0) hasAnyValidRow = true;
+        if (rawScope !== lastRaw) {
+          lastRaw = rawScope;
+          if (maskTransform !== undefined && originalToMasked !== undefined) {
+            addMaskedString(builder, maskTransform, originalToMasked, rawScope);
+          } else {
+            builder.add(rawScope);
+          }
         }
+      } else if (bufHasNullSlot) {
+        allRowsValid = false;
       }
     }
 
@@ -270,7 +311,7 @@ export function populateStringDictPlans(
       for (let b = 0; b < emptyScopedBuffers.length; b++) {
         const buffer = emptyScopedBuffers[b];
         if (buffer === undefined) continue;
-        const sourceName = resolveBufferSourceName(buffer, fieldName, remaps);
+        const sourceName = hasRemaps ? resolveBufferSourceName(buffer, fieldName, remaps) : fieldName;
         const rawScope = getStringScopeValue(buffer, sourceName);
         if (rawScope !== undefined && rawScope !== lastRaw) {
           lastRaw = rawScope;
@@ -283,7 +324,17 @@ export function populateStringDictPlans(
       }
     }
 
-    plan.dict = builder.finalize(plan.sorted);
+    const finalized = builder.finalize(plan.sorted);
+    plan.dict = finalized;
+    plan.hasAnyValidRow = hasAnyValidRow;
+    plan.allRowsValid = allRowsValid;
+    if (originalToMasked !== undefined && originalToMasked.size > 0 && finalized.indexMap.size > 1) {
+      const composed = new Map<string, number>();
+      for (const [raw, masked] of originalToMasked) {
+        composed.set(raw, finalized.indexMap.get(masked) ?? 0);
+      }
+      plan.rawToIndex = composed;
+    }
   }
 }
 
