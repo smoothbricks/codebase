@@ -1,3 +1,4 @@
+import type { CheckFree, NoThrow, Steady } from '@smoothbricks/aspects';
 /**
  * Arrow query engine interface for client-side SQL over Arrow RecordBatches.
  * Backed by DuckDB-WASM for full SQL support with lazy initialization.
@@ -94,6 +95,7 @@ async function initEngine(): Promise<ArrowQueryEngine> {
  * Reset the singleton engine reference. Useful for testing.
  * Does NOT close the existing engine — call close() on the engine first.
  */
-export function _resetEngineForTesting(): void {
+/** @checkfree */
+export function _resetEngineForTesting(): NoThrow<CheckFree<Steady<void>>> {
   _enginePromise = null;
 }

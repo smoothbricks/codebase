@@ -10,14 +10,17 @@
   "exports": {
     "./package.json": "./package.json",
     ".": {
+      "scriptc": "./src/index.ts",
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js"
     },
     "./bun": {
+      "scriptc": "./src/index.ts",
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js"
     },
     "./bun-register": {
+      "scriptc": "./src/bun-register.ts",
       "types": "./dist/bun-register.d.ts",
       "import": "./dist/bun-register.js"
     },
@@ -39,6 +42,7 @@
   },
   "files": [
     "dist",
+    "src",
     "plugin.cjs",
     "plugin.d.cts",
     "plugin",
@@ -47,6 +51,7 @@
     "!**/*.tsbuildinfo"
   ],
   "dependencies": {
+    "@smoothbricks/aspects": "workspace:*",
     "@ttsc/unplugin": "0.40.1",
     "ttsc": "github:vizanto/ttsc#d272400f15722ec85c150329918443d3ec2ebb72",
     "typescript": "^6.0.3"

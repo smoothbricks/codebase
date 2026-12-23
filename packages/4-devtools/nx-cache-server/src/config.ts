@@ -1,4 +1,5 @@
 /// <reference types="node" />
+import type { Acyclic, CheckFree } from '@smoothbricks/aspects';
 
 /**
  * Startup configuration, read once from the environment and refused loudly when it cannot describe a
@@ -8,7 +9,7 @@
  * thrown one at a time so a fresh operator sees the whole list in one start attempt.
  */
 
-export interface CacheServerConfig {
+export interface CacheServerConfig extends Acyclic {
   /** Absolute directory holding one file per cache key. */
   readonly directory: string;
   /** `0` asks the OS for a free port; the bound port is reported by `startCacheServer`. */
@@ -40,7 +41,8 @@ const MAX_PORT = 65_535;
 
 type Env = Readonly<Record<string, string | undefined>>;
 
-export function cacheServerConfigFromEnv(env: Env): CacheServerConfigResult {
+/** @checkfree */
+export function cacheServerConfigFromEnv(env: Env): CheckFree<CacheServerConfigResult> {
   const problems: string[] = [];
   const directory = readDirectory(env, problems);
   const port = readInteger(env, 'NX_CACHE_SERVER_PORT', DEFAULT_PORT, 0, MAX_PORT, problems);

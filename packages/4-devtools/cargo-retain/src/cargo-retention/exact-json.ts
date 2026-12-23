@@ -1,3 +1,4 @@
+import type { Acyclic, CheckFree, Int32, NoThrow, Steady } from '@smoothbricks/aspects';
 import { describeCause, type Result } from '../errors.js';
 
 export type ExactJsonValue = null | boolean | bigint | string | ExactJsonValue[] | ExactJsonObject;
@@ -6,7 +7,7 @@ export interface ExactJsonObject {
   [key: string]: ExactJsonValue;
 }
 
-interface JsonReader {
+interface JsonReader extends Acyclic {
   readonly text: string;
   at: number;
 }
@@ -25,7 +26,8 @@ const HEX_LUT: readonly string[] = Array.from(
  * ECMA-262 exact `JSON.stringify` fast path for strings: printable ASCII (`0x20..0x7e`) without `"` or `\`
  * wraps directly in quotes without runtime `JSON.stringify` dispatch; all other strings delegate to `JSON.stringify`.
  */
-export function quoteJsonString(s: string): string {
+/** @checkfree */
+export function quoteJsonString(s: string): CheckFree<string> {
   const len = s.length;
   for (let i = 0; i < len; i += 1) {
     const code = s.charCodeAt(i);
@@ -37,10 +39,11 @@ export function quoteJsonString(s: string): string {
 }
 
 /** Fast 16-char lowercase ASCII hex check matching `/^[0-9a-f]{16}$/` without RegExp dispatch. */
-export function isHex16(s: string): boolean {
+/** @checkfree @establish Ascii, HexLower, NonEmpty */
+export function isHex16(s: string): NoThrow<CheckFree<Steady<boolean>>> {
   if (s.length !== 16) return false;
-  for (let i = 0; i < 16; i += 1) {
-    const c = s.charCodeAt(i);
+  for (let i: Int32 = 0; i < 16; i = (i + 1) | 0) {
+    const c: Int32 = s.charCodeAt(i) | 0;
     const ok = (c >= 0x30 && c <= 0x39) || (c >= 0x61 && c <= 0x66);
     if (!ok) return false;
   }
@@ -207,6 +210,7 @@ function readJsonValue(reader: JsonReader, depth: number): ExactJsonValue {
  *
  * @param {string} text
  */
+/** @checkfree */
 export function parseExactJson(text: string): Result<unknown, string> {
   const reader: JsonReader = { text, at: 0 };
   try {
@@ -289,6 +293,7 @@ function withoutSysroot(flags: readonly unknown[]): readonly unknown[] {
  * @param {string} pkg
  * @param {string} kind
  */
+/** @checkfree */
 export function computeFingerprintIdentity(pkg: string, kind: string, fingerprint: object): string {
   const rawKeys = Object.keys(fingerprint);
   const fields: string[] = [];
@@ -310,6 +315,7 @@ export function computeFingerprintIdentity(pkg: string, kind: string, fingerprin
 }
 
 /** Encode two unsigned 32-bit limbs `(lo32, hi32)` of a 64-bit integer into Cargo's 16-char LE hex. */
+/** @checkfree */
 export function hashTextLimbs(lo: number, hi: number): string {
   return (
     (HEX_LUT[lo & 0xff] ?? '00') +
@@ -324,6 +330,7 @@ export function hashTextLimbs(lo: number, hi: number): string {
 }
 
 /** The hash file's spelling of a fingerprint hash: its little-endian bytes in hex (Cargo's `util::to_hex`). */
+/** @checkfree */
 export function hashText(hash: bigint): string {
   const lo = Number(hash & 0xffff_ffffn) >>> 0;
   const hi = Number((hash >> 32n) & 0xffff_ffffn) >>> 0;

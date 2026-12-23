@@ -9,6 +9,7 @@
   "exports": {
     "./package.json": "./package.json",
     ".": {
+      "scriptc": "./src/index.ts",
       "types": "./dist/ts/index.d.ts",
       "import": "./dist/ts/index.js",
       "default": "./dist/ts/index.js"
@@ -16,6 +17,7 @@
   },
   "files": [
     "dist",
+    "src",
     "!**/*.tsbuildinfo"
   ],
   "napi": {
@@ -93,5 +95,8 @@
     "type": "git",
     "url": "git+https://github.com/smoothbricks/codebase.git",
     "directory": "packages/4-devtools/procinfo"
+  },
+  "dependencies": {
+    "@smoothbricks/aspects": "workspace:*"
   }
 }

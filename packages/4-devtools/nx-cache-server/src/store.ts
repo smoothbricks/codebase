@@ -1,5 +1,5 @@
 /// <reference types="bun" />
-
+import { link, lstat, mkdir, open, readdir, unlink } from 'node:fs/promises';
 /**
  * The cache directory: one file per key, and a write that cannot replace one.
  *
@@ -18,10 +18,9 @@
  * `<directory>/.owner.lock` before it touches staging, so a second open is refused with `store-locked`
  * and reclaims nothing until the first store is closed or its process dies.
  */
-
-import { link, lstat, mkdir, open, readdir, unlink } from 'node:fs/promises';
 import { join } from 'node:path';
 import { Readable } from 'node:stream';
+import type { Acyclic, CheckFree, Int32, NoThrow, Steady } from '@smoothbricks/aspects';
 import { logLine, logValue } from './log.js';
 import { tryAcquireRootLease } from './root-lease.js';
 
@@ -33,8 +32,6 @@ const STAGING = '.staging';
  * one. What it rejects is what makes `join(directory, key)` safe by construction: no `/`, no `\`, and
  * no `.`, so no key can name a parent directory, an absolute path, or the staging directory.
  */
-const CACHE_KEY = /^[A-Za-z0-9_-]{1,128}$/;
-
 export interface CacheStore {
   readonly directory: string;
   readonly staging: string;
@@ -49,7 +46,7 @@ export type CacheStoreOpenResult =
   | { readonly ok: false; readonly kind: 'store-locked'; readonly path: string };
 
 /** A whole, verified staged upload; only publication makes it visible to GET. */
-export interface CompleteUpload {
+export interface CompleteUpload extends Acyclic {
   readonly kind: 'ready';
   readonly key: string;
   readonly stagedPath: string;
@@ -69,11 +66,21 @@ export type StoreOutcome =
 /** The common conflict outcome carries no per-request data. */
 const ALREADY_STORED: StoreOutcome = { kind: 'exists', stagingRetained: false };
 
-export function isCacheKey(candidate: string): boolean {
-  return CACHE_KEY.test(candidate);
+/** @checkfree @establish Ascii, Utf8, NoC0Control, NoJsonEscape, NonEmpty */
+export function isCacheKey(candidate: string): NoThrow<CheckFree<Steady<boolean>>> {
+  const len: Int32 = candidate.length;
+  if (len < 1 || len > 128) return false;
+  for (let i: Int32 = 0; i < len; i = (i + 1) | 0) {
+    const c: Int32 = candidate.charCodeAt(i) | 0;
+    const ok =
+      (c >= 0x30 && c <= 0x39) || (c >= 0x41 && c <= 0x5a) || (c >= 0x61 && c <= 0x7a) || c === 0x5f || c === 0x2d;
+    if (!ok) return false;
+  }
+  return true;
 }
 
-export function entryPath(store: CacheStore, key: string): string {
+/** @checkfree */
+export function entryPath(store: CacheStore, key: string): CheckFree<string> {
   return join(store.directory, key);
 }
 
@@ -214,13 +221,15 @@ async function discard(staged: string): Promise<boolean> {
 }
 
 /** Read an errno off a thrown value without asserting its type. */
-export function errnoOf(cause: unknown): string | undefined {
+/** @checkfree */
+export function errnoOf(cause: unknown): CheckFree<string | undefined> {
   if (typeof cause !== 'object' || cause === null || !('code' in cause)) return undefined;
   const { code } = cause;
   return typeof code === 'string' ? code : undefined;
 }
 
-export function describe(cause: unknown): string {
+/** @checkfree */
+export function describe(cause: unknown): CheckFree<string> {
   if (cause instanceof Error) {
     const errno = errnoOf(cause);
     return errno === undefined ? cause.message : `${errno}: ${cause.message}`;

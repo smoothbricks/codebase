@@ -18,11 +18,12 @@
 // other process links or unlinks an archive while it is held.
 import { lstat, readdir, readFile, rename, rm, utimes } from 'node:fs/promises';
 import { join } from 'node:path';
+import type { Acyclic, CheckFree } from '@smoothbricks/aspects';
 import { logLine, logValue } from './log.js';
 import { type CacheStore, describe, entryPath, errnoOf, isCacheKey, openCacheStore } from './store.js';
 
 /** What stays true of an archive for as long as it is published. */
-export interface Archive {
+export interface Archive extends Acyclic {
   readonly path: string;
   readonly mtimeMs: number;
   readonly size: number;
@@ -40,7 +41,7 @@ export interface Ring {
   hand: number;
 }
 
-export interface SweepOutcome {
+export interface SweepOutcome extends Acyclic {
   readonly usedBefore: number;
   readonly usedAfter: number;
   readonly deleted: number;
@@ -60,7 +61,8 @@ export interface Store {
   evict(archive: Archive): Promise<void>;
 }
 
-export function insertionOrder<A extends Archive>(entries: readonly A[]): A[] {
+/** @checkfree */
+export function insertionOrder<A extends Archive>(entries: readonly A[]): CheckFree<A[]> {
   return [...entries].sort((a, b) => a.mtimeMs - b.mtimeMs || (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
 }
 
@@ -87,7 +89,8 @@ export async function loadRing(store: Store, hand: number): Promise<Ring> {
 }
 
 /** Account one published archive at its place in insertion order. */
-export function addArchive(ring: Ring, archive: Archive): void {
+/** @checkfree */
+export function addArchive(ring: Ring, archive: Archive): CheckFree<void> {
   ring.archives.splice(position(ring.archives, archive.mtimeMs, archive.path), 0, archive);
   ring.used += archive.size;
 }

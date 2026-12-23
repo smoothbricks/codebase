@@ -3,6 +3,7 @@ import { closeSync, existsSync, openSync, writeSync } from 'node:fs';
 import { access, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { isAbsolute, join, relative } from 'node:path';
 import { stripVTControlCharacters } from 'node:util';
+import type { Acyclic, CheckFree, Int32, NoThrow, Steady } from '@smoothbricks/aspects';
 
 /**
  * The workspace's test binaries, run in place (nx-plugin README, "cargo-test-build"). The `cargo-test-build` target
@@ -47,12 +48,12 @@ export const NEXTEST_BINARIES_BUILD_ARGS = [
  * A file the binaries metadata names, by its path relative to the build's target directory: a test binary, or a
  * non-test binary (bin-exe, cdylib) a test runs or loads.
  */
-export interface TestBinary {
+export interface TestBinary extends Acyclic {
   readonly id: string;
   readonly relativePath: string;
 }
 
-export interface BinariesMetadata {
+export interface BinariesMetadata extends Acyclic {
   /** The target directory of the checkout that ran the build, which a run in another checkout remaps from. */
   readonly targetDirectory: string;
   readonly binaries: readonly TestBinary[];
@@ -87,7 +88,8 @@ function within(targetDirectory: string, targetPrefix: string, id: string, path:
 }
 
 /** The metadata `cargo nextest list --list-type binaries-only --message-format json` wrote; refuses another shape. */
-export function readBinariesMetadata(text: string): BinariesMetadata {
+/** @checkfree */
+export function readBinariesMetadata(text: string): CheckFree<BinariesMetadata> {
   const parsed: unknown = JSON.parse(text);
   const build = field(parsed, 'rust-build-meta');
   const targetDirectory = field(build, 'target-directory');
@@ -159,7 +161,7 @@ export async function missingBinaries(metadata: BinariesMetadata, targetDirector
 function childSettled(
   child: ChildProcess,
   event: 'close' | 'exit',
-): Promise<{ code: number | null; signal: NodeJS.Signals | null }> {
+): Promise<{ code: number | null; signal: string | null }> {
   // eslint-disable-next-line deadline/no-unbounded-wait -- WHY unbounded: a cargo metadata read or the build that materializes the binaries lasts as long as its work; the enclosing runner's fixture budget ends a hung one
   return new Promise((resolve, reject) => {
     child.once('error', reject);
@@ -176,7 +178,7 @@ export async function cargoTargetDirectory(cwd: string): Promise<string> {
   const args = ['--frozen', 'metadata', '--no-deps', '--format-version', '1'];
   const child = spawn('cargo', args, { cwd, stdio: ['ignore', 'pipe', 'inherit'] });
   const chunks: Buffer[] = [];
-  child.stdout.on('data', (chunk: Buffer) => chunks.push(chunk));
+  child.stdout?.on('data', (chunk: Buffer) => chunks.push(chunk));
   // 'close', not 'exit': stdout may still hold unread metadata when the process exits.
   const { code, signal } = await childSettled(child, 'close');
   if (code !== 0) {
@@ -191,7 +193,7 @@ export async function cargoTargetDirectory(cwd: string): Promise<string> {
 }
 
 /** What one materializing build reported: its wall time and mbx's summary line, when it printed one. */
-export interface Materialization {
+export interface Materialization extends Acyclic {
   readonly elapsedMs: number;
   /** mbx's `mbx[cache]: …` summary, null when the build ran without mbx. */
   readonly mbx: string | null;
@@ -201,7 +203,8 @@ export interface Materialization {
   readonly crates: readonly string[];
 }
 
-function isAsciiSpace(code: number): boolean {
+/** @checkfree */
+function isAsciiSpace(code: Int32): NoThrow<CheckFree<Steady<boolean>>> {
   return code === 32 || (code >= 9 && code <= 13);
 }
 
@@ -209,21 +212,27 @@ function stripLineVt(line: string): string {
   return line.includes('\u001b') ? stripVTControlCharacters(line) : line;
 }
 
-function parseMissesCount(mbxLine: string): number {
-  const tagIdx = mbxLine.indexOf(' misses');
+/** @checkfree */
+function parseMissesCount(mbxLine: string): NoThrow<CheckFree<Steady<Int32>>> {
+  const tagIdx: Int32 = mbxLine.indexOf(' misses') | 0;
   if (tagIdx <= 0) return 0;
-  let start = tagIdx;
+  let start: Int32 = tagIdx;
+  let value: Int32 = 0;
+  let place: Int32 = 1;
   while (start > 0) {
-    const c = mbxLine.charCodeAt(start - 1);
+    const c: Int32 = mbxLine.charCodeAt((start - 1) | 0) | 0;
     if (c < 48 || c > 57) break;
-    start--;
+    value = (value + ((c - 48) | 0) * place) | 0;
+    place = (place * 10) | 0;
+    start = (start - 1) | 0;
   }
   if (start === tagIdx) return 0;
-  return Number(mbxLine.slice(start, tagIdx));
+  return value;
 }
 
 /** Reads the materializing build's stderr: mbx's cache summary and the crates cargo named. */
-export function readMaterialization(stderr: string, elapsedMs: number): Materialization {
+/** @checkfree */
+export function readMaterialization(stderr: string, elapsedMs: number): CheckFree<Materialization> {
   let mbx: string | null = null;
   let misses = 0;
   const mbxHit = stderr.indexOf('mbx[cache]:');
@@ -251,11 +260,11 @@ export function readMaterialization(stderr: string, elapsedMs: number): Material
     const clean = stripLineVt(stderr.slice(lineStart, lineEnd));
     let p = 0;
     const cLen = clean.length;
-    while (p < cLen && isAsciiSpace(clean.charCodeAt(p))) p++;
+    while (p < cLen && isAsciiSpace(clean.charCodeAt(p) | 0)) p++;
     if (clean.startsWith('Compiling ', p)) {
       const nameStart = p + 10;
       let nameEnd = nameStart;
-      while (nameEnd < cLen && !isAsciiSpace(clean.charCodeAt(nameEnd))) nameEnd++;
+      while (nameEnd < cLen && !isAsciiSpace(clean.charCodeAt(nameEnd) | 0)) nameEnd++;
       if (nameEnd > nameStart && clean.charCodeAt(nameEnd) === 32 && clean.charCodeAt(nameEnd + 1) === 118) {
         crates.push(clean.slice(nameStart, nameEnd));
       }
@@ -276,7 +285,7 @@ export async function materializeBinaries(command: readonly string[], cwd: strin
   const started = performance.now();
   const child = spawn(program, args, { cwd, stdio: ['ignore', 'ignore', 'pipe'] });
   const chunks: Buffer[] = [];
-  child.stderr.on('data', (chunk: Buffer) => {
+  child.stderr?.on('data', (chunk: Buffer) => {
     chunks.push(chunk);
     process.stderr.write(chunk);
   });
@@ -424,7 +433,8 @@ export async function ensureNextestBinaries(
  * What a fixture says about one ensure, apart from the run's own output: how long it took and, when it built, what
  * mbx served, loudly when mbx had to compile.
  */
-export function describeReadiness(readiness: BinariesReadiness, elapsedMs: number): string[] {
+/** @checkfree */
+export function describeReadiness(readiness: BinariesReadiness, elapsedMs: number): CheckFree<string[]> {
   const took = `${(elapsedMs / 1000).toFixed(1)}s`;
   if (readiness.kind === 'present') {
     return [

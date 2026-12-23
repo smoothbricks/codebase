@@ -1,3 +1,4 @@
+import { spawnSync } from 'node:child_process';
 /**
  * The input record a build writes beside its outputs: every source file it read, by content.
  *
@@ -25,19 +26,18 @@
  * Every Cargo producer takes its record from `cargoBuildInputs`: `smoo-nx-build-inputs` after a macOS `napi build` and
  * the cargo-zigbuild executor for a Linux artifact, so the consumer's one check judges both alike.
  */
-
-import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, writeFileSync } from 'node:fs';
 import { join, relative, sep } from 'node:path';
 import { dirname as dirnamePosix, join as joinPosix, normalize as normalizePosix } from 'node:path/posix';
+import type { Acyclic, CheckFree, NoThrow } from '@smoothbricks/aspects';
 import { buildClosure, type CargoClosure, type CargoLockResolve, lockClosure } from './cargo-closure.js';
 
 /** The record's file name inside each output directory. */
 export const BUILD_INPUTS_FILE = '.build-inputs.json';
 
 /** The Nx task that wrote a record: its project, its target and the configuration the run named, if any. */
-export interface BuildInputProducer {
+export interface BuildInputProducer extends Acyclic {
   readonly project: string;
   readonly target: string;
   readonly configuration?: string;
@@ -48,12 +48,12 @@ export interface BuildInputProducer {
  * as `lockClosure` spells it. Verified against the lockfile's own text: each package still has its entry, and that
  * entry's dependency list still resolves to each recorded package.
  */
-export interface CargoLockInputs {
+export interface CargoLockInputs extends Acyclic {
   readonly file: string;
   readonly packages: Readonly<Record<string, readonly string[]>>;
 }
 
-export interface BuildInputRecord {
+export interface BuildInputRecord extends Acyclic {
   readonly version: 1;
   readonly files: Readonly<Record<string, string>>;
   readonly complete?: readonly string[];
@@ -197,6 +197,7 @@ function depInfoFilesWithConfirm(
  * Paths outside the clone (the registry, the toolchain) are not inputs this checkout can change and are left to
  * `Cargo.lock`.
  */
+/** @checkfree */
 export function depInfoFiles(tracked: ReadonlySet<string>, depInfo: string): string[] {
   return depInfoFilesWithConfirm(tracked, depInfo);
 }
@@ -207,6 +208,7 @@ export function depInfoFiles(tracked: ReadonlySet<string>, depInfo: string): str
  * before the edit, and the consumer sees the edit. `producer` is the Nx task that writes it (`buildInputProducer`),
  * and `cargoLock` the lockfile closure of a producer that reads one (`cargoLockInputs`).
  */
+/** @checkfree */
 export function buildInputRecord(
   workspaceRoot: string,
   files: readonly string[],
@@ -248,7 +250,8 @@ export function writeBuildInputs(outputDirectory: string, record: BuildInputReco
  * `NX_TASK_TARGET_TARGET` and, for a run that names one, `NX_TASK_TARGET_CONFIGURATION`), or undefined outside one. The
  * writer's shell passes its own `process.env`: nothing here reads it, so the same environment gives the same record.
  */
-export function buildInputProducer(env: NodeJS.ProcessEnv): BuildInputProducer | undefined {
+/** @checkfree */
+export function buildInputProducer(env: Readonly<Record<string, string | undefined>>): BuildInputProducer | undefined {
   const project = env.NX_TASK_TARGET_PROJECT;
   const target = env.NX_TASK_TARGET_TARGET;
   const configuration = env.NX_TASK_TARGET_CONFIGURATION;
@@ -257,11 +260,13 @@ export function buildInputProducer(env: NodeJS.ProcessEnv): BuildInputProducer |
 }
 
 /** A `:(glob)` pathspec for a workspace-relative glob, so `**` means what tsconfig `include` means by it. */
-export function globPathspec(workspaceRelativeGlob: string, exclude = false): string {
+/** @checkfree */
+export function globPathspec(workspaceRelativeGlob: string, exclude = false): NoThrow<CheckFree<string>> {
   return `:(${exclude ? 'exclude,' : ''}glob)${workspaceRelativeGlob}`;
 }
 
 /** `path` relative to `workspaceRoot` in the record's spelling (forward slashes). */
+/** @checkfree */
 export function workspacePath(workspaceRoot: string, path: string): string {
   if (sep === '/' && workspaceRoot.startsWith('/') && !workspaceRoot.includes('/.') && !workspaceRoot.includes('//')) {
     if (path === workspaceRoot) return '.';

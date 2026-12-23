@@ -13,6 +13,9 @@
   "include": ["src/**/*.test.ts"],
   "references": [
     {
+      "path": "../../1-base/aspects/tsconfig.lib.json"
+    },
+    {
       "path": "./tsconfig.lib.json"
     }
   ]

@@ -1,10 +1,12 @@
+import type { CheckFree } from '@smoothbricks/aspects';
 import type { TtscUnpluginOptions } from '@ttsc/unplugin';
 import type { BunLikePlugin } from '@ttsc/unplugin/bun';
 import * as bunAdapterModule from '@ttsc/unplugin/bun';
 
 const bunAdapter: unknown = bunAdapterModule.default;
 
-export function createBunTtscPlugin(options?: TtscUnpluginOptions): BunLikePlugin {
+/** @checkfree */
+export function createBunTtscPlugin(options?: TtscUnpluginOptions): CheckFree<BunLikePlugin> {
   if (typeof bunAdapter === 'function') {
     return bunAdapter(options);
   }

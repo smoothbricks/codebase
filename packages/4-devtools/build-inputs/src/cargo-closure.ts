@@ -8,9 +8,10 @@
  * closure gives the artifact no byte. So neither statement holds the file; both hold the closure.
  */
 import { dirname, sep } from 'node:path';
+import type { Acyclic, CheckFree } from '@smoothbricks/aspects';
 
 /** The fields of `cargo metadata --format-version 1` this module and the nx-plugin's resolution cache read. */
-export interface CargoMetadata {
+export interface CargoMetadata extends Acyclic {
   packages: {
     id: string;
     name: string;
@@ -124,13 +125,15 @@ function parseCargoMetadataDocument(document: unknown): CargoMetadata {
  * Narrowed field by field, not by typia: graph inference imports this module, and a workspace that loads the plugin
  * from its sources runs them without typia's compile-time transform.
  */
-export function parseCargoMetadata(json: string): CargoMetadata {
+/** @checkfree */
+export function parseCargoMetadata(json: string): CheckFree<CargoMetadata> {
   return parseCargoMetadataDocument(JSON.parse(json));
 }
 
 /**
  * Parses `cargo metadata --format-version 1` and extracts its `target_directory` in a single `JSON.parse` pass.
  */
+/** @checkfree */
 export function parseCargoMetadataWithTarget(json: string): {
   readonly metadata: CargoMetadata;
   readonly targetDirectory: string;
@@ -165,7 +168,7 @@ function dependencyKinds(value: unknown): NonEmptyDependencyKinds {
 }
 
 /** One resolved dependency of a package: the package it resolved to, and whether every declaration of it is a dev one. */
-export interface CargoEdge {
+export interface CargoEdge extends Acyclic {
   readonly pkg: string;
   /** Cargo builds this dependency for the dependent's tests, examples and benches only. */
   readonly devOnly: boolean;
@@ -175,7 +178,7 @@ export interface CargoEdge {
 export type CargoClosure = ReadonlyMap<string, readonly string[]>;
 
 /** A package `Cargo.lock` pins (registry, git, alternate registry) as the lockfile names it. */
-export interface PinnedCargoPackage {
+export interface PinnedCargoPackage extends Acyclic {
   readonly name: string;
   readonly version: string;
   /** The lockfile's `source`, which for a git dependency names the pinned commit that the package id alone does not. */
@@ -183,7 +186,7 @@ export interface PinnedCargoPackage {
 }
 
 /** The part of a Cargo resolve that decides which lockfile entries a selection reaches. Every path is canonical. */
-export interface CargoLockResolve {
+export interface CargoLockResolve extends Acyclic {
   /** The canonical Cargo workspace root, whose `Cargo.lock` the resolve read. */
   readonly root: string;
   /** The mutable (path) packages. */
@@ -200,6 +203,7 @@ export interface CargoLockResolve {
 }
 
 /** Every dependency edge of `metadata` by package id, or null when Cargo reported no resolution. */
+/** @checkfree */
 export function cargoEdges(metadata: CargoMetadata): Map<string, CargoEdge[]> | null {
   if (metadata.resolve === null) return null;
   const out = new Map<string, CargoEdge[]>();
@@ -229,6 +233,7 @@ export function cargoEdges(metadata: CargoMetadata): Map<string, CargoEdge[]> | 
 }
 
 /** Every package of `metadata` that `Cargo.lock` pins, by package id. */
+/** @checkfree */
 export function pinnedPackages(metadata: CargoMetadata): Map<string, PinnedCargoPackage> {
   const out = new Map<string, PinnedCargoPackage>();
   const pkgs = metadata.packages;
@@ -241,6 +246,7 @@ export function pinnedPackages(metadata: CargoMetadata): Map<string, PinnedCargo
 }
 
 /** The resolve of `metadata`, whose paths the caller has made canonical. */
+/** @checkfree */
 export function cargoLockResolve(metadata: CargoMetadata): CargoLockResolve {
   const local: {
     readonly id: string;
@@ -268,6 +274,7 @@ export function cargoLockResolve(metadata: CargoMetadata): CargoLockResolve {
 }
 
 /** The local packages whose directory is `directory` (canonical) or lies under it. */
+/** @checkfree */
 export function localPackagesUnder<Package extends { readonly manifest: string }>(
   local: readonly Package[],
   directory: string,
@@ -293,6 +300,7 @@ export function localPackagesUnder<Package extends { readonly manifest: string }
  */
 const EMPTY_EDGES: readonly string[] = [];
 
+/** @checkfree */
 export function buildClosure(
   cargo: Pick<CargoLockResolve, 'edges'>,
   selected: readonly string[],
@@ -351,6 +359,7 @@ export function buildClosure(
  * is left out as the task key leaves it out: a published version's bytes never change, and every `--locked` build
  * verifies them against the lockfile.
  */
+/** @checkfree */
 export function lockClosure(cargo: CargoLockResolve, closure: CargoClosure): Record<string, string[]> {
   if (closure.size === 0) return {};
   const localById = new Map<string, { readonly name: string; readonly version: string }>();

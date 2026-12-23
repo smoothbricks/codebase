@@ -9,43 +9,51 @@
   "exports": {
     "./package.json": "./package.json",
     ".": {
+      "scriptc": "./src/cargo-retention.ts",
       "types": "./dist/ts/cargo-retention.d.ts",
       "import": "./dist/ts/cargo-retention.js",
       "default": "./dist/ts/cargo-retention.js"
     },
     "./cargo-ancestor-inputs": {
+      "scriptc": "./src/cargo-ancestor-inputs.ts",
       "types": "./dist/ts/cargo-ancestor-inputs.d.ts",
       "import": "./dist/ts/cargo-ancestor-inputs.js",
       "default": "./dist/ts/cargo-ancestor-inputs.js"
     },
     "./launch-node": {
+      "scriptc": "./src/launch-node.ts",
       "types": "./dist/ts/launch-node.d.ts",
       "import": "./dist/ts/launch-node.js",
       "default": "./dist/ts/launch-node.js"
     },
     "./locks-node": {
+      "scriptc": "./src/locks-node.ts",
       "types": "./dist/ts/locks-node.d.ts",
       "import": "./dist/ts/locks-node.js",
       "default": "./dist/ts/locks-node.js"
     },
     "./open-flags": {
+      "scriptc": "./src/open-flags.ts",
       "types": "./dist/ts/open-flags.d.ts",
       "import": "./dist/ts/open-flags.js",
       "default": "./dist/ts/open-flags.js"
     },
     "./testing/cargo-fixture": {
+      "scriptc": "./src/testing/cargo-fixture.ts",
       "types": "./dist/ts/testing/cargo-fixture.d.ts",
       "development": "./src/testing/cargo-fixture.ts",
       "import": "./dist/ts/testing/cargo-fixture.js",
       "default": "./dist/ts/testing/cargo-fixture.js"
     },
     "./testing/fixture-cargo-home": {
+      "scriptc": "./src/testing/fixture-cargo-home.ts",
       "types": "./dist/ts/testing/fixture-cargo-home.d.ts",
       "development": "./src/testing/fixture-cargo-home.ts",
       "import": "./dist/ts/testing/fixture-cargo-home.js",
       "default": "./dist/ts/testing/fixture-cargo-home.js"
     },
     "./testing/outside-trees": {
+      "scriptc": "./src/testing/outside-trees.ts",
       "types": "./dist/ts/testing/outside-trees.d.ts",
       "development": "./src/testing/outside-trees.ts",
       "import": "./dist/ts/testing/outside-trees.js",
@@ -66,6 +74,7 @@
     "test": "nx run cargo-retain:test --outputStyle=stream"
   },
   "dependencies": {
+    "@smoothbricks/aspects": "workspace:*",
     "tslib": "^2.9.1",
     "typia": "15.6.0"
   },

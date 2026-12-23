@@ -1,4 +1,5 @@
 import { readFileSync } from 'node:fs';
+import type { CheckFree, Int32, NoThrow, Steady } from '@smoothbricks/aspects';
 
 const ANSI = new RegExp(`${String.fromCharCode(27)}\\[[0-9;]*[A-Za-z]`, 'g');
 // Recognized diagnostic sections keep their exact lines, including assertion diffs and stack locations.
@@ -12,16 +13,18 @@ const TASK_ITEM = /^- (\S+)$/;
 const NX_RUN_LINE = /^(?:> |\S\s+)nx run (\S+)/;
 const SECTION_BOUNDARY = /^\s*NX\s|^Failed tasks:|^Tasks (?:not run|stopped|the run ended)/;
 
-function firstNonWhitespaceIndex(line: string): number {
-  const len = line.length;
-  for (let i = 0; i < len; i++) {
-    const ch = line.charCodeAt(i);
+/** @checkfree */
+function firstNonWhitespaceIndex(line: string): NoThrow<CheckFree<Steady<Int32>>> {
+  const len: Int32 = line.length;
+  for (let i: Int32 = 0; i < len; i = (i + 1) | 0) {
+    const ch: Int32 = line.charCodeAt(i) | 0;
     if (ch !== 32 && ch !== 9 && ch !== 13) return i;
   }
   return -1;
 }
 
-function fastKnownProgressKind(line: string, nonWs: number, lead: number): number {
+/** @checkfree */
+function fastKnownProgressKind(line: string, nonWs: Int32, lead: Int32): NoThrow<CheckFree<Steady<Int32>>> {
   // Fast zero-regex path for common test/cargo progress lines without `: ` (cannot match DIAGNOSTIC's `:\d+: error`).
   if (lead === 40) {
     if ((line.startsWith('(pass) ', nonWs) || line.startsWith('(skip) ', nonWs)) && !line.includes(': ')) {
@@ -46,7 +49,8 @@ function fastKnownProgressKind(line: string, nonWs: number, lead: number): numbe
   return 0;
 }
 
-function progressLeadCharCode(ch: number): number {
+/** @checkfree */
+function progressLeadCharCode(ch: Int32): NoThrow<CheckFree<Steady<Int32>>> {
   if (
     ch === 40 || // '('
     ch === 45 || // '-'
@@ -81,7 +85,7 @@ function diagnostics(lines: readonly string[]): string[] {
       if (block.length > 0) block.push(line);
       continue;
     }
-    const lead = line.charCodeAt(nonWs);
+    const lead: Int32 = line.charCodeAt(nonWs) | 0;
     if (fastKnownProgressKind(line, nonWs, lead) === 1) {
       flush();
       continue;
@@ -114,7 +118,7 @@ function diagnostics(lines: readonly string[]): string[] {
       flushPara();
       continue;
     }
-    const lead = line.charCodeAt(nonWs);
+    const lead: Int32 = line.charCodeAt(nonWs) | 0;
     if (fastKnownProgressKind(line, nonWs, lead) === 1 || (progressLeadCharCode(lead) >= 0 && PROGRESS.test(line))) {
       continue;
     }
@@ -124,10 +128,11 @@ function diagnostics(lines: readonly string[]): string[] {
   return [...fallback];
 }
 
-function readTrimmedLine(text: string, start: number, end: number): string {
+/** @checkfree */
+function readTrimmedLine(text: string, start: number, end: number): NoThrow<CheckFree<string>> {
   let trimEnd = end;
   while (trimEnd > start) {
-    const ch = text.charCodeAt(trimEnd - 1);
+    const ch: Int32 = text.charCodeAt(trimEnd - 1) | 0;
     if (ch !== 32 && ch !== 9 && ch !== 13) break;
     trimEnd -= 1;
   }
@@ -244,7 +249,8 @@ function splitTrimmedLines(text: string): string[] {
 }
 
 /** Reporting only: the caller must retain the raw output and propagate the gate's actual exit status. */
-export function summarizeFailures(output: string): string {
+/** @checkfree */
+export function summarizeFailures(output: string): CheckFree<string> {
   const clean = output.includes('\x1b') ? output.replace(ANSI, '') : output;
   const failed = taskListFromText(clean, 'Failed tasks:');
   const tasksHdrAt = clean.indexOf('Tasks ');

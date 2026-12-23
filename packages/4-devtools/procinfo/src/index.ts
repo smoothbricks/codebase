@@ -1,5 +1,5 @@
 /// <reference types="node" />
-
+import { fileURLToPath } from 'node:url';
 /**
  * `@smoothbricks/procinfo` (specs/procinfo/01_procinfo.md): host process facts, each read from the kernel's own
  * record of one process or one group, never a spawned `ps` or `lsof` and never a census of the process table. Every
@@ -7,8 +7,7 @@
  * error (`RangeError`); an id that names no process throws the addon's error with `code: "usage"`, and a record that
  * cannot be read one with `code: "environment-missing"`, each with its message and `hint`.
  */
-
-import { fileURLToPath } from 'node:url';
+import type { Acyclic, CheckFree } from '@smoothbricks/aspects';
 import { loadAddon } from './addon.js';
 
 /** Where a process descends from, as the kernel's own record of it says. */
@@ -39,7 +38,7 @@ export type ProcessArguments = {
 };
 
 /** One running process of a group: its pid, its command line and what the kernel shows it doing. */
-export type GroupMember = { readonly pid: number; readonly command: string; readonly state: RunState };
+export type GroupMember = Acyclic<{ readonly pid: number; readonly command: string; readonly state: RunState }>;
 
 /** What `lsof -F di` names a descriptor by. */
 export type DescriptorName =
@@ -72,7 +71,7 @@ export type OpenPaths =
   | { readonly unread: 'gone' | 'withheld' };
 
 /** `getloadavg(3)`: the average run-queue length over the last 1, 5 and 15 minutes. */
-export type HostLoad = { readonly one: number; readonly five: number; readonly fifteen: number };
+export type HostLoad = Acyclic<{ readonly one: number; readonly five: number; readonly fifteen: number }>;
 
 /**
  * One lock the kernel records on a file: the process it names (`null` where it names none: an open-file-description
@@ -239,6 +238,7 @@ function descriptorName(read: NativeDescriptorName): DescriptorName {
  * Monotonic milliseconds from a process-local origin, excluding host suspension: `CLOCK_UPTIME_RAW` on Darwin,
  * `CLOCK_MONOTONIC` on Linux. Darwin's Node `performance.now()` counts sleep (libuv's `mach_continuous_time`).
  */
+/** @checkfree */
 export function awakeTimeMs(): number {
   return addon().awakeTimeMs();
 }
@@ -247,22 +247,26 @@ export function awakeTimeMs(): number {
  * The lineage of each listed pid a process holds, in the order asked; a pid none holds is left out, as `ps -p` leaves
  * it out. Each is the kernel's record of that pid alone (`proc_pidinfo` on Darwin, `/proc/<pid>/stat` on Linux).
  */
+/** @checkfree */
 export function processLineages(pids: readonly number[]): ProcessLineage[] {
   for (const pid of pids) int32(pid, 'process id');
   return addon().processLineages(pids);
 }
 
 /** Whether the process `pid` has not exited. A zombie has; a process this one may not inspect still runs. */
+/** @checkfree */
 export function running(pid: number): boolean {
   return addon().running(int32(pid, 'process id'));
 }
 
 /** The state the kernel shows the process `pid` in; `gone` when no process has the pid. */
+/** @checkfree */
 export function processRunState(pid: number): RunState {
   return runState(addon().runState(int32(pid, 'process id')));
 }
 
 /** The executable and arguments of the process `pid`, byte for byte, as the kernel records them. */
+/** @checkfree */
 export function processArguments(pid: number): ProcessArguments {
   return addon().processArguments(int32(pid, 'process id'));
 }
@@ -314,6 +318,7 @@ export const processGroups: ProcessGroups | null =
     : null;
 
 /** The bytes the process `pid` holds resident now, or `null` once no such process runs. */
+/** @checkfree */
 export function residentBytes(pid: number): bigint | null {
   return addon().residentBytes(int32(pid, 'process id')) ?? null;
 }
@@ -323,6 +328,7 @@ export function residentBytes(pid: number): bigint | null {
  * thread's `/proc/<pid>/task/<tid>/children` on Linux): none for a pid no process holds. A tree is walked from its root
  * one parent at a time, never by a census of the process table.
  */
+/** @checkfree */
 export function childPids(pid: number): number[] {
   return addon().childPids(int32(pid, 'process id'));
 }
@@ -331,6 +337,7 @@ export function childPids(pid: number): number[] {
  * The CPU time the process `pid` has used, user and system together, in nanoseconds; `null` once it has exited, an
  * unreaped one included, or no process has the pid. Two readings of one process differ by the CPU it used between them.
  */
+/** @checkfree */
 export function cpuTimeNs(pid: number): bigint | null {
   return addon().cpuTimeNs(int32(pid, 'process id')) ?? null;
 }
@@ -339,16 +346,19 @@ export function cpuTimeNs(pid: number): bigint | null {
  * When the process `pid` started, in microseconds since the Unix epoch: fixed for its life, so with its pid it names one
  * process. `null` once no process has the pid. Linux counts it from a boot time given in whole seconds.
  */
+/** @checkfree */
 export function startedUs(pid: number): number | null {
   return addon().startedUs(int32(pid, 'process id')) ?? null;
 }
 
 /** The TCP ports the process `pid` listens on, IPv4 and IPv6 alike, each once, ascending. */
+/** @checkfree */
 export function listeningPorts(pid: number): number[] {
   return addon().listeningPorts(int32(pid, 'process id'));
 }
 
 /** The name of this process's own descriptor `fd`. */
+/** @checkfree */
 export function ownDescriptorName(fd: number): DescriptorName {
   return descriptorName(addon().descriptorName(int32(fd, 'file descriptor')));
 }
@@ -357,6 +367,7 @@ export function ownDescriptorName(fd: number): DescriptorName {
  * The names of the open descriptors of the process `pid`: `devices` asks for pipes and sockets (named by address on
  * Darwin), `inodes` for everything named by an inode. Neither asked reads nothing.
  */
+/** @checkfree */
 export function descriptorNames(
   pid: number,
   kinds: { readonly devices: boolean; readonly inodes: boolean },
@@ -379,6 +390,7 @@ export function descriptorNames(
  * (`PROC_PIDVNODEPATHINFO` on Darwin, `readlink /proc/<pid>/cwd` on Linux). Throws `environment-missing` for a process
  * this reader may not inspect.
  */
+/** @checkfree */
 export function processCwd(pid: number): Uint8Array | null {
   return addon().processCwd(int32(pid, 'process id')) ?? null;
 }
@@ -388,6 +400,7 @@ export function processCwd(pid: number): Uint8Array | null {
  * on Darwin, `readlink /proc/<pid>/fd/<n>` on Linux), or `gone`/`withheld` when they were not read. No target path is
  * probed.
  */
+/** @checkfree */
 export function openPaths(pid: number): OpenPaths {
   const read = addon().openPaths(int32(pid, 'process id'));
   switch (read.unread) {
@@ -403,12 +416,14 @@ export function openPaths(pid: number): OpenPaths {
 }
 
 /** Whether the process `pid` may run sandboxed; `false` proves a live, unsandboxed process. */
+/** @checkfree */
 export function sandboxed(pid: number): boolean {
   return addon().sandboxed(int32(pid, 'process id'));
 }
 
 /** The host's load now, or `null` when the kernel will not report all three averages. */
-export function hostLoad(): HostLoad | null {
+/** @checkfree */
+export function hostLoad(): CheckFree<HostLoad | null> {
   return addon().hostLoad() ?? null;
 }
 
@@ -418,6 +433,7 @@ export function hostLoad(): HostLoad | null {
  * No process is visited and no lock taken. A caller holding fcntl locks on the file must not ask: closing the probe's
  * descriptor drops them (POSIX).
  */
+/** @checkfree */
 export function lockHolders(path: string): LockHolders {
   const read = addon().lockHolders(path);
   switch (read.state) {

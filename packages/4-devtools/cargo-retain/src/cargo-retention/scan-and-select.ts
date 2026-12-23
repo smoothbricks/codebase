@@ -1,6 +1,7 @@
 import { type Dirent, lstatSync, readdirSync, readFileSync } from 'node:fs';
 import { readdir, readFile } from 'node:fs/promises';
 import { dirname, join, normalize, relative, sep } from 'node:path';
+import type { Acyclic, CheckFree } from '@smoothbricks/aspects';
 import type { Result } from '../errors.js';
 import { isHex16 } from './exact-json.js';
 import { ioError, isFile, lstatOrUndefined } from './trash-and-census.js';
@@ -14,11 +15,11 @@ import {
   type RetentionError,
 } from './types.js';
 
-export interface TargetLayout {
+export interface TargetLayout extends Acyclic {
   readonly profiles: readonly string[];
 }
 
-export interface Unit {
+export interface Unit extends Acyclic {
   readonly meta: Meta;
   readonly kind: string;
   readonly kindNorm: string;
@@ -33,7 +34,7 @@ export interface Unit {
   slot: number;
 }
 
-export interface Meta {
+export interface Meta extends Acyclic {
   readonly profile: string;
   readonly pkg: string;
   readonly path: string;
@@ -41,7 +42,7 @@ export interface Meta {
 }
 
 /** One `<profile>/incremental/<crate>-<id>/`: the crate it is for and its newest finished session's start. */
-export interface IncrementalDir {
+export interface IncrementalDir extends Acyclic {
   readonly profile: string;
   readonly path: string;
   readonly crate: string;
@@ -51,7 +52,7 @@ export interface IncrementalDir {
   readonly working: boolean;
 }
 
-export interface ProfileScan {
+export interface ProfileScan extends Acyclic {
   readonly root: string | undefined;
   readonly metas: readonly Meta[];
   readonly anomalies: readonly Retained[];
@@ -60,7 +61,7 @@ export interface ProfileScan {
   readonly incremental: readonly IncrementalDir[];
 }
 
-export interface Selection {
+export interface Selection extends Acyclic {
   readonly reclaim: readonly Meta[];
   readonly kept: readonly Retained[];
 }
@@ -457,6 +458,7 @@ function indexUnitsByKindSuffix(units: readonly Unit[]): Map<string, Unit[]> {
  * Which incremental directories go: each whose newest finished session falls in no kept unit's compile window, is older
  * than {@link RECENT_USE_MS} and is not unfinished.
  */
+/** @checkfree */
 export function selectIncremental(
   dirs: readonly IncrementalDir[],
   kept: readonly Unit[],
@@ -520,7 +522,8 @@ export function selectIncremental(
  *
  * @param {number} now
  */
-export function select(metas: readonly Meta[], members: ReadonlySet<string>, now: number): Selection {
+/** @checkfree */
+export function select(metas: readonly Meta[], members: ReadonlySet<string>, now: number): CheckFree<Selection> {
   const units: Unit[] = [];
   for (let mIdx = 0; mIdx < metas.length; mIdx += 1) {
     const meta = metas[mIdx];

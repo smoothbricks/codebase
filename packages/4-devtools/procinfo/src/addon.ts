@@ -1,8 +1,8 @@
 /// <reference types="node" />
-
 import { existsSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { basename, dirname, join } from 'node:path';
+import type { CheckFree } from '@smoothbricks/aspects';
 
 /**
  * Each host procinfo ships an addon for, by `<platform>-<arch>`, to the directory napi names its family in. The glibc
@@ -16,7 +16,8 @@ export const ADDON_DIRECTORIES: ReadonlyMap<string, string> = new Map([
 ]);
 
 /** The addon's file name in a family's directory, as `napi build` writes it. */
-export function addonFileName(directory: string): string {
+/** @checkfree */
+export function addonFileName(directory: string): CheckFree<string> {
   return `procinfo.${directory}.node`;
 }
 
@@ -32,6 +33,7 @@ function packageRoot(modulePath: string): string {
  * the napi-test target (`NAPI_DEBUG_ADDON=1`) the debug build `procinfo:napi-debug` copies to `.cache/native-debug`.
  * napi-rs's own `NAPI_RS_NATIVE_LIBRARY_PATH` comes first. A tree never falls back to another.
  */
+/** @checkfree */
 export function addonPaths(search: {
   readonly root: string;
   readonly directory: string;

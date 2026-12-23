@@ -1,3 +1,4 @@
+import type { Acyclic } from '@smoothbricks/aspects';
 import typia from 'typia';
 import type { Result } from '../errors.js';
 
@@ -25,14 +26,14 @@ export type KeepReason =
   | 'incremental-unproven';
 
 /** A reclaimed (or, planned, reclaimable) generation: `bytes` free with it, `linkedBytes` stay linked elsewhere. */
-export interface Reclaimable {
+export interface Reclaimable extends Acyclic {
   readonly path: string;
   readonly bytes: number;
   readonly linkedBytes: number;
   readonly reason: ReclaimReason;
 }
 
-export interface Retained {
+export interface Retained extends Acyclic {
   readonly path: string;
   readonly reason: KeepReason;
   readonly detail?: string;
@@ -68,7 +69,7 @@ export type RetentionOutcome =
   | { readonly kind: 'failed'; readonly reason: string };
 
 /** A Cargo target root nested inside the target directory, passed under its own profiles' Cargo locks. */
-export interface NestedRoot {
+export interface NestedRoot extends Acyclic {
   readonly root: string;
   readonly outcome: PassOutcome;
 }
@@ -82,7 +83,7 @@ export interface RetentionReport {
   readonly completed?: { readonly at: number; readonly configuration: string };
 }
 
-export interface RetentionOptions {
+export interface RetentionOptions extends Acyclic {
   readonly apply: boolean;
   /** Only the automatic hook opts into the successful receipt's maintenance interval. */
   readonly automatic?: boolean;
@@ -105,13 +106,13 @@ export type RetentionStart =
   | { readonly kind: 'started'; readonly workspaceRoot: string; readonly targetDir: string; readonly pid: number };
 
 /** A filesystem census counts names, not copies of an inode's allocation. */
-export interface CountedInode {
+export interface CountedInode extends Acyclic {
   seen: number;
   readonly nlink: number;
   readonly blocks: number;
 }
 
-export interface Bytes {
+export interface Bytes extends Acyclic {
   bytes: number;
   linkedBytes: number;
 }
@@ -122,7 +123,7 @@ export interface CargoMetadata {
   readonly packages: readonly { readonly name: string }[];
 }
 
-export interface Moved {
+export interface Moved extends Acyclic {
   readonly from: string;
   readonly dev: string;
   readonly ino: string;
@@ -134,13 +135,13 @@ export interface TrashManifest {
   readonly entries: readonly Moved[];
 }
 
-export interface FingerprintLocalEntry {
+export interface FingerprintLocalEntry extends Acyclic {
   readonly CheckDepInfo?: { readonly dep_info: string };
   readonly RerunIfChanged?: { readonly output: string };
   readonly RerunIfEnvChanged?: { readonly var: string; readonly val: string | null };
 }
 
-export interface ParsedFingerprintRecord {
+export interface ParsedFingerprintRecord extends Acyclic {
   readonly identity: string;
   readonly deps: readonly { readonly hash: string; readonly name: string }[];
   readonly local?: readonly FingerprintLocalEntry[];

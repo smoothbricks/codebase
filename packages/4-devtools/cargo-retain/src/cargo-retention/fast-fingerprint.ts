@@ -1,3 +1,4 @@
+import type { CheckFree } from '@smoothbricks/aspects';
 import { hashTextLimbs, MAX_JSON_DEPTH, quoteJsonString } from './exact-json.js';
 import type { FingerprintLocalEntry, ParsedFingerprintRecord } from './types.js';
 
@@ -602,7 +603,12 @@ function readLocalArray(c: FastCursor): FingerprintLocalEntry[] | null {
  * @param {string} kind
  * @param {string} text
  */
-export function scanCargoFingerprintFast(pkg: string, kind: string, text: string): ParsedFingerprintRecord | null {
+/** @checkfree */
+export function scanCargoFingerprintFast(
+  pkg: string,
+  kind: string,
+  text: string,
+): CheckFree<ParsedFingerprintRecord | null> {
   let trimEnd = text.length;
   while (trimEnd > 0) {
     const ch = text.charCodeAt(trimEnd - 1);
