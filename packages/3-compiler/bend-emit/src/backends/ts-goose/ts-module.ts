@@ -25,7 +25,7 @@ export function emitTs(p: Program, module: string | null = null): string {
   const nullaryEqs = collectNullaryAdtEqRules(p.fns, tagPreds);
   const conds = collectCondInlineRules(
     p.fns,
-    (fn) => fn.ret.k === 'bool' && fn.params.every((pr, i) => i === 0 || pr.ty.k === 'bool'),
+    (fn, rule) => fn.ret.k === 'bool' && (rule.trueExpr.k === 'bool' || rule.falseExpr.k === 'bool'),
   );
   const zeroCtors = new Map<
     string,

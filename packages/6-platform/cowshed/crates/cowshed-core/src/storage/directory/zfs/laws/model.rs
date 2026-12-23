@@ -201,11 +201,11 @@ pub fn show_ListR(x: &Rc<List<R>>) -> String {
 }
 
 pub fn and(a_7: bool, b_8: bool) -> bool {
-    return if a_7 { b_8 } else { false };
+    return (a_7) && (b_8);
 }
 
 pub fn not(a_12: bool) -> bool {
-    return if a_12 { false } else { true };
+    return !(a_12);
 }
 
 pub fn is_images(s_14: Sel) -> bool {

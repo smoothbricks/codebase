@@ -235,11 +235,11 @@ pub fn show_ListNat(x: &Rc<List<u64>>) -> String {
 }
 
 pub fn and(a_20: bool, b_21: bool) -> bool {
-    return if a_20 { b_21 } else { false };
+    return (a_20) && (b_21);
 }
 
 pub fn not(a_31: bool) -> bool {
-    return if a_31 { false } else { true };
+    return !(a_31);
 }
 
 pub fn names(o_34: Owner, c_35: u64) -> bool {
@@ -475,11 +475,8 @@ fn __ro_admits<'a>(root_26: &'a R, o_27: Owner, c_28: u64, v_29: Verb) -> bool {
     match o_27 {
         Owner::Unread => return false,
         Owner::Read(value_38_m1, local_39_m2) => {
-            if (local_39_m2 && (value_38_m1 == c_28)) {
-                return matches!(&(__ro_plan(root_26, v_29)), Plan::Runs(..));
-            } else {
-                return false;
-            }
+            return (local_39_m2 && (value_38_m1 == c_28))
+                && (matches!(&(__ro_plan(root_26, v_29)), Plan::Runs(..)));
         }
     }
 }

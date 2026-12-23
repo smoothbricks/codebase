@@ -90,7 +90,7 @@ pub fn show_Bool(x: &bool) -> String {
 }
 
 pub fn and(a_4: bool, b_5: bool) -> bool {
-    return if a_4 { b_5 } else { false };
+    return (a_4) && (b_5);
 }
 
 pub fn ge(a_8: u64, b_9: u64) -> bool {

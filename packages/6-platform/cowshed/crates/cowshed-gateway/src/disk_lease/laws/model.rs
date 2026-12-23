@@ -376,7 +376,7 @@ pub fn show_ListNat(x: &Rc<List<u64>>) -> String {
 }
 
 pub fn and(a_59: bool, b_60: bool) -> bool {
-    return if a_59 { b_60 } else { false };
+    return (a_59) && (b_60);
 }
 
 pub fn cls_same(a_161: Cls, b_162: Cls) -> bool {
@@ -763,7 +763,7 @@ pub fn other(c_208: Cls) -> Cls {
 }
 
 pub fn or(a_368: bool, b_369: bool) -> bool {
-    return if a_368 { true } else { b_369 };
+    return (a_368) || (b_369);
 }
 
 #[inline]
@@ -1079,13 +1079,11 @@ fn __ro_evict<'a>(
                         o_360,
                     ));
                     __trmc_a_1 = nat_add(__trmc_a_1, 1u64);
-                    hs_358 = tail_514;
-                    continue;
                 } else {
                     __trmc_h_0.push(head_513);
-                    hs_358 = tail_514;
-                    continue;
                 }
+                hs_358 = tail_514;
+                continue;
             }
         }
     }
@@ -1211,7 +1209,7 @@ pub fn empty(c0_13: u64, b0_14: u64) -> St {
 }
 
 pub fn not(a_1174: bool) -> bool {
-    return if a_1174 { false } else { true };
+    return !(a_1174);
 }
 
 pub fn imp(a_1158: bool, b_1159: bool) -> bool {

@@ -171,6 +171,12 @@ export function tsExpr(e: Expr): string {
         if (exp.trueExpr.k === 'bool' && exp.trueExpr.v) {
           return `(${cCode} || ${tsExpr(exp.falseExpr)})`;
         }
+        if (exp.falseExpr.k === 'bool' && exp.falseExpr.v) {
+          return `((!${cCode}) || ${tsExpr(exp.trueExpr)})`;
+        }
+        if (exp.trueExpr.k === 'bool' && !exp.trueExpr.v) {
+          return `((!${cCode}) && ${tsExpr(exp.falseExpr)})`;
+        }
       }
       return `${id(e.f)}(${e.args.map(tsExpr).join(', ')})`;
     }

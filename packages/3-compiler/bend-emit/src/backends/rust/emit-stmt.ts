@@ -123,8 +123,52 @@ export function rsStmt(
     ) {
       const tVal = tTrim.slice(7, -1);
       const fVal = fTrim.slice(7, -1);
+      if (!tVal.includes('{') && !fVal.includes('{')) {
+        if (tVal === 'false' && fVal === 'true') return `${ind}return !(${condStr});\n`;
+        if (tVal === 'true' && fVal === 'false') return `${ind}return ${condStr};\n`;
+        if (fVal === 'false') return `${ind}return (${condStr}) && (${tVal});\n`;
+        if (tVal === 'true') return `${ind}return (${condStr}) || (${fVal});\n`;
+        if (fVal === 'true') return `${ind}return (!(${condStr})) || (${tVal});\n`;
+        if (tVal === 'false') return `${ind}return (!(${condStr})) && (${fVal});\n`;
+      }
       const oneLine = `${ind}return if ${condStr} { ${tVal} } else { ${fVal} };`;
       if (oneLine.length <= 96) return `${oneLine}\n`;
+    }
+    const armPrefix = `${ind}  `;
+    if (tCode.endsWith(`${armPrefix}continue;\n`) && fBodyCode.endsWith(`${armPrefix}continue;\n`)) {
+      const tLines = tCode.slice(0, -1).split('\n');
+      const fLines = fBodyCode.slice(0, -1).split('\n');
+      const sharedTail: string[] = [];
+      while (tLines.length > 0 && fLines.length > 0) {
+        const tl = tLines[tLines.length - 1];
+        const fl = fLines[fLines.length - 1];
+        if (tl === undefined || tl !== fl || !tl.startsWith(armPrefix)) break;
+        const stmtBody = tl.slice(armPrefix.length);
+        if (
+          stmtBody.includes('{') ||
+          stmtBody.includes('}') ||
+          stmtBody.startsWith('let ') ||
+          !stmtBody.endsWith(';')
+        ) {
+          break;
+        }
+        tLines.pop();
+        fLines.pop();
+        sharedTail.push(`${ind}${stmtBody}`);
+      }
+      if (sharedTail.length > 0) {
+        sharedTail.reverse();
+        const tailBlock = `${sharedTail.join('\n')}\n`;
+        if (fLines.length === 0 && tLines.length > 0) {
+          return `${ind}if ${condStr} {\n${tLines.join('\n')}\n${ind}}\n${tailBlock}`;
+        }
+        if (tLines.length === 0 && fLines.length > 0) {
+          return `${ind}if !(${condStr}) {\n${fLines.join('\n')}\n${ind}}\n${tailBlock}`;
+        }
+        if (tLines.length > 0 && fLines.length > 0) {
+          return `${ind}if ${condStr} {\n${tLines.join('\n')}\n${ind}} else {\n${fLines.join('\n')}\n${ind}}\n${tailBlock}`;
+        }
+      }
     }
     return `${ind}if ${condStr} {\n${tCode}${ind}} else {\n${fBodyCode}${ind}}\n`;
   }

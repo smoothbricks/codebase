@@ -228,7 +228,7 @@ pub fn show_Bool(x: &bool) -> String {
 }
 
 pub fn and(a_4: bool, b_5: bool) -> bool {
-    return if a_4 { b_5 } else { false };
+    return (a_4) && (b_5);
 }
 
 pub fn is_create_or_mount(p_11: EmptySlotPlan) -> bool {
@@ -286,7 +286,7 @@ pub fn build_swap_plan(staged_exists_16: bool, published_exists_17: bool) -> Swa
 }
 
 pub fn or(a_57: bool, b_58: bool) -> bool {
-    return if a_57 { true } else { b_58 };
+    return (a_57) || (b_58);
 }
 
 pub fn retained_build_publication_plan(

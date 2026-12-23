@@ -420,7 +420,7 @@ pub fn insid_if(
 }
 
 pub fn Bool_not(b_179: bool) -> bool {
-    return if b_179 { false } else { true };
+    return !(b_179);
 }
 
 pub fn eid(e_183: E) -> u64 {
@@ -530,8 +530,6 @@ fn __ro_split<'a>(mut n_107: &'a List<E>, b_108: u64) -> Sp {
                         m_145,
                         p_146,
                     ));
-                    n_107 = tail_132;
-                    continue;
                 } else {
                     __trmc_h_1.push(E::E(
                         id_140,
@@ -542,9 +540,9 @@ fn __ro_split<'a>(mut n_107: &'a List<E>, b_108: u64) -> Sp {
                         m_145,
                         p_146,
                     ));
-                    n_107 = tail_132;
-                    continue;
                 }
+                n_107 = tail_132;
+                continue;
             }
         }
     }
@@ -635,7 +633,7 @@ pub fn act0(h_673: bool, s_674: bool) -> Act {
 }
 
 pub fn Bool_or(a_698: bool, b_699: bool) -> bool {
-    return if a_698 { true } else { b_699 };
+    return (a_698) || (b_699);
 }
 
 pub fn same(a_717: u64, b_718: u64) -> bool {
@@ -675,13 +673,7 @@ pub fn anyp(p_702: u64, g_703: Rc<List<u64>>) -> bool {
 pub fn held(lo_678: bool, p_679: u64, g_680: Rc<List<u64>>) -> bool {
     match &*g_680 {
         List::Nil => return false,
-        List::Con(_h__, _t__) => {
-            return if lo_678 {
-                true
-            } else {
-                __ro_anyp(p_679, &*g_680)
-            };
-        }
+        List::Con(_h__, _t__) => return (lo_678) || (__ro_anyp(p_679, &*g_680)),
     }
 }
 

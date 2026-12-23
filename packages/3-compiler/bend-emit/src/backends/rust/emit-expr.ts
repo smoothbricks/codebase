@@ -277,6 +277,24 @@ export function rsExpr(
           );
           return `(${cCode} || ${fCode})`;
         }
+        if (exp.falseExpr.k === 'bool' && exp.falseExpr.v) {
+          const tCode = rsExpr(
+            exp.trueExpr,
+            remMoves !== undefined ? emptyMove : moveSet,
+            remMoves !== undefined ? trueRem : undefined,
+            scope,
+          );
+          return `((!${cCode}) || ${tCode})`;
+        }
+        if (exp.trueExpr.k === 'bool' && !exp.trueExpr.v) {
+          const fCode = rsExpr(
+            exp.falseExpr,
+            remMoves !== undefined ? emptyMove : moveSet,
+            remMoves !== undefined ? falseRem : undefined,
+            scope,
+          );
+          return `((!${cCode}) && ${fCode})`;
+        }
         const tCode = rsExpr(
           exp.trueExpr,
           remMoves !== undefined ? emptyMove : moveSet,

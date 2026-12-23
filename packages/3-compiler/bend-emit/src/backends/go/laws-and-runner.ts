@@ -316,19 +316,12 @@ function emitGoLawsAndPools(p: Program, includeDefinedness: boolean): string {
 export function emitGo(p: Program, module: string | null = null): string {
   const tagPreds = collectAdtTagPredRules(p.fns);
   const nullaryEqs = collectNullaryAdtEqRules(p.fns, tagPreds);
-  const conds = collectCondInlineRules(p.fns, (fn) => {
-    const fBody = fn.body;
-    if (fn.ret.k !== 'bool' || fBody.k !== 'match') return false;
-    const tArm = fBody.arms.find((a) => a.ctor === 'True')?.body ?? fBody.dflt;
-    const fArm = fBody.arms.find((a) => a.ctor === 'False')?.body ?? fBody.dflt;
-    if (tArm?.k !== 'ret' || fArm?.k !== 'ret') return false;
-    const scrutN = fBody.scrut;
-    const allParamsUsed = fn.params.every((pr) => pr.name === scrutN || tArm.e.k !== 'bool' || fArm.e.k !== 'bool');
-    const isShortCircuit =
-      (tArm.e.k === 'bool' && fArm.e.k === 'bool' && tArm.e.v !== fArm.e.v) ||
-      (fArm.e.k === 'bool' && !fArm.e.v) ||
-      (tArm.e.k === 'bool' && tArm.e.v);
-    return allParamsUsed && isShortCircuit && fn.params.length <= 2;
+  const conds = collectCondInlineRules(p.fns, (fn, rule) => {
+    if (fn.ret.k !== 'bool' || fn.params.length > 2) return false;
+    if (rule.trueExpr.k === 'bool' && rule.falseExpr.k === 'bool') {
+      return fn.params.length === 1 && rule.trueExpr.v !== rule.falseExpr.v;
+    }
+    return rule.trueExpr.k === 'bool' || rule.falseExpr.k === 'bool';
   });
   setActiveGoRules({ conds, tagPreds, nullaryEqs });
   const needBits =

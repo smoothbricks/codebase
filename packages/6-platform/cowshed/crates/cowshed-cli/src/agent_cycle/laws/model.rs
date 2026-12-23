@@ -133,14 +133,11 @@ fn __ro_blockers_q<'a>(mut ts_33: &'a List<RT>, rest_34: Rc<List<u64>>) -> Rc<Li
                 let head_36: RT = *h__;
                 let tail_37: &'a List<RT> = &**t__;
                 let RT::RT(num_40, fenced_41) = head_36;
-                if fenced_41 {
-                    ts_33 = tail_37;
-                    continue;
-                } else {
+                if !(fenced_41) {
                     __trmc_acc.push(num_40);
-                    ts_33 = tail_37;
-                    continue;
                 }
+                ts_33 = tail_37;
+                continue;
             }
         }
     }
@@ -184,7 +181,7 @@ pub fn blockers(qs_5: Rc<List<RQ>>) -> Rc<List<u64>> {
 }
 
 pub fn not(a_62: bool) -> bool {
-    return if a_62 { false } else { true };
+    return !(a_62);
 }
 
 #[inline]

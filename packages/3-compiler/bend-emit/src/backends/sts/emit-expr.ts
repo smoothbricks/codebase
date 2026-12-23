@@ -468,6 +468,12 @@ export function stsExpr(e: Expr, ctx: StsEmitCtx): string {
         if (exp.trueExpr.k === 'bool' && exp.trueExpr.v) {
           return `(${cCode} || ${stsExpr(exp.falseExpr, fCtx)})`;
         }
+        if (exp.falseExpr.k === 'bool' && exp.falseExpr.v) {
+          return `((!${cCode}) || ${stsExpr(exp.trueExpr, tCtx)})`;
+        }
+        if (exp.trueExpr.k === 'bool' && !exp.trueExpr.v) {
+          return `((!${cCode}) && ${stsExpr(exp.falseExpr, fCtx)})`;
+        }
         return `(${cCode} ? ${stsExpr(exp.trueExpr, tCtx)} : ${stsExpr(exp.falseExpr, fCtx)})`;
       }
       return `${id(e.f)}(${e.args.map((a) => stsExpr(a, ctx)).join(', ')})`;

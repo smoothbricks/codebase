@@ -101,15 +101,11 @@ pub fn show_Bool(x: &bool) -> String {
 }
 
 pub fn and(a_14: bool, b_15: bool) -> bool {
-    return if a_14 { b_15 } else { false };
+    return (a_14) && (b_15);
 }
 
 pub fn eq_bool(a_18: bool, b_19: bool) -> bool {
-    return if a_18 {
-        b_19
-    } else {
-        if b_19 { false } else { true }
-    };
+    return if a_18 { b_19 } else { !(b_19) };
 }
 
 pub fn forces(a_21: DissentAction) -> bool {
@@ -166,11 +162,11 @@ pub fn is_normal(mode_37: Mode) -> bool {
 }
 
 pub fn or(a_44: bool, b_45: bool) -> bool {
-    return if a_44 { true } else { b_45 };
+    return (a_44) || (b_45);
 }
 
 pub fn not(a_47: bool) -> bool {
-    return if a_47 { false } else { true };
+    return !(a_47);
 }
 
 pub fn is_when_idle(intent_49: Intent) -> bool {

@@ -60,10 +60,31 @@ export function expandCondInlineCall(
   };
 }
 
-export function collectCondInlineRules(fns: readonly Fn[], allowFn?: (f: Fn) => boolean): Map<string, CondInlineRule> {
+export function collectCondInlineRules(
+  fns: readonly Fn[],
+  allowFn?: (f: Fn, rule: CondInlineRule) => boolean,
+): Map<string, CondInlineRule> {
   const out = new Map<string, CondInlineRule>();
+  const tryEnroll = (f: Fn, scrutIdx: number, trueExpr: Expr, falseExpr: Expr): boolean => {
+    const scrutParam = f.params[scrutIdx];
+    if (scrutParam === undefined) return false;
+    if (countRawVarUsesExpr(trueExpr, scrutParam.name) > 0 || countRawVarUsesExpr(falseExpr, scrutParam.name) > 0) {
+      return false;
+    }
+    const linearInOtherParams = f.params.every(
+      (param, idx) =>
+        idx === scrutIdx ||
+        countRawVarUsesExpr(trueExpr, param.name) + countRawVarUsesExpr(falseExpr, param.name) === 1,
+    );
+    if (!linearInOtherParams) return false;
+    const rule: CondInlineRule = { params: f.params, scrutIdx, trueExpr, falseExpr };
+    if (allowFn !== undefined && !allowFn(f, rule)) return false;
+    out.set(f.name, rule);
+    return true;
+  };
+
   for (const f of fns) {
-    if (f.recursive || (allowFn !== undefined && !allowFn(f))) continue;
+    if (f.recursive) continue;
     if (f.body.k !== 'match' || f.body.ty.k !== 'bool' || !isExhaustiveBoolMatch(f.body)) continue;
     const matchStmt = f.body;
     const scrutIdx = f.params.findIndex((param) => param.name === matchStmt.scrut && param.ty.k === 'bool');
@@ -71,18 +92,21 @@ export function collectCondInlineRules(fns: readonly Fn[], allowFn?: (f: Fn) => 
     const trueArm = matchStmt.arms.find((a) => a.ctor === 'True')?.body ?? matchStmt.dflt;
     const falseArm = matchStmt.arms.find((a) => a.ctor === 'False')?.body ?? matchStmt.dflt;
     if (trueArm === null || falseArm === null || trueArm.k !== 'ret' || falseArm.k !== 'ret') continue;
-    const trueExpr = trueArm.e;
-    const falseExpr = falseArm.e;
-    if (countRawVarUsesExpr(trueExpr, matchStmt.scrut) > 0 || countRawVarUsesExpr(falseExpr, matchStmt.scrut) > 0) {
-      continue;
+    tryEnroll(f, scrutIdx, trueArm.e, falseArm.e);
+  }
+
+  let changed = true;
+  while (changed) {
+    changed = false;
+    for (const f of fns) {
+      if (f.recursive || out.has(f.name) || f.body.k !== 'ret') continue;
+      const exp = expandCondInlineCall(f.body.e, out);
+      if (exp === null || exp.cond.k !== 'var') continue;
+      const condName = exp.cond.n;
+      const scrutIdx = f.params.findIndex((param) => param.name === condName && param.ty.k === 'bool');
+      if (scrutIdx < 0) continue;
+      if (tryEnroll(f, scrutIdx, exp.trueExpr, exp.falseExpr)) changed = true;
     }
-    const linearInOtherParams = f.params.every(
-      (param, idx) =>
-        idx === scrutIdx ||
-        countRawVarUsesExpr(trueExpr, param.name) + countRawVarUsesExpr(falseExpr, param.name) === 1,
-    );
-    if (!linearInOtherParams) continue;
-    out.set(f.name, { params: f.params, scrutIdx, trueExpr, falseExpr });
   }
   return out;
 }

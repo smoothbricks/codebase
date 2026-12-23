@@ -302,11 +302,11 @@ pub fn show_ListListNat(x: &Rc<List<Rc<List<u64>>>>) -> String {
 }
 
 pub fn not(a_88: bool) -> bool {
-    return if a_88 { false } else { true };
+    return !(a_88);
 }
 
 pub fn and(a_101: bool, b_102: bool) -> bool {
-    return if a_101 { b_102 } else { false };
+    return (a_101) && (b_102);
 }
 
 #[inline]
@@ -559,7 +559,7 @@ pub fn orphan(r_173: R) -> Step {
 }
 
 pub fn or(a_288: bool, b_289: bool) -> bool {
-    return if a_288 { true } else { b_289 };
+    return (a_288) || (b_289);
 }
 
 pub fn names(o_304: Owner, c_305: u64) -> bool {
@@ -577,7 +577,7 @@ pub fn off(p_350: Owner) -> bool {
 }
 
 pub fn apple_wrong(a_308: bool, p_309: Owner) -> bool {
-    return if a_308 { (!off(p_309)) } else { false };
+    return (a_308) && (!off(p_309));
 }
 
 pub fn wrong(

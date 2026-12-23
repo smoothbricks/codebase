@@ -255,7 +255,7 @@ pub fn show_ListOp(x: &Rc<List<Op>>) -> String {
 }
 
 pub fn and(a_31: bool, b_32: bool) -> bool {
-    return if a_31 { b_32 } else { false };
+    return (a_31) && (b_32);
 }
 
 #[inline]
@@ -294,7 +294,7 @@ pub fn counter(s_20: St) -> u64 {
 }
 
 pub fn not(a_377: bool) -> bool {
-    return if a_377 { false } else { true };
+    return !(a_377);
 }
 
 #[inline]
@@ -341,11 +341,7 @@ fn __ro_turn_ok_b<'a>(q_2: &'a List<E>) -> bool {
             let tail_52: &'a List<E> = &**t__;
             let E::E(_f0__, _f1__, _f2__, _f3__, f4__, _f5__, _f6__) = head_51;
             let __rp_1_4: bool = *f4__;
-            return if __rp_1_4 {
-                __ro_waiters_b(tail_52)
-            } else {
-                false
-            };
+            return (__rp_1_4) && (__ro_waiters_b(tail_52));
         }
     }
 }
@@ -444,7 +440,7 @@ pub fn push_p(xs_607: Rc<List<P>>, x_608: P) -> Rc<List<P>> {
 }
 
 pub fn or(a_506: bool, b_507: bool) -> bool {
-    return if a_506 { true } else { b_507 };
+    return (a_506) || (b_507);
 }
 
 #[inline]
@@ -494,11 +490,11 @@ pub fn mem(x_656: u64, xs_657: Rc<List<u64>>) -> bool {
 }
 
 pub fn asking(a_915: bool, h_916: bool) -> bool {
-    return if h_916 { a_915 } else { false };
+    return (h_916) && (a_915);
 }
 
 pub fn mine_if(a_661: bool, h_662: bool, s_663: bool) -> bool {
-    return if s_663 { (h_662 && a_661) } else { false };
+    return (s_663) && (h_662 && a_661);
 }
 
 #[inline]
@@ -508,11 +504,8 @@ fn __ro_within<'a>(x_510: u64, e_511: &'a E) -> bool {
     let asker_647: bool = *f2__;
     let held_649: bool = *f4__;
     let fenced_651: bool = *f6__;
-    if fenced_651 {
-        return false;
-    } else {
-        return (__ro_mem(x_510, &**bound_648) || ((x_510 == pid_646) && (held_649 && asker_647)));
-    }
+    return (!(fenced_651))
+        && (__ro_mem(x_510, &**bound_648) || ((x_510 == pid_646) && (held_649 && asker_647)));
 }
 pub fn within(x_510: u64, e_511: E) -> bool {
     __ro_within(x_510, &e_511)
@@ -581,14 +574,11 @@ fn __ro_remove<'a>(x_791: u64, mut xs_792: &'a List<u64>) -> Rc<List<u64>> {
             List::Con(h__, t__) => {
                 let head_945: u64 = *h__;
                 let tail_946: &'a List<u64> = &**t__;
-                if (x_791 == head_945) {
-                    xs_792 = tail_946;
-                    continue;
-                } else {
+                if !(x_791 == head_945) {
                     __trmc_acc.push(head_945);
-                    xs_792 = tail_946;
-                    continue;
                 }
+                xs_792 = tail_946;
+                continue;
             }
         }
     }
@@ -798,7 +788,7 @@ fn __ro_ticket_fenced<'a>(e_559: &'a E) -> bool {
     let E::E(_f0__, _f1__, f2__, _f3__, _f4__, _f5__, f6__) = e_559;
     let asker_726: bool = *f2__;
     let fenced_730: bool = *f6__;
-    return if asker_726 { fenced_730 } else { true };
+    return (!(asker_726)) || (fenced_730);
 }
 pub fn ticket_fenced(e_559: E) -> bool {
     __ro_ticket_fenced(&e_559)
@@ -855,11 +845,7 @@ pub fn drop_if(e_734: E, t_735: Rc<List<E>>, b_736: bool) -> Rc<List<E>> {
 fn __ro_done<'a>(e_738: &'a E) -> bool {
     let E::E(_f0__, _f1__, f2__, bound_940, _f4__, _f5__, _f6__) = e_738;
     let asker_939: bool = *f2__;
-    return if asker_939 {
-        false
-    } else {
-        __ro_is_nil(&**bound_940)
-    };
+    return (!(asker_939)) && (__ro_is_nil(&**bound_940));
 }
 pub fn done(e_738: E) -> bool {
     __ro_done(&e_738)

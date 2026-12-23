@@ -325,7 +325,7 @@ pub fn wire_class(w_63: Wire) -> Cls {
 }
 
 pub fn or(a_81: bool, b_82: bool) -> bool {
-    return if a_81 { true } else { b_82 };
+    return (a_81) || (b_82);
 }
 
 #[inline]
@@ -353,11 +353,8 @@ pub fn mem(x_85: u64, xs_86: Rc<List<u64>>) -> bool {
 #[inline]
 fn __ro_held<'a>(i_50: u64, h_51: &'a Hold) -> bool {
     let Hold::Hold(hn_76, hi_77, hl_78) = h_51;
-    if (__ro_mem(i_50, &**hn_76)) || (__ro_mem(i_50, &**hi_77)) {
-        return true;
-    } else {
-        return __ro_mem(i_50, &**hl_78);
-    }
+    return ((__ro_mem(i_50, &**hn_76)) || (__ro_mem(i_50, &**hi_77)))
+        || (__ro_mem(i_50, &**hl_78));
 }
 pub fn held(i_50: u64, h_51: Hold) -> bool {
     __ro_held(i_50, &h_51)
@@ -384,14 +381,11 @@ fn __ro_drop_id<'a>(x_130: u64, mut q_131: &'a List<U>) -> Rc<List<U>> {
                 let head_323: U = *h__;
                 let tail_324: &'a List<U> = &**t__;
                 let U::U(__rp_1_0, _f1__, _f2__, _f3__, _f4__, _f5__, _f6__, _f7__) = head_323;
-                if (x_130 == __rp_1_0) {
-                    q_131 = tail_324;
-                    continue;
-                } else {
+                if !(x_130 == __rp_1_0) {
                     __trmc_acc.push(head_323);
-                    q_131 = tail_324;
-                    continue;
                 }
+                q_131 = tail_324;
+                continue;
             }
         }
     }
@@ -415,14 +409,11 @@ fn __ro_remove<'a>(x_134: u64, mut xs_135: &'a List<u64>) -> Rc<List<u64>> {
             List::Con(h__, t__) => {
                 let head_515: u64 = *h__;
                 let tail_516: &'a List<u64> = &**t__;
-                if (x_134 == head_515) {
-                    xs_135 = tail_516;
-                    continue;
-                } else {
+                if !(x_134 == head_515) {
                     __trmc_acc.push(head_515);
-                    xs_135 = tail_516;
-                    continue;
                 }
+                xs_135 = tail_516;
+                continue;
             }
         }
     }
@@ -457,11 +448,11 @@ pub fn done(id_56: u64, s_57: St) -> St {
 }
 
 pub fn not(a_143: bool) -> bool {
-    return if a_143 { false } else { true };
+    return !(a_143);
 }
 
 pub fn and(a_275: bool, b_276: bool) -> bool {
-    return if a_275 { b_276 } else { false };
+    return (a_275) && (b_276);
 }
 
 #[inline]
@@ -476,7 +467,7 @@ pub fn is_nil(xs_148: Rc<List<u64>>) -> bool {
 }
 
 pub fn free1(flag_848: bool, h_849: Rc<List<u64>>) -> bool {
-    return if flag_848 { __ro_is_nil(&*h_849) } else { true };
+    return (!(flag_848)) || (__ro_is_nil(&*h_849));
 }
 
 #[inline]
@@ -484,9 +475,8 @@ fn __ro_fits<'a>(u_580: U, h_581: &'a Hold) -> bool {
     let U::U(_f0__, _f1__, _f2__, _f3__, _f4__, ls_829, _f6__, _f7__) = u_580;
     let Ls::Ls(cn_835, im_836, ld_837) = ls_829;
     let Hold::Hold(hn_841, hi_842, hl_843) = h_581;
-    return ((if cn_835 { __ro_is_nil(&**hn_841) } else { true })
-        && ((if im_836 { __ro_is_nil(&**hi_842) } else { true })
-            && (if ld_837 { __ro_is_nil(&**hl_843) } else { true })));
+    return (((!cn_835) || __ro_is_nil(&**hn_841))
+        && (((!im_836) || __ro_is_nil(&**hi_842)) && ((!ld_837) || __ro_is_nil(&**hl_843))));
 }
 pub fn fits(u_580: U, h_581: Hold) -> bool {
     __ro_fits(u_580, &h_581)
@@ -503,19 +493,10 @@ fn __ro_any_fits<'a>(mut q_379: &'a List<U>, h_380: &'a Hold) -> bool {
                 let U::U(_f0__, _f1__, _f2__, _f3__, _f4__, __rp_1_5, _f6__, _f7__) = head_574;
                 let Ls::Ls(cn_835_m2, im_836_m3, ld_837_m4) = __rp_1_5;
                 let Hold::Hold(hn_841_m5, hi_842_m6, hl_843_m7) = h_380;
-                if ((if cn_835_m2 {
-                    __ro_is_nil(&**hn_841_m5)
-                } else {
-                    true
-                }) && ((if im_836_m3 {
-                    __ro_is_nil(&**hi_842_m6)
-                } else {
-                    true
-                }) && (if ld_837_m4 {
-                    __ro_is_nil(&**hl_843_m7)
-                } else {
-                    true
-                }))) {
+                if (((!cn_835_m2) || __ro_is_nil(&**hn_841_m5))
+                    && (((!im_836_m3) || __ro_is_nil(&**hi_842_m6))
+                        && ((!ld_837_m4) || __ro_is_nil(&**hl_843_m7))))
+                {
                     return true;
                 } else {
                     q_379 = tail_575;
@@ -570,11 +551,7 @@ pub fn snoc(xs_805: Rc<List<u64>>, y_806: u64) -> Rc<List<u64>> {
 
 pub fn u_aged(now_444: u64, bound_445: u64, u_446: U) -> bool {
     let U::U(_f0__, _f1__, _f2__, _f3__, _f4__, _f5__, adm_1062, _f7__) = u_446;
-    return if (adm_1062 <= now_444) {
-        (bound_445 <= nat_sub(now_444, adm_1062))
-    } else {
-        false
-    };
+    return (adm_1062 <= now_444) && (bound_445 <= nat_sub(now_444, adm_1062));
 }
 
 pub fn u_land(u_448: U) -> bool {
@@ -753,26 +730,14 @@ fn __ro_pick<'a>(mut q_183: &'a List<U>, h_184: &'a Hold, now_185: u64, bound_18
                 let U::U(_f0__, _f1__, _f2__, _f3__, _f4__, __rp_1_5, _f6__, _f7__) = head_584;
                 let Ls::Ls(cn_835_m2, im_836_m3, ld_837_m4) = __rp_1_5;
                 let Hold::Hold(hn_841_m5, hi_842_m6, hl_843_m7) = h_184;
-                if ((if cn_835_m2 {
-                    __ro_is_nil(&**hn_841_m5)
-                } else {
-                    true
-                }) && ((if im_836_m3 {
-                    __ro_is_nil(&**hi_842_m6)
-                } else {
-                    true
-                }) && (if ld_837_m4 {
-                    __ro_is_nil(&**hl_843_m7)
-                } else {
-                    true
-                }))) {
+                if (((!cn_835_m2) || __ro_is_nil(&**hn_841_m5))
+                    && (((!im_836_m3) || __ro_is_nil(&**hi_842_m6))
+                        && ((!ld_837_m4) || __ro_is_nil(&**hl_843_m7))))
+                {
                     __rf_acc.push((now_185, bound_186, head_584));
-                    q_183 = tail_585;
-                    continue;
-                } else {
-                    q_183 = tail_585;
-                    continue;
                 }
+                q_183 = tail_585;
+                continue;
             }
         }
     }
@@ -1028,10 +993,9 @@ pub fn sf_sel(mut fuel_190: u64, mut s_191: St, mut p_192: Pick) -> bool {
                         __rp_2_5,
                         __rp_2_6,
                     ) = s_191;
-                    if af_f(
-                        u_aged(__rp_2_3, __rp_2_4, u_414),
-                        __ro_free_in(&*__rp_2_0, &__rp_2_2, __rp_2_3, __rp_2_4, Sel::SAged),
-                    ) {
+                    if (u_aged(__rp_2_3, __rp_2_4, u_414)
+                        || (!__ro_free_in(&*__rp_2_0, &__rp_2_2, __rp_2_3, __rp_2_4, Sel::SAged)))
+                    {
                         let U::U(
                             id_974_m0_m12,
                             _f1__,
@@ -1121,10 +1085,8 @@ fn __ro_aged_first_b<'a>(s_13: &'a St) -> bool {
     match __ms_0 {
         Pick::PNone => return true,
         Pick::PSome(u_462_m1) => {
-            return af_f(
-                u_aged(now_235, bound_236, u_462_m1),
-                __ro_free_in(&**q_232, hold_234, now_235, bound_236, Sel::SAged),
-            );
+            return (u_aged(now_235, bound_236, u_462_m1)
+                || (!__ro_free_in(&**q_232, hold_234, now_235, bound_236, Sel::SAged)));
         }
     }
 }

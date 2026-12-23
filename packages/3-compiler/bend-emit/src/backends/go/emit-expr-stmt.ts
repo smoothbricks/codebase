@@ -151,6 +151,12 @@ export function goExpr(e: Expr): string {
         if (exp.trueExpr.k === 'bool' && exp.trueExpr.v) {
           return `(${cCode} || ${goExpr(exp.falseExpr)})`;
         }
+        if (exp.falseExpr.k === 'bool' && exp.falseExpr.v) {
+          return `((!${cCode}) || ${goExpr(exp.trueExpr)})`;
+        }
+        if (exp.trueExpr.k === 'bool' && !exp.trueExpr.v) {
+          return `((!${cCode}) && ${goExpr(exp.falseExpr)})`;
+        }
       }
       return `${goName('Fn', e.f)}(${e.args.map(goExpr).join(', ')})`;
     }
