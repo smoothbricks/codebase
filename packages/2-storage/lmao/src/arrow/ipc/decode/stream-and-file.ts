@@ -1,4 +1,5 @@
-// Apache Arrow IPC v5 Stream, File, and Auto-Detecting Decoders with single-DataView reader reuse.
+// Apache Arrow IPC v5 Stream, File, and Auto-Detecting Decoders with single-DataView reader reuse,
+// reusable multi-batch projection plans, and zero-allocation Footer Block vector traversal.
 // Zero `node:*` imports.
 
 import type { Int32 } from '@smoothbricks/aspects';
@@ -29,9 +30,18 @@ import {
   MSG_HEADER_RECORD_BATCH,
   MSG_HEADER_SCHEMA,
 } from '../flatbuffers.js';
-import { type DecodedDict, decodeDictionaryBatch, decodeRecordBatch, decodeSchemaTable } from './schema-and-columns.js';
+import { type DecodedDict, decodeDictionaryBatch, decodeRecordBatchWithPlan } from './batch-decoder.js';
+import { type CompiledDecodePlan, compileDecodePlan, decodeSchemaTable } from './schema-decoder.js';
 
 const SHARED_READER = new FlatBufferReader();
+const TWO_POW_32 = 4_294_967_296;
+const SHARED_BLOCK: FileBlockEntry = { offset: 0, metaDataLength: 0, bodyLength: 0 };
+
+function readDvSafeInt64(dv: DataView, absPos: number): number {
+  const hi = dv.getInt32(absPos + 4, true);
+  const lo = dv.getUint32(absPos, true);
+  return hi === 0 ? lo : hi * TWO_POW_32 + lo;
+}
 
 function frameHeaderError(code: Int32, offset: number): ArrowIpcError {
   switch (code) {
@@ -67,6 +77,7 @@ export function decodeArrowIpcStream(
   const fb = SHARED_READER;
   let offset = startOffset | 0;
   let schema: ArrowSchema | null = null;
+  let plan: CompiledDecodePlan | null = null;
   const dictionaries = new Map<number, DecodedDict>();
   const batches: ArrowRecordBatch[] = [];
 
@@ -155,6 +166,7 @@ export function decodeArrowIpcStream(
       const schemaRes = decodeSchemaTable(fb, headerTable);
       if (!schemaRes.ok) return schemaRes;
       schema = schemaRes.value;
+      plan = compileDecodePlan(schema, options.includedColumns);
     } else if (headerType === MSG_HEADER_DICTIONARY_BATCH) {
       if (schema === null) {
         return arrowErr('INVALID_SCHEMA', `DictionaryBatch arrived before Schema at offset ${offset}`, offset);
@@ -162,10 +174,10 @@ export function decodeArrowIpcStream(
       const dictRes = decodeDictionaryBatch(fb, headerTable, body, dictionaries);
       if (!dictRes.ok) return dictRes;
     } else if (headerType === MSG_HEADER_RECORD_BATCH) {
-      if (schema === null) {
+      if (plan === null) {
         return arrowErr('INVALID_SCHEMA', `RecordBatch arrived before Schema at offset ${offset}`, offset);
       }
-      const rbRes = decodeRecordBatch(schema, fb, headerTable, body, dictionaries, options.includedColumns);
+      const rbRes = decodeRecordBatchWithPlan(plan, fb, headerTable, body, dictionaries);
       if (!rbRes.ok) return rbRes;
       batches.push(rbRes.value);
     } else {
@@ -185,6 +197,86 @@ export function decodeArrowIpcStream(
     bytesConsumed: offset,
     truncatedTail: false,
   });
+}
+
+function locateBlockVector(
+  fb: FlatBufferReader,
+  footerRoot: number,
+  footerStart: number,
+  fieldIdx: number,
+  dv: DataView,
+): { readonly absDataPos: number; readonly count: number; readonly err: ArrowIpcError | null } {
+  const vecPos = fb.getVectorDataPos(footerRoot, fieldIdx);
+  if (vecPos < 0) return { absDataPos: 0, count: 0, err: null };
+  const vecLen = fb.readUint32At(vecPos);
+  const dataPos = vecPos + 4;
+  if (dataPos + vecLen * 24 > fb.len) {
+    return {
+      absDataPos: 0,
+      count: 0,
+      err: { code: 'INVALID_FOOTER', message: 'Footer Block vector exceeds FlatBuffer bounds' },
+    };
+  }
+  const absDataPos = footerStart + dataPos;
+  for (let i = 0; i < vecLen; i += 1) {
+    const p = absDataPos + i * 24;
+    const off = readDvSafeInt64(dv, p);
+    const metaLen = dv.getInt32(p + 8, true);
+    const bodyLen = readDvSafeInt64(dv, p + 16);
+    if (off < 8 || metaLen < 8 || bodyLen < 0 || off + metaLen + bodyLen > footerStart) {
+      return {
+        absDataPos: 0,
+        count: 0,
+        err: {
+          code: 'BUFFER_OUT_OF_BOUNDS',
+          message: `Footer Block[${i}] out of bounds (off=${off}, meta=${metaLen}, body=${bodyLen})`,
+        },
+      };
+    }
+  }
+  return { absDataPos, count: vecLen, err: null };
+}
+
+function bindBlockIntoReader(
+  bytes: Uint8Array,
+  dv: DataView,
+  fb: FlatBufferReader,
+  block: FileBlockEntry,
+): { readonly headerType: number; readonly headerTable: number; readonly err: ArrowIpcError | null } {
+  const off = block.offset;
+  const cont = dv.getInt32(off, true);
+  const metaOff = cont === -1 ? off + 8 : off + 4;
+  const metaSize = cont === -1 ? dv.getInt32(off + 4, true) : cont;
+  if (metaSize <= 0 || metaOff + metaSize > off + block.metaDataLength) {
+    return {
+      headerType: 0,
+      headerTable: 0,
+      err: {
+        code: 'INVALID_FLATBUFFER',
+        message: `block metadata length ${metaSize} invalid at offset ${off}`,
+        offset: off,
+      },
+    };
+  }
+  fb.resetWindow(bytes, dv, metaOff, metaSize);
+  const root = fb.rootTable();
+  if (root === null) {
+    return {
+      headerType: 0,
+      headerTable: 0,
+      err: { code: 'INVALID_FLATBUFFER', message: `corrupt block Message FlatBuffer at offset ${off}`, offset: off },
+    };
+  }
+  const headerType = fb.getUint8(root, 1, 0);
+  const headerTable = fb.getTable(root, 2);
+  if (headerTable === null) {
+    return {
+      headerType: 0,
+      headerTable: 0,
+      err: { code: 'INVALID_FLATBUFFER', message: `block Message missing header table at offset ${off}`, offset: off },
+    };
+  }
+  return { headerType, headerTable, err: null };
 }
 
 /**
@@ -224,95 +316,57 @@ export function decodeArrowIpcFile<B extends Uint8Array>(
   if (!schemaRes.ok) return schemaRes;
   const schema = schemaRes.value;
 
-  const readBlockList = (fieldIdx: number): ArrowResult<FileBlockEntry[]> => {
-    const vecPos = fb.getVectorDataPos(footerRoot, fieldIdx);
-    if (vecPos < 0) return arrowOk([]);
-    const vecLen = fb.readUint32At(vecPos);
-    const dataPos = vecPos + 4;
-    if (dataPos + vecLen * 24 > fb.len) {
-      return arrowErr('INVALID_FOOTER', 'Footer Block vector exceeds FlatBuffer bounds');
-    }
-    const out: FileBlockEntry[] = [];
-    for (let i = 0; i < vecLen; i += 1) {
-      const p = dataPos + i * 24;
-      const off = fb.readSafeInt64At(p);
-      const metaLen = fb.readInt32At(p + 8);
-      const bodyLen = fb.readSafeInt64At(p + 16);
-      if (off < 8 || metaLen < 8 || bodyLen < 0 || off + metaLen + bodyLen > footerStart) {
-        return arrowErr(
-          'BUFFER_OUT_OF_BOUNDS',
-          `Footer Block[${i}] out of bounds (off=${off}, meta=${metaLen}, body=${bodyLen})`,
-        );
-      }
-      out.push({ offset: off, metaDataLength: metaLen, bodyLength: bodyLen });
-    }
-    return arrowOk(out);
-  };
+  const dictVec = locateBlockVector(fb, footerRoot, footerStart, 2, dv);
+  if (dictVec.err !== null) return { ok: false, error: dictVec.err };
+  const rbVec = locateBlockVector(fb, footerRoot, footerStart, 3, dv);
+  if (rbVec.err !== null) return { ok: false, error: rbVec.err };
 
-  const dictBlocksRes = readBlockList(2);
-  if (!dictBlocksRes.ok) return dictBlocksRes;
-  const rbBlocksRes = readBlockList(3);
-  if (!rbBlocksRes.ok) return rbBlocksRes;
-
+  const plan = compileDecodePlan(schema, options.includedColumns);
   const dictionaries = new Map<number, DecodedDict>();
   const batches: ArrowRecordBatch[] = [];
-
-  const bindBlockMessage = (
-    block: FileBlockEntry,
-  ): ArrowResult<{
-    readonly headerType: number;
-    readonly headerTable: number;
-    readonly body: Uint8Array;
-  }> => {
-    const off = block.offset;
-    const cont = dv.getInt32(off, true);
-    const metaOff = cont === -1 ? off + 8 : off + 4;
-    const metaSize = cont === -1 ? dv.getInt32(off + 4, true) : cont;
-    if (metaSize <= 0 || metaOff + metaSize > off + block.metaDataLength) {
-      return arrowErr('INVALID_FLATBUFFER', `block metadata length ${metaSize} invalid at offset ${off}`, off);
-    }
-    fb.resetWindow(bytes, dv, metaOff, metaSize);
-    const root = fb.rootTable();
-    if (root === null) {
-      return arrowErr('INVALID_FLATBUFFER', `corrupt block Message FlatBuffer at offset ${off}`, off);
-    }
-    const headerType = fb.getUint8(root, 1, 0);
-    const headerTable = fb.getTable(root, 2);
-    if (headerTable === null) {
-      return arrowErr('INVALID_FLATBUFFER', `block Message missing header table at offset ${off}`, off);
-    }
-    const bodyStart = off + block.metaDataLength;
-    const body = bytes.subarray(bodyStart, bodyStart + block.bodyLength);
-    return arrowOk({ headerType, headerTable, body });
+  const blk: { offset: number; metaDataLength: number; bodyLength: number } = {
+    offset: SHARED_BLOCK.offset,
+    metaDataLength: SHARED_BLOCK.metaDataLength,
+    bodyLength: SHARED_BLOCK.bodyLength,
   };
 
-  for (let i = 0; i < dictBlocksRes.value.length; i += 1) {
-    const blk = dictBlocksRes.value[i];
-    if (blk === undefined) continue;
-    const parsed = bindBlockMessage(blk);
-    if (!parsed.ok) return parsed;
-    if (parsed.value.headerType !== MSG_HEADER_DICTIONARY_BATCH) {
+  for (let i = 0; i < dictVec.count; i += 1) {
+    const p = dictVec.absDataPos + i * 24;
+    blk.offset = readDvSafeInt64(dv, p);
+    blk.metaDataLength = dv.getInt32(p + 8, true);
+    blk.bodyLength = readDvSafeInt64(dv, p + 16);
+    const bound = bindBlockIntoReader(bytes, dv, fb, blk);
+    if (bound.err !== null) return { ok: false, error: bound.err };
+    if (bound.headerType !== MSG_HEADER_DICTIONARY_BATCH) {
       return arrowErr('INVALID_FOOTER', `Footer dictionary block ${i} is not a DictionaryBatch`);
     }
-    const dRes = decodeDictionaryBatch(fb, parsed.value.headerTable, parsed.value.body, dictionaries);
+    const bodyStart = blk.offset + blk.metaDataLength;
+    const dRes = decodeDictionaryBatch(
+      fb,
+      bound.headerTable,
+      bytes.subarray(bodyStart, bodyStart + blk.bodyLength),
+      dictionaries,
+    );
     if (!dRes.ok) return dRes;
   }
 
-  for (let i = 0; i < rbBlocksRes.value.length; i += 1) {
-    const blk = rbBlocksRes.value[i];
-    if (blk === undefined) continue;
-    const parsed = bindBlockMessage(blk);
-    if (!parsed.ok) return parsed;
-    if (parsed.value.headerType !== MSG_HEADER_RECORD_BATCH) {
+  for (let i = 0; i < rbVec.count; i += 1) {
+    const p = rbVec.absDataPos + i * 24;
+    blk.offset = readDvSafeInt64(dv, p);
+    blk.metaDataLength = dv.getInt32(p + 8, true);
+    blk.bodyLength = readDvSafeInt64(dv, p + 16);
+    const bound = bindBlockIntoReader(bytes, dv, fb, blk);
+    if (bound.err !== null) return { ok: false, error: bound.err };
+    if (bound.headerType !== MSG_HEADER_RECORD_BATCH) {
       return arrowErr('INVALID_FOOTER', `Footer recordBatch block ${i} is not a RecordBatch`);
     }
-    const rbRes = decodeRecordBatch(
-      schema,
+    const bodyStart = blk.offset + blk.metaDataLength;
+    const rbRes = decodeRecordBatchWithPlan(
+      plan,
       fb,
-      parsed.value.headerTable,
-      parsed.value.body,
+      bound.headerTable,
+      bytes.subarray(bodyStart, bodyStart + blk.bodyLength),
       dictionaries,
-      options.includedColumns,
     );
     if (!rbRes.ok) return rbRes;
     batches.push(rbRes.value);

@@ -408,9 +408,9 @@ export class FlatBufferReader {
   /** Read signed little-endian int64 at relative FlatBuffer `pos` as IEEE-754 number without allocating a `BigInt`. */
   readSafeInt64At(pos: number): number {
     const abs = this.baseOffset + pos;
-    const lo = this.dv.getUint32(abs, true);
     const hi = this.dv.getInt32(abs + 4, true);
-    return hi * TWO_POW_32 + lo;
+    const lo = this.dv.getUint32(abs, true);
+    return hi === 0 ? lo : hi * TWO_POW_32 + lo;
   }
 
   getSafeInt64(tablePos: number, fieldIdx: number, def = 0): number {

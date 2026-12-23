@@ -1,5 +1,5 @@
-// Strictly monomorphic TypedArray dictionary-index bounds validators with O(1) range elision
-// and deferred validity-bit verification (scans concrete TypedArrays without nullish-coalescing branches).
+// Strictly monomorphic TypedArray dictionary-index bounds validators with O(1) range elision,
+// single-branch unsigned two's-complement range checks, and deferred validity-bit verification.
 // Zero `node:*` imports.
 
 function isRowValid(validity: Uint8Array | null, r: number): boolean {
@@ -65,9 +65,15 @@ export function checkInt8DictBounds(
   dictLen: number,
 ): number {
   if (length === 0) return -1;
+  if (dictLen <= 0) {
+    for (let r = 0; r < length; r += 1) {
+      if (isRowValid(validity, r)) return r;
+    }
+    return -1;
+  }
+  const dl = dictLen >>> 0;
   for (let r = 0; r < length; r += 1) {
-    const v = vals[r] | 0;
-    if ((v < 0 || v >= dictLen) && isRowValid(validity, r)) {
+    if ((vals[r] | 0) >>> 0 >= dl && isRowValid(validity, r)) {
       return r;
     }
   }
@@ -81,9 +87,15 @@ export function checkInt16DictBounds(
   dictLen: number,
 ): number {
   if (length === 0) return -1;
+  if (dictLen <= 0) {
+    for (let r = 0; r < length; r += 1) {
+      if (isRowValid(validity, r)) return r;
+    }
+    return -1;
+  }
+  const dl = dictLen >>> 0;
   for (let r = 0; r < length; r += 1) {
-    const v = vals[r] | 0;
-    if ((v < 0 || v >= dictLen) && isRowValid(validity, r)) {
+    if ((vals[r] | 0) >>> 0 >= dl && isRowValid(validity, r)) {
       return r;
     }
   }
@@ -97,9 +109,15 @@ export function checkInt32DictBounds(
   dictLen: number,
 ): number {
   if (length === 0) return -1;
+  if (dictLen <= 0) {
+    for (let r = 0; r < length; r += 1) {
+      if (isRowValid(validity, r)) return r;
+    }
+    return -1;
+  }
+  const dl = dictLen >>> 0;
   for (let r = 0; r < length; r += 1) {
-    const v = vals[r] | 0;
-    if ((v < 0 || v >= dictLen) && isRowValid(validity, r)) {
+    if ((vals[r] | 0) >>> 0 >= dl && isRowValid(validity, r)) {
       return r;
     }
   }
