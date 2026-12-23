@@ -34,6 +34,7 @@ export interface StsUsedHelpers {
 
 export interface StsEmitCtx {
   readonly isSts: boolean;
+  readonly hasMemoryContracts?: boolean;
   readonly natRepr: StsNatRepr;
   readonly nullaryAdts: ReadonlyMap<string, ReadonlyMap<string, number>>;
   readonly condRules: ReadonlyMap<string, StsCondInlineRule>;
@@ -41,6 +42,9 @@ export interface StsEmitCtx {
   readonly nullaryEqRules?: ReadonlyMap<string, NullaryAdtEqRule>;
   readonly u32VarMap: ReadonlyMap<string, string>;
   readonly knownU32Vars: ReadonlySet<string>;
+  readonly u32RetFns?: ReadonlySet<string>;
+  readonly mustReturnU32?: boolean;
+  readonly scalarRightFold?: boolean;
   readonly varMaxBounds: ReadonlyMap<string, number>;
   readonly letEnv: ReadonlyMap<string, Expr>;
   readonly boolCondEnv?: ReadonlyMap<string, Expr>;
@@ -63,7 +67,7 @@ export function stsTy(t: Ty, ctx: Pick<StsEmitCtx, 'natRepr' | 'isSts'>): string
   }
 }
 
-export function stsAmbientTypes(scriptcTypesImport: string, aspectsImport?: string): string {
+export function stsAmbientTypes(scriptcTypesImport: string, aspectsImport?: string, hasMemoryContracts = true): string {
   const aspectDecls =
     aspectsImport !== undefined
       ? `import type { AspectMarker, BoundedInt as _AspectsBoundedInt, CheckFree, NonEscaping as _AspectsNonEscaping, NonZero as _AspectsNonZero } from ${JSON.stringify(aspectsImport)};\n` +
@@ -76,9 +80,10 @@ export function stsAmbientTypes(scriptcTypesImport: string, aspectsImport?: stri
         'export type BoundedInt<Min extends number, Max extends number> = { readonly [ASPECT_BRAND]: { readonly BoundedInt: readonly [Min, Max] } };\n' +
         'export type NonZero = { readonly [ASPECT_BRAND]: { readonly NonZero: true } };\n' +
         'export type NonEscaping = { readonly [ASPECT_BRAND]: { readonly NonEscaping: true } };\n';
+  const scImports = hasMemoryContracts ? 'Acyclic, Immutable, Int32, NoThrow' : 'Int32, NoThrow';
   return (
-    `import type { Int32, NoThrow } from ${JSON.stringify(scriptcTypesImport)};\n` +
-    'export type { Int32, NoThrow };\n' +
+    `import type { ${scImports} } from ${JSON.stringify(scriptcTypesImport)};\n` +
+    `export type { ${scImports} };\n` +
     aspectDecls +
     'export type UInt32 = number & { readonly __uint32?: true };\n'
   );
@@ -87,6 +92,7 @@ export function stsAmbientTypes(scriptcTypesImport: string, aspectsImport?: stri
 export function stsNatHelpers(ops: ReadonlySet<NatBinOp | NatUnOp>, natRepr: StsNatRepr, isSts: boolean): string {
   const cf = isSts ? '/** @checkfree */\n' : '';
   const u32T = isSts ? 'UInt32' : 'number';
+  const i32Decl = isSts ? ': Int32' : '';
   const ret = (t: string): string => (isSts ? `NoThrow<CheckFree<${t}>>` : t);
   let o = '';
   if (natRepr === 'u32') {
@@ -98,11 +104,11 @@ export function stsNatHelpers(ops: ReadonlySet<NatBinOp | NatUnOp>, natRepr: Sts
     if (ops.has('tri'))
       o += `${cf}function ${rtId('nat_tri')}(a: ${u32T}): ${rU} { const x: ${u32T} = a >>> 0; return (((x & 1) === 0 ? Math.imul(x >>> 1, (x - 1) | 0) : Math.imul(x | 0, (x - 1) >>> 1)) >>> 0); }\n`;
     if (ops.has('sum_sq'))
-      o += `${cf}function ${rtId('nat_sum_sq')}(a: ${u32T}): ${rU} { const x: ${u32T} = a >>> 0; const t = (x & 1) === 0 ? Math.imul(x >>> 1, (x - 1) | 0) : Math.imul(x | 0, (x - 1) >>> 1); return Math.imul(Math.imul(t, ((x << 1) - 1) | 0), -1431655765) >>> 0; }\n`;
+      o += `${cf}function ${rtId('nat_sum_sq')}(a: ${u32T}): ${rU} { const x: ${u32T} = a >>> 0; const t${i32Decl} = (x & 1) === 0 ? Math.imul(x >>> 1, (x - 1) | 0) : Math.imul(x | 0, (x - 1) >>> 1); return Math.imul(Math.imul(t, ((x << 1) - 1) | 0), -1431655765) >>> 0; }\n`;
     if (ops.has('tetra'))
-      o += `${cf}function ${rtId('nat_tetra')}(a: ${u32T}): ${rU} { const x: ${u32T} = a >>> 0; const t = (x & 1) === 0 ? Math.imul(x >>> 1, (x - 1) | 0) : Math.imul(x | 0, (x - 1) >>> 1); return Math.imul(Math.imul(t, (x + 1) | 0), -1431655765) >>> 0; }\n`;
+      o += `${cf}function ${rtId('nat_tetra')}(a: ${u32T}): ${rU} { const x: ${u32T} = a >>> 0; const t${i32Decl} = (x & 1) === 0 ? Math.imul(x >>> 1, (x - 1) | 0) : Math.imul(x | 0, (x - 1) >>> 1); return Math.imul(Math.imul(t, (x + 1) | 0), -1431655765) >>> 0; }\n`;
     if (ops.has('prefix_xor'))
-      o += `${cf}function ${rtId('nat_prefix_xor')}(a: ${u32T}): ${rU} { const x: ${u32T} = a >>> 0; const r = x & 3; return (r === 0 ? 0 : r === 1 ? (x - 1) >>> 0 : r === 2 ? 1 : x) >>> 0; }\n`;
+      o += `${cf}function ${rtId('nat_prefix_xor')}(a: ${u32T}): ${rU} { const x: ${u32T} = a >>> 0; const r${i32Decl} = x & 3; return (r === 0 ? 0 : r === 1 ? (x - 1) >>> 0 : r === 2 ? 1 : x) >>> 0; }\n`;
     if (ops.has('sub'))
       o += `${cf}function ${rtId('nat_sub')}(a: ${u32T}, b: ${u32T}): ${rU} { const x = a >>> 0; const y = b >>> 0; return x > y ? ((x - y) >>> 0) : 0; }\n`;
     if (ops.has('mul'))

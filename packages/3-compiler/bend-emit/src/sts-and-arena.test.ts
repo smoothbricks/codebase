@@ -878,7 +878,7 @@ def div_const_nz(+x: U32) -> U32:
     expect(src).toContain('): NoThrow<CheckFree<UInt32>>');
     expect(src).not.toContain('Nat past 2^48');
     // Nullary enum Phase is unboxed to integer tags 0 | 1 | 2.
-    expect(src).toContain('export type Phase = (0 | 1 | 2) & Int32 & BoundedInt<0, 2>;');
+    expect(src).toContain('export type Phase = (0 | 1 | 2) & BoundedInt<0, 2>;');
     expect(src).toContain('switch (p_');
     expect(src).toContain('case 0:');
     expect(src).not.toContain('{ $: "Init" }');
@@ -899,6 +899,16 @@ def div_const_nz(+x: U32) -> U32:
     expect(stepPhase(2)).toBe(2);
     expect(divConst(64)).toBe(8);
     expect(divConstNz(63)).toBe(9);
+    const scriptc = findTool('scriptc');
+    if (scriptc !== null) {
+      const llPath = join(dir, 'fast_kernel.ll');
+      const sc = spawnSync(
+        scriptc,
+        ['build', stsPath, '--tier', 'static-only', '--strict', '--keep-exports', '--emit=llvm', '-o', llPath],
+        { encoding: 'utf8' },
+      );
+      expect(sc.status).toBe(0);
+    }
   });
 });
 

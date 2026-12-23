@@ -1,0 +1,126 @@
+// ADT/List constructor singletons and interprocedural inlined call emission for STS/TS modules.
+import { ctorInfoFor } from '../../../phases/frontend.js';
+import { type Expr, id, refuse, tyName } from '../../../phases/ir.js';
+import { expandStsInlineCall, refineStsBoundsForCond, type StsEmitCtx, stsTy } from '../../../phases/sts-analysis.js';
+import { tryCollapseStsContiguousEqChain } from '../u32-expr.js';
+
+function closedConstAtomTag(e: Expr): string | null {
+  if (e.k === 'nat' || e.k === 'u32' || e.k === 'bool' || e.k === 'nil') return e.k;
+  if (e.k === 'ctor') return e.args.length === 0 ? e.ctor : null;
+  return closedConstListTail(e);
+}
+
+function closedConstListTail(e: Expr): string | null {
+  let cur: Expr = e;
+  while (cur.k === 'cons') {
+    if (closedConstAtomTag(cur.h) === null) return null;
+    cur = cur.t;
+  }
+  return cur.k === 'nil' ? 'nil' : null;
+}
+
+export function stsEmitConsExpr(
+  e: Expr & { readonly k: 'cons' },
+  ctx: StsEmitCtx,
+  emitExpr: (x: Expr, c: StsEmitCtx) => string,
+): string {
+  const hCode = emitExpr(e.h, ctx);
+  const tCode = emitExpr(e.t, ctx);
+  const rhs = `{ $: "Con", head: ${hCode}, tail: ${tCode} }`;
+  if (ctx.used.constListSingletons !== undefined && closedConstListTail(e) !== null) {
+    const key = `${stsTy(e.el, ctx)}::${rhs}`;
+    let entry = ctx.used.constListSingletons.get(key);
+    if (entry === undefined) {
+      entry = { constName: `__L${ctx.used.constListSingletons.size}`, elTy: e.el, rhs };
+      ctx.used.constListSingletons.set(key, entry);
+    }
+    return entry.constName;
+  }
+  return rhs;
+}
+
+export function stsEmitCtorExpr(
+  e: Expr & { readonly k: 'ctor' },
+  ctx: StsEmitCtx,
+  emitExpr: (x: Expr, c: StsEmitCtx) => string,
+): string {
+  const an = tyName(e.ty);
+  const nullaryMap = ctx.nullaryAdts.get(an);
+  if (nullaryMap !== undefined) {
+    const tag = nullaryMap.get(e.ctor);
+    if (tag !== undefined) return `(${tag} as ${an})`;
+  }
+  const info = ctorInfoFor(e.ctor, e.ty);
+  if (info.fields.length === 0 && ctx.used.zeroCtorSingletons !== undefined) {
+    const key = `${an}::${e.ctor}`;
+    let entry = ctx.used.zeroCtorSingletons.get(key);
+    if (entry === undefined) {
+      entry = { constName: `__C_${an}_${id(e.ctor)}`, adtName: an, ctorName: e.ctor };
+      ctx.used.zeroCtorSingletons.set(key, entry);
+    }
+    return entry.constName;
+  }
+  return `{ $: "${e.ctor}"${info.fields.map((f, i) => `, ${f.name}: ${emitExpr(e.args[i] ?? refuse('missing field'), ctx)}`).join('')} }`;
+}
+
+export function stsEmitCallExpr(
+  e: Expr & { readonly k: 'call' },
+  ctx: StsEmitCtx,
+  emitExpr: (x: Expr, c: StsEmitCtx) => string,
+): string {
+  const eqRule = ctx.nullaryEqRules?.get(e.f);
+  if (eqRule !== undefined && e.args.length === 2) {
+    const lhsArg = e.args[eqRule.lhsIdx];
+    const rhsArg = e.args[eqRule.rhsIdx];
+    if (lhsArg !== undefined && rhsArg !== undefined) {
+      const lhs = emitExpr(lhsArg, ctx);
+      const rhs = emitExpr(rhsArg, ctx);
+      const op = eqRule.invert ? '!==' : '===';
+      return ctx.nullaryAdts.has(eqRule.adtName) ? `(${lhs} ${op} ${rhs})` : `((${lhs}).$ ${op} (${rhs}).$)`;
+    }
+  }
+  const tpRule = ctx.tagPredRules?.get(e.f);
+  if (tpRule !== undefined && e.args.length === 1 && e.args[0] !== undefined) {
+    const argCode = emitExpr(e.args[0], ctx);
+    const op = tpRule.invert ? '!==' : '===';
+    const nullaryMap = ctx.nullaryAdts.get(tpRule.adtName);
+    if (nullaryMap !== undefined) {
+      const tag = nullaryMap.get(tpRule.targetCtor);
+      if (tag !== undefined) return `(${argCode} ${op} (${tag} as ${tpRule.adtName}))`;
+    }
+    return `((${argCode}).$ ${op} ${JSON.stringify(tpRule.targetCtor)})`;
+  }
+  const rangeCollapsed = tryCollapseStsContiguousEqChain(e, ctx, emitExpr);
+  if (rangeCollapsed !== null) return rangeCollapsed;
+  const exp = expandStsInlineCall(e, ctx.condRules);
+  if (exp !== null) {
+    const cCode = emitExpr(exp.cond, ctx);
+    if (exp.trueExpr.k === 'bool' && exp.falseExpr.k === 'bool') {
+      if (!exp.trueExpr.v && exp.falseExpr.v) return `(!${cCode})`;
+      if (exp.trueExpr.v && !exp.falseExpr.v) return cCode;
+      return String(exp.trueExpr.v);
+    }
+    const tCtx: StsEmitCtx = {
+      ...ctx,
+      varMaxBounds: refineStsBoundsForCond(exp.cond, true, ctx.varMaxBounds, ctx.condRules),
+    };
+    const fCtx: StsEmitCtx = {
+      ...ctx,
+      varMaxBounds: refineStsBoundsForCond(exp.cond, false, ctx.varMaxBounds, ctx.condRules),
+    };
+    if (exp.falseExpr.k === 'bool' && !exp.falseExpr.v) {
+      return `(${cCode} && ${emitExpr(exp.trueExpr, tCtx)})`;
+    }
+    if (exp.trueExpr.k === 'bool' && exp.trueExpr.v) {
+      return `(${cCode} || ${emitExpr(exp.falseExpr, fCtx)})`;
+    }
+    if (exp.falseExpr.k === 'bool' && exp.falseExpr.v) {
+      return `((!${cCode}) || ${emitExpr(exp.trueExpr, tCtx)})`;
+    }
+    if (exp.trueExpr.k === 'bool' && !exp.trueExpr.v) {
+      return `((!${cCode}) && ${emitExpr(exp.falseExpr, fCtx)})`;
+    }
+    return `(${cCode} ? ${emitExpr(exp.trueExpr, tCtx)} : ${emitExpr(exp.falseExpr, fCtx)})`;
+  }
+  return `${id(e.f)}(${e.args.map((a) => emitExpr(a, ctx)).join(', ')})`;
+}

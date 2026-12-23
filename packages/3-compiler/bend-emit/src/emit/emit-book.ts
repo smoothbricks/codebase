@@ -476,6 +476,9 @@ export function emitBook(
         exportedNames: k.exported,
         natRepr: target.natRepr ?? 'f64',
         ...(target.scriptcTypesImport !== undefined ? { scriptcTypesImport: target.scriptcTypesImport } : {}),
+        ...(target.scriptcMemoryContracts !== undefined
+          ? { scriptcMemoryContracts: target.scriptcMemoryContracts }
+          : {}),
         ...(target.aspectsImport !== undefined ? { aspectsImport: target.aspectsImport } : {}),
       },
     );

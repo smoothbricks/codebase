@@ -494,7 +494,7 @@ def fold_self_law(xs, req, allow, scale, bias):
     );
     expect(goEm.source).toContain('type __rfFrame struct { a0 Type_Item }');
     expect(stsEm.source).toContain(
-      'type __Rf_fold_items = { readonly a0: Item; readonly prev: __Rf_fold_items | null }',
+      'type __Rf_fold_items = Acyclic<{ readonly a0: Item; readonly prev: __Rf_fold_items | null }>',
     );
 
     // Transitive `implies_b(req, allow)` expands inline inside `fold_items` to short-circuit `(!req) || allow`:

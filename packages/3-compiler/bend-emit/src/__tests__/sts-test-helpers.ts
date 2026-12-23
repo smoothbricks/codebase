@@ -13,7 +13,11 @@ export function withTempDir<T>(fn: (dir: string) => Promise<T>): Promise<T> {
     JSON.stringify({ name: '@scriptc/types', version: '0.0.0', types: 'index.d.ts' }),
     'utf8',
   );
-  writeFileSync(join(scTypesDir, 'index.d.ts'), 'export type Int32 = number;\nexport type NoThrow<T> = T;\n', 'utf8');
+  writeFileSync(
+    join(scTypesDir, 'index.d.ts'),
+    'export type Int32 = number;\nexport type NoThrow<T> = T;\nexport type Immutable<T> = T;\nexport type Acyclic<T extends object = object> = T;\n',
+    'utf8',
+  );
   return fn(dir).finally(() => rmSync(dir, { recursive: true, force: true }));
 }
 

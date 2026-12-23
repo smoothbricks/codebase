@@ -24,6 +24,7 @@ type Target =
       readonly kind: 'rust-module' | 'ts-module' | 'sts-module' | 'go-module';
       readonly natRepr?: 'u32' | 'u64' | 'f64';
       readonly scriptcTypesImport?: string;
+      readonly scriptcMemoryContracts?: boolean;
       readonly aspectsImport?: string;
       readonly modelName: string;
       readonly flags: readonly string[];

@@ -375,6 +375,7 @@ export function isGuaranteedStsU32Expr(root: Expr, ctx: StsEmitCtx): boolean {
       case 'u32un':
       case 'u32shift':
       case 'u32fromnat':
+      case 'booltonat':
         break;
       case 'u32tonat':
         if (cur.op !== 'to_nat') return false;
@@ -390,6 +391,7 @@ export function isGuaranteedStsU32Expr(root: Expr, ctx: StsEmitCtx): boolean {
         if (!ctx.u32VarMap.has(cur.n) && !ctx.knownU32Vars.has(cur.n)) return false;
         break;
       case 'call': {
+        if (ctx.u32RetFns?.has(cur.f) === true) break;
         const exp = expandStsInlineCall(cur, ctx.condRules);
         if (exp === null) return false;
         stack.push(exp.trueExpr, exp.falseExpr);

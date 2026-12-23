@@ -14,6 +14,33 @@ import {
   verifyNegativeCounterexample,
 } from './emit.js';
 
+function dtsExportsMemoryContracts(dtsPath: string): boolean {
+  try {
+    const raw = readFileSync(dtsPath, 'utf8');
+    return /\bAcyclic\b/.test(raw) && /\bImmutable\b/.test(raw);
+  } catch {
+    return true;
+  }
+}
+
+function resolveScriptcMemoryContracts(outPath: string, spec: string): boolean {
+  const dir = dirname(outPath);
+  if (spec.startsWith('./') || spec.startsWith('../')) {
+    const resolved = join(dir, spec);
+    return existsSync(resolved) ? dtsExportsMemoryContracts(resolved) : false;
+  }
+  let current = dir;
+  while (true) {
+    const cand = join(current, 'node_modules', '@scriptc', 'types', 'index.d.ts');
+    if (existsSync(cand)) {
+      return dtsExportsMemoryContracts(cand);
+    }
+    const parent = dirname(current);
+    if (parent === current) return true;
+    current = parent;
+  }
+}
+
 function resolveScriptcTypesImport(outPath: string): string {
   const dir = dirname(outPath);
   if (existsSync(join(dir, '@scriptc', 'types', 'index.d.ts'))) {
@@ -341,6 +368,10 @@ export async function run(argv: readonly string[]): Promise<void> {
             ...(moduleKind === 'sts-module' || moduleKind === 'ts-module'
               ? {
                   scriptcTypesImport: resolveScriptcTypesImport(modulePath),
+                  scriptcMemoryContracts: resolveScriptcMemoryContracts(
+                    modulePath,
+                    resolveScriptcTypesImport(modulePath),
+                  ),
                   ...(resolveAspectsImport(modulePath) !== undefined
                     ? { aspectsImport: resolveAspectsImport(modulePath) }
                     : {}),

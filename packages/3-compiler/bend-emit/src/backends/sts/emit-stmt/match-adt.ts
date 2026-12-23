@@ -1,0 +1,225 @@
+// ADT and List pattern-match emission with O(1) shape-tag `in` narrowing and bound-site UInt32 coercion.
+import { adtCtors } from '../../../phases/frontend.js';
+import {
+  analyzeAdtMatchCollapse,
+  type Arm,
+  children,
+  type Expr,
+  refuse,
+  type Stmt,
+  type TcoCtx,
+  tyName,
+} from '../../../phases/ir.js';
+import { expandStsInlineCall, type StsEmitCtx, type StsNatRepr, stsTy } from '../../../phases/sts-analysis.js';
+
+const OBJECT_PROTO_PROPS = new Set([
+  'constructor',
+  'toString',
+  'toLocaleString',
+  'valueOf',
+  'hasOwnProperty',
+  'isPrototypeOf',
+  'propertyIsEnumerable',
+  '__proto__',
+]);
+
+interface CtorShapeDesc {
+  readonly name: string;
+  readonly fields: readonly { readonly name: string }[];
+}
+
+function pickUniqueCtorField(primary: CtorShapeDesc, secondary: CtorShapeDesc): string | null {
+  const secSet = new Set(secondary.fields.map((f) => f.name));
+  for (const f of primary.fields) {
+    if (!secSet.has(f.name) && !OBJECT_PROTO_PROPS.has(f.name)) {
+      return f.name;
+    }
+  }
+  return null;
+}
+
+/**
+ * Computes the maximum number of UInt32 (`>>> 0`) coercions that `varName` would undergo along
+ * any single execution path through `s` if not pre-coerced.
+ * - For non-loop destructured bindings, hoisting `>>> 0` is strictly profitable when `maxPathCoercions >= 2`
+ *   (avoiding eager coercion on branches that merely forward `varName` untouched!).
+ * - For loop parameters, hoisting `param = param >>> 0` before `tail: for (;;)` is profitable whenever
+ *   `maxPathCoercions >= 1` (hoisting N in-loop coercions out to 1 entry coercion).
+ */
+export function maxPathU32Coercions(
+  s: Stmt,
+  varName: string,
+  natRepr: StsNatRepr,
+  condRules: StsEmitCtx['condRules'],
+): number {
+  const exprCoercions = (e: Expr, inU32Op: boolean): number => {
+    const inlined = expandStsInlineCall(e, condRules);
+    if (inlined !== null) {
+      return (
+        exprCoercions(inlined.cond, false) +
+        Math.max(exprCoercions(inlined.trueExpr, inU32Op), exprCoercions(inlined.falseExpr, inU32Op))
+      );
+    }
+    if (e.k === 'var') {
+      return e.n === varName && inU32Op ? 1 : 0;
+    }
+    const dupTernary =
+      (e.k === 'natbin' && natRepr === 'u32' && (e.op === 'min' || e.op === 'max' || e.op === 'sub')) ||
+      (e.k === 'u32bin' && (e.op === 'min' || e.op === 'max'));
+    if (dupTernary) {
+      return exprCoercions(e.a, true) * 2 + exprCoercions(e.b, true) * 2;
+    }
+    const childInU32 =
+      e.k === 'u32bin' ||
+      e.k === 'u32un' ||
+      e.k === 'u32shift' ||
+      (e.k === 'u32tonat' && e.op === 'to_nat') ||
+      e.k === 'u32fromnat' ||
+      (e.k === 'cmp' && (e.ty === 'u32' || natRepr === 'u32')) ||
+      ((e.k === 'natbin' || e.k === 'natun') && natRepr === 'u32');
+    let sum = 0;
+    for (const ch of children(e)) sum += exprCoercions(ch, childInU32);
+    return sum;
+  };
+  const stmtCoercions = (st: Stmt): number => {
+    switch (st.k) {
+      case 'ret':
+        return exprCoercions(st.e, false);
+      case 'let':
+        return exprCoercions(st.e, false) + (st.n === varName ? 0 : stmtCoercions(st.body));
+      case 'unreachable':
+        return 0;
+      case 'match': {
+        let scrutCost = 0;
+        if (st.scrut === varName && st.ty.k === 'nat' && natRepr === 'u32') {
+          for (const a of st.arms) {
+            if (a.ctor === 'Succ' && a.binds[0] !== undefined) {
+              scrutCost = 1;
+              break;
+            }
+          }
+        }
+        let maxArm = st.dflt !== null ? stmtCoercions(st.dflt) : 0;
+        for (const a of st.arms) {
+          if (!a.binds.some((b) => b.n === varName)) {
+            const c = stmtCoercions(a.body);
+            if (c > maxArm) maxArm = c;
+          }
+        }
+        return scrutCost + maxArm;
+      }
+    }
+  };
+  return stmtCoercions(s);
+}
+
+export function stsEmitAdtOrListMatch(
+  s: Stmt & { readonly k: 'match' },
+  scrutExpr: string,
+  ind: string,
+  tco: TcoCtx | null,
+  ctx: StsEmitCtx,
+  emitStmt: (st: Stmt, indent: string, tcoCtx: TcoCtx | null, emitCtx: StsEmitCtx) => string,
+): string {
+  const t = s.ty;
+  const armMap = new Map<string, Arm>(s.arms.map((a) => [a.ctor, a]));
+  const emitArmBody = (a: Arm | undefined, ind2: string, armCtx: StsEmitCtx): string =>
+    a !== undefined
+      ? emitStmt(a.body, ind2, tco, armCtx)
+      : s.dflt !== null
+        ? emitStmt(s.dflt, ind2, tco, armCtx)
+        : `${ind2}throw new Error("unreachable");\n`;
+
+  if (t.k === 'adt') {
+    const nullaryMap = ctx.nullaryAdts.get(tyName(t));
+    if (nullaryMap !== undefined) {
+      const ctors = adtCtors(t);
+      const collapse = analyzeAdtMatchCollapse(s, ctors);
+      let out = `${ind}switch (${scrutExpr}) {\n`;
+      if (collapse !== null) {
+        for (const c of collapse.explicitCtors) {
+          const tag = nullaryMap.get(c.name) ?? 0;
+          out += `${ind}  case ${tag}: {\n${emitArmBody(armMap.get(c.name), `${ind}    `, ctx)}${ind}  }\n`;
+        }
+        out += `${ind}  default: {\n${emitStmt(collapse.majorityStmt, `${ind}    `, tco, ctx)}${ind}  }\n`;
+        return `${out}${ind}}\n`;
+      }
+      ctors.forEach((c, ci) => {
+        const tag = nullaryMap.get(c.name) ?? 0;
+        const label = ci === ctors.length - 1 ? 'default' : `case ${tag}`;
+        out += `${ind}  ${label}: {\n${emitArmBody(armMap.get(c.name), `${ind}    `, ctx)}${ind}  }\n`;
+      });
+      return `${out}${ind}}\n`;
+    }
+  }
+
+  const ctors: readonly CtorShapeDesc[] =
+    t.k === 'adt'
+      ? adtCtors(t)
+      : [
+          { name: 'Nil', fields: [] },
+          { name: 'Con', fields: [{ name: 'head' }, { name: 'tail' }] },
+        ];
+
+  const emitCtorDestructuredArm = (c: CtorShapeDesc, a: Arm | undefined, armInd: string): string => {
+    const coercedBinds = new Set<string>();
+    if (a !== undefined) {
+      for (const b of a.binds) {
+        const isU32Bind = b.ty.k === 'u32' || (b.ty.k === 'nat' && ctx.natRepr === 'u32');
+        if (isU32Bind && maxPathU32Coercions(a.body, b.n, ctx.natRepr, ctx.condRules) >= 2) {
+          coercedBinds.add(b.n);
+        }
+      }
+    }
+    const armCtx: StsEmitCtx =
+      coercedBinds.size > 0 ? { ...ctx, knownU32Vars: new Set([...ctx.knownU32Vars, ...coercedBinds]) } : ctx;
+    const bodyCode = emitArmBody(a, armInd, armCtx);
+    let bindsOut = '';
+    a?.binds.forEach((b, i) => {
+      if (new RegExp(`\\b${b.n}\\b`).test(bodyCode)) {
+        const fname = c.fields[i]?.name ?? refuse('field');
+        const rhs = coercedBinds.has(b.n) ? `(${scrutExpr}.${fname} >>> 0)` : `${scrutExpr}.${fname}`;
+        bindsOut += `${armInd}const ${b.n}: ${stsTy(b.ty, ctx)} = ${rhs};\n`;
+      }
+    });
+    return `${bindsOut}${bodyCode}`;
+  };
+
+  const [onlyCtor] = ctors;
+  if (ctors.length === 1 && onlyCtor !== undefined) {
+    return emitCtorDestructuredArm(onlyCtor, armMap.get(onlyCtor.name), ind);
+  }
+
+  const isExhaustive = s.dflt !== null || ctors.every((c) => armMap.has(c.name));
+  const [c0, c1] = ctors;
+  if (ctx.isSts && isExhaustive && ctors.length === 2 && c0 !== undefined && c1 !== undefined) {
+    const prop1 = pickUniqueCtorField(c1, c0);
+    if (prop1 !== null) {
+      const thenCode = emitCtorDestructuredArm(c1, armMap.get(c1.name), `${ind}  `);
+      const elseCode = emitCtorDestructuredArm(c0, armMap.get(c0.name), `${ind}  `);
+      return `${ind}if (${JSON.stringify(prop1)} in ${scrutExpr}) {\n${thenCode}${ind}} else {\n${elseCode}${ind}}\n`;
+    }
+    const prop0 = pickUniqueCtorField(c0, c1);
+    if (prop0 !== null) {
+      const thenCode = emitCtorDestructuredArm(c0, armMap.get(c0.name), `${ind}  `);
+      const elseCode = emitCtorDestructuredArm(c1, armMap.get(c1.name), `${ind}  `);
+      return `${ind}if (${JSON.stringify(prop0)} in ${scrutExpr}) {\n${thenCode}${ind}} else {\n${elseCode}${ind}}\n`;
+    }
+  }
+
+  const collapse = t.k === 'adt' ? analyzeAdtMatchCollapse(s, ctors) : null;
+  const iterCtors = collapse !== null ? collapse.explicitCtors : ctors;
+  const useFinalDefault = ctx.isSts && collapse === null && isExhaustive && iterCtors.length >= 2;
+  let out = `${ind}switch (${scrutExpr}.$) {\n`;
+  iterCtors.forEach((c, ci) => {
+    const a = armMap.get(c.name);
+    const label = useFinalDefault && ci === iterCtors.length - 1 ? 'default' : `case "${c.name}"`;
+    out += `${ind}  ${label}: {\n`;
+    out += emitCtorDestructuredArm(c, a, `${ind}    `);
+    out += `${ind}  }\n`;
+  });
+  if (collapse !== null) {
+    out += `${ind}  default: {\n${emitStmt(collapse.majorityStmt, `${ind}    `, tco, ctx)}${ind}  }\n`;
+  }
+  return `${out}${ind}}\n`;
+}

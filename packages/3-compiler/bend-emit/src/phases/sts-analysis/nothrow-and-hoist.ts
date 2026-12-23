@@ -1,6 +1,8 @@
 // Pure scalar helper inlining, ternary operand hoisting, and path-sensitive NoThrow fixed-point analysis.
 import { simplifyLinearNatExpr } from '../canonical-superopt.js';
+import { adtCtors } from '../frontend.js';
 import {
+  analyzeAdtMatchCollapse,
   children,
   countRawVarUsesExpr,
   type Expr,
@@ -8,6 +10,7 @@ import {
   MAX_SAFE_NAT,
   NAT,
   type Stmt,
+  stmtReadsVar,
   substExpr,
   type Ty,
   tyName,
@@ -193,8 +196,39 @@ export function initialFnVarBounds(f: Fn): Map<string, number> {
   return bounds;
 }
 
-export function isHeapAdtTy(t: Ty, nullaryAdts: ReadonlyMap<string, ReadonlyMap<string, number>>): boolean {
-  return t.k === 'list' || (t.k === 'adt' && !nullaryAdts.has(tyName(t)));
+function isStsMatchExhaustive(
+  s: Stmt & { readonly k: 'match' },
+  nullaryAdts: ReadonlyMap<string, ReadonlyMap<string, number>>,
+): boolean {
+  const covered = new Set(s.arms.map((a) => a.ctor));
+  switch (s.ty.k) {
+    case 'nat':
+      return s.dflt !== null || (covered.has('Zero') && covered.has('Succ'));
+    case 'bool':
+      return s.dflt !== null || (covered.has('True') && covered.has('False'));
+    case 'list':
+      return s.dflt !== null || (covered.has('Nil') && covered.has('Con'));
+    case 'adt': {
+      const ctors = adtCtors(s.ty);
+      if (ctors[0] === undefined) return false;
+      if (!nullaryAdts.has(tyName(s.ty)) && ctors.length >= 3) {
+        // Check if multi-arm default collapse or explicit dflt re-passes narrowed sub-union scrutinee
+        const collapse = analyzeAdtMatchCollapse(s, ctors);
+        if (collapse !== null && stmtReadsVar(collapse.majorityStmt, s.scrut)) return false;
+        if (
+          collapse === null &&
+          s.dflt !== null &&
+          ctors.filter((c) => !covered.has(c.name)).length >= 2 &&
+          stmtReadsVar(s.dflt, s.scrut)
+        ) {
+          return false;
+        }
+      }
+      return s.dflt !== null || ctors.every((c) => covered.has(c.name));
+    }
+    case 'u32':
+      return false;
+  }
 }
 
 export function computeNoThrowFns(
@@ -284,6 +318,22 @@ export function computeNoThrowFns(
             );
           }
         }
+        if (fnItem.rightFold !== undefined) {
+          const step = matchRightFoldStep(s.e, fnItem.name, fnItem.rightFold);
+          if (step !== null) {
+            return (
+              step.capturedExprs.some((ce) => mayThrowExpr(ce, current, varBounds)) ||
+              step.selfArgs.some((a) => mayThrowExpr(a, current, varBounds))
+            );
+          }
+        }
+        if (
+          fnItem.recordTrmc !== undefined &&
+          natRepr !== 'u32' &&
+          fnItem.recordTrmc.addFields.some((af) => af.scalarKind === 'nat')
+        ) {
+          return true;
+        }
         return mayThrowExpr(s.e, current, varBounds);
       }
       case 'let': {
@@ -307,6 +357,7 @@ export function computeNoThrowFns(
         return mayThrowStmt(s.body, current, fnItem, isLoop, nextBounds, nextCondEnv);
       }
       case 'match': {
+        if (!isStsMatchExhaustive(s, nullaryAdts)) return true;
         if (s.ty.k === 'bool') {
           const condExpr = boolCondEnv.get(s.scrut);
           const tBounds =
@@ -352,9 +403,28 @@ export function computeNoThrowFns(
     changed = false;
     for (const f of fns) {
       if (noThrow.has(f.name)) continue;
-      const isLoop = f.tailRecursive || f.trmc === true || f.recordTrmc !== undefined || f.optionTrmc !== undefined;
+      const isLoop =
+        f.tailRecursive ||
+        f.trmc === true ||
+        f.recordTrmc !== undefined ||
+        f.optionTrmc !== undefined ||
+        f.rightFold !== undefined;
       if (f.recursive && !isLoop) continue;
-      if (f.params.some((p) => isHeapAdtTy(p.ty, nullaryAdts))) continue;
+      if (f.rightFold !== undefined) {
+        if (f.rightFold.k === 'call' && !noThrow.has(f.rightFold.stepFn)) continue;
+        if (
+          f.rightFold.k === 'bin' &&
+          f.rightFold.binKind === 'natbin' &&
+          natRepr !== 'u32' &&
+          (f.rightFold.op === 'add' ||
+            f.rightFold.op === 'mul' ||
+            f.rightFold.op === 'shl' ||
+            f.rightFold.op === 'pow' ||
+            f.rightFold.op === 'geom')
+        ) {
+          continue;
+        }
+      }
       if (!mayThrowStmt(f.body, noThrow, f, isLoop, initialFnVarBounds(f), emptyCondEnv)) {
         noThrow.add(f.name);
         changed = true;
