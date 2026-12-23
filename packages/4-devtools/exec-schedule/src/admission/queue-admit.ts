@@ -99,7 +99,7 @@ function encodeLocks(
 }
 
 /** @checkfree */
-function mapWaitReason(reason: WaitReason): NoThrow<CheckFree<Steady<Admission<PoolAsk>['waiting']>>> {
+function mapWaitReason(reason: WaitReason): CheckFree<Steady<Admission<PoolAsk>['waiting']>> {
   switch (reason.$) {
     case 'WaitNone':
       return null;

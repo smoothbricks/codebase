@@ -109,7 +109,7 @@ export interface ReleaseGrantResult extends Acyclic {
 }
 
 /** @checkfree */
-export function toNonNegInt(value: number | undefined): NoThrow<CheckFree<Steady<number>>> {
+export function toNonNegInt(value: number | undefined): CheckFree<Steady<number>> {
   return value === undefined || !Number.isFinite(value) || value <= 0 ? 0 : Math.floor(value);
 }
 
