@@ -53,10 +53,10 @@ export interface WasmAllocator {
   refreshViews(): number;
   pinMemoryEpoch(): WasmMemoryEpochPin;
 
-  readonly u8: Uint8Array;
-  readonly u32: Uint32Array;
-  readonly i64: BigInt64Array;
-  readonly f64: Float64Array;
+  readonly u8: Uint8Array<ArrayBuffer>;
+  readonly u32: Uint32Array<ArrayBuffer>;
+  readonly i64: BigInt64Array<ArrayBuffer>;
+  readonly f64: Float64Array<ArrayBuffer>;
   readonly capacity: number;
 
   init(): void;

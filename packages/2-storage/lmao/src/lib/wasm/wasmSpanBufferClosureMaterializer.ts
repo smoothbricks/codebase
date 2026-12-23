@@ -38,6 +38,12 @@ import type {
 const METHOD_DESCRIPTOR = { writable: true, configurable: true, enumerable: false } as const;
 const ACCESSOR_DESCRIPTOR = { configurable: true, enumerable: false } as const;
 
+function allocSparseSlots(capacity: number): (string | undefined)[] {
+  const slots: (string | undefined)[] = [];
+  slots.length = capacity;
+  return slots;
+}
+
 /** Anything a column setter can index-assign into (TypedArray or JS Array). */
 interface IndexWritable {
   [pos: number]: unknown;
@@ -74,6 +80,7 @@ interface WasmClosureInstance {
   _identityOwner: boolean;
   _identitySource: WasmSpanBufferInstance | undefined;
   _viewVersion: number;
+  _timestampView: BigInt64Array;
   _ensureWasmViews: () => void;
 }
 
@@ -111,12 +118,12 @@ function stringColumnInit(column: WasmColumnMeta): StringColumnInit {
   const rawValues = `_${column.name}_values`;
   if (column.isSchemaEager) {
     return (self) => {
-      self[rawValues] = new Array(self._capacity);
+      self[rawValues] = allocSparseSlots(self._capacity);
     };
   }
   if (column.isPreallocated) {
     return (self) => {
-      self[rawValues] = new Array(self._capacity);
+      self[rawValues] = allocSparseSlots(self._capacity);
       self[rawNulls] = new Uint8Array((self._capacity + 7) >>> 3);
     };
   }
@@ -143,7 +150,7 @@ function installStringColumn(proto: object, column: WasmColumnMeta): void {
   // generateEnsureStringStorage: lazy columns allocate both arrays on first touch.
   const ensureStorage = (self: WasmClosureInstance): void => {
     if (isLazy && self[rawValues] === undefined) {
-      self[rawValues] = new Array(self._capacity);
+      self[rawValues] = allocSparseSlots(self._capacity);
       self[rawNulls] = new Uint8Array((self._capacity + 7) >>> 3);
     }
   };
@@ -197,20 +204,22 @@ function installNumericColumn(proto: object, column: WasmColumnMeta, bindView: N
   const isLazy = !isSchemaEager && !isPreallocated;
   // generateEnsureNumericView: lazy columns bind their views on first touch.
   const ensureView = (self: WasmClosureInstance): void => {
-    if (isLazy && self._columnPtrs[columnIndex] === -1) bindView(self, self._allocator.memory.buffer);
+    if (isLazy && self._columnPtrs[columnIndex] === -1) bindView(self, self._allocator.u8.buffer);
   };
 
   Object.defineProperty(proto, name, {
     ...METHOD_DESCRIPTOR,
     value: isSchemaEager
       ? function (this: WasmClosureInstance, idx: number, value: unknown) {
-          this._ensureWasmViews();
+          if (this._descriptor.state !== 'live' || this._viewVersion === 0 || this._timestampView.byteLength === 0)
+            this._ensureWasmViews();
           ensureView(this);
           indexWritableOf(this[rawValues])[idx] = value;
           return this;
         }
       : function (this: WasmClosureInstance, idx: number, value: unknown) {
-          this._ensureWasmViews();
+          if (this._descriptor.state !== 'live' || this._viewVersion === 0 || this._timestampView.byteLength === 0)
+            this._ensureWasmViews();
           ensureView(this);
           const nulls = bitmapOf(this[rawNulls]);
           if (value == null) {
@@ -225,7 +234,8 @@ function installNumericColumn(proto: object, column: WasmColumnMeta, bindView: N
   Object.defineProperty(proto, `${name}_values`, {
     ...ACCESSOR_DESCRIPTOR,
     get(this: WasmClosureInstance) {
-      this._ensureWasmViews();
+      if (this._descriptor.state !== 'live' || this._viewVersion === 0 || this._timestampView.byteLength === 0)
+        this._ensureWasmViews();
       ensureView(this);
       return this[rawValues];
     },
@@ -235,7 +245,8 @@ function installNumericColumn(proto: object, column: WasmColumnMeta, bindView: N
     get: isSchemaEager
       ? () => undefined
       : function (this: WasmClosureInstance) {
-          this._ensureWasmViews();
+          if (this._descriptor.state !== 'live' || this._viewVersion === 0 || this._timestampView.byteLength === 0)
+            this._ensureWasmViews();
           ensureView(this);
           return this[rawNulls];
         },
@@ -253,6 +264,7 @@ export function materializeWasmSpanBufferClass(
   messagePhysicalLayout: MessagePhysicalLayout,
 ): unknown {
   const columnCount = columnMeta.length;
+  const colPtrTemplate = columnCount === 0 ? new Int32Array(0) : new Int32Array(columnCount).fill(-1);
   const stringInits: StringColumnInit[] = [];
   const viewBinders: { readonly column: WasmColumnMeta; readonly bind: NumericViewBinder }[] = [];
   const hasEagerNumeric = columnMeta.some(
@@ -282,6 +294,7 @@ export function materializeWasmSpanBufferClass(
     declare _identityOwner: boolean;
     declare _identitySource: WasmSpanBufferInstance | undefined;
     declare _viewVersion: number;
+    declare _timestampView: BigInt64Array;
     declare _ensureWasmViews: () => void;
     declare _refreshViews: (version: number) => void;
     declare free: () => void;
@@ -311,15 +324,15 @@ export function materializeWasmSpanBufferClass(
       this._vocabularyGeneration = opts._vocabularyGeneration;
       this._statsSealed = false;
       this._statsReservedRows = 2;
-      this._columnPtrs = columnCount === 0 ? new Int32Array(0) : new Int32Array(columnCount).fill(-1);
+      this._columnPtrs = columnCount === 0 ? colPtrTemplate : new Int32Array(colPtrTemplate);
       if (messageLayoutFamily === 'static-only') {
         this._spanName = undefined;
         this._terminalMessage = undefined;
       } else if (messageLayoutFamily === 'dynamic-only') {
         this._spanName = undefined;
-        this._message = new Array(opts.capacity);
+        this._message = allocSparseSlots(opts.capacity);
       } else {
-        this._message = new Array(opts.capacity);
+        this._message = allocSparseSlots(opts.capacity);
       }
       for (let i = 0; i < stringInits.length; i++) stringInits[i](this);
 
@@ -403,7 +416,7 @@ export function materializeWasmSpanBufferClass(
   Object.defineProperty(proto, '_refreshViews', {
     ...METHOD_DESCRIPTOR,
     value: function (this: WasmClosureInstance, version: number) {
-      const memory = this._allocator.memory.buffer;
+      const memory = this._allocator.u8.buffer;
       this._timestampView = new BigInt64Array(memory, this._systemPtr, this._capacity);
       const system = this._layout.system;
       if (messagePhysicalLayout === 'packed') {
@@ -430,16 +443,13 @@ export function materializeWasmSpanBufferClass(
           }
         }
       }
-      if (this._identityOwner) {
-        this.__identityView = new Uint8Array(memory, this._identityPtr, 128);
-        this.__identityData = new DataView(memory, this._identityPtr, 128);
-      } else {
+      if (!this._identityOwner) {
         const identitySource = this._identitySource;
         if (!identitySource) throw new Error('Overflow buffer requires an identity owner');
         identitySource._ensureWasmViews();
-        this.__identityView = identitySource.__identityView;
-        this.__identityData = identitySource.__identityData;
       }
+      this.__identityView = undefined;
+      this.__identityData = undefined;
       for (let i = 0; i < viewBinders.length; i++) {
         const { column, bind } = viewBinders[i];
         if (column.isSchemaEager || column.isPreallocated || this._columnPtrs[column.columnIndex] !== -1) {

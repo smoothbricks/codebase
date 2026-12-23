@@ -58,10 +58,10 @@ class WasmAllocatorImpl implements WasmAllocator {
   private readonly _exports: WasmExports;
   private readonly _threadIdLowWord: number;
   private _currentBuffer: ArrayBuffer;
-  private _u8: Uint8Array;
-  private _u32: Uint32Array;
-  private _i64: BigInt64Array;
-  private _f64: Float64Array;
+  private _u8: Uint8Array<ArrayBuffer>;
+  private _u32: Uint32Array<ArrayBuffer>;
+  private _i64: BigInt64Array<ArrayBuffer>;
+  private _f64: Float64Array<ArrayBuffer>;
   private _memoryVersion = 1;
   private _memoryEpochPins = 0;
   private _cachedThreadId: bigint | null = null;
@@ -155,22 +155,22 @@ class WasmAllocatorImpl implements WasmAllocator {
     return new WasmMemoryEpochPinImpl(this, this._currentBuffer, version);
   }
 
-  get u8(): Uint8Array {
+  get u8(): Uint8Array<ArrayBuffer> {
     if (this._u8.byteLength === 0) this._rebuildDetachedViews();
     return this._u8;
   }
 
-  get u32(): Uint32Array {
+  get u32(): Uint32Array<ArrayBuffer> {
     if (this._u8.byteLength === 0) this._rebuildDetachedViews();
     return this._u32;
   }
 
-  get i64(): BigInt64Array {
+  get i64(): BigInt64Array<ArrayBuffer> {
     if (this._u8.byteLength === 0) this._rebuildDetachedViews();
     return this._i64;
   }
 
-  get f64(): Float64Array {
+  get f64(): Float64Array<ArrayBuffer> {
     if (this._u8.byteLength === 0) this._rebuildDetachedViews();
     return this._f64;
   }

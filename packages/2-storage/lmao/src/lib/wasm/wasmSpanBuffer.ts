@@ -2,19 +2,14 @@
  * WasmSpanBuffer - Schema-driven SpanBuffer backed by WASM superblock memory.
  *
  * Submodules live under `./span-buffer/`:
+ * - `class-cache.ts`: 1-slot MRU & 0-eager `WeakMap` constructor + layout cache
  * - `compiled-codegen.ts`: JIT `new Function()` schema class generator
  * - `prototype-methods.ts`: shared prototype getters, lifecycle methods, and installer
  *
  * @module wasmSpanBuffer
  */
 
-import {
-  activeMaterializerMode,
-  type ColumnValueType,
-  getEnumValues,
-  isField,
-  storageLaneOf,
-} from '@smoothbricks/arrow-builder';
+import { activeMaterializerMode, type ColumnValueType } from '@smoothbricks/arrow-builder';
 import { checkCapacityTuning } from '../capacityTuning.js';
 import type { OpMetadata } from '../opContext/opTypes.js';
 import type { EagerColumnDescriptor } from '../physicalLayoutPlan.js';
@@ -24,16 +19,19 @@ import type { SpanBufferStats } from '../spanBufferStats.js';
 import type { ITraceRoot } from '../traceRoot.js';
 import type { SpanBuffer } from '../types.js';
 import { getVocabularyGeneration, type VocabularyGeneration } from '../vocabularyRegistry.js';
+import {
+  buildColumnMeta,
+  getKnownWasmClassEntry,
+  type KnownWasmClassEntry,
+  lookupCachedWasmClassEntry,
+  registerWasmClassEntry,
+  resolveEntryLayout,
+  resolveFallbackClassLayout,
+} from './span-buffer/class-cache.js';
 import { compileWasmSpanBufferClass } from './span-buffer/compiled-codegen.js';
 import { installWasmSpanBufferPrototype } from './span-buffer/prototype-methods.js';
 import type { WasmAllocator } from './wasmAllocator.js';
-import {
-  createWasmLayoutTemplate,
-  getWasmPhysicalLayout,
-  type WasmLayoutTemplate,
-  type WasmNumericFamily,
-  type WasmPhysicalLayoutDescriptor,
-} from './wasmPhysicalLayout.js';
+import type { WasmNumericFamily, WasmPhysicalLayoutDescriptor } from './wasmPhysicalLayout.js';
 import { materializeWasmSpanBufferClass } from './wasmSpanBufferClosureMaterializer.js';
 
 //#region smoo/lmao!n/wasm-mem.spanbuffer
@@ -161,55 +159,13 @@ export interface WasmColumnMeta {
   enumValues?: readonly string[];
 }
 
-interface KnownWasmClassMeta {
-  readonly schema: LogSchema;
-  readonly family: MessageLayoutFamily;
-  readonly physical: MessagePhysicalLayout;
-  readonly eagerKey: string;
-  readonly template: WasmLayoutTemplate;
-  lastCapacity: number;
-  lastLayout: WasmPhysicalLayoutDescriptor | undefined;
-}
-
-function resolveClassLayout(
-  ctor: Function,
-  schema: LogSchema,
-  capacity: number,
-  family: MessageLayoutFamily,
-  physical: MessagePhysicalLayout,
-  eagerColumns: EagerColumnDescriptor,
-): WasmPhysicalLayoutDescriptor {
-  const meta = knownWasmConstructors.get(ctor);
-  if (meta !== undefined) {
-    if (meta.lastCapacity === capacity && meta.lastLayout !== undefined) {
-      return meta.lastLayout;
-    }
-    const layout = meta.template.forCapacity(capacity);
-    meta.lastCapacity = capacity;
-    meta.lastLayout = layout;
-    return layout;
-  }
-  return getWasmPhysicalLayout(schema, capacity, family, physical, eagerColumns);
-}
-
-/** O(1) constructor metadata registry avoiding 7x `Reflect.get` traps per WASM span. */
-const knownWasmConstructors = new WeakMap<Function, KnownWasmClassMeta>();
-
-function getFieldEager(value: unknown): boolean {
-  return isField(value) && value.hints.eager;
-}
-
-function getFieldEnumValues(value: unknown): readonly string[] | undefined {
-  return getEnumValues(value);
-}
-
 function isWasmSpanBufferConstructor<T extends LogSchema = LogSchema>(
   value: Function,
   schema?: T,
   messageLayoutFamily?: MessageLayoutFamily,
   messagePhysicalLayout?: MessagePhysicalLayout,
 ): value is WasmSpanBufferConstructor<T> {
-  const known = knownWasmConstructors.get(value);
+  const known = getKnownWasmClassEntry(value);
   if (known !== undefined) {
     return (
       (schema === undefined || known.schema === schema) &&
@@ -250,77 +206,16 @@ function isWasmSpanBufferClassShell(value: unknown): value is WasmSpanBufferCons
   return typeof value === 'function';
 }
 
-function buildColumnMeta(schema: LogSchema, eagerColumns: EagerColumnDescriptor): WasmColumnMeta[] {
-  const result: WasmColumnMeta[] = [];
-  const fields = schema.fields;
-  const preallocatedColumns = new Set(eagerColumns.names);
-  let columnIndex = 0;
-
-  for (const name of schema._columnNames) {
-    const field = fields[name];
-    const schemaType = storageLaneOf(field);
-    const isSchemaEager = getFieldEager(field);
-    const enumValues = getFieldEnumValues(field);
-
-    let sizeClass: SizeClass;
-    switch (schemaType) {
-      case 'enum':
-      case 'boolean':
-        sizeClass = '1b';
-        break;
-      case 'number':
-      case 'bigUint64':
-        sizeClass = '8b';
-        break;
-      case 'category':
-      case 'text':
-        sizeClass = 'string';
-        break;
-      default:
-        sizeClass = '8b';
-    }
-
-    result.push({
-      name,
-      sizeClass,
-      schemaType: schemaType ?? 'unknown',
-      columnIndex,
-      isSchemaEager,
-      isPreallocated: !isSchemaEager && preallocatedColumns.has(name),
-      enumValues,
-    });
-    columnIndex++;
-  }
-
-  return result;
-}
-
-const wasmSpanBufferClassCache = new WeakMap<LogSchema, Map<string, WasmSpanBufferConstructor<LogSchema>>>();
-
-function buildWasmClassCacheKey(
-  mode: string,
+function getOrBuildWasmClassEntry<T extends LogSchema>(
+  schema: T,
   messageLayoutFamily: MessageLayoutFamily,
   messagePhysicalLayout: MessagePhysicalLayout,
-  eagerKey: string,
-): string {
-  if (eagerKey.length === 0 && messageLayoutFamily === 'mixed' && messagePhysicalLayout === 'current') {
-    return mode === 'compiled' ? 'compiled:mixed:current:' : 'closure:mixed:current:';
-  }
-  return `${mode}:${messageLayoutFamily}:${messagePhysicalLayout}:${eagerKey}`;
-}
-
-export function getWasmSpanBufferClass<T extends LogSchema>(
-  schema: T,
-  messageLayoutFamily: MessageLayoutFamily = 'mixed',
-  messagePhysicalLayout: MessagePhysicalLayout = 'current',
-  eagerColumns: EagerColumnDescriptor = EMPTY_EAGER_COLUMNS,
-): WasmSpanBufferConstructor<T> {
+  eagerColumns: EagerColumnDescriptor,
+): { readonly entry: KnownWasmClassEntry; readonly ctor: WasmSpanBufferConstructor<T> } {
   const mode = activeMaterializerMode();
-  const cacheKey = buildWasmClassCacheKey(mode, messageLayoutFamily, messagePhysicalLayout, eagerColumns.key);
-  let familyClasses = wasmSpanBufferClassCache.get(schema);
-  const cached = familyClasses?.get(cacheKey);
-  if (cached !== undefined && isWasmSpanBufferConstructor(cached, schema, messageLayoutFamily, messagePhysicalLayout)) {
-    return cached;
+  const cached = lookupCachedWasmClassEntry(schema, mode, messageLayoutFamily, messagePhysicalLayout, eagerColumns.key);
+  if (cached !== undefined && isWasmSpanBufferConstructor<T>(cached.ctor, schema)) {
+    return { entry: cached, ctor: cached.ctor };
   }
 
   const columnMeta = buildColumnMeta(schema, eagerColumns);
@@ -384,25 +279,28 @@ export function getWasmSpanBufferClass<T extends LogSchema>(
     },
   );
 
-  knownWasmConstructors.set(WasmSpanBufferClass, {
+  const entry = registerWasmClassEntry(
+    WasmSpanBufferClass,
     schema,
-    family: messageLayoutFamily,
-    physical: messagePhysicalLayout,
-    eagerKey: eagerColumns.key,
-    template: createWasmLayoutTemplate(schema, messageLayoutFamily, messagePhysicalLayout, eagerColumns),
-    lastCapacity: -1,
-    lastLayout: undefined,
-  });
-
-  if (!isWasmSpanBufferConstructor(WasmSpanBufferClass, schema)) {
+    mode,
+    messageLayoutFamily,
+    messagePhysicalLayout,
+    eagerColumns,
+  );
+  if (!isWasmSpanBufferConstructor<T>(WasmSpanBufferClass, schema)) {
     throw new Error('Generated WasmSpanBuffer constructor lost its schema identity');
   }
 
-  familyClasses ??= new Map();
-  familyClasses.set(cacheKey, WasmSpanBufferClass);
-  wasmSpanBufferClassCache.set(schema, familyClasses);
+  return { entry, ctor: WasmSpanBufferClass };
+}
 
-  return WasmSpanBufferClass;
+export function getWasmSpanBufferClass<T extends LogSchema>(
+  schema: T,
+  messageLayoutFamily: MessageLayoutFamily = 'mixed',
+  messagePhysicalLayout: MessagePhysicalLayout = 'current',
+  eagerColumns: EagerColumnDescriptor = EMPTY_EAGER_COLUMNS,
+): WasmSpanBufferConstructor<T> {
+  return getOrBuildWasmClassEntry(schema, messageLayoutFamily, messagePhysicalLayout, eagerColumns).ctor;
 }
 
 export function createWasmSpanBuffer<T extends LogSchema>(
@@ -425,15 +323,13 @@ export function createWasmSpanBuffer<T extends LogSchema>(
   const messageLayoutFamily = opts.messageLayoutFamily ?? 'mixed';
   const messagePhysicalLayout = opts.messagePhysicalLayout ?? 'current';
   const eagerColumns = _opMetadata._physicalLayoutPlan?.eagerColumns ?? EMPTY_EAGER_COLUMNS;
-  const WasmSpanBufferClass = getWasmSpanBufferClass(schema, messageLayoutFamily, messagePhysicalLayout, eagerColumns);
-  const layout = resolveClassLayout(
-    WasmSpanBufferClass,
+  const { entry, ctor: WasmSpanBufferClass } = getOrBuildWasmClassEntry(
     schema,
-    opts.capacity,
     messageLayoutFamily,
     messagePhysicalLayout,
     eagerColumns,
   );
+  const layout = resolveEntryLayout(entry, opts.capacity);
   return new WasmSpanBufferClass({
     allocator: opts.allocator,
     capacity: opts.capacity,
@@ -472,7 +368,7 @@ export function createWasmChildSpanBuffer<T extends LogSchema>(
 ): WasmSpanBufferInstance<T> {
   const childSchema = opts.schema ?? parent._logSchema;
   const parentCtor = parent.constructor;
-  const parentMeta = knownWasmConstructors.get(parentCtor);
+  const parentMeta = getKnownWasmClassEntry(parentCtor);
   const eagerColumns = _opMetadata._physicalLayoutPlan?.eagerColumns ?? EMPTY_EAGER_COLUMNS;
   let WasmSpanBufferClass: WasmSpanBufferConstructor<T>;
   let messageLayoutFamily: MessageLayoutFamily;
@@ -481,18 +377,26 @@ export function createWasmChildSpanBuffer<T extends LogSchema>(
 
   if (
     parentMeta !== undefined &&
+    parentMeta.schema === childSchema &&
     parentMeta.eagerKey === eagerColumns.key &&
     (opts.messageLayoutFamily === undefined || opts.messageLayoutFamily === parentMeta.family) &&
     (opts.messagePhysicalLayout === undefined || opts.messagePhysicalLayout === parentMeta.physical) &&
-    isWasmSpanBufferConstructor(parentCtor, childSchema)
+    isWasmSpanBufferConstructor<T>(parentCtor, childSchema)
   ) {
     WasmSpanBufferClass = parentCtor;
     messageLayoutFamily = parentMeta.family;
     messagePhysicalLayout = parentMeta.physical;
+    layout = opts.capacity === parent._capacity ? parent._layout : resolveEntryLayout(parentMeta, opts.capacity);
+  } else {
+    const resolvedParentCtor = getWasmSpanBufferConstructor(parent);
+    messageLayoutFamily = opts.messageLayoutFamily ?? resolvedParentCtor.messageLayoutFamily;
+    messagePhysicalLayout = opts.messagePhysicalLayout ?? resolvedParentCtor.messagePhysicalLayout;
+    const resolved = getOrBuildWasmClassEntry(childSchema, messageLayoutFamily, messagePhysicalLayout, eagerColumns);
+    WasmSpanBufferClass = resolved.ctor;
     layout =
-      opts.capacity === parent._capacity
-        ? parent._layout
-        : resolveClassLayout(
+      resolved.entry !== undefined
+        ? resolveEntryLayout(resolved.entry, opts.capacity)
+        : resolveFallbackClassLayout(
             WasmSpanBufferClass,
             childSchema,
             opts.capacity,
@@ -500,19 +404,6 @@ export function createWasmChildSpanBuffer<T extends LogSchema>(
             messagePhysicalLayout,
             eagerColumns,
           );
-  } else {
-    const resolvedParentCtor = getWasmSpanBufferConstructor(parent);
-    messageLayoutFamily = opts.messageLayoutFamily ?? resolvedParentCtor.messageLayoutFamily;
-    messagePhysicalLayout = opts.messagePhysicalLayout ?? resolvedParentCtor.messagePhysicalLayout;
-    WasmSpanBufferClass = getWasmSpanBufferClass(childSchema, messageLayoutFamily, messagePhysicalLayout, eagerColumns);
-    layout = resolveClassLayout(
-      WasmSpanBufferClass,
-      childSchema,
-      opts.capacity,
-      messageLayoutFamily,
-      messagePhysicalLayout,
-      eagerColumns,
-    );
   }
 
   return new WasmSpanBufferClass({

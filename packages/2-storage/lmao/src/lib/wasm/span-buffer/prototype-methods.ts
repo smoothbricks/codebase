@@ -58,8 +58,12 @@ type WasmViewCarrier = WasmProtoHost & {
   readonly __rowHeadersView?: Uint32Array;
   readonly __messageIdsView?: Uint16Array;
   readonly __logHeadersView?: Uint32Array;
-  readonly __identityView: Uint8Array;
-  readonly __identityData: DataView;
+  __identityView?: Uint8Array;
+  __identityData?: DataView;
+  readonly _identitySource?: {
+    readonly _identityView: Uint8Array;
+    readonly _identityData: DataView;
+  };
 };
 
 function assertWasmBufferLive(buffer: WasmProtoHost): void {
@@ -77,39 +81,67 @@ function wasmEnsureViews(this: WasmProtoHost): void {
   if (memoryVersion !== this._viewVersion) this._refreshViews(memoryVersion);
 }
 
+function ensureLiveCurrentEpoch(buf: WasmProtoHost): void {
+  if (buf._descriptor.state !== 'live' || buf._viewVersion === 0 || buf._timestampView.byteLength === 0) {
+    wasmEnsureViews.call(buf);
+  }
+}
+
 function wasmGetTimestamp(this: WasmProtoHost): BigInt64Array {
-  wasmEnsureViews.call(this);
+  ensureLiveCurrentEpoch(this);
   return this._timestampView;
 }
 
 function wasmGetEntryType(this: WasmViewCarrier): Uint8Array {
-  wasmEnsureViews.call(this);
+  ensureLiveCurrentEpoch(this);
   return this._entryTypeView;
 }
 
 function wasmGetRowHeaders(this: WasmViewCarrier): Uint32Array | undefined {
-  wasmEnsureViews.call(this);
+  ensureLiveCurrentEpoch(this);
   return this.__rowHeadersView;
 }
 
 function wasmGetMessageIds(this: WasmViewCarrier): Uint16Array | undefined {
-  wasmEnsureViews.call(this);
+  ensureLiveCurrentEpoch(this);
   return this.__messageIdsView;
 }
 
 function wasmGetLogHeaders(this: WasmViewCarrier): Uint32Array | undefined {
-  wasmEnsureViews.call(this);
+  ensureLiveCurrentEpoch(this);
   return this.__logHeadersView;
 }
 
 function wasmGetIdentityView(this: WasmViewCarrier): Uint8Array {
-  wasmEnsureViews.call(this);
-  return this.__identityView;
+  ensureLiveCurrentEpoch(this);
+  let view = this.__identityView;
+  if (view === undefined) {
+    if (this._identityOwner) {
+      view = new Uint8Array(this._allocator.u8.buffer, this._identityPtr, 128);
+    } else {
+      const src = this._identitySource;
+      if (!src) throw new Error('Overflow buffer requires an identity owner');
+      view = src._identityView;
+    }
+    this.__identityView = view;
+  }
+  return view;
 }
 
 function wasmGetIdentityData(this: WasmViewCarrier): DataView {
-  wasmEnsureViews.call(this);
-  return this.__identityData;
+  ensureLiveCurrentEpoch(this);
+  let data = this.__identityData;
+  if (data === undefined) {
+    if (this._identityOwner) {
+      data = new DataView(this._allocator.u8.buffer, this._identityPtr, 128);
+    } else {
+      const src = this._identitySource;
+      if (!src) throw new Error('Overflow buffer requires an identity owner');
+      data = src._identityData;
+    }
+    this.__identityData = data;
+  }
+  return data;
 }
 
 function readRawWriteIndex(buffer: WasmProtoHost): number {
@@ -217,29 +249,12 @@ function wasmFree(this: WasmProtoHost): void {
 }
 
 function wasmIsColumnAllocated(this: WasmProtoHost, columnIndex: number): boolean {
-  assertWasmBufferLive(this);
-  wasmEnsureViews.call(this);
+  ensureLiveCurrentEpoch(this);
   return (this._columnPtrs[columnIndex] ?? -1) >= 0 || this._getWasmColumnValue(columnIndex) !== undefined;
 }
 
-function wasmGetColumnIfAllocated(this: WasmProtoHost, columnName: string): ColumnValueType | undefined {
-  assertWasmBufferLive(this);
-  const idx = this._logSchema._columnNames.indexOf(columnName);
-  if (idx === -1) return undefined;
-  wasmEnsureViews.call(this);
-  return this._getWasmColumnValue(idx);
-}
-
-function wasmGetNullsIfAllocated(this: WasmProtoHost, columnName: string): Uint8Array | undefined {
-  assertWasmBufferLive(this);
-  const idx = this._logSchema._columnNames.indexOf(columnName);
-  if (idx === -1) return undefined;
-  wasmEnsureViews.call(this);
-  return this._getWasmColumnNulls(idx);
-}
-
 function wasmGetSystem(this: WasmProtoHost): ArrayBuffer {
-  wasmEnsureViews.call(this);
+  ensureLiveCurrentEpoch(this);
   return this._allocator.memory.buffer;
 }
 
@@ -254,6 +269,27 @@ export function installWasmSpanBufferPrototype(
   ctorMeta: WasmProtoCtorMeta,
   createOverflow: (self: WasmProtoHost) => WasmProtoHost,
 ): void {
+  const columnIndexByName = new Map<string, number>();
+  const columnNames = ctorMeta.schema._columnNames;
+  for (let i = 0; i < columnNames.length; i += 1) {
+    const colName = columnNames[i];
+    if (colName !== undefined) columnIndexByName.set(colName, i);
+  }
+
+  function wasmGetColumnIfAllocated(this: WasmProtoHost, columnName: string): ColumnValueType | undefined {
+    ensureLiveCurrentEpoch(this);
+    const idx = columnIndexByName.get(columnName);
+    if (idx === undefined) return undefined;
+    return this._getWasmColumnValue(idx);
+  }
+
+  function wasmGetNullsIfAllocated(this: WasmProtoHost, columnName: string): Uint8Array | undefined {
+    ensureLiveCurrentEpoch(this);
+    const idx = columnIndexByName.get(columnName);
+    if (idx === undefined) return undefined;
+    return this._getWasmColumnNulls(idx);
+  }
+
   function sealStats(this: WasmProtoHost): void {
     if (this._statsSealed) return;
     const completedRows = readRawWriteIndex(this) - this._statsReservedRows;

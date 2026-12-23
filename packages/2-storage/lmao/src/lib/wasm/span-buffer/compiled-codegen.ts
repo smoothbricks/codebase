@@ -8,6 +8,11 @@ import type { MessageLayoutFamily, MessagePhysicalLayout } from '../../runtimeHi
 import { WASM_NO_LAYOUT_OFFSET, WASM_SPAN_IDENTITY_CHILD, WASM_SPAN_IDENTITY_ROOT } from '../wasmAllocator.js';
 import type { WasmColumnMeta } from '../wasmSpanBuffer.js';
 
+const EMPTY_COLUMN_PTRS = new Int32Array(0);
+
+const INLINE_ENSURE_VIEWS =
+  "if (this._descriptor.state !== 'live' || this._viewVersion === 0 || this._timestampView.byteLength === 0) this._ensureWasmViews();";
+
 function generateColumnInit(columnMeta: readonly WasmColumnMeta[]): string {
   const lines: string[] = [];
   for (const col of columnMeta) {
@@ -44,7 +49,7 @@ function generateNumericViewBinding(col: WasmColumnMeta, layoutIndex: number): s
 function generateEnsureNumericView(col: WasmColumnMeta, layoutIndex: number): string {
   if (col.isSchemaEager || col.isPreallocated) return '';
   return `if (this._columnPtrs[${col.columnIndex}] === -1) {
-      const memory = this._allocator.memory.buffer;
+      const memory = this._allocator.u8.buffer;
       ${generateNumericViewBinding(col, layoutIndex)}
     }`;
 }
@@ -60,7 +65,7 @@ function generateNumericSetter(col: WasmColumnMeta, layoutIndex: number): string
       this._${col.name}_values[idx] = value;
     }`;
   return `${col.name}(idx, value) {
-    this._ensureWasmViews();
+    ${INLINE_ENSURE_VIEWS}
     ${ensureView}
     ${validity}
     return this;
@@ -69,7 +74,7 @@ function generateNumericSetter(col: WasmColumnMeta, layoutIndex: number): string
 
 function generateNumericValuesGetter(col: WasmColumnMeta, layoutIndex: number): string {
   return `get ${col.name}_values() {
-    this._ensureWasmViews();
+    ${INLINE_ENSURE_VIEWS}
     ${generateEnsureNumericView(col, layoutIndex)}
     return this._${col.name}_values;
   }`;
@@ -80,7 +85,7 @@ function generateNumericNullsGetter(col: WasmColumnMeta, layoutIndex: number): s
     return `get ${col.name}_nulls() { return undefined; }`;
   }
   return `get ${col.name}_nulls() {
-    this._ensureWasmViews();
+    ${INLINE_ENSURE_VIEWS}
     ${generateEnsureNumericView(col, layoutIndex)}
     return this._${col.name}_nulls;
   }`;
@@ -92,7 +97,7 @@ function generateViewRefresh(
   messagePhysicalLayout: MessagePhysicalLayout,
 ): string {
   const lines = [
-    'const memory = this._allocator.memory.buffer;',
+    'const memory = this._allocator.u8.buffer;',
     'this._timestampView = new BigInt64Array(memory, this._systemPtr, this._capacity);',
   ];
   if (messagePhysicalLayout === 'packed') {
@@ -115,16 +120,13 @@ function generateViewRefresh(
       }
     }
   }
-  lines.push(`if (this._identityOwner) {
-      this.__identityView = new Uint8Array(memory, this._identityPtr, 128);
-      this.__identityData = new DataView(memory, this._identityPtr, 128);
-    } else {
+  lines.push(`if (!this._identityOwner) {
       const identitySource = this._identitySource;
       if (!identitySource) throw new Error('Overflow buffer requires an identity owner');
       identitySource._ensureWasmViews();
-      this.__identityView = identitySource.__identityView;
-      this.__identityData = identitySource.__identityData;
-    }`);
+    }
+    this.__identityView = undefined;
+    this.__identityData = undefined;`);
   let layoutIndex = 0;
   for (const col of columnMeta) {
     if (col.sizeClass === 'string' || col.name === 'message') continue;
@@ -188,7 +190,7 @@ function generateStringSetter(col: WasmColumnMeta): string {
       this._${col.name}_nulls[idx >>> 3] &= ~(1 << (idx & 7));
     } else {
       this._${col.name}_values[idx] = value;
-      this._${col.name}_nulls[idx >>> 3] |= (1 << (idx & 7));
+      this._${col.name}_nulls[idx >>> 3] |= 1 << (idx & 7);
     }
     return this;
   }`;
@@ -241,7 +243,8 @@ export function compileWasmSpanBufferClass(
   messageLayoutFamily: MessageLayoutFamily,
   messagePhysicalLayout: MessagePhysicalLayout,
 ): unknown {
-  const colPtrInit = columnMeta.length === 0 ? 'new Int32Array(0)' : `new Int32Array(${columnMeta.length}).fill(-1)`;
+  const unallocatedTemplate = columnMeta.length === 0 ? EMPTY_COLUMN_PTRS : new Int32Array(columnMeta.length).fill(-1);
+  const colPtrInit = columnMeta.length === 0 ? 'colPtrTemplate' : 'new Int32Array(colPtrTemplate)';
   const hasEagerNumeric = columnMeta.some(
     (c) => c.name !== 'message' && c.sizeClass !== 'string' && (c.isSchemaEager || c.isPreallocated),
   );
@@ -371,7 +374,7 @@ class WasmSpanBuffer {
 return WasmSpanBuffer;
 `;
   // oxlint-disable-next-line react-doctor/no-eval -- JIT codegen compiles static schema class template
-  const factory: unknown = new Function(classCode);
+  const factory: unknown = new Function('colPtrTemplate', classCode);
   if (typeof factory !== 'function') throw new Error('Expected WasmSpanBuffer factory function');
-  return factory();
+  return factory(unallocatedTemplate);
 }
