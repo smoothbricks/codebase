@@ -3,12 +3,13 @@ import { type Atom, atom, type Signal } from '@tldraw/state';
 import type { StateInterest } from '../interest.js';
 import type { ComposedRuntime } from './runtime.js';
 
+/** @establish Boundary value codec validating untrusted inputs, including branded identifiers. */
 export interface ValueCodec<T> {
   readonly schema: string;
   readonly version: number;
   /** Return an owned representation. Validation and redaction belong at this boundary. */
   encode(value: T): unknown;
-  /** Validate untrusted input, including branded identifiers, before returning T. */
+  /** @establish Validate untrusted input, including branded identifiers, before returning T. */
   decode(value: unknown): T;
 }
 export type SupportClassification = 'public' | 'sensitive' | 'excluded';
@@ -34,11 +35,17 @@ export interface EncodedValue {
 }
 export interface EncodedState {
   readonly key: string;
-  readonly entries: readonly { readonly id?: EncodedValue; readonly value: EncodedValue }[];
+  readonly entries: readonly {
+    readonly id?: EncodedValue;
+    readonly value: EncodedValue;
+  }[];
 }
 function makeEncodedState(
   key: string,
-  entries: readonly { readonly id?: EncodedValue; readonly value: EncodedValue }[],
+  entries: readonly {
+    readonly id?: EncodedValue;
+    readonly value: EncodedValue;
+  }[],
 ): EncodedState {
   return { key, entries };
 }
@@ -166,9 +173,15 @@ export class KeyedHandle<T, ID extends string | number> implements StateDeclarat
     readonly ownerToken: Owner,
     readonly metadata: DeclarationMetadata,
     private readonly initial: (id: ID) => T,
-    private readonly options: DeclarationOptions<T> & { readonly idCodec: ValueCodec<ID> },
+    private readonly options: DeclarationOptions<T> & {
+      readonly idCodec: ValueCodec<ID>;
+    },
   ) {
-    this.idEncodeOptions = { codec: options.idCodec, classify: undefined, description: undefined };
+    this.idEncodeOptions = {
+      codec: options.idCodec,
+      classify: undefined,
+      description: undefined,
+    };
     this.valueEncodeOptions = {
       codec: options.codec,
       classify: options.classify,
@@ -214,13 +227,19 @@ export class KeyedHandle<T, ID extends string | number> implements StateDeclarat
     return this.options.idCodec.decode(interest.id);
   }
   capture(runtime: ComposedRuntime): EncodedState {
-    const entries: { readonly id?: EncodedValue; readonly value: EncodedValue }[] = [];
+    const entries: {
+      readonly id?: EncodedValue;
+      readonly value: EncodedValue;
+    }[] = [];
     for (const [id, cell] of this.map(runtime)) {
       const value = cell.signal.get();
       // Merely reading a default must not become application state or change replay equivalence.
       if (!Object.is(value, cell.initial)) {
         const encodedId: EncodedValue | undefined = encode(this.idEncodeOptions, id);
-        entries.push({ id: encodedId, value: encode(this.valueEncodeOptions, value) });
+        entries.push({
+          id: encodedId,
+          value: encode(this.valueEncodeOptions, value),
+        });
       }
     }
     return makeEncodedState(this.metadata.key, entries);
