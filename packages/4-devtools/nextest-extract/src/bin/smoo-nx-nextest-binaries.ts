@@ -47,6 +47,6 @@ try {
     process.exit(2);
   }
 } catch (error) {
-  say(error instanceof Error ? error.message : String(error));
+  say(error instanceof Error ? error.message : typeof error === 'string' ? error : 'unexpected error');
   process.exit(1);
 }

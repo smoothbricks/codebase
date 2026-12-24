@@ -6,6 +6,7 @@ import type { CheckFree } from '@smoothbricks/aspects';
 import {
   cargoTargetDirectory,
   childSettled,
+  errnoOf,
   type Materialization,
   missingBinaries,
   NEXTEST_BINARIES_BUILD_ARGS,
@@ -57,7 +58,7 @@ async function readKey(path: string): Promise<string | null> {
     const key = (await readFile(path, 'utf8')).trim();
     return key === '' ? null : key;
   } catch (error) {
-    if (error instanceof Error && 'code' in error && error.code === 'ENOENT') return null;
+    if (error instanceof Error && errnoOf(error) === 'ENOENT') return null;
     throw error;
   }
 }
@@ -76,7 +77,7 @@ function alive(pid: number): boolean {
     return true;
   } catch (error) {
     // EPERM: a process exists that this one may not signal, as across sandboxes.
-    return error instanceof Error && 'code' in error && error.code === 'EPERM';
+    return error instanceof Error && errnoOf(error) === 'EPERM';
   }
 }
 
@@ -102,7 +103,7 @@ async function withTargetLock<T>(targetDirectory: string, body: () => Promise<T>
       }
       break;
     } catch (error) {
-      const code = error instanceof Error && 'code' in error ? error.code : undefined;
+      const code = error instanceof Error ? errnoOf(error) : undefined;
       if (code === 'ENOENT') return body();
       if (code !== 'EEXIST') throw error;
     }
@@ -111,7 +112,9 @@ async function withTargetLock<T>(targetDirectory: string, body: () => Promise<T>
       await rm(lock, { force: true });
       continue;
     }
-    await new Promise((resolve) => setTimeout(resolve, LOCK_POLL_MS));
+    await new Promise<void>((resolve) => {
+      setTimeout(resolve, LOCK_POLL_MS);
+    });
   }
   try {
     return await body();

@@ -3,6 +3,7 @@ import { access } from 'node:fs/promises';
 import { isAbsolute, join, relative } from 'node:path';
 import { stripVTControlCharacters } from 'node:util';
 import type { Acyclic, CheckFree, Int32, NoThrow, Steady } from '@smoothbricks/aspects';
+import { scanBinariesMetadataJson, scanCargoTargetDirectoryJson } from './json-scan.js';
 
 /**
  * The workspace's test binaries, run in place (nx-plugin README, "cargo-test-build"). The `cargo-test-build` target
@@ -55,12 +56,12 @@ export interface BinariesMetadata extends Acyclic {
   readonly binaries: readonly TestBinary[];
 }
 
-/** @establish Boundary JSON field reader for cargo-nextest metadata. */
-function field(value: unknown, key: string): unknown {
-  // smoo-lint-ignore NO-HANDROLLED-TYPEGUARD -- zero-dependency scriptc AOT boundary JSON reader for cargo-nextest metadata
-  return typeof value === 'object' && value !== null ? Reflect.get(value, key) : undefined;
+/** @checkfree */
+export function errnoOf(error: NodeJS.ErrnoException): CheckFree<Steady<string | undefined>> {
+  return error.code;
 }
 
+/** @checkfree */
 function isCleanSubpath(rel: string): boolean {
   const c0 = rel.charCodeAt(0);
   if (c0 === 47 || c0 === 46) return false;
@@ -88,43 +89,16 @@ function within(targetDirectory: string, targetPrefix: string, id: string, path:
 /** The metadata `cargo nextest list --list-type binaries-only --message-format json` wrote; refuses another shape. */
 /** @checkfree */
 export function readBinariesMetadata(text: string): CheckFree<BinariesMetadata> {
-  const parsed: unknown = JSON.parse(text);
-  const build = field(parsed, 'rust-build-meta');
-  const targetDirectory = field(build, 'target-directory');
-  const binaries = field(parsed, 'rust-binaries');
-  const nonTest = field(build, 'non-test-binaries') ?? {};
-  if (typeof targetDirectory !== 'string' || !binaries || !nonTest) {
-    throw new Error('the binaries metadata names no rust-build-meta target-directory or rust-binaries');
-  }
-  const binValues = Object.values(binaries);
-  const nonTestGroups = Object.values(nonTest);
+  const { targetDirectory, testEntries, nonTestEntries } = scanBinariesMetadataJson(text);
   const targetPrefix = targetDirectory.endsWith('/') ? targetDirectory : `${targetDirectory}/`;
   const out: TestBinary[] = [];
-
-  for (let i = 0; i < binValues.length; i++) {
-    const binary: unknown = binValues[i];
-    const id = field(binary, 'binary-id');
-    const path = field(binary, 'binary-path');
-    if (typeof id !== 'string' || typeof path !== 'string') {
-      throw new Error(`the binaries metadata has a binary with no binary-id or binary-path: ${JSON.stringify(binary)}`);
-    }
-    out.push(within(targetDirectory, targetPrefix, id, path));
+  for (let i = 0; i < testEntries.length; i++) {
+    const entry = testEntries[i];
+    if (entry !== undefined) out.push(within(targetDirectory, targetPrefix, entry.id, entry.path));
   }
-  for (let g = 0; g < nonTestGroups.length; g++) {
-    const entries: unknown = nonTestGroups[g];
-    if (!Array.isArray(entries)) throw new Error('the binaries metadata has a non-test-binaries entry that is no list');
-    for (let j = 0; j < entries.length; j++) {
-      const entry: unknown = entries[j];
-      const name = field(entry, 'name');
-      const kind = field(entry, 'kind');
-      const path = field(entry, 'path');
-      if (typeof name !== 'string' || typeof kind !== 'string' || typeof path !== 'string') {
-        throw new Error(
-          `the binaries metadata has a non-test binary with no name, kind or path: ${JSON.stringify(entry)}`,
-        );
-      }
-      out.push(within(targetDirectory, targetPrefix, `${name} (${kind})`, path));
-    }
+  for (let i = 0; i < nonTestEntries.length; i++) {
+    const entry = nonTestEntries[i];
+    if (entry !== undefined) out.push(within(targetDirectory, targetPrefix, entry.id, entry.path));
   }
   return { targetDirectory, binaries: out };
 }
@@ -134,17 +108,21 @@ export async function missingBinaries(metadata: BinariesMetadata, targetDirector
   const list = metadata.binaries;
   const len = list.length;
   if (len === 0) return [];
-  const present = await Promise.all(
-    list.map((binary) =>
-      access(join(targetDirectory, binary.relativePath)).then(
-        () => true,
-        (error: unknown) => {
-          if (error instanceof Error && 'code' in error && error.code === 'ENOENT') return false;
-          throw error;
-        },
-      ),
-    ),
-  );
+  const probeBinary = async (binary: TestBinary): Promise<boolean> => {
+    try {
+      await access(join(targetDirectory, binary.relativePath));
+      return true;
+    } catch (error) {
+      if (error instanceof Error && errnoOf(error) === 'ENOENT') return false;
+      throw error;
+    }
+  };
+  const probes: Promise<boolean>[] = [];
+  for (let i = 0; i < len; i++) {
+    const b = list[i];
+    if (b !== undefined) probes.push(probeBinary(b));
+  }
+  const present = await Promise.all(probes);
   const missing: TestBinary[] = [];
   for (let i = 0; i < len; i++) {
     if (!present[i]) {
@@ -187,10 +165,7 @@ export async function cargoTargetDirectory(cwd: string): Promise<string> {
       `cargo ${args.join(' ')} ${code === null ? `died of ${String(signal)}` : `exited with status ${String(code)}`}`,
     );
   }
-  const directory = field(JSON.parse(Buffer.concat(chunks).toString('utf8')), 'target_directory');
-  if (typeof directory !== 'string' || directory.length === 0)
-    throw new Error('cargo metadata named no target_directory');
-  return directory;
+  return scanCargoTargetDirectoryJson(Buffer.concat(chunks).toString('utf8'));
 }
 
 /** What one materializing build reported: its wall time and mbx's summary line, when it printed one. */
