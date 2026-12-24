@@ -20,8 +20,7 @@ function rotr(x: Int32, n: Int32): NoThrow<CheckFree<Steady<Int32>>> {
   return (x >>> n) | (x << (32 - n)) | 0;
 }
 
-/** @checkfree */
-function writeWordBe(out: Uint8Array, base: Int32, word: Int32): NoThrow<CheckFree<Steady<void>>> {
+function writeWordBe(out: Uint8Array, base: Int32, word: Int32): NoThrow<Steady<void>> {
   out[base] = (word >>> 24) & 0xff;
   out[(base + 1) | 0] = (word >>> 16) & 0xff;
   out[(base + 2) | 0] = (word >>> 8) & 0xff;
@@ -30,10 +29,8 @@ function writeWordBe(out: Uint8Array, base: Int32, word: Int32): NoThrow<CheckFr
 
 /**
  * Compute the 32-byte SHA-256 digest of `input`.
- *
- * @checkfree
  */
-export function sha256(input: Uint8Array): NoThrow<CheckFree<Uint8Array>> {
+export function sha256(input: Uint8Array): NoThrow<Uint8Array> {
   const len: Int32 = input.length | 0;
   const fullEnd: Int32 = (len & ~63) | 0;
   const rem: Int32 = (len - fullEnd) | 0;
