@@ -594,8 +594,8 @@ def box_empty():
 
     // 3. Majority-arm collapse collapses 4 duplicate TagCpu..TagLock arms into default / _ across STS, Rust, Go, and C11!
     const stsFirst = stsEm.source.split('export function first_tag(')[1]?.split('\n}\n')[0] ?? '';
-    expect((stsFirst.match(/case /g) ?? []).length).toBe(1);
-    expect(stsFirst).toContain('default:');
+    expect(stsFirst).not.toContain('switch (');
+    expect(stsFirst).toContain('?');
     const rsFirst = rsEm.source.split('pub fn first_tag(')[1]?.split('\n}\n')[0] ?? '';
     expect(rsFirst).toContain('_ =>');
     const goFirst = goEm.source.split('func Fn_first_tag(')[1]?.split('\n}\n')[0] ?? '';

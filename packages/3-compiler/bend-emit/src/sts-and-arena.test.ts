@@ -879,8 +879,7 @@ def div_const_nz(+x: U32) -> U32:
     expect(src).not.toContain('Nat past 2^48');
     // Nullary enum Phase is unboxed to integer tags 0 | 1 | 2.
     expect(src).toContain('export type Phase = (0 | 1 | 2) & BoundedInt<0, 2>;');
-    expect(src).toContain('switch (p_');
-    expect(src).toContain('case 0:');
+    expect(src).toContain('=== 0 ? 1 : 2) as Phase');
     expect(src).not.toContain('{ $: "Init" }');
     // Power-of-two U32.div(x, 8) strength-reduces to >>> 3; non-power-of-two NonZero divisor lowers to u32_div_nz.
     expect(src).toContain('>>> 3');

@@ -1,7 +1,7 @@
-// Boolean short-circuit (`&&` / `||` / `!`) return collapse and path-maximum field-read analysis for STS/TS.
-import type { CheckFree } from '@smoothbricks/aspects';
-import { children, type Expr, type Stmt, stmtReadsVar } from '../../../phases/ir.js';
-import { expandStsInlineCall, type StsEmitCtx, type StsNatRepr } from '../../../phases/sts-analysis.js';
+// Boolean short-circuit (`&&` / `||` / `!`) and 2-leaf pure decision-DAG ternary return collapse for STS/TS.
+import type { Acyclic, CheckFree } from '@smoothbricks/aspects';
+
+export { maxPathExpandedVarReads, maxPathU32Coercions, stmtBindsVarName } from './path-reads.js';
 
 /** @checkfree */
 function stripOuterParens(raw: string): CheckFree<string> {
@@ -35,12 +35,19 @@ function stripOuterParens(raw: string): CheckFree<string> {
   return s;
 }
 
-interface TopLevelScan {
+interface TernarySplit extends Acyclic {
+  readonly cond: string;
+  readonly yes: string;
+  readonly no: string;
+}
+
+interface TopLevelScan extends Acyclic {
   readonly hasSpacesOutside: boolean;
   readonly hasAnd: boolean;
   readonly hasOr: boolean;
   readonly hasTernary: boolean;
   readonly eqSplit: { readonly lhs: string; readonly op: '===' | '!=='; readonly rhs: string } | null;
+  readonly ternarySplit: TernarySplit | null;
 }
 
 /** @checkfree */
@@ -55,6 +62,9 @@ function scanTopLevel(s: string): CheckFree<TopLevelScan> {
   let eqPos = -1;
   let eqOp: '===' | '!==' | null = null;
   let eqCount = 0;
+  let qPos = -1;
+  let colonPos = -1;
+  let nestedQ = 0;
 
   for (let i = 0; i < s.length; i++) {
     const ch = s[i];
@@ -88,6 +98,11 @@ function scanTopLevel(s: string): CheckFree<TopLevelScan> {
       i++;
     } else if (ch === '?' && s[i + 1] !== '.' && s[i + 1] !== '?') {
       hasTernary = true;
+      if (qPos === -1) qPos = i;
+      else nestedQ++;
+    } else if (ch === ':' && qPos !== -1) {
+      if (nestedQ > 0) nestedQ--;
+      else if (colonPos === -1) colonPos = i;
     } else if (s.startsWith('===', i) || s.startsWith('!==', i)) {
       eqOp = s.startsWith('===', i) ? '===' : '!==';
       eqPos = i;
@@ -102,7 +117,15 @@ function scanTopLevel(s: string): CheckFree<TopLevelScan> {
     eqCount === 1 && eqOp !== null && !hasAnd && !hasOr && !hasTernary && !hasOtherOp
       ? { lhs: s.slice(0, eqPos).trim(), op: eqOp, rhs: s.slice(eqPos + 3).trim() }
       : null;
-  return { hasSpacesOutside, hasAnd, hasOr, hasTernary, eqSplit };
+  const ternarySplit =
+    qPos > 0 && colonPos > qPos
+      ? {
+          cond: stripOuterParens(s.slice(0, qPos)),
+          yes: stripOuterParens(s.slice(qPos + 1, colonPos)),
+          no: stripOuterParens(s.slice(colonPos + 1)),
+        }
+      : null;
+  return { hasSpacesOutside, hasAnd, hasOr, hasTernary, eqSplit, ternarySplit };
 }
 
 /** @checkfree */
@@ -135,6 +158,81 @@ function negateBoolCode(raw: string): CheckFree<string> {
   return `!(${s})`;
 }
 
+function isPureReturnLeafAtom(raw: string): boolean {
+  const s = stripOuterParens(raw);
+  return (
+    /^[A-Za-z_$][A-Za-z0-9_$]*(?:\.[A-Za-z_$][A-Za-z0-9_$]*)*$/.test(s) ||
+    /^(?:\d+|true|false|"[^"\\]*"|'[^'\\]*')$/.test(s)
+  );
+}
+
+function combineDisj(a: string, b: string): string {
+  return `${wrapForLogical(a, '||')} || ${wrapForLogical(b, '||')}`;
+}
+
+function combineConj(a: string, b: string): string {
+  return `${wrapForLogical(a, '&&')} && ${wrapForLogical(b, '&&')}`;
+}
+
+/** Factor `cond ? c1 : c2` into a short-circuit boolean formula when `c1` and `c2` share a pure prefix. */
+function combineBoolMux(cond: string, c1Raw: string, c2Raw: string): string | null {
+  const c1 = stripOuterParens(c1Raw);
+  const c2 = stripOuterParens(c2Raw);
+  if (c1 === c2) return c1;
+  if (c2.startsWith(`${c1} || `) && isPureReturnLeafAtom(c1)) {
+    const rest = c2.slice(c1.length + 4).trim();
+    return combineDisj(c1, combineConj(negateBoolCode(cond), rest));
+  }
+  if (c1.startsWith(`${c2} || `) && isPureReturnLeafAtom(c2)) {
+    const rest = c1.slice(c2.length + 4).trim();
+    return combineDisj(c2, combineConj(cond, rest));
+  }
+  if (c2.startsWith(`${c1} && `) && isPureReturnLeafAtom(c1)) {
+    const rest = c2.slice(c1.length + 4).trim();
+    return combineConj(c1, combineDisj(cond, rest));
+  }
+  if (c1.startsWith(`${c2} && `) && isPureReturnLeafAtom(c2)) {
+    const rest = c1.slice(c2.length + 4).trim();
+    return combineConj(c2, combineDisj(negateBoolCode(cond), rest));
+  }
+  return null;
+}
+
+function splitTopLevelAsCast(raw: string): { readonly expr: string; readonly castTy: string | null } {
+  const s = stripOuterParens(raw);
+  let depth = 0;
+  let inQuote: string | null = null;
+  let asPos = -1;
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i];
+    if (inQuote !== null) {
+      if (ch === '\\') i++;
+      else if (ch === inQuote) inQuote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      inQuote = ch;
+    } else if (ch === '(' || ch === '[' || ch === '{') {
+      depth++;
+    } else if (ch === ')' || ch === ']' || ch === '}') {
+      depth--;
+    } else if (depth === 0 && s.startsWith(' as ', i)) {
+      asPos = i;
+    }
+  }
+  if (asPos <= 0) return { expr: s, castTy: null };
+  const castTy = s.slice(asPos + 4).trim();
+  if (!/^[A-Za-z0-9_$<>, &|[\]]+$/.test(castTy)) return { expr: s, castTy: null };
+  return { expr: stripOuterParens(s.slice(0, asPos)), castTy };
+}
+
+function wrapReturnWithCast(exprCode: string, castTy: string | null, ind: string): string {
+  if (castTy === null) return `${ind}return ${exprCode};\n`;
+  const needsParens = scanTopLevel(exprCode).hasSpacesOutside;
+  const wrapped = needsParens ? `(${exprCode})` : exprCode;
+  return `${ind}return (${wrapped} as ${castTy});\n`;
+}
+
 function extractSingleReturnExpr(code: string): string | null {
   const trimmed = code.trim();
   if (!trimmed.startsWith('return ') || !trimmed.endsWith(';') || trimmed.includes('\n')) return null;
@@ -143,154 +241,87 @@ function extractSingleReturnExpr(code: string): string | null {
 }
 
 export function tryCollapseStsBoolIfReturn(condCode: string, tCode: string, fCode: string, ind: string): string | null {
-  const tExpr = extractSingleReturnExpr(tCode);
-  const fExpr = extractSingleReturnExpr(fCode);
-  if (tExpr === null || fExpr === null) return null;
+  const rawT = extractSingleReturnExpr(tCode);
+  const rawF = extractSingleReturnExpr(fCode);
+  if (rawT === null || rawF === null) return null;
+  const tExpr = stripOuterParens(rawT);
+  const fExpr = stripOuterParens(rawF);
+  if (tExpr === fExpr && isPureReturnLeafAtom(tExpr) && isPureReturnLeafAtom(condCode)) {
+    return `${ind}return ${tExpr};\n`;
+  }
+
   const tIsBoolLit = tExpr === 'true' || tExpr === 'false';
   const fIsBoolLit = fExpr === 'true' || fExpr === 'false';
-  if (!tIsBoolLit && !fIsBoolLit) return null;
-
-  if (tExpr === 'true' && fExpr === 'false') return `${ind}return ${stripOuterParens(condCode)};\n`;
-  if (tExpr === 'false' && fExpr === 'true') return `${ind}return ${negateBoolCode(condCode)};\n`;
-  if (tExpr === fExpr) return null;
-  if (tExpr === 'true') {
-    return `${ind}return ${wrapForLogical(condCode, '||')} || ${wrapForLogical(fExpr, '||')};\n`;
+  if (tIsBoolLit || fIsBoolLit) {
+    if (tExpr === 'true' && fExpr === 'false') return `${ind}return ${stripOuterParens(condCode)};\n`;
+    if (tExpr === 'false' && fExpr === 'true') return `${ind}return ${negateBoolCode(condCode)};\n`;
+    if (tExpr === fExpr) return null;
+    if (tExpr === 'true') return `${ind}return ${combineDisj(condCode, fExpr)};\n`;
+    if (fExpr === 'false') return `${ind}return ${combineConj(condCode, tExpr)};\n`;
+    if (tExpr === 'false') return `${ind}return ${combineConj(negateBoolCode(condCode), fExpr)};\n`;
+    return `${ind}return ${combineDisj(negateBoolCode(condCode), tExpr)};\n`;
   }
-  if (fExpr === 'false') {
-    return `${ind}return ${wrapForLogical(condCode, '&&')} && ${wrapForLogical(tExpr, '&&')};\n`;
-  }
-  if (tExpr === 'false') {
-    return `${ind}return ${wrapForLogical(negateBoolCode(condCode), '&&')} && ${wrapForLogical(fExpr, '&&')};\n`;
-  }
-  return `${ind}return ${wrapForLogical(negateBoolCode(condCode), '||')} || ${wrapForLogical(tExpr, '||')};\n`;
-}
 
-export function stmtBindsVarName(s: Stmt, target: string): boolean {
-  switch (s.k) {
-    case 'unreachable':
-    case 'ret':
-      return false;
-    case 'let':
-      return s.n === target || stmtBindsVarName(s.body, target);
-    case 'match':
-      return (
-        s.arms.some((a) => a.binds.some((b) => b.n === target) || stmtBindsVarName(a.body, target)) ||
-        (s.dflt !== null && stmtBindsVarName(s.dflt, target))
-      );
+  // Boolean common-prefix mux: `if (c) return p; else return p || q;` -> `return p || (!c && q);`
+  const directBoolMux = combineBoolMux(condCode, tExpr, fExpr);
+  if (directBoolMux !== null) return `${ind}return ${directBoolMux};\n`;
+
+  // Strip a matching outer `as <ReturnAspect>` cast so Nat/U32/ADT branded returns fold identically and re-apply once.
+  const tSplit = splitTopLevelAsCast(tExpr);
+  const fSplit = splitTopLevelAsCast(fExpr);
+  const sharedCast = tSplit.castTy === fSplit.castTy ? tSplit.castTy : null;
+  const tCore = tSplit.castTy === sharedCast ? tSplit.expr : tExpr;
+  const fCore = fSplit.castTy === sharedCast ? fSplit.expr : fExpr;
+  if (tCore === fCore && isPureReturnLeafAtom(tCore) && isPureReturnLeafAtom(condCode)) {
+    return wrapReturnWithCast(tCore, sharedCast, ind);
   }
-}
 
-export function maxPathExpandedVarReads(s: Stmt, varName: string, condRules: StsEmitCtx['condRules']): number {
-  const exprReads = (e: Expr): number => {
-    const inlined = expandStsInlineCall(e, condRules);
-    if (inlined !== null) {
-      return exprReads(inlined.cond) + Math.max(exprReads(inlined.trueExpr), exprReads(inlined.falseExpr));
+  // Pure 2-leaf ternary & shared-outcome DAG absorption (`__C_ClearOwner` vs `__C_TaintLocks`, `o.v` vs `fallback`, etc.)
+  const tTern = scanTopLevel(tCore).ternarySplit;
+  const fTern = scanTopLevel(fCore).ternarySplit;
+  if (
+    tTern === null &&
+    fTern === null &&
+    tCore !== fCore &&
+    isPureReturnLeafAtom(tCore) &&
+    isPureReturnLeafAtom(fCore)
+  ) {
+    return wrapReturnWithCast(`${stripOuterParens(condCode)} ? ${tCore} : ${fCore}`, sharedCast, ind);
+  }
+  if (tTern === null && fTern !== null && isPureReturnLeafAtom(fTern.yes) && isPureReturnLeafAtom(fTern.no)) {
+    if (tCore === fTern.yes) {
+      return wrapReturnWithCast(`${combineDisj(condCode, fTern.cond)} ? ${fTern.yes} : ${fTern.no}`, sharedCast, ind);
     }
-    if (e.k === 'var') return e.n === varName ? 1 : 0;
-    if ((e.k === 'natbin' || e.k === 'u32bin') && (e.op === 'min' || e.op === 'max' || e.op === 'sub')) {
-      return exprReads(e.a) * 2 + exprReads(e.b) * 2;
-    }
-    if ((e.k === 'natbin' || e.k === 'u32bin') && (e.op === 'div' || e.op === 'mod')) {
-      return exprReads(e.a) + exprReads(e.b) * 2;
-    }
-    if (e.k === 'natun' && e.op === 'log2') {
-      return exprReads(e.a) * 2;
-    }
-    let sum = 0;
-    for (const ch of children(e)) sum += exprReads(ch);
-    return sum;
-  };
-  const stmtReads = (st: Stmt): number => {
-    switch (st.k) {
-      case 'unreachable':
-        return 0;
-      case 'ret':
-        return exprReads(st.e);
-      case 'let':
-        return exprReads(st.e) + (st.n === varName ? 0 : stmtReads(st.body));
-      case 'match': {
-        let scrutReads = st.scrut === varName ? 1 : 0;
-        if (st.scrut === varName && st.ty.k === 'nat') {
-          if (st.arms.some((a) => a.ctor === 'Succ' && a.binds[0] !== undefined && stmtReadsVar(a.body, a.binds[0].n)))
-            scrutReads = 2;
-        }
-        let maxArm = st.dflt !== null ? stmtReads(st.dflt) : 0;
-        for (const a of st.arms) {
-          if (!a.binds.some((b) => b.n === varName)) {
-            const r = stmtReads(a.body);
-            if (r > maxArm) maxArm = r;
-          }
-        }
-        return scrutReads + maxArm;
-      }
-    }
-  };
-  return stmtReads(s);
-}
-
-export function maxPathU32Coercions(
-  s: Stmt,
-  varName: string,
-  natRepr: StsNatRepr,
-  condRules: StsEmitCtx['condRules'],
-): number {
-  const exprCoercions = (e: Expr, inU32Op: boolean): number => {
-    const inlined = expandStsInlineCall(e, condRules);
-    if (inlined !== null) {
-      return (
-        exprCoercions(inlined.cond, false) +
-        Math.max(exprCoercions(inlined.trueExpr, inU32Op), exprCoercions(inlined.falseExpr, inU32Op))
+    if (tCore === fTern.no) {
+      return wrapReturnWithCast(
+        `${combineConj(negateBoolCode(condCode), fTern.cond)} ? ${fTern.yes} : ${fTern.no}`,
+        sharedCast,
+        ind,
       );
     }
-    if (e.k === 'var') {
-      return e.n === varName && inU32Op ? 1 : 0;
+  }
+  if (tTern !== null && fTern === null && isPureReturnLeafAtom(tTern.yes) && isPureReturnLeafAtom(tTern.no)) {
+    if (fCore === tTern.no) {
+      return wrapReturnWithCast(`${combineConj(condCode, tTern.cond)} ? ${tTern.yes} : ${tTern.no}`, sharedCast, ind);
     }
-    const dupTernary =
-      (e.k === 'natbin' && natRepr === 'u32' && (e.op === 'min' || e.op === 'max' || e.op === 'sub')) ||
-      (e.k === 'u32bin' && (e.op === 'min' || e.op === 'max'));
-    if (dupTernary) {
-      return exprCoercions(e.a, true) * 2 + exprCoercions(e.b, true) * 2;
+    if (fCore === tTern.yes) {
+      return wrapReturnWithCast(
+        `${combineDisj(negateBoolCode(condCode), tTern.cond)} ? ${tTern.yes} : ${tTern.no}`,
+        sharedCast,
+        ind,
+      );
     }
-    const childInU32 =
-      e.k === 'u32bin' ||
-      e.k === 'u32un' ||
-      e.k === 'u32shift' ||
-      (e.k === 'u32tonat' && e.op === 'to_nat') ||
-      e.k === 'u32fromnat' ||
-      (e.k === 'cmp' && (e.ty === 'u32' || natRepr === 'u32')) ||
-      ((e.k === 'natbin' || e.k === 'natun') && natRepr === 'u32');
-    let sum = 0;
-    for (const ch of children(e)) sum += exprCoercions(ch, childInU32);
-    return sum;
-  };
-  const stmtCoercions = (st: Stmt): number => {
-    switch (st.k) {
-      case 'ret':
-        return exprCoercions(st.e, false);
-      case 'let':
-        return exprCoercions(st.e, false) + (st.n === varName ? 0 : stmtCoercions(st.body));
-      case 'unreachable':
-        return 0;
-      case 'match': {
-        let scrutCost = 0;
-        if (st.scrut === varName && st.ty.k === 'nat' && natRepr === 'u32') {
-          for (const a of st.arms) {
-            if (a.ctor === 'Succ' && a.binds[0] !== undefined) {
-              scrutCost = 1;
-              break;
-            }
-          }
-        }
-        let maxArm = st.dflt !== null ? stmtCoercions(st.dflt) : 0;
-        for (const a of st.arms) {
-          if (!a.binds.some((b) => b.n === varName)) {
-            const c = stmtCoercions(a.body);
-            if (c > maxArm) maxArm = c;
-          }
-        }
-        return scrutCost + maxArm;
-      }
-    }
-  };
-  return stmtCoercions(s);
+  }
+  if (
+    tTern !== null &&
+    fTern !== null &&
+    isPureReturnLeafAtom(tTern.yes) &&
+    isPureReturnLeafAtom(tTern.no) &&
+    tTern.yes === fTern.yes &&
+    tTern.no === fTern.no
+  ) {
+    const muxCond = combineBoolMux(condCode, tTern.cond, fTern.cond);
+    if (muxCond !== null) return wrapReturnWithCast(`${muxCond} ? ${tTern.yes} : ${tTern.no}`, sharedCast, ind);
+  }
+  return null;
 }
