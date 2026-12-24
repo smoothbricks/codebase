@@ -69,12 +69,15 @@ export interface CurrencyRegistry<Code extends string> {
  * The subset of the list an embedder accepts.
  * @throws TypeError for a code the list does not hold, or one named twice (a programmer error at definition).
  */
-/** @checkfree */
 export function defineCurrencies<const Codes extends readonly CurrencyCode[]>(
   codes: Codes,
 ): CurrencyRegistry<Codes[number]> {
   type Code = Codes[number];
-  const accepted = new Set<string>(codes);
+  const accepted = new Set<string>();
+  for (let i = 0; i < codes.length; i++) {
+    const c = codes[i];
+    if (c !== undefined) accepted.add(c);
+  }
   if (accepted.size !== codes.length)
     throw new TypeError(`defineCurrencies: a code is named twice in [${codes.join(', ')}]`);
   const isAccepted = (entry: Currency<CurrencyCode>): entry is Currency<Code> => accepted.has(entry.code);

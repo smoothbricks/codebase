@@ -153,12 +153,7 @@ export function int64FromWords(lo: number, hi: number): CheckFree<Steady<number 
 }
 
 /** Writes a 64-bit cell as two 32-bit words at `index` of a word view of the column (low word first). */
-/** @checkfree */
-export function int64ToWords(
-  value: number | bigint,
-  words: Uint32Array,
-  index: number,
-): NoThrow<CheckFree<Steady<void>>> {
+export function int64ToWords(value: number | bigint, words: Uint32Array, index: number): NoThrow<Steady<void>> {
   if (typeof value === 'number') {
     const hi = Math.floor(value / 0x1_0000_0000);
     words[2 * index] = value - hi * 0x1_0000_0000;
