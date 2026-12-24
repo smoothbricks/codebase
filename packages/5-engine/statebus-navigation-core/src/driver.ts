@@ -54,7 +54,14 @@ export function connectNavigation<Target, Location>(options: {
   // Read before installing listeners so a faulty adapter cannot leave a half-installed connection.
   const initialLocation = driver.current();
   const stopLocation = driver.subscribe((observation) => {
-    if (!disposed) channel.publish({ type: 'locationObserved', ...observation });
+    if (!disposed) {
+      channel.publish({
+        type: 'locationObserved',
+        location: observation.location,
+        source: observation.source,
+        requestId: observation.requestId,
+      });
+    }
   });
   let stopRequests: () => void;
   try {
@@ -84,7 +91,7 @@ export function connectNavigation<Target, Location>(options: {
     throw cause;
   }
   try {
-    channel.publish({ type: 'locationObserved', source: 'initial', location: initialLocation });
+    channel.publish({ type: 'locationObserved', location: initialLocation, source: 'initial', requestId: undefined });
   } catch (cause) {
     stopRequests();
     stopLocation();
@@ -109,7 +116,7 @@ export function connectNavigation<Target, Location>(options: {
       return;
     }
     // Synchronous history implementations need no promise/microtask just to acknowledge a write.
-    if ('kind' in outcome) finish(outcome);
+    if (!(outcome instanceof Promise)) finish(outcome);
     else void outcome.then(finish, failed);
   }
 
