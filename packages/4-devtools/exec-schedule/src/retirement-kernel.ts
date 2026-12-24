@@ -93,31 +93,11 @@ export function decide_lock_retirement(
   supervisorProved_48: boolean,
   guardAcknowledged_49: boolean,
 ): NoThrow<CheckFree<Steady<RetirementVerdict>>> {
-  if (inGroupSurvivors_45 === 0) {
-    if (outsideGroupSurvivors_46 === 0) {
-      if (observationGap_47) {
-        if (supervisorProved_48) {
-          return __C_RetirementVerdict_ClearOwner;
-        } else {
-          return __C_RetirementVerdict_TaintLocks;
-        }
-      } else {
-        if (supervisorProved_48) {
-          return __C_RetirementVerdict_ClearOwner;
-        } else {
-          if (guardAcknowledged_49) {
-            return __C_RetirementVerdict_ClearOwner;
-          } else {
-            return __C_RetirementVerdict_TaintLocks;
-          }
-        }
-      }
-    } else {
-      return __C_RetirementVerdict_TaintLocks;
-    }
-  } else {
-    return __C_RetirementVerdict_TaintLocks;
-  }
+  return inGroupSurvivors_45 === 0 &&
+    outsideGroupSurvivors_46 === 0 &&
+    (supervisorProved_48 || (!observationGap_47 && guardAcknowledged_49))
+    ? __C_RetirementVerdict_ClearOwner
+    : __C_RetirementVerdict_TaintLocks;
 }
 
 /** @checkfree @establish */
@@ -144,11 +124,9 @@ export function evaluate_parent_expansion(
         return __C_ChildExpansionDecision_DiscardRecycled;
       }
       default: {
-        if (hasChildren_7) {
-          return __C_ChildExpansionDecision_RecordUnresolvedGap;
-        } else {
-          return __C_ChildExpansionDecision_DiscardRecycled;
-        }
+        return hasChildren_7
+          ? __C_ChildExpansionDecision_RecordUnresolvedGap
+          : __C_ChildExpansionDecision_DiscardRecycled;
       }
     }
   } else {

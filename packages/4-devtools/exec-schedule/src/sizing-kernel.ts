@@ -3,7 +3,7 @@
 // Closure digest (blake3): 156c24fe96b28bac8283209fac4466909bc8109ec712c54e4c4c3fec54bd22bf
 // Proven laws: cap_zero_uncapped, cap_never_exceeds_value, cap_never_exceeds_ceiling, clamp_always_positive, combine_zero_left, combine_zero_right, combine_never_raises_inherited, size_grant_bounded_when_ungated, sample_interval_ge_250, sample_interval_le_15000, progress_threshold_ge_100, effective_cpu_active_ge_idle, admission_wait_stopped_is_terminal, admission_wait_stopped_reads_ms, bounds_fixture_done_clears_fixture, bounds_released_last_hold_pauses_idle, bounds_waiting_pauses_idle
 // Negative counterexample checks: falsified-law:cap_zero_uncapped, falsified-law:cap_never_exceeds_value, falsified-law:cap_never_exceeds_ceiling, falsified-law:clamp_always_positive, falsified-law:combine_zero_left, falsified-law:combine_zero_right, falsified-law:combine_never_raises_inherited, falsified-law:size_grant_bounded_when_ungated, falsified-law:sample_interval_ge_250, falsified-law:sample_interval_le_15000, falsified-law:progress_threshold_ge_100, falsified-law:effective_cpu_active_ge_idle, falsified-law:admission_wait_stopped_is_terminal, falsified-law:admission_wait_stopped_reads_ms, falsified-law:bounds_fixture_done_clears_fixture, falsified-law:bounds_released_last_hold_pauses_idle, falsified-law:bounds_waiting_pauses_idle
-// Emitted by: bend-emit --fns cap_ceiling,clamp_positive,combine_ceilings,size_grant,effective_cpu_active_ms,step_bounds,admission_wait_ms,step_admission_wait,cpu_sample_interval_ms,cpu_progress_threshold_ms --laws cap_zero_uncapped,cap_never_exceeds_value,cap_never_exceeds_ceiling,clamp_always_positive,combine_zero_left,combine_zero_right,combine_never_raises_inherited,size_grant_bounded_when_ungated,sample_interval_ge_250,sample_interval_le_15000,progress_threshold_ge_100,effective_cpu_active_ge_idle,admission_wait_stopped_is_terminal,admission_wait_stopped_reads_ms,bounds_fixture_done_clears_fixture,bounds_released_last_hold_pauses_idle,bounds_waiting_pauses_idle --proven-kernel --ts-module --model-name specs/cowshed/laws/bounded_exec_schedule.bend
+// Emitted by: bend-emit --fns cap_ceiling,clamp_positive,combine_ceilings,size_grant,effective_cpu_active_ms,step_bounds,admission_wait_ms,step_admission_wait,cpu_sample_interval_ms,cpu_progress_threshold_ms --laws cap_zero_uncapped,cap_never_exceeds_value,cap_never_exceeds_ceiling,clamp_always_positive,combine_zero_left,combine_zero_right,combine_never_raises_inherited,size_grant_bounded_when_ungated,sample_interval_ge_250,sample_interval_le_15000,progress_threshold_ge_100,effective_cpu_active_ge_idle,admission_wait_stopped_is_terminal,admission_wait_stopped_reads_ms,bounds_fixture_done_clears_fixture,bounds_released_last_hold_pauses_idle,bounds_waiting_pauses_idle --proven-kernel --model-name specs/cowshed/laws/bounded_exec_schedule.bend --ts-module
 export const BEND_MODEL_NAME: string = 'specs/cowshed/laws/bounded_exec_schedule.bend';
 export const BEND_CLOSURE_DIGEST: string = '156c24fe96b28bac8283209fac4466909bc8109ec712c54e4c4c3fec54bd22bf';
 export const BEND_PROVEN_LAWS: readonly string[] = [
@@ -119,23 +119,14 @@ function opt_add(o_743: OptNat, at_744: number): OptNat {
       return __C_OptNat_OptNone;
     }
     default: {
-      const v_1239: number = o_743.v;
-      return { $: 'OptSome', v: nat_add(at_744, v_1239) };
+      return { $: 'OptSome', v: nat_add(at_744, o_743.v) };
     }
   }
 }
 
 /** @checkfree */
 function opt_or(o_54: OptNat, fallback_55: number): number {
-  switch (o_54.$) {
-    case 'OptNone': {
-      return fallback_55;
-    }
-    default: {
-      const v_352: number = o_54.v;
-      return v_352;
-    }
-  }
+  return o_54.$ === 'OptNone' ? fallback_55 : o_54.v;
 }
 
 export function effective_cpu_active_ms(idle_ms_58: OptNat, cpu_active_ms_59: OptNat): OptNat {
@@ -166,15 +157,7 @@ function opt_sub_or(o_638: OptNat, at_639: number, fallback_640: OptNat): OptNat
 
 /** @checkfree */
 function opt_is_zero(o_941: OptNat): boolean {
-  switch (o_941.$) {
-    case 'OptNone': {
-      return false;
-    }
-    default: {
-      const v_1237: number = o_941.v;
-      return v_1237 === 0;
-    }
-  }
+  return o_941.$ !== 'OptNone' && o_941.v === 0;
 }
 
 function step_prog_or_rep(
@@ -214,12 +197,11 @@ function step_prog_or_rep(
             return b_288;
           }
           default: {
-            const v_1116_m0_m0: number = idle_ms_289.v;
             const c0__: boolean = opt_is_zero(holds_470);
             const c1__: boolean = c0__ || admission_waiting_472;
             return {
               $: 'BoundsState',
-              idle: c1__ ? __C_OptNat_OptNone : { $: 'OptSome', v: nat_add(at_291, v_1116_m0_m0) },
+              idle: c1__ ? __C_OptNat_OptNone : { $: 'OptSome', v: nat_add(at_291, idle_ms_289.v) },
               cpu_active_ceiling: c1__ ? __C_OptNat_OptNone : opt_add(max_cpu_290, at_291),
               cpu_active_remaining: max_cpu_290,
               cpu_extended: false,
@@ -316,7 +298,6 @@ function step_cpu_active_gate(
             };
           }
           default: {
-            const v_1048_m0: number = idle_443.v;
             switch (idle_ms_444.$) {
               case 'OptNone': {
                 return {
@@ -353,7 +334,7 @@ function step_cpu_active_gate(
                   const __v0: number = nat_add(at_452, v_1050_m1);
                   const __v1: number = opt_or(cac_445, __v0);
                   const __it_0_m1_m3: number = __v0 < __v1 ? __v0 : __v1;
-                  if (__it_0_m1_m3 <= v_1048_m0) {
+                  if (__it_0_m1_m3 <= idle_443.v) {
                     return {
                       $: 'BoundsState',
                       idle: idle_443,
@@ -413,18 +394,15 @@ export function step_bounds(b_83: BoundsState, limits_84: BoundLimits, ev_85: Bo
       const at_197: number = ev_85.at;
       const wall_at_198: number = ev_85.wall_at;
       const testing_199: boolean = ev_85.testing;
-      const fixture_200: boolean = ev_85.fixture;
-      const queued_201: boolean = ev_85.queued;
-      const fixture_first_202: boolean = ev_85.fixture_first;
       const __it_0: OptNat = effective_cpu_active_ms(idle_ms_187, limits_84.cpu_active_ms);
-      if (queued_201) {
+      if (ev_85.queued) {
         return {
           $: 'BoundsState',
           idle: __C_OptNat_OptNone,
           cpu_active_ceiling: __C_OptNat_OptNone,
           cpu_active_remaining: __it_0,
           cpu_extended: false,
-          fixture: fixture_first_202 ? opt_add(limits_84.fixture_ms, wall_at_198) : __C_OptNat_OptNone,
+          fixture: ev_85.fixture_first ? opt_add(limits_84.fixture_ms, wall_at_198) : __C_OptNat_OptNone,
           total: __C_OptNat_OptNone,
           queued: true,
           holds: { $: 'OptSome', v: 0 },
@@ -438,7 +416,7 @@ export function step_bounds(b_83: BoundsState, limits_84: BoundLimits, ev_85: Bo
           cpu_active_ceiling: testing_199 ? opt_add(__it_0, at_197) : __C_OptNat_OptNone,
           cpu_active_remaining: __it_0,
           cpu_extended: false,
-          fixture: fixture_200 ? opt_add(limits_84.fixture_ms, wall_at_198) : __C_OptNat_OptNone,
+          fixture: ev_85.fixture ? opt_add(limits_84.fixture_ms, wall_at_198) : __C_OptNat_OptNone,
           total: opt_add(limits_84.total_ms, wall_at_198),
           queued: false,
           holds: __C_OptNat_OptNone,
@@ -450,8 +428,6 @@ export function step_bounds(b_83: BoundsState, limits_84: BoundLimits, ev_85: Bo
     case 'EvGranted': {
       const at_229: number = ev_85.at;
       const wall_at_230: number = ev_85.wall_at;
-      const testing_231: boolean = ev_85.testing;
-      const fixture_232: boolean = ev_85.fixture;
       const __it_1: OptNat = effective_cpu_active_ms(idle_ms_187, limits_84.cpu_active_ms);
       const cpu_active_remaining_669_m4: OptNat = b_83.cpu_active_remaining;
       const holds_674_m9: OptNat = b_83.holds;
@@ -465,14 +441,14 @@ export function step_bounds(b_83: BoundsState, limits_84: BoundLimits, ev_85: Bo
           const v_688_m12: number = holds_674_m9.v;
           if (b_83.queued) {
             const c0__: boolean = !admission_waiting_676_m11;
-            const c1__: boolean = c0__ && testing_231;
+            const c1__: boolean = c0__ && ev_85.testing;
             return {
               $: 'BoundsState',
               idle: c1__ ? opt_add(idle_ms_187, at_229) : __C_OptNat_OptNone,
               cpu_active_ceiling: c1__ ? opt_add(__it_1, at_229) : __C_OptNat_OptNone,
               cpu_active_remaining: __it_1,
               cpu_extended: false,
-              fixture: fixture_232 ? opt_add(limits_84.fixture_ms, wall_at_230) : __C_OptNat_OptNone,
+              fixture: ev_85.fixture ? opt_add(limits_84.fixture_ms, wall_at_230) : __C_OptNat_OptNone,
               total: opt_add(limits_84.total_ms, wall_at_230),
               queued: false,
               holds: { $: 'OptSome', v: 1 },
@@ -480,7 +456,7 @@ export function step_bounds(b_83: BoundsState, limits_84: BoundLimits, ev_85: Bo
               admission_waiting: admission_waiting_676_m11,
             };
           } else {
-            const __it_0_m0_m13: boolean = v_688_m12 === 0 && !admission_waiting_676_m11 && testing_231;
+            const __it_0_m0_m13: boolean = v_688_m12 === 0 && !admission_waiting_676_m11 && ev_85.testing;
             return {
               $: 'BoundsState',
               idle: __it_0_m0_m13 ? opt_add(idle_remaining_675_m10, at_229) : b_83.idle,
@@ -548,20 +524,18 @@ export function step_bounds(b_83: BoundsState, limits_84: BoundLimits, ev_85: Bo
     }
     case 'EvAdmissionQueue': {
       const at_262: number = ev_85.at;
-      const waiting_263: boolean = ev_85.waiting;
-      const testing_264: boolean = ev_85.testing;
       const cpu_active_remaining_517_m29: OptNat = b_83.cpu_active_remaining;
       const queued_521_m33: boolean = b_83.queued;
       const holds_522_m34: OptNat = b_83.holds;
       const idle_remaining_523_m35: OptNat = b_83.idle_remaining;
       if (b_83.admission_waiting) {
-        if (waiting_263) {
+        if (ev_85.waiting) {
           return b_83;
         } else {
           const c2__: boolean = !queued_521_m33;
           const c3__: boolean = opt_is_zero(holds_522_m34);
           const c4__: boolean = !c3__;
-          const c5__: boolean = c4__ && testing_264;
+          const c5__: boolean = c4__ && ev_85.testing;
           const c6__: boolean = c2__ && c5__;
           return {
             $: 'BoundsState',
@@ -578,7 +552,7 @@ export function step_bounds(b_83: BoundsState, limits_84: BoundLimits, ev_85: Bo
           };
         }
       } else {
-        if (waiting_263) {
+        if (ev_85.waiting) {
           return {
             $: 'BoundsState',
             idle: __C_OptNat_OptNone,
@@ -598,23 +572,19 @@ export function step_bounds(b_83: BoundsState, limits_84: BoundLimits, ev_85: Bo
       }
     }
     case 'EvProgress': {
-      const at_277: number = ev_85.at;
-      const testing_278: boolean = ev_85.testing;
-      const was_testing_279: boolean = ev_85.was_testing;
       const finished_280: boolean = ev_85.finished;
       return step_prog_or_rep(
         b_83,
         idle_ms_187,
         effective_cpu_active_ms(idle_ms_187, limits_84.cpu_active_ms),
-        at_277,
-        testing_278,
+        ev_85.at,
+        ev_85.testing,
         finished_280,
-        finished_280 || !was_testing_279,
+        finished_280 || !ev_85.was_testing,
       );
     }
     case 'EvReported': {
       const at_305: number = ev_85.at;
-      const testing_306: boolean = ev_85.testing;
       const __it_37: OptNat = effective_cpu_active_ms(idle_ms_187, limits_84.cpu_active_ms);
       const holds_470_m45: OptNat = b_83.holds;
       const admission_waiting_472_m47: boolean = b_83.admission_waiting;
@@ -633,18 +603,17 @@ export function step_bounds(b_83: BoundsState, limits_84: BoundLimits, ev_85: Bo
           admission_waiting: admission_waiting_472_m47,
         };
       } else {
-        if (testing_306) {
+        if (ev_85.testing) {
           switch (idle_ms_187.$) {
             case 'OptNone': {
               return b_83;
             }
             default: {
-              const v_1116_m0_m0_m50_m71: number = idle_ms_187.v;
               const c7__: boolean = opt_is_zero(holds_470_m45);
               const c8__: boolean = c7__ || admission_waiting_472_m47;
               return {
                 $: 'BoundsState',
-                idle: c8__ ? __C_OptNat_OptNone : { $: 'OptSome', v: nat_add(at_305, v_1116_m0_m0_m50_m71) },
+                idle: c8__ ? __C_OptNat_OptNone : { $: 'OptSome', v: nat_add(at_305, idle_ms_187.v) },
                 cpu_active_ceiling: c8__ ? __C_OptNat_OptNone : opt_add(__it_37, at_305),
                 cpu_active_remaining: __it_37,
                 cpu_extended: false,
@@ -675,12 +644,10 @@ export function step_bounds(b_83: BoundsState, limits_84: BoundLimits, ev_85: Bo
       }
     }
     case 'EvCpuActive': {
-      const at_318: number = ev_85.at;
-      const testing_319: boolean = ev_85.testing;
       return step_cpu_active_gate(
         b_83.queued,
         b_83.admission_waiting,
-        testing_319,
+        ev_85.testing,
         b_83.idle,
         idle_ms_187,
         b_83.cpu_active_ceiling,
@@ -690,7 +657,7 @@ export function step_bounds(b_83: BoundsState, limits_84: BoundLimits, ev_85: Bo
         b_83.total,
         b_83.holds,
         b_83.idle_remaining,
-        at_318,
+        ev_85.at,
       );
     }
     default: {
@@ -715,22 +682,20 @@ export function admission_wait_ms(wait_73: AdmWait, at_74: number): number {
   switch (wait_73.$) {
     case 'AdmObserving': {
       const since_334: OptNat = wait_73.since;
-      const waited_ms_335: number = wait_73.waited_ms;
       switch (since_334.$) {
         case 'OptNone': {
-          return waited_ms_335;
+          return wait_73.waited_ms;
         }
         default: {
           const v_337: number = since_334.v;
-          const __r: number = waited_ms_335 + (at_74 > v_337 ? at_74 - v_337 : 0);
+          const __r: number = wait_73.waited_ms + (at_74 > v_337 ? at_74 - v_337 : 0);
           if (!(__r <= MAX_SAFE_NAT)) throw new Error('Nat past 2^48');
           return __r;
         }
       }
     }
     default: {
-      const waited_ms_331: number = wait_73.waited_ms;
-      return waited_ms_331;
+      return wait_73.waited_ms;
     }
   }
 }
@@ -739,15 +704,13 @@ export function step_admission_wait(wait_65: AdmWait, ev_66: AdmEvent): AdmWait 
   switch (wait_65.$) {
     case 'AdmObserving': {
       const since_343: OptNat = wait_65.since;
-      const waited_ms_344: number = wait_65.waited_ms;
       switch (ev_66.$) {
         case 'AdmSnap': {
           const at_778_m2: number = ev_66.at;
-          const waiting_779_m3: boolean = ev_66.waiting;
-          if (waiting_779_m3) {
+          if (ev_66.waiting) {
             switch (since_343.$) {
               case 'OptNone': {
-                return { $: 'AdmObserving', since: { $: 'OptSome', v: at_778_m2 }, waited_ms: waited_ms_344 };
+                return { $: 'AdmObserving', since: { $: 'OptSome', v: at_778_m2 }, waited_ms: wait_65.waited_ms };
               }
               default: {
                 return wait_65;
@@ -763,7 +726,7 @@ export function step_admission_wait(wait_65: AdmWait, ev_66: AdmEvent): AdmWait 
                 return {
                   $: 'AdmObserving',
                   since: __C_OptNat_OptNone,
-                  waited_ms: nat_add(waited_ms_344, at_778_m2 > v_1044_m6_m5 ? at_778_m2 - v_1044_m6_m5 : 0),
+                  waited_ms: nat_add(wait_65.waited_ms, at_778_m2 > v_1044_m6_m5 ? at_778_m2 - v_1044_m6_m5 : 0),
                 };
               }
             }
@@ -773,13 +736,13 @@ export function step_admission_wait(wait_65: AdmWait, ev_66: AdmEvent): AdmWait 
           const at_770_m0: number = ev_66.at;
           switch (since_343.$) {
             case 'OptNone': {
-              return { $: 'AdmStopped', waited_ms: waited_ms_344 };
+              return { $: 'AdmStopped', waited_ms: wait_65.waited_ms };
             }
             default: {
               const v_337_m4_m7_m1: number = since_343.v;
               return {
                 $: 'AdmStopped',
-                waited_ms: nat_add(waited_ms_344, at_770_m0 > v_337_m4_m7_m1 ? at_770_m0 - v_337_m4_m7_m1 : 0),
+                waited_ms: nat_add(wait_65.waited_ms, at_770_m0 > v_337_m4_m7_m1 ? at_770_m0 - v_337_m4_m7_m1 : 0),
               };
             }
           }
@@ -806,11 +769,7 @@ export function cpu_sample_interval_ms(idle_ms_44: number): number {
 
 /** @checkfree */
 export function cap_ceiling(value_3: number, ceiling_4: number): number {
-  if (ceiling_4 === 0) {
-    return value_3;
-  } else {
-    return value_3 < ceiling_4 ? value_3 : ceiling_4;
-  }
+  return ceiling_4 === 0 || value_3 < ceiling_4 ? value_3 : ceiling_4;
 }
 
 /** @checkfree */
@@ -824,15 +783,7 @@ export function size_grant(want_38: number, grant_39: number, ceiling_40: number
 
 /** @checkfree */
 export function combine_ceilings(inherited_22: number, configured_23: number): number {
-  if (inherited_22 === 0) {
-    return configured_23;
-  } else {
-    if (configured_23 === 0) {
-      return inherited_22;
-    } else {
-      return inherited_22 < configured_23 ? inherited_22 : configured_23;
-    }
-  }
+  return inherited_22 !== 0 && (configured_23 === 0 || inherited_22 < configured_23) ? inherited_22 : configured_23;
 }
 
 /** @checkfree */

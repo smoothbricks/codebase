@@ -393,13 +393,9 @@ function keeps_finishing_desc_go(
 
 /** @checkfree @establish */
 function keeps_finishing_desc(ends_desc_783: List<number>, idle_ms_784: number): NoThrow<CheckFree<Steady<boolean>>> {
-  if ('head' in ends_desc_783) {
-    const head_1610: number = ends_desc_783.head;
-    const tail_1611: List<number> = ends_desc_783.tail;
-    return keeps_finishing_desc_go(tail_1611, true, head_1610, idle_ms_784);
-  } else {
-    return true;
-  }
+  return (
+    !('head' in ends_desc_783) || keeps_finishing_desc_go(ends_desc_783.tail, true, ends_desc_783.head, idle_ms_784)
+  );
 }
 
 /** @checkfree @establish */
@@ -904,11 +900,9 @@ export function staging_slots_grant(
   held_kib_599: number,
 ): StageResult {
   if ('head' in queue_595) {
-    const head_873: StageAsk = queue_595.head;
-    const tail_874: List<StageAsk> = queue_595.tail;
     return stage_after(
-      tail_874,
-      stage_step(head_873, free_slots_596, has_mem_597, cap_kib_598, held_kib_599),
+      queue_595.tail,
+      stage_step(queue_595.head, free_slots_596, has_mem_597, cap_kib_598, held_kib_599),
       free_slots_596,
       has_mem_597,
       cap_kib_598,
@@ -1011,28 +1005,24 @@ function locks_disjoint(a_238: List<number>, b_239: List<number>): NoThrow<Check
 function charge_raw(mem_1208: MemoryModel, tokens_1209: number): Steady<number & NonNegative> {
   switch (mem_1208.$) {
     case 'MemFlat': {
-      const kib_1561: number = mem_1208.kib;
-      return kib_1561 as number & NonNegative;
+      return mem_1208.kib as number & NonNegative;
     }
     case 'MemProportional': {
-      const peak_kib_1564: number = mem_1208.peak_kib;
       const measured_1565: number = mem_1208.measured;
       if (measured_1565 === 0) {
-        return peak_kib_1564 as number & NonNegative;
+        return mem_1208.peak_kib as number & NonNegative;
       } else {
         if (tokens_1209 <= measured_1565) {
-          return peak_kib_1564 as number & NonNegative;
+          return mem_1208.peak_kib as number & NonNegative;
         } else {
           const __mp_0_m1_m2: number = measured_1565 - 1;
-          return Math.floor(nat_add(nat_mul(tokens_1209, peak_kib_1564), __mp_0_m1_m2) / measured_1565) as number &
+          return Math.floor(nat_add(nat_mul(tokens_1209, mem_1208.peak_kib), __mp_0_m1_m2) / measured_1565) as number &
             NonNegative;
         }
       }
     }
     default: {
-      const base_kib_1574: number = mem_1208.base_kib;
-      const per_job_kib_1575: number = mem_1208.per_job_kib;
-      return nat_add(base_kib_1574, nat_mul(tokens_1209, per_job_kib_1575)) as number & NonNegative;
+      return nat_add(mem_1208.base_kib, nat_mul(tokens_1209, mem_1208.per_job_kib)) as number & NonNegative;
     }
   }
 }
@@ -1060,8 +1050,7 @@ export function tokens_fitting(
     if (floor_kib_46 <= room_kib_48) {
       switch (mem_45.$) {
         case 'MemFlat': {
-          const kib_1933_m0_m1: number = mem_45.kib;
-          return (kib_1933_m0_m1 <= room_kib_48 ? most_47 : 0) as number & NonNegative;
+          return (mem_45.kib <= room_kib_48 ? most_47 : 0) as number & NonNegative;
         }
         case 'MemProportional': {
           const peak_kib_1942_m1_m2: number = mem_45.peak_kib;
@@ -1509,12 +1498,10 @@ export function admit_queue(
     }
   } else {
     if ('head' in queue_106) {
-      const head_1510_m2: Ask = queue_106.head;
-      const tail_1511_m3: List<Ask> = queue_106.tail;
       return admit_after(
-        tail_1511_m3,
+        queue_106.tail,
         admit_step(
-          head_1510_m2,
+          queue_106.head,
           free_107,
           has_mem_108,
           cap_kib_109,
