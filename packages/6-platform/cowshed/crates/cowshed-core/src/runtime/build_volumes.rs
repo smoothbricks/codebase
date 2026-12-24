@@ -55,7 +55,8 @@ pub(crate) use compaction::{
     SEED_COMPACTION_WAIT,
 };
 pub(crate) use reseed::{
-    ReseedParent, ReseedPlan, main_reseed_refusal, require_reseed_mount, select_reseed_target,
+    MbxClean, ReseedParent, ReseedPlan, main_reseed_refusal, require_reseed_mount,
+    select_reseed_target,
 };
 pub(crate) use seed_move::ReplacedWorkspace;
 pub(crate) use source_mtimes::{Harmonized, SourcePaths};
@@ -11219,6 +11220,7 @@ fn main() {
             target_checkout: fixture.main_checkout.clone(),
             target_lock: fixture.scratch.image_lock(&fixture.main.name),
             paths,
+            mbx_clean: None,
         }
     }
 
@@ -11500,6 +11502,7 @@ fn main() {
                         .to_vec(),
                     compared: Vec::new(),
                 },
+                mbx_clean: None,
             })
             .await?;
         assert_eq!(reseeded.cloned_from, main_seed);
@@ -11531,6 +11534,95 @@ fn main() {
             (3, 1, 2)
         );
         scratch.release_all();
+        Ok(())
+    }
+
+    /// Reseeding a workspace also asks the installed mbx to clean what it records under the
+    /// workspace's checkout against the shared store; when that clean fails, the error names both
+    /// `mbx-reseed-clean-failed` and the new volume id while the build link points at the new
+    /// volume.
+    #[tokio::test]
+    async fn directory_a_reseed_cleans_the_workspaces_mbx_state_under_its_checkout() -> Tested {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let install_recording_mbx = |home: &Path, record: &Path, exit_code: i32| {
+            let bin = home.join("fake-mbx/bin/mbx");
+            fs::create_dir_all(bin.parent().unwrap()).unwrap();
+            let script = format!(
+                "#!/bin/sh\nset -eu\n{{\n  for arg in \"$@\"; do printf 'arg %s\\n' \"$arg\"; done\n  printf 'HOME=%s\\n' \"${{HOME-unset}}\"\n  printf 'MBX_CACHE_DIR=%s\\n' \"${{MBX_CACHE_DIR-unset}}\"\n}} > \"{}\"\nexit {exit_code}\n",
+                record.display()
+            );
+            fs::write(&bin, script).unwrap();
+            fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+            let link = crate::capabilities::mbx::host_link(home);
+            fs::create_dir_all(link.parent().unwrap()).unwrap();
+            let _ = fs::remove_file(&link);
+            std::os::unix::fs::symlink(&bin, &link).unwrap();
+        };
+
+        let fixture = reseed_fixture("reseed-mbx-clean")?;
+        let home = fixture.scratch.root.path().join("home");
+        let build_cache = fixture.scratch.root.path().join("build-cache");
+        let record = fixture.scratch.root.path().join("mbx-clean.log");
+        install_recording_mbx(&home, &record, 0);
+
+        let mut plan = reseed_plan(
+            &fixture,
+            &fixture.topic,
+            &fixture.topic_checkout,
+            SourcePaths::default(),
+        );
+        plan.mbx_clean = Some(MbxClean {
+            home: home.clone(),
+            build_cache: Some(build_cache.clone()),
+        });
+        let reseeded = fixture.scratch.volumes.reseed_workspace(plan).await?;
+        assert_eq!(
+            fixture.scratch.layout.linked(&fixture.topic_checkout)?,
+            Some(reseeded.volume.clone())
+        );
+        assert_eq!(
+            fs::read_to_string(&record)?,
+            format!(
+                "arg clean\narg --under\narg {}\nHOME={}\nMBX_CACHE_DIR={}\n",
+                fixture.topic_checkout.display(),
+                home.display(),
+                crate::capabilities::mbx::store(&build_cache).display(),
+            )
+        );
+
+        let fail_record = fixture.scratch.root.path().join("mbx-clean-fail.log");
+        install_recording_mbx(&home, &fail_record, 1);
+        let mut fail_plan = reseed_plan(
+            &fixture,
+            &fixture.topic,
+            &fixture.topic_checkout,
+            SourcePaths::default(),
+        );
+        fail_plan.mbx_clean = Some(MbxClean {
+            home,
+            build_cache: Some(build_cache),
+        });
+        let error = fixture
+            .scratch
+            .volumes
+            .reseed_workspace(fail_plan)
+            .await
+            .expect_err("a failed mbx clean returns an error after swapping");
+        let new_volume = fixture
+            .scratch
+            .layout
+            .linked(&fixture.topic_checkout)?
+            .expect("the checkout links the newly reseeded volume");
+        assert_ne!(new_volume, reseeded.volume);
+        assert!(
+            error.message.contains("mbx-reseed-clean-failed")
+                && error.message.contains(&new_volume.to_string()),
+            "{}",
+            error.message
+        );
+
+        fixture.scratch.release_all();
         Ok(())
     }
     //#endregion smoo/cowshed!n/workspace-reseed

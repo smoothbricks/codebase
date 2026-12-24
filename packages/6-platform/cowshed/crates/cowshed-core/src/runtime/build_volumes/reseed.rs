@@ -30,6 +30,14 @@ use cowshed_apfs::store_lock::LockMode;
 /// The timing scope of a reseed's steps: not `reseed`, which names the fork's seed refresh.
 const SCOPE: &str = "workspace-reseed";
 
+/// Where a reseed cleans the workspace's mbx managed targets and learned incremental state once
+/// the build volume swap completes (16_build_volumes.md, "Reseed").
+#[derive(Debug)]
+pub(crate) struct MbxClean {
+    pub home: PathBuf,
+    pub build_cache: Option<PathBuf>,
+}
+
 /// The selected target, its checkout and its image lock, and the workspace's paths the mtime
 /// pass compares against the target's checkout (16_build_volumes.md, "Reseed").
 #[derive(Debug)]
@@ -39,6 +47,7 @@ pub(crate) struct ReseedPlan {
     pub target_checkout: PathBuf,
     pub target_lock: PathBuf,
     pub paths: SourcePaths,
+    pub mbx_clean: Option<MbxClean>,
 }
 
 /// What a reseed did: the volume the new one is a clone of (the target's latest seed, or an mbx
@@ -139,6 +148,7 @@ fn reseed<H: RuntimeStorageHost>(
         target_checkout,
         target_lock,
         paths,
+        mbx_clean,
     } = plan;
     let name = workspace.owner.name.clone();
     if name.is_main() {
@@ -331,6 +341,29 @@ fn reseed<H: RuntimeStorageHost>(
     if warm {
         let superseded = claim_superseded(host, layout, &workspace.owner, previous_seeds)?;
         retire_seeds(host, layout, superseded)?;
+    }
+    if let Some(mbx_clean) = mbx_clean {
+        let _span = cowshed_os::timing::span(SCOPE, "mbx-clean");
+        let cleaned = crate::capabilities::mbx::clean_reseeded_checkout(
+            &workspace.checkout,
+            &mbx_clean.home,
+            mbx_clean.build_cache.as_deref(),
+        )
+        .map_err(|error| {
+            CowshedError::new(
+                error.code,
+                format!(
+                    "reseeded {name}'s build volume {previous} -> {}, but cleaning its mbx state failed: {}",
+                    prepared.live, error.message
+                ),
+                error.hint,
+            )
+        })?;
+        if let crate::capabilities::mbx::RetiredCheckout::Cleaned { report } = cleaned {
+            for line in report.lines().filter(|line| !line.trim().is_empty()) {
+                cowshed_os::eprintln!("cowshed: mbx: {name}: {line}");
+            }
+        }
     }
     Ok(Reseeded {
         cloned_from,

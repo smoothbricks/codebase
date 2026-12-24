@@ -561,13 +561,53 @@ pub fn clean_retired_checkout(
     home: &Path,
     build_cache: Option<&Path>,
 ) -> Result<RetiredCheckout> {
+    run_clean_under(
+        mount,
+        home,
+        build_cache,
+        " and their retirement stays unfinished",
+        "mbx-retired-clean-failed",
+        ", so the retirement stays unfinished",
+        "fix what mbx names, then repeat the command; the retirement finishes when the clean succeeds",
+    )
+}
+
+/// Ask the installed mbx to remove the managed targets and learned incremental state it records
+/// at or below `mount`, a reseeded workspace's checkout, nested worktrees included
+/// (`mbx clean --under`): the store's shared objects, cache claims and every other checkout's
+/// state stay, and a target a running command holds is kept and reported.
+pub fn clean_reseeded_checkout(
+    mount: &Path,
+    home: &Path,
+    build_cache: Option<&Path>,
+) -> Result<RetiredCheckout> {
+    run_clean_under(
+        mount,
+        home,
+        build_cache,
+        "",
+        "mbx-reseed-clean-failed",
+        ", so its managed targets and learned incremental state stay",
+        "fix what mbx names, then retry cowshed reseed",
+    )
+}
+
+fn run_clean_under(
+    mount: &Path,
+    home: &Path,
+    build_cache: Option<&Path>,
+    unresolved_suffix: &str,
+    fail_code: &str,
+    fail_suffix: &str,
+    fail_hint: &str,
+) -> Result<RetiredCheckout> {
     use cowshed_os::fork_lock::Run as _;
     let executable = match observe_host(home) {
         HostMbx::Absent => return Ok(RetiredCheckout::NoStore),
         HostMbx::Unresolved { link, cause } => {
             return Err(CowshedError::environment_missing(
                 format!(
-                    "mbx-host-unresolved: the mbx link {} does not resolve ({cause}), so the managed targets mbx records under {} cannot be cleaned and their retirement stays unfinished",
+                    "mbx-host-unresolved: the mbx link {} does not resolve ({cause}), so the managed targets mbx records under {} cannot be cleaned{unresolved_suffix}",
                     link.display(),
                     mount.display()
                 ),
@@ -605,13 +645,13 @@ pub fn clean_retired_checkout(
     if !output.status.success() {
         return Err(CowshedError::environment_missing(
             format!(
-                "mbx-retired-clean-failed: {} clean --under {} exited with {}, so the retirement stays unfinished: {}",
+                "{fail_code}: {} clean --under {} exited with {}{fail_suffix}: {}",
                 executable.display(),
                 mount.display(),
                 output.status,
                 report.trim_end()
             ),
-            "fix what mbx names, then repeat the command; the retirement finishes when the clean succeeds",
+            fail_hint,
         ));
     }
     Ok(RetiredCheckout::Cleaned { report })
@@ -1254,6 +1294,83 @@ mod tests {
         .expect_err("an unresolved link refuses");
         assert!(
             error.message.contains("mbx-host-unresolved"),
+            "{}",
+            error.message
+        );
+    }
+
+    /// Reseeding a workspace asks the installed mbx to clean what it records under the workspace's
+    /// checkout against the shared store, with the same cleared environment as retirement, and
+    /// reports every line mbx printed.
+    #[test]
+    fn a_reseeded_checkout_is_cleaned_under_its_mount_by_the_installed_mbx_against_the_shared_store()
+     {
+        let fixture = super::super::test_support::Fixture::new();
+        let mount = fixture.root.join("mnt/acme/widget/topic");
+        let build_cache = fixture.root.join("build-cache");
+        assert_eq!(
+            clean_reseeded_checkout(&mount, &fixture.home, Some(&build_cache)).unwrap(),
+            RetiredCheckout::NoStore
+        );
+        let record = recording_mbx(&fixture, "removed the managed target", 0);
+        assert_eq!(
+            clean_reseeded_checkout(&mount, &fixture.home, None).unwrap(),
+            RetiredCheckout::NoStore
+        );
+        assert!(!record.exists(), "no store, no mbx run");
+        let cleaned = clean_reseeded_checkout(&mount, &fixture.home, Some(&build_cache))
+            .expect("the clean succeeds");
+        assert_eq!(
+            cleaned,
+            RetiredCheckout::Cleaned {
+                report: "removed the managed target\nmbx[warn]: kept one\n".to_owned()
+            }
+        );
+        assert_eq!(
+            std::fs::read_to_string(&record).unwrap(),
+            format!(
+                "arg clean\narg --under\narg {}\nHOME={}\nMBX_CACHE_DIR={}\nCARGO_MANIFEST_DIR=unset\n",
+                mount.display(),
+                fixture.home.display(),
+                store(&build_cache).display()
+            )
+        );
+        let fail_fixture = super::super::test_support::Fixture::new();
+        recording_mbx(&fail_fixture, "could not remove the managed target", 1);
+        let error = clean_reseeded_checkout(
+            &fail_fixture.root.join("mnt/acme/widget/topic"),
+            &fail_fixture.home,
+            Some(&fail_fixture.root.join("bc")),
+        )
+        .expect_err("a failed clean refuses");
+        assert_eq!(error.code, crate::error::ErrorCode::EnvironmentMissing);
+        assert!(
+            error.message.contains("mbx-reseed-clean-failed")
+                && error
+                    .message
+                    .contains("could not remove the managed target"),
+            "{}",
+            error.message
+        );
+        assert!(error.hint.contains("cowshed reseed"), "{}", error.hint);
+
+        let dangling_fixture = super::super::test_support::Fixture::new();
+        let link = host_link(&dangling_fixture.home);
+        std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(dangling_fixture.root.join("collected/bin/mbx"), &link).unwrap();
+        let error = clean_reseeded_checkout(
+            &dangling_fixture.root.join("mnt/acme/widget/topic"),
+            &dangling_fixture.home,
+            Some(&dangling_fixture.root.join("bc")),
+        )
+        .expect_err("an unresolved link refuses");
+        assert!(
+            error.message.contains("mbx-host-unresolved"),
+            "{}",
+            error.message
+        );
+        assert!(
+            !error.message.contains("retirement stays unfinished"),
             "{}",
             error.message
         );

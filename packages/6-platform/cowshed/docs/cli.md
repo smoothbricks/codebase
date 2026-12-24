@@ -1060,8 +1060,10 @@ reseeded raven from main's 7c0e…: build volume 3f1a… (64424509440 bytes allo
 
 Reach for it when a shed's build volume is fragmented (its mount takes minutes) or its build state is stale anyway:
 `defrag` copies both images, and removing the shed to fork it again means carrying its work over by hand. The old volume
-and the shed's old seed are released as a removal releases them; the bytes printed are the old image's allocation,
-shared with its clones, so not all of it comes back.
+and the shed's old seed are released as a removal releases them; on a host with installed mbx and a build-cache volume,
+`reseed` also cleans the shed's managed targets and learned incremental state (`mbx clean --under`) while keeping shared
+store objects and cache claims. The bytes printed are the old image's allocation, shared with its clones, so not all of
+it comes back.
 
 It refuses, naming the holder and changing nothing, while a land, removal, fork or other lifecycle operation holds the
 shed, a job or land holds its build volume, a process other than the shed's own Nx daemon has a task database open, a

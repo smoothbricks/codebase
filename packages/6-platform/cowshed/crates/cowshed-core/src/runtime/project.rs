@@ -17385,6 +17385,10 @@ impl<H: RuntimeStorageHost> ProjectRuntimeHost for StorageProjectRuntimeHost<H> 
                 target_checkout,
                 target_lock,
                 paths,
+                mbx_clean: Some(super::build_volumes::MbxClean {
+                    home: self.home.clone(),
+                    build_cache: crate::storage::bootstrap::native::provisioned_build_cache(),
+                }),
             })
             .await?;
         let count = |count: usize| u64::try_from(count).unwrap_or(u64::MAX);

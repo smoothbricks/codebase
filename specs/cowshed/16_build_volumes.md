@@ -1054,6 +1054,12 @@ It takes the Fork's own steps and seed compaction's swap, no path of its own:
    units, strands nothing: each unit's volume is a clone of its own, independent of any seed, and no fork of the
    workspace reads its seed meanwhile, since every fork of it holds the workspace's image lock while it clones its seed.
    Its next fork refreshes that seed from its new live volume (Fork step 2).
+7. Under the workspace's lock, after releasing the old volume, ask the installed mbx to run
+   `mbx clean --under <checkout>` against `<bc>/mbx` (03_caches.md, "A retired workspace's mbx state goes with its
+   retirement"): managed targets, learned incremental state and `<checkout>/target` links pointing at them are removed
+   while shared store objects, cache claims and every other checkout stay, and a target held by a running command is
+   kept and reported. Without an installed mbx or build-cache volume nothing runs; a clean that fails reports
+   `mbx-reseed-clean-failed` (or `mbx-host-unresolved` for a dangling link) naming the already-swapped build volume.
 
 **Why a target's build state is safe under a source tree that is not the target's.** In an mbx project nothing that is
 judged by modification time travels: Cargo output is never in a build volume, and the Nx cache and task databases a
@@ -1073,11 +1079,16 @@ safe: every later write to it only moves its times forward past the seed's units
 The answer names the selected target, the old and new BuildVolumeIds and the old image's allocated bytes (shared with
 its clones, so not all freed). If main supplied the build state because the recorded parent was absent, stderr explains
 why; `--json` answers `ReseedResult` with `target: "main"` and `missingForkParent` naming the absent parent. Each step
-is a `workspace-reseed` timing span (`capture`, `ready`, `source-mtimes`, `seal`, `release`).
+is a `workspace-reseed` timing span (`capture`, `ready`, `source-mtimes`, `seal`, `release`, `mbx-clean`).
 
 - **Enforced by**: `directory_a_reseed_replaces_only_the_build_volume_with_a_clone_of_the_targets_seed`: the checkout
   links a new volume holding the seed's marker and not the old volume's, recorded at the seed's tree, with HEAD, branch,
   status and the bytes of an edited and an untracked file unchanged, the old volume and seed released and one new seed;
+  `directory_a_reseed_cleans_the_workspaces_mbx_state_under_its_checkout`: reseed invokes `mbx clean --under <checkout>`
+  with a cleared environment, `HOME` and `MBX_CACHE_DIR=<bc>/mbx` after the swap, and a failed clean reports
+  `mbx-reseed-clean-failed` and the new volume id while keeping the new build link;
+  `a_reseeded_checkout_is_cleaned_under_its_mount_by_the_installed_mbx_against_the_shared_store`: covers success,
+  no-store no-op, dangling link and non-zero exit for the reseed clean helper;
   `directory_a_reseed_refuses_a_held_volume_and_main_by_name_and_changes_nothing`: a job's hold and a held image lock
   refuse by name with every volume as it was, main refuses with `cowshed defrag main`, and the same reseed then
   succeeds; `directory_a_reseed_leaves_no_unit_newer_than_a_workspace_input_of_other_bytes`: a workspace edit made

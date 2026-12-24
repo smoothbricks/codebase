@@ -532,7 +532,8 @@ record, and its slot's targets stay for the slot's next tenant by design; main i
 `an_unresolved_mbx_link_refuses_the_clean` and
 `directory_a_retirement_mbx_cannot_clean_stays_unfinished_and_holds_its_name_substrate_lifecycle`; which records the
 clean takes, keeps and spares is the pinned mbx's (`cleans_nested_worktrees_and_keeps_a_sibling_with_a_shared_prefix`,
-`an_active_target_is_kept_while_other_targets_are_removed`).
+`an_active_target_is_kept_while_other_targets_are_removed`). `cowshed reseed <ws>` runs the same
+`mbx clean --under <checkout>` cleanup after swapping the build volume (16_build_volumes.md, "Reseed").
 
 Collecting a live checkout's managed target leaves mbx's `target` link naming the removed directory, and cowshed repairs
 nothing (16_build_volumes.md, "One link per checkout"): mbx places the target again at the checkout's next Cargo build,
