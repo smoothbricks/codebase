@@ -55,7 +55,9 @@ export interface BinariesMetadata extends Acyclic {
   readonly binaries: readonly TestBinary[];
 }
 
+/** @establish Boundary JSON field reader for cargo-nextest metadata. */
 function field(value: unknown, key: string): unknown {
+  // smoo-lint-ignore NO-HANDROLLED-TYPEGUARD -- zero-dependency scriptc AOT boundary JSON reader for cargo-nextest metadata
   return typeof value === 'object' && value !== null ? Reflect.get(value, key) : undefined;
 }
 
@@ -172,7 +174,10 @@ export function childSettled(
  */
 export async function cargoTargetDirectory(cwd: string): Promise<string> {
   const args = ['--frozen', 'metadata', '--no-deps', '--format-version', '1'];
-  const child = spawn('cargo', args, { cwd, stdio: ['ignore', 'pipe', 'inherit'] });
+  const child = spawn('cargo', args, {
+    cwd,
+    stdio: ['ignore', 'pipe', 'inherit'],
+  });
   const chunks: Buffer[] = [];
   child.stdout?.on('data', (chunk: Buffer) => chunks.push(chunk));
   // 'close', not 'exit': stdout may still hold unread metadata when the process exits.
