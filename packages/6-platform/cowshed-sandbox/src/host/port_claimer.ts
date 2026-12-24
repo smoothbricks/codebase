@@ -4,7 +4,7 @@
 // processes can bind them via `port-zero.cjs` / `COWSHED_PORT_BASE`.
 
 import { createServer, type Server } from 'node:net';
-import type { Acyclic } from '@smoothbricks/aspects';
+import type { Acyclic, CheckFree, Steady } from '@smoothbricks/aspects';
 import {
   macosPortBlockCandidates,
   NEW_PORT_BLOCK_SIZE,
@@ -35,12 +35,9 @@ export interface ClaimPortBlockOptions extends Acyclic {
   readonly bitset?: PortBlockBitset;
 }
 
-function getErrnoCode(error: unknown): string | undefined {
-  if (typeof error !== 'object' || error === null || !('code' in error)) {
-    return undefined;
-  }
-  const { code } = error;
-  return typeof code === 'string' ? code : undefined;
+/** @checkfree */
+function getErrnoCode(error: NodeJS.ErrnoException): CheckFree<Steady<string | undefined>> {
+  return typeof error.code === 'string' ? error.code : undefined;
 }
 
 function bindLoopbackPort(port: number): Promise<Result<Server, { readonly code: string; readonly message: string }>> {
@@ -48,7 +45,7 @@ function bindLoopbackPort(port: number): Promise<Result<Server, { readonly code:
   return new Promise((resolve) => {
     const server = createServer();
     server.unref();
-    const onError = (error: Error): void => {
+    const onError = (error: NodeJS.ErrnoException): void => {
       server.removeListener('listening', onListening);
       const code = getErrnoCode(error) ?? 'UNKNOWN';
       resolve(err({ code, message: error.message }));
@@ -59,7 +56,7 @@ function bindLoopbackPort(port: number): Promise<Result<Server, { readonly code:
     };
     server.once('error', onError);
     server.once('listening', onListening);
-    server.listen({ host: '127.0.0.1', port, exclusive: true });
+    server.listen(port, '127.0.0.1');
   });
 }
 

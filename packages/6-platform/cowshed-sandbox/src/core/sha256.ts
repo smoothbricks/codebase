@@ -33,7 +33,7 @@ function writeWordBe(out: Uint8Array, base: Int32, word: Int32): NoThrow<CheckFr
  *
  * @checkfree
  */
-export function sha256(input: Uint8Array): CheckFree<Uint8Array> {
+export function sha256(input: Uint8Array): NoThrow<CheckFree<Uint8Array>> {
   const len: Int32 = input.length | 0;
   const fullEnd: Int32 = (len & ~63) | 0;
   const rem: Int32 = (len - fullEnd) | 0;

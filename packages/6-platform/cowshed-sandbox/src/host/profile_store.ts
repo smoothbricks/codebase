@@ -39,16 +39,16 @@ export function writeProfileFileAtomic(
     return err({
       code: 'ProfileWriteFailed',
       path: profileDir,
-      message: error instanceof Error ? error.message : String(error),
+      message: error instanceof Error ? error.message : 'profile write failed',
     });
   }
 
   try {
     const existing = statSync(targetPath, { throwIfNoEntry: false });
     if (existing !== undefined && existing.isFile()) {
-      const now = new Date();
+      const nowSec = Date.now() / 1000;
       try {
-        utimesSync(targetPath, now, now);
+        utimesSync(targetPath, nowSec, nowSec);
       } catch {
         // Bumping mtime on a read-only file is best-effort on restricted filesystems.
       }
@@ -78,7 +78,7 @@ export function writeProfileFileAtomic(
     return err({
       code: 'ProfileWriteFailed',
       path: targetPath,
-      message: error instanceof Error ? error.message : String(error),
+      message: error instanceof Error ? error.message : 'profile write failed',
     });
   }
 }
