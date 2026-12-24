@@ -3,7 +3,7 @@
 // Closure digest (blake3): d1646a94e561587df38f73b6bb18aec7146cd8b96cbe7fbc2c6051c14671cfef
 // Proven laws: charge_flat_exact, charge_affine_exact, charge_monotone, fitting_zero_under_floor, fitting_never_exceeds_most, fitting_affordable, fitting_maximal, admit_conserves_tokens, admit_conserves_memory, admit_blocks_when_alone_held, admit_alone_head_blocks_backfill, admit_step_blocks_conflicting_lock, admit_step_locks_disjoint, admit_queue_locks_disjoint, admit_lock_skip_keeps_cpu_wake, admit_lock_skip_blocks_lend, admit_oversized_requires_empty, admit_oversized_grants_one_alone, release_absent_noop, release_once_idempotent, release_conserves_tokens, staging_conserves_slots, place_within_bounds, compile_budget_bounded_by_cores, compile_budget_at_least_one, killed_self_signal_never_outside, killed_bounded_never_outside, lease_look_monotone, lease_remaining_zero_past_due, suite_minimum_at_least_one, fewest_threads_at_least_one, whole_suite_min_at_least_one, suite_wall_empty_is_zero
 // Negative counterexample checks: falsified-law:charge_flat_exact, falsified-law:charge_affine_exact, falsified-law:charge_monotone, falsified-law:fitting_zero_under_floor, falsified-law:fitting_never_exceeds_most, falsified-law:fitting_affordable, falsified-law:fitting_maximal, falsified-law:admit_conserves_tokens, falsified-law:admit_conserves_memory, falsified-law:admit_blocks_when_alone_held, falsified-law:admit_alone_head_blocks_backfill, falsified-law:admit_step_blocks_conflicting_lock, falsified-law:admit_step_locks_disjoint, falsified-law:admit_queue_locks_disjoint, falsified-law:admit_lock_skip_keeps_cpu_wake, falsified-law:admit_lock_skip_blocks_lend, falsified-law:admit_oversized_requires_empty, falsified-law:admit_oversized_grants_one_alone, falsified-law:release_absent_noop, falsified-law:release_once_idempotent, falsified-law:release_conserves_tokens, falsified-law:staging_conserves_slots, falsified-law:place_within_bounds, falsified-law:compile_budget_bounded_by_cores, falsified-law:compile_budget_at_least_one, falsified-law:killed_self_signal_never_outside, falsified-law:killed_bounded_never_outside, falsified-law:lease_look_monotone, falsified-law:lease_remaining_zero_past_due, falsified-law:suite_minimum_at_least_one, falsified-law:fewest_threads_at_least_one, falsified-law:whole_suite_min_at_least_one, falsified-law:suite_wall_empty_is_zero
-// Emitted by: bend-emit --fns charge_at,tokens_fitting,admit_queue,place_index,release_holder,staging_slots_grant,compile_budget,killed_from_outside,lease_look_at,lease_remaining_ms,suite_wall,suite_minimum,fewest_threads_within,whole_suite_minimum --laws charge_flat_exact,charge_affine_exact,charge_monotone,fitting_zero_under_floor,fitting_never_exceeds_most,fitting_affordable,fitting_maximal,admit_conserves_tokens,admit_conserves_memory,admit_blocks_when_alone_held,admit_alone_head_blocks_backfill,admit_step_blocks_conflicting_lock,admit_step_locks_disjoint,admit_queue_locks_disjoint,admit_lock_skip_keeps_cpu_wake,admit_lock_skip_blocks_lend,admit_oversized_requires_empty,admit_oversized_grants_one_alone,release_absent_noop,release_once_idempotent,release_conserves_tokens,staging_conserves_slots,place_within_bounds,compile_budget_bounded_by_cores,compile_budget_at_least_one,killed_self_signal_never_outside,killed_bounded_never_outside,lease_look_monotone,lease_remaining_zero_past_due,suite_minimum_at_least_one,fewest_threads_at_least_one,whole_suite_min_at_least_one,suite_wall_empty_is_zero --proven-kernel --sts-module --model-name specs/cowshed/laws/bounded_exec_schedule.bend
+// Emitted by: bend-emit --fns charge_at,tokens_fitting,admit_queue,place_index,release_holder,staging_slots_grant,compile_budget,killed_from_outside,lease_look_at,lease_remaining_ms,suite_wall,suite_minimum,fewest_threads_within,whole_suite_minimum --laws charge_flat_exact,charge_affine_exact,charge_monotone,fitting_zero_under_floor,fitting_never_exceeds_most,fitting_affordable,fitting_maximal,admit_conserves_tokens,admit_conserves_memory,admit_blocks_when_alone_held,admit_alone_head_blocks_backfill,admit_step_blocks_conflicting_lock,admit_step_locks_disjoint,admit_queue_locks_disjoint,admit_lock_skip_keeps_cpu_wake,admit_lock_skip_blocks_lend,admit_oversized_requires_empty,admit_oversized_grants_one_alone,release_absent_noop,release_once_idempotent,release_conserves_tokens,staging_conserves_slots,place_within_bounds,compile_budget_bounded_by_cores,compile_budget_at_least_one,killed_self_signal_never_outside,killed_bounded_never_outside,lease_look_monotone,lease_remaining_zero_past_due,suite_minimum_at_least_one,fewest_threads_at_least_one,whole_suite_min_at_least_one,suite_wall_empty_is_zero --proven-kernel --scriptc-types-import @smoothbricks/aspects --aspects-import @smoothbricks/aspects --sts-module --model-name specs/cowshed/laws/bounded_exec_schedule.bend
 import type {
   Acyclic,
   AspectMarker,
@@ -362,7 +362,7 @@ function keeps_finishing_desc_go(
       const tail_1976: List<number> = rest_1616.tail;
       if (ok_1617) {
         rest_1616 = tail_1976;
-        ok_1617 = (hi_1618 > head_1975 ? hi_1618 - head_1975 : 0) <= idle_ms_1619;
+        ok_1617 = hi_1618 <= head_1975 + idle_ms_1619;
         hi_1618 = head_1975;
         continue tail;
       } else {
@@ -641,13 +641,7 @@ export function lease_remaining_ms(due_666: number, now_667: number): NoThrow<Ch
 
 /** @checkfree */
 export function lease_look_at(at_658: number, now_659: number, looked_660: number): NoThrow<CheckFree<Steady<number>>> {
-  return (now_659 > looked_660 ? now_659 - looked_660 : 0) > 20000
-    ? at_658 > (now_659 > 10000 ? now_659 - 10000 : 0)
-      ? at_658
-      : now_659 > 10000
-        ? now_659 - 10000
-        : 0
-    : at_658;
+  return now_659 > looked_660 + 20000 ? (at_658 > now_659 - 10000 ? at_658 : now_659 - 10000) : at_658;
 }
 
 /** @checkfree */

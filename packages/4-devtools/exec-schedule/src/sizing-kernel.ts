@@ -3,7 +3,7 @@
 // Closure digest (blake3): 156c24fe96b28bac8283209fac4466909bc8109ec712c54e4c4c3fec54bd22bf
 // Proven laws: cap_zero_uncapped, cap_never_exceeds_value, cap_never_exceeds_ceiling, clamp_always_positive, combine_zero_left, combine_zero_right, combine_never_raises_inherited, size_grant_bounded_when_ungated, sample_interval_ge_250, sample_interval_le_15000, progress_threshold_ge_100, effective_cpu_active_ge_idle, admission_wait_stopped_is_terminal, admission_wait_stopped_reads_ms, bounds_fixture_done_clears_fixture, bounds_released_last_hold_pauses_idle, bounds_waiting_pauses_idle
 // Negative counterexample checks: falsified-law:cap_zero_uncapped, falsified-law:cap_never_exceeds_value, falsified-law:cap_never_exceeds_ceiling, falsified-law:clamp_always_positive, falsified-law:combine_zero_left, falsified-law:combine_zero_right, falsified-law:combine_never_raises_inherited, falsified-law:size_grant_bounded_when_ungated, falsified-law:sample_interval_ge_250, falsified-law:sample_interval_le_15000, falsified-law:progress_threshold_ge_100, falsified-law:effective_cpu_active_ge_idle, falsified-law:admission_wait_stopped_is_terminal, falsified-law:admission_wait_stopped_reads_ms, falsified-law:bounds_fixture_done_clears_fixture, falsified-law:bounds_released_last_hold_pauses_idle, falsified-law:bounds_waiting_pauses_idle
-// Emitted by: bend-emit --fns cap_ceiling,clamp_positive,combine_ceilings,size_grant,effective_cpu_active_ms,step_bounds,admission_wait_ms,step_admission_wait,cpu_sample_interval_ms,cpu_progress_threshold_ms --laws cap_zero_uncapped,cap_never_exceeds_value,cap_never_exceeds_ceiling,clamp_always_positive,combine_zero_left,combine_zero_right,combine_never_raises_inherited,size_grant_bounded_when_ungated,sample_interval_ge_250,sample_interval_le_15000,progress_threshold_ge_100,effective_cpu_active_ge_idle,admission_wait_stopped_is_terminal,admission_wait_stopped_reads_ms,bounds_fixture_done_clears_fixture,bounds_released_last_hold_pauses_idle,bounds_waiting_pauses_idle --proven-kernel --sts-module --model-name specs/cowshed/laws/bounded_exec_schedule.bend
+// Emitted by: bend-emit --fns cap_ceiling,clamp_positive,combine_ceilings,size_grant,effective_cpu_active_ms,step_bounds,admission_wait_ms,step_admission_wait,cpu_sample_interval_ms,cpu_progress_threshold_ms --laws cap_zero_uncapped,cap_never_exceeds_value,cap_never_exceeds_ceiling,clamp_always_positive,combine_zero_left,combine_zero_right,combine_never_raises_inherited,size_grant_bounded_when_ungated,sample_interval_ge_250,sample_interval_le_15000,progress_threshold_ge_100,effective_cpu_active_ge_idle,admission_wait_stopped_is_terminal,admission_wait_stopped_reads_ms,bounds_fixture_done_clears_fixture,bounds_released_last_hold_pauses_idle,bounds_waiting_pauses_idle --proven-kernel --scriptc-types-import @smoothbricks/aspects --aspects-import @smoothbricks/aspects --sts-module --model-name specs/cowshed/laws/bounded_exec_schedule.bend
 import type {
   Acyclic,
   AspectMarker,
@@ -951,10 +951,12 @@ export function cpu_progress_threshold_ms(elapsed_ms_49: number): Steady<number 
 }
 
 /** @checkfree */
-export function cpu_sample_interval_ms(idle_ms_44: number): NoThrow<CheckFree<Steady<number & NonZero>>> {
+export function cpu_sample_interval_ms(
+  idle_ms_44: number,
+): NoThrow<CheckFree<Steady<number & NonZero & BoundedInt<250, 15000>>>> {
   const __v0: number = Math.floor(idle_ms_44 / 4);
   const __v1: number = 15000 < __v0 ? 15000 : __v0;
-  return (250 > __v1 ? 250 : __v1) as number & NonZero;
+  return (250 > __v1 ? 250 : __v1) as number & NonZero & BoundedInt<250, 15000>;
 }
 
 /** @checkfree */
