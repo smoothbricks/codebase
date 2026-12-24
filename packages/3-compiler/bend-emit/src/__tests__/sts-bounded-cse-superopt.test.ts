@@ -110,12 +110,12 @@ def w81_sanity_law():
 
     // 3. Nat.sub(now, looked) > 20000 strength-reduces to `now > (looked + 20000)` and proves `now >= 20001 >= 10000`,
     // eliminating BOTH saturating-sub ternaries in lease_look_at (leaving only the outer `if` + single `max` ternary):
-    const leaseBody = src.split('export function lease_look_at(')[1]?.split('\n}\n')[0] ?? '';
+    const leaseBody = src.split('export function lease_look_at(').at(-1)?.split('\n}\n')[0] ?? '';
     expect(leaseBody).toContain('+ 20000');
     expect(leaseBody).not.toContain(': 0');
 
     // 4. Copy-aliased inlined-min chain collapses `nat_min_fn(c2, cap)` without a second ternary:
-    const clampBody = src.split('export function double_clamp(')[1]?.split('\n}\n')[0] ?? '';
+    const clampBody = src.split('export function double_clamp(').at(-1)?.split('\n}\n')[0] ?? '';
     expect((clampBody.match(/\?/g) ?? []).length).toBe(1);
 
     // 5. Bun runtime parity & real scriptc .i32 LLVM specialization:
@@ -232,7 +232,7 @@ def w82_sanity_law():
     expect((pumpBody.match(/nat_add\(held_/g) ?? []).length).toBe(1);
 
     // 2. `chain_clamp` collapses `max_u(c1, 1n)` and `min_u(c2, max_u(len, 1n))` with zero redundant ternaries:
-    const clampBody = src.split('export function chain_clamp(')[1]?.split('\n}\n')[0] ?? '';
+    const clampBody = src.split('export function chain_clamp(').at(-1)?.split('\n}\n')[0] ?? '';
     expect((clampBody.match(/\?/g) ?? []).length).toBe(3);
 
     const mod: unknown = await import(stsPath);
@@ -310,7 +310,9 @@ def w84_sanity_law():
     expect(src).toMatch(
       /export function score_lane\([^)]*\): NoThrow<CheckFree<Steady<number & NonNegative & BitWidth<8> & BoundedInt<0, 204>>>>/,
     );
-    expect(src).toMatch(/export function build_header\([^)]*\): NoThrow<CheckFree<List<number> & NonEmpty>>/);
+    expect(src).toMatch(/export function build_header\([^)]*\): NoThrow<List<number> & NonEmpty>/);
+    expect(src).toContain('/** @establish NonEmpty */');
+    expect(src).not.toMatch(/@establish\s*\*\//);
 
     // 2. Internal helper `prepend_nonempty` (or `mix_lane` if not inlined) receives direct `: Int32` parameter specialization:
     expect(src).toMatch(/function prepend_nonempty\(head_\d+: Int32,/);

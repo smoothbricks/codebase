@@ -142,7 +142,9 @@ def keep_status_law(fb):
     expect(src).toMatch(
       /export function bit_metrics\([^)]*\): NoThrow<CheckFree<Steady<number & NonNegative & BitWidth<7> & BoundedInt<0, 95>>>>/,
     );
-    expect(src).toMatch(/export function find_idx\([^)]*\): NoThrow<CheckFree<Found>>/);
+    expect(src).toMatch(/export function find_idx\([^)]*\): NoThrow<Found>/);
+    expect(src).not.toMatch(/@establish\s*\*\//);
+    expect(src).toContain('@checkfree @establish NonNegative, BitWidth(8), BoundedInt(0,192)');
     expect(src).toMatch(/export function keep_unless_none\([^)]*\): NoThrow<CheckFree<Steady<TriStatus>>>/);
     expect(src).toContain('let x: Int32 = a | 0;');
 

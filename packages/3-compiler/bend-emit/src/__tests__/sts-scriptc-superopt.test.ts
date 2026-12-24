@@ -130,14 +130,12 @@ def fold_sanity_law():
     expect(src).toContain('default: {');
 
     // 3. Generalized NoThrow<CheckFree<...>> across ADT, List, TCO, and scalar Int32[] Right-Fold:
-    expect(src).toMatch(/export function step_gate\([^)]*\): NoThrow<CheckFree<Decision>>/);
+    expect(src).toMatch(/export function step_gate\([^)]*\): NoThrow<Decision>/);
     expect(src).toMatch(
       /export function sum_active\([^)]*\): NoThrow<CheckFree<Steady<UInt32 & NonNegative & BitWidth<32>>>>/,
     );
-    expect(src).toMatch(
-      /export function xor_shift_fold\([^)]*\): NoThrow<CheckFree<UInt32 & NonNegative & BitWidth<32>>>/,
-    );
-    expect(src).toMatch(/export function concat_u32\([^)]*\): NoThrow<CheckFree<List<UInt32>>>/);
+    expect(src).toMatch(/export function xor_shift_fold\([^)]*\): NoThrow<UInt32 & NonNegative & BitWidth<32>>/);
+    expect(src).toMatch(/export function concat_u32\([^)]*\): NoThrow<List<UInt32>>/);
     expect(src).toContain('const __rf_0: Int32[] = [];');
 
     // 4. Runtime parity in Bun:

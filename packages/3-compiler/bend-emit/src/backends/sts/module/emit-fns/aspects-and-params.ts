@@ -1,5 +1,13 @@
 // Return aspect synthesis (NonNegative, NonZero, BitWidth, BoundedInt, NonEmpty) and direct Int32 parameter specialization.
-import { type Expr, type Fn, isExhaustiveNatMatch, MAX_SAFE_NAT, type Stmt } from '../../../../phases/ir.js';
+import {
+  type Expr,
+  type Fn,
+  id,
+  isExhaustiveNatMatch,
+  MAX_SAFE_NAT,
+  type Stmt,
+  tyName,
+} from '../../../../phases/ir.js';
 import {
   expandStsInlineCall,
   initialFnVarBounds,
@@ -177,9 +185,12 @@ export function computeNonEmptyListReturnFns(prep: StsPreparedModule): ReadonlyS
 
 export interface StsFnReturnSig {
   readonly baseRet: string;
-  readonly returnAspectSuffix: string;
+  readonly nullaryRetAdt: string | undefined;
   readonly mustReturnNonZero: boolean;
-  readonly retTy: string;
+  readonly isCheckFree: boolean;
+  readonly establishAtoms: readonly string[];
+  readonly overloadRetTy: string;
+  readonly implRetTy: string;
 }
 
 export function buildStsFnReturnSig(
@@ -189,10 +200,14 @@ export function buildStsFnReturnSig(
   opts: { readonly isSts: boolean; readonly hasAspects: boolean },
 ): StsFnReturnSig {
   const { isSts, hasAspects } = opts;
-  const { natRepr, noThrowFns, steadyFns, fnReturnMinBounds, fnReturnMaxBounds } = prep;
+  const { natRepr, nullaryAdts, noThrowFns, steadyFns, fnReturnMinBounds, fnReturnMaxBounds } = prep;
   const baseRet = stsTy(f.ret, { natRepr, isSts });
   const isNoThrow = noThrowFns.has(f.name);
-  const useSteady = hasAspects && steadyFns.has(f.name);
+  const isSteady = steadyFns.has(f.name);
+  const isCheckFree = isSts && isNoThrow && isSteady;
+  const useSteady = hasAspects && isSteady;
+  const nullaryRetMap = isSts && f.ret.k === 'adt' ? nullaryAdts.get(tyName(f.ret)) : undefined;
+  const nullaryRetAdt = nullaryRetMap !== undefined ? tyName(f.ret) : undefined;
   const isScalarRet = f.ret.k === 'nat' || f.ret.k === 'u32';
   const retMinB = fnReturnMinBounds.get(f.name) ?? 0;
   const rawMaxB = fnReturnMaxBounds.get(f.name);
@@ -215,14 +230,94 @@ export function buildStsFnReturnSig(
     retMinB >= 0 &&
     retMinB <= effMaxB;
   const mustReturnNonEmpty = hasAspects && f.ret.k === 'list' && nonEmptyListReturnFns.has(f.name);
-  const returnAspectSuffix =
-    (hasAspects && isScalarRet ? ' & NonNegative' : '') +
-    (mustReturnNonZero ? ' & NonZero' : '') +
-    (bitW >= 1 ? ` & BitWidth<${bitW}>` : '') +
-    (mustReturnBoundedInt ? ` & BoundedInt<${retMinB}, ${effMaxB}>` : '') +
-    (mustReturnNonEmpty ? ' & NonEmpty' : '');
+
+  const establishAtoms: string[] = [];
+  let returnAspectSuffix = '';
+  let implBaseRet = baseRet;
+  if (nullaryRetMap !== undefined) {
+    const maxTag = nullaryRetMap.size - 1;
+    const tagBitW = stsScalarBitWidth(maxTag);
+    establishAtoms.push('NonNegative');
+    if (tagBitW >= 1) establishAtoms.push(`BitWidth(${tagBitW})`);
+    establishAtoms.push(`BoundedInt(0,${maxTag})`);
+    implBaseRet = 'number';
+  } else if (hasAspects) {
+    if (isScalarRet) {
+      returnAspectSuffix += ' & NonNegative';
+      establishAtoms.push('NonNegative');
+    }
+    if (mustReturnNonZero) {
+      returnAspectSuffix += ' & NonZero';
+      establishAtoms.push('NonZero');
+    }
+    if (bitW >= 1) {
+      returnAspectSuffix += ` & BitWidth<${bitW}>`;
+      establishAtoms.push(`BitWidth(${bitW})`);
+    }
+    if (mustReturnBoundedInt) {
+      returnAspectSuffix += ` & BoundedInt<${retMinB}, ${effMaxB}>`;
+      establishAtoms.push(`BoundedInt(${retMinB},${effMaxB})`);
+    }
+    if (mustReturnNonEmpty) {
+      returnAspectSuffix += ' & NonEmpty';
+      establishAtoms.push('NonEmpty');
+    }
+  }
   const rawRet = `${baseRet}${returnAspectSuffix}`;
-  const innerRet = useSteady ? `Steady<${rawRet}>` : rawRet;
-  const retTy = isSts && isNoThrow ? `NoThrow<CheckFree<${innerRet}>>` : innerRet;
-  return { baseRet, returnAspectSuffix, mustReturnNonZero, retTy };
+  const overloadInner = useSteady ? `Steady<${rawRet}>` : rawRet;
+  const wrapContract = (inner: string): string =>
+    !isSts || !isNoThrow ? inner : isCheckFree ? `NoThrow<CheckFree<${inner}>>` : `NoThrow<${inner}>`;
+  return {
+    baseRet,
+    nullaryRetAdt,
+    mustReturnNonZero,
+    isCheckFree,
+    establishAtoms,
+    overloadRetTy: wrapContract(overloadInner),
+    implRetTy: wrapContract(implBaseRet),
+  };
+}
+
+export function formatStsFnDecl(
+  f: Fn,
+  sig: StsFnReturnSig,
+  opts: {
+    readonly isSts: boolean;
+    readonly isExported: boolean;
+    readonly natRepr: StsNatRepr;
+    readonly i32Slots: ReadonlySet<number> | undefined;
+    readonly int32NullaryVars: ReadonlyMap<string, string>;
+    readonly prefixDecls: string;
+    readonly innerBody: string;
+  },
+): string {
+  const { isSts, isExported, natRepr, i32Slots, int32NullaryVars, prefixDecls, innerBody } = opts;
+  const tyCtx = { natRepr, isSts };
+  const exp = isExported ? 'export ' : '';
+  const fnIdent = id(f.name);
+  const needsOverload =
+    isSts && (sig.establishAtoms.length > 0 || sig.overloadRetTy !== sig.implRetTy || int32NullaryVars.size > 0);
+  const overloadParams: string[] = [];
+  const implParams: string[] = [];
+  f.params.forEach((x, idx) => {
+    const used = x.name.startsWith('_') || new RegExp(`\\b${x.name}\\b`).test(innerBody);
+    const pName = used ? x.name : `_${x.name}`;
+    const overTy = i32Slots?.has(idx) === true ? 'Int32' : stsTy(x.ty, tyCtx);
+    const implTy = i32Slots?.has(idx) === true || int32NullaryVars.has(x.name) ? 'Int32' : stsTy(x.ty, tyCtx);
+    overloadParams.push(`${pName}: ${overTy}`);
+    implParams.push(`${pName}: ${implTy}`);
+  });
+  const implDoc = sig.isCheckFree ? '/** @checkfree */\n' : '';
+  if (!needsOverload) {
+    return `\n${prefixDecls}${implDoc}${exp}function ${fnIdent}(${implParams.join(', ')}): ${sig.implRetTy} {\n${innerBody}}\n`;
+  }
+  const overTags = [
+    ...(sig.isCheckFree ? ['@checkfree'] : []),
+    ...(sig.establishAtoms.length > 0 ? [`@establish ${sig.establishAtoms.join(', ')}`] : []),
+  ];
+  const overDoc = overTags.length > 0 ? `/** ${overTags.join(' ')} */\n` : '';
+  return (
+    `\n${prefixDecls}${overDoc}${exp}function ${fnIdent}(${overloadParams.join(', ')}): ${sig.overloadRetTy};\n` +
+    `${implDoc}${exp}function ${fnIdent}(${implParams.join(', ')}): ${sig.implRetTy} {\n${innerBody}}\n`
+  );
 }

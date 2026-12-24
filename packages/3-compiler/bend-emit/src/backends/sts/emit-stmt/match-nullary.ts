@@ -40,8 +40,13 @@ export function stsEmitNullaryEnumMatch(
   }
 
   const selfTokenOf = (tag: number): string | undefined =>
-    isImmutableScrutIdent && ctx.isSts ? `(${tag} as ${an})` : undefined;
-  const selfReplacement = isImmutableScrutIdent && ctx.isSts ? `(${scrutExpr} as ${an})` : undefined;
+    isImmutableScrutIdent && ctx.isSts ? `__mk_${an}(${tag})` : undefined;
+  const selfReplacement =
+    isImmutableScrutIdent && ctx.isSts
+      ? ctx.int32NullaryVars?.has(s.scrut) === true
+        ? `__mk_${an}(${scrutExpr})`
+        : scrutExpr
+      : undefined;
 
   const collapse = analyzeAdtMatchCollapse(s, ctors);
   if (collapse !== null && collapse.explicitCtors.length === 0) {

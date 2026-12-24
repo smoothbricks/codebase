@@ -117,13 +117,13 @@ def w87_sanity_law():
 
     // 1. All branches of tick_noop reconstruct the identical SlotState under path-sensitive facts,
     // collapsing the entire function to zero-allocation Steady identity `return s_N;`!
-    const tickBody = src.split('export function tick_noop(')[1]?.split('\n}\n')[0] ?? '';
+    const tickBody = src.split('export function tick_noop(').at(-1)?.split('\n}\n')[0] ?? '';
     expect(tickBody).not.toContain("$: 'SlotState'");
     expect(tickBody).not.toContain('$: "SlotState"');
     expect(src).toMatch(/export function tick_noop\([^)]*\): NoThrow<CheckFree<Steady<SlotState>>>/);
 
     // 2. can_reclaim inlines single-read 1-ctor fields on demand and collapses nested if/switch returns to && / || / ===:
-    const reclaimBody = src.split('export function can_reclaim(')[1]?.split('\n}\n')[0] ?? '';
+    const reclaimBody = src.split('export function can_reclaim(').at(-1)?.split('\n}\n')[0] ?? '';
     expect(reclaimBody).not.toContain('const closing');
     expect(reclaimBody).not.toContain('const active');
     expect(reclaimBody).not.toContain('switch (');

@@ -12,6 +12,7 @@ import {
   NAT,
   type Stmt,
   type TcoCtx,
+  tyName,
 } from '../../../phases/ir.js';
 import {
   expandStsInlineCall,
@@ -29,6 +30,7 @@ import {
   buildStsFnReturnSig,
   computeInt32ParamFns,
   computeNonEmptyListReturnFns,
+  formatStsFnDecl,
   normalizeLoopU32Params,
 } from './emit-fns/aspects-and-params.js';
 import type { StsPreparedModule } from './reachability.js';
@@ -63,39 +65,29 @@ export function emitStsFunctions(prep: StsPreparedModule, meta: StsModuleMeta, u
 
   const renderOneFn = (f: Fn): string => {
     const isExported = meta.exportedNames.has(f.name);
-    const exp = isExported ? 'export ' : '';
     const fnIdent = id(f.name);
-    const checkFreeDoc = noThrowFns.has(f.name)
-      ? hasAspects
-        ? '/** @checkfree @establish */\n'
-        : '/** @checkfree */\n'
-      : hasAspects
-        ? '/** @establish */\n'
-        : '';
-    const { baseRet, returnAspectSuffix, mustReturnNonZero, retTy } = buildStsFnReturnSig(
-      f,
-      prep,
-      nonEmptyListReturnFns,
-      {
-        isSts,
-        hasAspects,
-      },
-    );
+    const sig = buildStsFnReturnSig(f, prep, nonEmptyListReturnFns, { isSts, hasAspects });
+    const { baseRet, nullaryRetAdt, mustReturnNonZero } = sig;
     const i32Slots = int32ParamFns.get(f.name);
     const baseI32Vars = new Set<string>();
+    const int32NullaryVars = new Map<string, string>();
     f.params.forEach((x, idx) => {
       if (i32Slots?.has(idx) === true) baseI32Vars.add(x.name);
+      if (isSts && x.ty.k === 'adt' && nullaryAdts.has(tyName(x.ty))) {
+        baseI32Vars.add(x.name);
+        int32NullaryVars.set(x.name, tyName(x.ty));
+      }
     });
-    const fmtFnWithBody = (prefixDecls: string, innerBody: string): string => {
-      const paramsStr = f.params
-        .map((x, idx) => {
-          const pTy = i32Slots?.has(idx) === true ? 'Int32' : stsTy(x.ty, tyCtx);
-          const used = x.name.startsWith('_') || new RegExp(`\\b${x.name}\\b`).test(innerBody);
-          return `${used ? x.name : `_${x.name}`}: ${pTy}`;
-        })
-        .join(', ');
-      return `\n${prefixDecls}${checkFreeDoc}${exp}function ${fnIdent}(${paramsStr}): ${retTy} {\n${innerBody}}\n`;
-    };
+    const fmtFnWithBody = (prefixDecls: string, innerBody: string): string =>
+      formatStsFnDecl(f, sig, {
+        isSts,
+        isExported,
+        natRepr,
+        i32Slots,
+        int32NullaryVars,
+        prefixDecls,
+        innerBody,
+      });
     const loopOverrides = fnLoopVarBounds.get(f.name);
     const loopMinOverrides = fnLoopVarMinBounds.get(f.name);
     const varMaxBounds = initialFnVarBounds(f, loopOverrides);
@@ -116,10 +108,11 @@ export function emitStsFunctions(prep: StsPreparedModule, meta: StsModuleMeta, u
       noThrowFns,
       u32RetFns,
       int32ParamFns,
+      int32NullaryVars,
+      nullaryRetAdt,
       mustReturnU32,
       mustReturnNonZero,
       baseRetTy: baseRet,
-      returnAspectSuffix,
       fnReturnMaxBounds,
       fnReturnMinBounds,
       used: usedHelpers,
@@ -270,8 +263,7 @@ export function emitStsFunctions(prep: StsPreparedModule, meta: StsModuleMeta, u
         const useI32Idx = isSts && natRepr !== 'u32' && (varMaxBounds.get(paramName) ?? MAX_SAFE_NAT) <= 0x7fffffff;
         const idxTy = useI32Idx ? 'Int32' : stsTy(NAT, tyCtx);
         const stepExpr = useI32Idx ? '(__i + 1) | 0' : natRepr === 'u32' ? '(__i + 1) >>> 0' : '__i + 1';
-        const retAcc = returnAspectSuffix !== '' ? `(__acc as ${baseRet}${returnAspectSuffix})` : '__acc';
-        customBody = `  let __acc: ${baseRet} = NIL;\n  for (let __i: ${idxTy} = 0; __i < ${nCode}; __i = ${stepExpr}) {\n    __acc = { $: "Con", head: ${hCode}, tail: __acc };\n  }\n  return ${retAcc};\n`;
+        customBody = `  let __acc: ${baseRet} = NIL;\n  for (let __i: ${idxTy} = 0; __i < ${nCode}; __i = ${stepExpr}) {\n    __acc = { $: "Con", head: ${hCode}, tail: __acc };\n  }\n  return __acc;\n`;
       }
     }
 

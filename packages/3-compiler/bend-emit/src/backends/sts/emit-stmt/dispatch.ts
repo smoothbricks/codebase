@@ -8,7 +8,7 @@ import {
   type Stmt,
   stmtReadsVar,
   type TcoCtx,
-  U32,
+  tyName,
 } from '../../../phases/ir.js';
 import { matchRecordTrmcStmt } from '../../../phases/loop-superopt.js';
 import {
@@ -56,20 +56,22 @@ export function stsStmt(s: Stmt, ind: string, tco: TcoCtx | null, ctx: StsEmitCt
       ) {
         ctx.used.usesMaxSafeNat = true;
         const rawCode = stsUncheckedF64MonotoneExpr(s.e, ctx, stsExpr);
-        const sfx = ctx.returnAspectSuffix ?? (ctx.mustReturnNonZero === true ? ' & NonZero' : '');
-        const retR = sfx !== '' ? `(__r as ${ctx.baseRetTy ?? 'number'}${sfx})` : '__r';
-        return `${ind}const __r: number = ${rawCode};\n${ind}if (!(__r <= MAX_SAFE_NAT)) throw new Error("Nat past 2^48");\n${ind}return ${retR};\n`;
+        return `${ind}const __r: number = ${rawCode};\n${ind}if (!(__r <= MAX_SAFE_NAT)) throw new Error("Nat past 2^48");\n${ind}return __r;\n`;
+      }
+      if (ctx.nullaryRetAdt !== undefined) {
+        if (s.e.k === 'ctor' && tyName(s.e.ty) === ctx.nullaryRetAdt) {
+          const tag = ctx.nullaryAdts.get(ctx.nullaryRetAdt)?.get(s.e.ctor);
+          if (tag !== undefined) return `${ind}return ${tag};\n`;
+        }
+        if (s.e.k === 'var') {
+          const resolved = ctx.varCopyMap?.get(s.e.n) ?? s.e.n;
+          if (ctx.int32NullaryVars?.get(resolved) === ctx.nullaryRetAdt) {
+            return `${ind}return ${resolved};\n`;
+          }
+        }
       }
       const rawRetCode = ctx.mustReturnU32 === true ? stsU32OperandWith(s.e, ctx) : stsExpr(s.e, ctx);
-      const sfx = ctx.returnAspectSuffix ?? (ctx.mustReturnNonZero === true ? ' & NonZero' : '');
-      const retBase = ctx.baseRetTy ?? stsTy(ctx.mustReturnU32 === true ? U32 : NAT, ctx);
-      const retCode =
-        sfx !== ''
-          ? rawRetCode.trimStart().startsWith('{')
-            ? `(${rawRetCode} as ${retBase} as ${retBase}${sfx})`
-            : `(${rawRetCode} as ${retBase}${sfx})`
-          : rawRetCode;
-      return `${ind}return ${retCode};\n`;
+      return `${ind}return ${rawRetCode};\n`;
     }
     case 'let': {
       const { effE, nextCtx } = buildStsLetTransition(s, tco, ctx);
@@ -119,12 +121,14 @@ export function stsStmt(s: Stmt, ind: string, tco: TcoCtx | null, ctx: StsEmitCt
           if (staticCond === false) return stsStmt(fArm, ind, tco, fCtx);
           const condCode = stsExpr(s.e, ctx);
           const tCode = stsStmt(tArm, `${ind}  `, tco, tCtx);
-          const fCode = stsStmt(fArm, `${ind}  `, tco, fCtx);
+          const fCode = stsStmt(fArm, tco === null ? ind : `${ind}  `, tco, fCtx);
           if (tco === null && tCtx.possibleAdtCtors === baseFacts && fCtx.possibleAdtCtors === baseFacts) {
             const collapsed = tryCollapseStsBoolIfReturn(condCode, tCode, fCode, ind);
             if (collapsed !== null) return collapsed;
           }
-          return `${ind}if (${condCode}) {\n${tCode}${ind}} else {\n${fCode}${ind}}\n`;
+          return tco === null
+            ? `${ind}if (${condCode}) {\n${tCode}${ind}}\n${fCode}`
+            : `${ind}if (${condCode}) {\n${tCode}${ind}} else {\n${fCode}${ind}}\n`;
         }
       }
       const bodyCode = stsStmt(s.body, ind, tco, nextCtx);
@@ -203,17 +207,20 @@ export function stsStmt(s: Stmt, ind: string, tco: TcoCtx | null, ctx: StsEmitCt
           return `${boundFlat}${succFlat}`;
         }
         const zCode = bodyWith(armMap.get('Zero'), `${ind}  `, zCtx);
-        const succ = bodyWith(succArm, `${ind}  `, sCtx);
+        const succInd = tco === null ? ind : `${ind}  `;
+        const succ = bodyWith(succArm, succInd, sCtx);
         const bound =
           pb !== undefined && codeReadsLocalIdent(succ, pb.n)
-            ? `${ind}  const ${pb.n}: ${predTy} = ${predInit};\n`
+            ? `${succInd}const ${pb.n}: ${predTy} = ${predInit};\n`
             : '';
         const fullSucc = `${bound}${succ}`;
         if (tco === null && bound === '') {
           const collapsed = tryCollapseStsBoolIfReturn(`${scrutExpr} === 0`, zCode, fullSucc, ind);
           if (collapsed !== null) return collapsed;
         }
-        return `${ind}if (${scrutExpr} === 0) {\n${zCode}${ind}} else {\n${fullSucc}${ind}}\n`;
+        return tco === null
+          ? `${ind}if (${scrutExpr} === 0) {\n${zCode}${ind}}\n${fullSucc}`
+          : `${ind}if (${scrutExpr} === 0) {\n${zCode}${ind}} else {\n${fullSucc}${ind}}\n`;
       }
       if (t.k === 'bool') {
         const condExpr = ctx.boolCondEnv?.get(s.scrut) ?? ctx.boolCondEnv?.get(rawScrut);
@@ -269,12 +276,14 @@ export function stsStmt(s: Stmt, ind: string, tco: TcoCtx | null, ctx: StsEmitCt
           if (staticCond === false) return bodyWith(armMap.get('False'), ind, fCtx);
         }
         const tCode = bodyWith(armMap.get('True'), `${ind}  `, tCtx);
-        const fCode = bodyWith(armMap.get('False'), `${ind}  `, fCtx);
+        const fCode = bodyWith(armMap.get('False'), tco === null ? ind : `${ind}  `, fCtx);
         if (tco === null && tCtx.possibleAdtCtors === baseFacts && fCtx.possibleAdtCtors === baseFacts) {
           const collapsed = tryCollapseStsBoolIfReturn(scrutExpr, tCode, fCode, ind);
           if (collapsed !== null) return collapsed;
         }
-        return `${ind}if (${scrutExpr}) {\n${tCode}${ind}} else {\n${fCode}${ind}}\n`;
+        return tco === null
+          ? `${ind}if (${scrutExpr}) {\n${tCode}${ind}}\n${fCode}`
+          : `${ind}if (${scrutExpr}) {\n${tCode}${ind}} else {\n${fCode}${ind}}\n`;
       }
       if (t.k === 'u32') return refuse('STS target does not support pattern matching directly on U32');
       return stsEmitAdtOrListMatch(s, scrutExpr, ind, tco, ctx, stsStmt);

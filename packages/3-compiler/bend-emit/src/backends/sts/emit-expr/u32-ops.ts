@@ -41,8 +41,7 @@ export function stsEmitU32BinExpr(
       ctx.used.mod = true;
     }
     if (isNz) {
-      const nzCast = ctx.isSts ? `(${emitExpr(e.b, ctx)} as UInt32 & NonZero)` : emitExpr(e.b, ctx);
-      return `${rtId(`u32_${e.op}_nz`)}(${emitExpr(e.a, ctx)}, ${nzCast})`;
+      return `${rtId(`u32_${e.op}_nz`)}(${emitExpr(e.a, ctx)}, ${emitExpr(e.b, ctx)})`;
     }
     return `${rtId(`u32_${e.op}`)}(${emitExpr(e.a, ctx)}, ${emitExpr(e.b, ctx)})`;
   }

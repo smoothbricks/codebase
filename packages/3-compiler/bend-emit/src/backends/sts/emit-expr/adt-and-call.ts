@@ -60,7 +60,7 @@ export function stsEmitCtorExpr(
   const nullaryMap = ctx.nullaryAdts.get(an);
   if (nullaryMap !== undefined) {
     const tag = nullaryMap.get(e.ctor);
-    if (tag !== undefined) return `(${tag} as ${an})`;
+    if (tag !== undefined) return ctx.isSts ? `__mk_${an}(${tag})` : String(tag);
   }
   const info = ctorInfoFor(e.ctor, e.ty);
   if (info.fields.length === 0 && ctx.used.zeroCtorSingletons !== undefined) {
@@ -102,10 +102,22 @@ export function stsEmitCallExpr(
         if ([...pL].every((c) => !pR.has(c))) return String(eqRule.invert);
         if (pL.size === 1 && pR.size === 1) return String(!eqRule.invert);
       }
-      const lhs = emitExpr(lhsArg, ctx);
-      const rhs = emitExpr(rhsArg, ctx);
+      const rawNullaryArg = (arg: Expr): string => {
+        if (arg.k === 'var') {
+          const resolved = ctx.varCopyMap?.get(arg.n) ?? arg.n;
+          if (ctx.int32NullaryVars?.has(resolved) === true) return resolved;
+        }
+        if (arg.k === 'ctor') {
+          const tag = ctx.nullaryAdts.get(tyName(arg.ty))?.get(arg.ctor);
+          if (tag !== undefined) return String(tag);
+        }
+        return emitExpr(arg, ctx);
+      };
+      const isNullaryEq = ctx.nullaryAdts.has(eqRule.adtName);
+      const lhs = isNullaryEq ? rawNullaryArg(lhsArg) : emitExpr(lhsArg, ctx);
+      const rhs = isNullaryEq ? rawNullaryArg(rhsArg) : emitExpr(rhsArg, ctx);
       const op = eqRule.invert ? '!==' : '===';
-      return ctx.nullaryAdts.has(eqRule.adtName) ? `(${lhs} ${op} ${rhs})` : `((${lhs}).$ ${op} (${rhs}).$)`;
+      return isNullaryEq ? `(${lhs} ${op} ${rhs})` : `((${lhs}).$ ${op} (${rhs}).$)`;
     }
   }
   const tpRule = ctx.tagPredRules?.get(e.f);
@@ -115,13 +127,20 @@ export function stsEmitCallExpr(
       if (!p0.has(tpRule.targetCtor)) return String(tpRule.invert);
       if (p0.size === 1) return String(!tpRule.invert);
     }
-    const argCode = emitExpr(e.args[0], ctx);
     const op = tpRule.invert ? '!==' : '===';
     const nullaryMap = ctx.nullaryAdts.get(tpRule.adtName);
     if (nullaryMap !== undefined) {
       const tag = nullaryMap.get(tpRule.targetCtor);
-      if (tag !== undefined) return `(${argCode} ${op} (${tag} as ${tpRule.adtName}))`;
+      if (tag !== undefined) {
+        const a0 = e.args[0];
+        const rawArg =
+          a0.k === 'var' && ctx.int32NullaryVars?.has(ctx.varCopyMap?.get(a0.n) ?? a0.n) === true
+            ? (ctx.varCopyMap?.get(a0.n) ?? a0.n)
+            : emitExpr(a0, ctx);
+        return `(${rawArg} ${op} ${tag})`;
+      }
     }
+    const argCode = emitExpr(e.args[0], ctx);
     return `((${argCode}).$ ${op} ${JSON.stringify(tpRule.targetCtor)})`;
   }
   const rangeCollapsed = tryCollapseStsContiguousEqChain(e, ctx, emitExpr);

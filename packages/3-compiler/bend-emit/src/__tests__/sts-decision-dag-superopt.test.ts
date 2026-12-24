@@ -130,25 +130,25 @@ def w90_sanity_law():
     expect(strictTypeErrors(stsPath)).toEqual([]);
 
     // 1. 5-level 2-outcome enum decision tree collapses into a single factored short-circuit ternary:
-    const decideBody = src.split('export function decide_verdict(')[1]?.split('\n}\n')[0] ?? '';
+    const decideBody = src.split('export function decide_verdict(').at(-1)?.split('\n}\n')[0] ?? '';
     expect(decideBody).not.toContain('if (');
     expect(decideBody).toContain('&&');
     expect(decideBody).toContain('||');
     expect(decideBody).toContain('? __C_Verdict_Allow : __C_Verdict_Deny');
 
     // 2. 2-ctor Option helpers inline `.v` on demand and collapse into single-line `"v" in` expressions:
-    const optOrBody = src.split('export function opt_val_or(')[1]?.split('\n}\n')[0] ?? '';
+    const optOrBody = src.split('export function opt_val_or(').at(-1)?.split('\n}\n')[0] ?? '';
     expect(optOrBody).toContain('"v" in ');
     expect(optOrBody).toContain('.v : ');
     expect(optOrBody).not.toContain('const v');
 
-    const optZeroBody = src.split('export function opt_val_is_zero(')[1]?.split('\n}\n')[0] ?? '';
+    const optZeroBody = src.split('export function opt_val_is_zero(').at(-1)?.split('\n}\n')[0] ?? '';
     expect(optZeroBody).toContain('"v" in ');
     expect(optZeroBody).toContain('.v === 0');
     expect(optZeroBody).not.toContain('const v');
 
     // 3. 3 identical no-op Event4 arms fold into default while EvBump inlines `.delta`:
-    const applyBody = src.split('export function apply_event4(')[1]?.split('\n}\n')[0] ?? '';
+    const applyBody = src.split('export function apply_event4(').at(-1)?.split('\n}\n')[0] ?? '';
     expect((applyBody.match(/case /g) ?? []).length).toBe(1);
     expect(applyBody).toContain('.delta');
     expect(applyBody).not.toContain('const delta');
@@ -257,20 +257,20 @@ def w91_sanity_law():
     expect(strictTypeErrors(stsPath)).toEqual([]);
 
     // 1. 4-ctor single-exception identity match collapses directly to ternary with zero __keep local:
-    const firstBody = src.split('export function first_reason(')[1]?.split('\n}\n')[0] ?? '';
+    const firstBody = src.split('export function first_reason(').at(-1)?.split('\n}\n')[0] ?? '';
     expect(firstBody).not.toContain('switch');
     expect(firstBody).not.toContain('__keep_');
     expect(firstBody).toContain('.$ === "RNone" ?');
 
     // 2. Nullary singleton-to-scrutinee normalization folds RNone/RMem/RLock into default -> 1-arm switch -> single Outcome object mux!
-    const finishBody = src.split('export function finish_stop(')[1]?.split('\n}\n')[0] ?? '';
+    const finishBody = src.split('export function finish_stop(').at(-1)?.split('\n}\n')[0] ?? '';
     expect(finishBody).not.toContain('case "RMem"');
     expect(finishBody).not.toContain('case "RLock"');
     expect(finishBody).not.toContain('switch');
     expect(finishBody).toContain('needs_cpu:');
 
     // 3. Same-ctor pure object-literal return mux merges two Outcome allocations into one:
-    const blockedBody = src.split('export function blocked_outcome(')[1]?.split('\n}\n')[0] ?? '';
+    const blockedBody = src.split('export function blocked_outcome(').at(-1)?.split('\n}\n')[0] ?? '';
     expect((blockedBody.match(/\$: "Outcome"/g) ?? []).length).toBe(1);
     expect(blockedBody).toContain('? __C_Reason_RLock : __C_Reason_RNone');
 

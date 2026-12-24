@@ -241,24 +241,28 @@ export function stsEmitAdtOrListMatch(
     if (prop1 !== null) {
       const cond1 = `${JSON.stringify(prop1)} in ${scrutExpr}`;
       const thenCode = emitCtorDestructuredArm(c1, armMap.get(c1.name), `${ind}  `);
-      const elseCode = emitCtorDestructuredArm(c0, armMap.get(c0.name), `${ind}  `);
+      const elseCode = emitCtorDestructuredArm(c0, armMap.get(c0.name), tco === null ? ind : `${ind}  `);
       if (tco === null) {
         const collapsed = tryCollapseStsBoolIfReturn(cond1, thenCode, elseCode, ind);
         if (collapsed !== null) return collapsed;
       }
-      return `${ind}if (${cond1}) {\n${thenCode}${ind}} else {\n${elseCode}${ind}}\n`;
+      return tco === null
+        ? `${ind}if (${cond1}) {\n${thenCode}${ind}}\n${elseCode}`
+        : `${ind}if (${cond1}) {\n${thenCode}${ind}} else {\n${elseCode}${ind}}\n`;
     }
     const othersFor0 = allCtors.filter((c) => c.name !== c0.name);
     const prop0 = pickUniqueCtorField(c0, ctors.length === allCtors.length ? [c1] : othersFor0);
     if (prop0 !== null) {
       const cond0 = `${JSON.stringify(prop0)} in ${scrutExpr}`;
       const thenCode = emitCtorDestructuredArm(c0, armMap.get(c0.name), `${ind}  `);
-      const elseCode = emitCtorDestructuredArm(c1, armMap.get(c1.name), `${ind}  `);
+      const elseCode = emitCtorDestructuredArm(c1, armMap.get(c1.name), tco === null ? ind : `${ind}  `);
       if (tco === null) {
         const collapsed = tryCollapseStsBoolIfReturn(cond0, thenCode, elseCode, ind);
         if (collapsed !== null) return collapsed;
       }
-      return `${ind}if (${cond0}) {\n${thenCode}${ind}} else {\n${elseCode}${ind}}\n`;
+      return tco === null
+        ? `${ind}if (${cond0}) {\n${thenCode}${ind}}\n${elseCode}`
+        : `${ind}if (${cond0}) {\n${thenCode}${ind}} else {\n${elseCode}${ind}}\n`;
     }
   }
 

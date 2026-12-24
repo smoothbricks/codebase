@@ -161,10 +161,12 @@ def w79_sanity_law():
     expect(f64Src).toContain('u32_mod_nz(');
     expect(f64Src).not.toContain('function u32_div(');
     expect(f64Src).not.toContain('function u32_mod(');
-    expect(f64Src).toContain('as UInt32 & NonZero');
+    expect(f64Src).not.toContain('as UInt32 & NonZero');
+    expect(f64Src).not.toMatch(/@establish\s*\*\//);
+    expect(f64Src).toContain('@checkfree @establish NonNegative, NonZero, BitWidth(44)');
 
     // 3. Branchless relational subtraction `(room - base)` under `base <= room` and pruned `rep_zero` helper:
-    const slotsBody = f64Src.split('export function guarded_room_slots(')[1]?.split('\n}\n')[0] ?? '';
+    const slotsBody = f64Src.split('export function guarded_room_slots(').at(-1)?.split('\n}\n')[0] ?? '';
     expect(slotsBody).not.toContain('?');
     expect(f64Src).toContain('const __L0: List<number> = { $: "Con", head: 0, tail: NIL };');
     expect(f64Src).not.toContain('function rep_zero(');

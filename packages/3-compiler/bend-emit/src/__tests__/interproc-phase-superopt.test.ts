@@ -589,11 +589,11 @@ def box_empty():
     expect(rsCombine).not.toContain('.clone()');
 
     // 2. Dominator shareCalls deduplicates sum_weights(xs) across let bindings (called at most once in combine_metrics)!
-    const stsCombine = stsEm.source.split('export function combine_metrics(')[1]?.split('\n}\n')[0] ?? '';
+    const stsCombine = stsEm.source.split('export function combine_metrics(').at(-1)?.split('\n}\n')[0] ?? '';
     expect((stsCombine.match(/sum_weights\(/g) ?? []).length).toBe(1);
 
     // 3. Majority-arm collapse collapses 4 duplicate TagCpu..TagLock arms into default / _ across STS, Rust, Go, and C11!
-    const stsFirst = stsEm.source.split('export function first_tag(')[1]?.split('\n}\n')[0] ?? '';
+    const stsFirst = stsEm.source.split('export function first_tag(').at(-1)?.split('\n}\n')[0] ?? '';
     expect(stsFirst).not.toContain('switch (');
     expect(stsFirst).toContain('?');
     const rsFirst = rsEm.source.split('pub fn first_tag(')[1]?.split('\n}\n')[0] ?? '';

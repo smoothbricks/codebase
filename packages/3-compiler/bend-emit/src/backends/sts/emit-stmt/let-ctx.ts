@@ -214,10 +214,17 @@ export function buildStsLetTransition(
       nextAdtFacts = updated;
     }
   }
+  let nextInt32Nullary = ctx.int32NullaryVars;
+  if (nextInt32Nullary?.has(s.n) === true) {
+    const m = new Map(nextInt32Nullary);
+    m.delete(s.n);
+    nextInt32Nullary = m;
+  }
   return {
     effE,
     nextCtx: {
       ...ctx,
+      int32NullaryVars: nextInt32Nullary,
       knownU32Vars: nextKnown,
       varMaxBounds: nextBounds,
       varMinBounds: nextMinBounds,

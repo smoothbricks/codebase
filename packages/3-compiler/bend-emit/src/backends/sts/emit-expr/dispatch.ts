@@ -20,7 +20,9 @@ export function stsExpr(e: Expr, ctx: StsEmitCtx): string {
   switch (e.k) {
     case 'var': {
       const resolved = ctx.varCopyMap?.get(e.n) ?? e.n;
-      return ctx.fieldAccessMap?.get(resolved)?.expr ?? ctx.u32VarMap.get(resolved) ?? resolved;
+      const baseExpr = ctx.fieldAccessMap?.get(resolved)?.expr ?? ctx.u32VarMap.get(resolved) ?? resolved;
+      const nullaryAn = ctx.int32NullaryVars?.get(resolved);
+      return nullaryAn !== undefined ? `__mk_${nullaryAn}(${baseExpr})` : baseExpr;
     }
     case 'nat':
       return ctx.natRepr === 'u32' ? String(e.v >>> 0) : String(e.v);
