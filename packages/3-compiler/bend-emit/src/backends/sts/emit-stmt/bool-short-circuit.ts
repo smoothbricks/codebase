@@ -1,5 +1,6 @@
 // Boolean short-circuit (`&&` / `||` / `!`) and 2-leaf pure decision-DAG ternary return collapse for STS/TS.
 import type { Acyclic, CheckFree } from '@smoothbricks/aspects';
+import { tryCollapseSameCtorObjReturn } from './obj-return-mux.js';
 
 export { maxPathExpandedVarReads, maxPathU32Coercions, stmtBindsVarName } from './path-reads.js';
 
@@ -167,11 +168,33 @@ function isPureReturnLeafAtom(raw: string): boolean {
 }
 
 function combineDisj(a: string, b: string): string {
-  return `${wrapForLogical(a, '||')} || ${wrapForLogical(b, '||')}`;
+  const sa = stripOuterParens(a);
+  const sb = stripOuterParens(b);
+  if (sa === 'true' || sb === 'true') return 'true';
+  if (sa === 'false') return sb;
+  if (sb === 'false' || sa === sb) return sa;
+  const na = stripOuterParens(negateBoolCode(sa));
+  if (sb === na || sa === stripOuterParens(negateBoolCode(sb))) return 'true';
+  const wNaConj = wrapForLogical(na, '&&');
+  if (sb.startsWith(`${wNaConj} && `)) return combineDisj(sa, sb.slice(wNaConj.length + 4));
+  const wSaDisj = wrapForLogical(sa, '||');
+  if (sb.startsWith(`${wSaDisj} || `)) return sb;
+  return `${wSaDisj} || ${wrapForLogical(sb, '||')}`;
 }
 
 function combineConj(a: string, b: string): string {
-  return `${wrapForLogical(a, '&&')} && ${wrapForLogical(b, '&&')}`;
+  const sa = stripOuterParens(a);
+  const sb = stripOuterParens(b);
+  if (sa === 'false' || sb === 'false') return 'false';
+  if (sa === 'true') return sb;
+  if (sb === 'true' || sa === sb) return sa;
+  const na = stripOuterParens(negateBoolCode(sa));
+  if (sb === na || sa === stripOuterParens(negateBoolCode(sb))) return 'false';
+  const wNaDisj = wrapForLogical(na, '||');
+  if (sb.startsWith(`${wNaDisj} || `)) return combineConj(sa, sb.slice(wNaDisj.length + 4));
+  const wSaConj = wrapForLogical(sa, '&&');
+  if (sb.startsWith(`${wSaConj} && `)) return sb;
+  return `${wSaConj} && ${wrapForLogical(sb, '&&')}`;
 }
 
 /** Factor `cond ? c1 : c2` into a short-circuit boolean formula when `c1` and `c2` share a pure prefix. */
@@ -223,13 +246,24 @@ function splitTopLevelAsCast(raw: string): { readonly expr: string; readonly cas
   if (asPos <= 0) return { expr: s, castTy: null };
   const castTy = s.slice(asPos + 4).trim();
   if (!/^[A-Za-z0-9_$<>, &|[\]]+$/.test(castTy)) return { expr: s, castTy: null };
-  return { expr: stripOuterParens(s.slice(0, asPos)), castTy };
+  let core = stripOuterParens(s.slice(0, asPos));
+  if (castTy.includes(' & ')) {
+    const basePrefix = ` as ${castTy.slice(0, castTy.indexOf(' & ')).trim()}`;
+    if (core.endsWith(basePrefix)) {
+      core = stripOuterParens(core.slice(0, core.length - basePrefix.length));
+    }
+  }
+  return { expr: core, castTy };
 }
 
 function wrapReturnWithCast(exprCode: string, castTy: string | null, ind: string): string {
   if (castTy === null) return `${ind}return ${exprCode};\n`;
   const needsParens = scanTopLevel(exprCode).hasSpacesOutside;
   const wrapped = needsParens ? `(${exprCode})` : exprCode;
+  if (exprCode.trimStart().startsWith('{') && castTy.includes(' & ')) {
+    const baseTy = castTy.slice(0, castTy.indexOf(' & ')).trim();
+    return `${ind}return (${wrapped} as ${baseTy} as ${castTy});\n`;
+  }
   return `${ind}return (${wrapped} as ${castTy});\n`;
 }
 
@@ -323,5 +357,7 @@ export function tryCollapseStsBoolIfReturn(condCode: string, tCode: string, fCod
     const muxCond = combineBoolMux(condCode, tTern.cond, fTern.cond);
     if (muxCond !== null) return wrapReturnWithCast(`${muxCond} ? ${tTern.yes} : ${tTern.no}`, sharedCast, ind);
   }
+  const objMux = tryCollapseSameCtorObjReturn(condCode, tCore, fCore, negateBoolCode);
+  if (objMux !== null) return wrapReturnWithCast(objMux, sharedCast, ind);
   return null;
 }

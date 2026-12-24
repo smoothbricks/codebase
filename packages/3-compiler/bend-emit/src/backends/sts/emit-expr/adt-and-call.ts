@@ -1,6 +1,6 @@
 // ADT/List constructor singletons, constant-replicate unrolling, and path-refined inline call emission for STS/TS.
 import { ctorInfoFor } from '../../../phases/frontend.js';
-import { type Expr, id, refuse, tyName } from '../../../phases/ir.js';
+import { type Expr, id, narrowAdtFactsForTagCond, refuse, tyName } from '../../../phases/ir.js';
 import {
   evalStaticStsCond,
   expandStsInlineCall,
@@ -9,6 +9,7 @@ import {
   refineStsGePairsForCond,
   refineStsMinBoundsForCond,
   type StsEmitCtx,
+  stsExprPossibleAdtCtors,
   stsLowerEnvFromCtx,
   stsTy,
 } from '../../../phases/sts-analysis.js';
@@ -95,6 +96,12 @@ export function stsEmitCallExpr(
     const lhsArg = e.args[eqRule.lhsIdx];
     const rhsArg = e.args[eqRule.rhsIdx];
     if (lhsArg !== undefined && rhsArg !== undefined) {
+      const pL = stsExprPossibleAdtCtors(lhsArg, ctx);
+      const pR = stsExprPossibleAdtCtors(rhsArg, ctx);
+      if (pL !== undefined && pR !== undefined) {
+        if ([...pL].every((c) => !pR.has(c))) return String(eqRule.invert);
+        if (pL.size === 1 && pR.size === 1) return String(!eqRule.invert);
+      }
       const lhs = emitExpr(lhsArg, ctx);
       const rhs = emitExpr(rhsArg, ctx);
       const op = eqRule.invert ? '!==' : '===';
@@ -103,6 +110,11 @@ export function stsEmitCallExpr(
   }
   const tpRule = ctx.tagPredRules?.get(e.f);
   if (tpRule !== undefined && e.args.length === 1 && e.args[0] !== undefined) {
+    const p0 = stsExprPossibleAdtCtors(e.args[0], ctx);
+    if (p0 !== undefined) {
+      if (!p0.has(tpRule.targetCtor)) return String(tpRule.invert);
+      if (p0.size === 1) return String(!tpRule.invert);
+    }
     const argCode = emitExpr(e.args[0], ctx);
     const op = tpRule.invert ? '!==' : '===';
     const nullaryMap = ctx.nullaryAdts.get(tpRule.adtName);
@@ -122,12 +134,28 @@ export function stsEmitCallExpr(
       varMaxBounds: refineStsBoundsForCond(exp.cond, true, ctx.varMaxBounds, ctx.condRules, ctx.fnReturnMaxBounds),
       varMinBounds: refineStsMinBoundsForCond(exp.cond, true, lowerEnv),
       varGeVars: refineStsGePairsForCond(exp.cond, true, ctx.varGeVars, ctx.condRules),
+      possibleAdtCtors: narrowAdtFactsForTagCond(
+        exp.cond,
+        true,
+        ctx.possibleAdtCtors,
+        ctx.tagPredRules,
+        ctx.nullaryAdts,
+        ctx.nullaryEqRules,
+      ),
     };
     const fCtx: StsEmitCtx = {
       ...ctx,
       varMaxBounds: refineStsBoundsForCond(exp.cond, false, ctx.varMaxBounds, ctx.condRules, ctx.fnReturnMaxBounds),
       varMinBounds: refineStsMinBoundsForCond(exp.cond, false, lowerEnv),
       varGeVars: refineStsGePairsForCond(exp.cond, false, ctx.varGeVars, ctx.condRules),
+      possibleAdtCtors: narrowAdtFactsForTagCond(
+        exp.cond,
+        false,
+        ctx.possibleAdtCtors,
+        ctx.tagPredRules,
+        ctx.nullaryAdts,
+        ctx.nullaryEqRules,
+      ),
     };
     const collapsed = collapseStsRelationalExpr(e, ctx);
     if (collapsed !== e) return emitExpr(collapsed, ctx);

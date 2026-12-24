@@ -63,7 +63,12 @@ export function stsStmt(s: Stmt, ind: string, tco: TcoCtx | null, ctx: StsEmitCt
       const rawRetCode = ctx.mustReturnU32 === true ? stsU32OperandWith(s.e, ctx) : stsExpr(s.e, ctx);
       const sfx = ctx.returnAspectSuffix ?? (ctx.mustReturnNonZero === true ? ' & NonZero' : '');
       const retBase = ctx.baseRetTy ?? stsTy(ctx.mustReturnU32 === true ? U32 : NAT, ctx);
-      const retCode = sfx !== '' ? `(${rawRetCode} as ${retBase}${sfx})` : rawRetCode;
+      const retCode =
+        sfx !== ''
+          ? rawRetCode.trimStart().startsWith('{')
+            ? `(${rawRetCode} as ${retBase} as ${retBase}${sfx})`
+            : `(${rawRetCode} as ${retBase}${sfx})`
+          : rawRetCode;
       return `${ind}return ${retCode};\n`;
     }
     case 'let': {
@@ -80,7 +85,14 @@ export function stsStmt(s: Stmt, ind: string, tco: TcoCtx | null, ctx: StsEmitCt
             varMaxBounds: refineStsBoundsForCond(s.e, true, nextCtx.varMaxBounds, ctx.condRules, ctx.fnReturnMaxBounds),
             varMinBounds: refineStsMinBoundsForCond(s.e, true, nextLowerEnv),
             varGeVars: refineStsGePairsForCond(s.e, true, nextCtx.varGeVars, ctx.condRules),
-            possibleAdtCtors: narrowAdtFactsForTagCond(s.e, true, baseFacts, ctx.tagPredRules, ctx.nullaryAdts),
+            possibleAdtCtors: narrowAdtFactsForTagCond(
+              s.e,
+              true,
+              baseFacts,
+              ctx.tagPredRules,
+              ctx.nullaryAdts,
+              ctx.nullaryEqRules,
+            ),
           };
           const fCtx: StsEmitCtx = {
             ...nextCtx,
@@ -93,7 +105,14 @@ export function stsStmt(s: Stmt, ind: string, tco: TcoCtx | null, ctx: StsEmitCt
             ),
             varMinBounds: refineStsMinBoundsForCond(s.e, false, nextLowerEnv),
             varGeVars: refineStsGePairsForCond(s.e, false, nextCtx.varGeVars, ctx.condRules),
-            possibleAdtCtors: narrowAdtFactsForTagCond(s.e, false, baseFacts, ctx.tagPredRules, ctx.nullaryAdts),
+            possibleAdtCtors: narrowAdtFactsForTagCond(
+              s.e,
+              false,
+              baseFacts,
+              ctx.tagPredRules,
+              ctx.nullaryAdts,
+              ctx.nullaryEqRules,
+            ),
           };
           const staticCond = evalStaticStsCond(s.e, ctx);
           if (staticCond === true) return stsStmt(tArm, ind, tco, tCtx);

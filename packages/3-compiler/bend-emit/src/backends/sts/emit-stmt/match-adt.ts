@@ -7,6 +7,7 @@ import {
   type Arm,
   type Expr,
   filterPossibleCtors,
+  id,
   killAdtFactVars,
   narrowAdtFactExclude,
   narrowAdtFactOnly,
@@ -21,6 +22,7 @@ import {
 import { killStsFieldAccessVars, killVarInStsGePairs, type StsEmitCtx, stsTy } from '../../../phases/sts-analysis.js';
 import { tryCollapseStsBoolIfReturn } from './bool-short-circuit.js';
 import { codeProjectsIdent, emitFoldedSwitch, type EmittedSwitchArm } from './fold-switch.js';
+import { stsEmitNullaryEnumMatch } from './match-nullary.js';
 import { maxPathExpandedVarReads, maxPathU32Coercions, stmtBindsVarName } from './path-reads.js';
 
 export { maxPathU32Coercions } from './path-reads.js';
@@ -101,6 +103,9 @@ export function stsEmitAdtOrListMatch(
   const t = s.ty;
   const armMap = new Map<string, Arm>(s.arms.map((a) => [a.ctor, a]));
   const keepVar = `__keep_${s.scrut}`;
+  const isImmutableScrutIdent =
+    /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(scrutExpr) &&
+    !(tco?.params.some((p) => p.name === s.scrut || p.name === scrutExpr) === true);
   let dfltStmt = s.dflt;
   const emitArmBody = (a: Arm | undefined, ind2: string, armCtx: StsEmitCtx): string =>
     a !== undefined
@@ -112,92 +117,19 @@ export function stsEmitAdtOrListMatch(
   if (t.k === 'adt') {
     const nullaryMap = ctx.nullaryAdts.get(tyName(t));
     if (nullaryMap !== undefined) {
-      const ctors = filterPossibleCtors(s.scrut, adtCtors(t), ctx.possibleAdtCtors);
-      if (ctors.length === 0) return `${ind}throw new Error("unreachable");\n`;
-      if (ctors.length === 1 && ctors[0] !== undefined) {
-        const cOnly = ctors[0];
-        return emitArmBody(armMap.get(cOnly.name), ind, {
-          ...ctx,
-          possibleAdtCtors: narrowAdtFactOnly(ctx.possibleAdtCtors, s.scrut, cOnly.name),
-        });
-      }
-      const collapse = analyzeAdtMatchCollapse(s, ctors);
-      if (collapse !== null && collapse.explicitCtors.length === 0) {
-        return emitStmt(collapse.majorityStmt, ind, tco, ctx);
-      }
-      if (collapse !== null) {
-        const dfltCtx: StsEmitCtx = {
-          ...ctx,
-          possibleAdtCtors: narrowAdtFactExclude(
-            ctx.possibleAdtCtors,
-            s.scrut,
-            ctors.map((c) => c.name),
-            new Set(collapse.explicitCtors.map((c) => c.name)),
-          ),
-        };
-        if (tco === null && collapse.explicitCtors.length === 1 && collapse.explicitCtors[0] !== undefined) {
-          const c0 = collapse.explicitCtors[0];
-          const tag0 = nullaryMap.get(c0.name) ?? 0;
-          const armCtx0: StsEmitCtx = {
-            ...ctx,
-            possibleAdtCtors: narrowAdtFactOnly(ctx.possibleAdtCtors, s.scrut, c0.name),
-          };
-          const eqRet = tryEqIfCollapse(
-            scrutExpr,
-            String(tag0),
-            emitArmBody(armMap.get(c0.name), '', armCtx0),
-            emitStmt(collapse.majorityStmt, '', tco, dfltCtx),
-            ind,
-          );
-          if (eqRet !== null) return eqRet;
-        }
-        const explicit: EmittedSwitchArm[] = collapse.explicitCtors.map((c) => {
-          const tag = nullaryMap.get(c.name) ?? 0;
-          const armCtx: StsEmitCtx = {
-            ...ctx,
-            possibleAdtCtors: narrowAdtFactOnly(ctx.possibleAdtCtors, s.scrut, c.name),
-          };
-          return {
-            label: `case ${tag}`,
-            body: emitArmBody(armMap.get(c.name), `${ind}    `, armCtx),
-            projectsScrut: false,
-          };
-        });
-        return emitFoldedSwitch(ind, scrutExpr, explicit, {
-          body: emitStmt(collapse.majorityStmt, `${ind}    `, tco, dfltCtx),
-          projectsScrut: false,
-        });
-      }
-      if (tco === null && ctors.length === 2 && ctors[0] !== undefined && ctors[1] !== undefined) {
-        const [n0, n1] = ctors;
-        const tag0 = nullaryMap.get(n0.name) ?? 0;
-        const out0 = emitArmBody(armMap.get(n0.name), '', {
-          ...ctx,
-          possibleAdtCtors: narrowAdtFactOnly(ctx.possibleAdtCtors, s.scrut, n0.name),
-        });
-        const out1 = emitArmBody(armMap.get(n1.name), '', {
-          ...ctx,
-          possibleAdtCtors: narrowAdtFactOnly(ctx.possibleAdtCtors, s.scrut, n1.name),
-        });
-        const eqRet = tryEqIfCollapse(scrutExpr, String(tag0), out0, out1, ind);
-        if (eqRet !== null) return eqRet;
-      }
-      const explicitNullary: EmittedSwitchArm[] = [];
-      let defaultNullary: { readonly body: string; readonly projectsScrut: boolean } | null = null;
-      ctors.forEach((c, ci) => {
-        const tag = nullaryMap.get(c.name) ?? 0;
-        const armCtx: StsEmitCtx = {
-          ...ctx,
-          possibleAdtCtors: narrowAdtFactOnly(ctx.possibleAdtCtors, s.scrut, c.name),
-        };
-        const body = emitArmBody(armMap.get(c.name), `${ind}    `, armCtx);
-        if (ci === ctors.length - 1) {
-          defaultNullary = { body, projectsScrut: false };
-        } else {
-          explicitNullary.push({ label: `case ${tag}`, body, projectsScrut: false });
-        }
-      });
-      return emitFoldedSwitch(ind, scrutExpr, explicitNullary, defaultNullary);
+      return stsEmitNullaryEnumMatch(
+        s,
+        t,
+        scrutExpr,
+        nullaryMap,
+        armMap,
+        isImmutableScrutIdent,
+        ind,
+        tco,
+        ctx,
+        emitArmBody,
+        emitStmt,
+      );
     }
   }
 
@@ -209,9 +141,6 @@ export function stsEmitAdtOrListMatch(
           { name: 'Con', fields: [{ name: 'head' }, { name: 'tail' }] },
         ];
   const ctors = t.k === 'adt' ? filterPossibleCtors(s.scrut, allCtors, ctx.possibleAdtCtors) : allCtors;
-  const isImmutableScrutIdent =
-    /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(scrutExpr) &&
-    !(tco?.params.some((p) => p.name === s.scrut || p.name === scrutExpr) === true);
   const canDemandInlineFields = isImmutableScrutIdent && (allCtors.length === 1 || ctors.length === allCtors.length);
 
   const emitCtorDestructuredArm = (c: CtorShapeDesc, a: Arm | undefined, armInd: string): string => {
@@ -337,17 +266,9 @@ export function stsEmitAdtOrListMatch(
   if (collapse !== null && collapse.explicitCtors.length === 0) {
     return emitStmt(collapse.majorityStmt, ind, tco, ctx);
   }
-  const needKeepForCollapse =
-    ctx.isSts && ctors.length >= 3 && collapse !== null && stmtReadsVar(collapse.majorityStmt, s.scrut);
-  const needKeepForDflt =
-    ctx.isSts && ctors.length >= 3 && collapse === null && s.dflt !== null && stmtReadsVar(s.dflt, s.scrut);
-  if (needKeepForDflt && s.dflt !== null) {
-    dfltStmt = renameFreeVarStmt(s.dflt, s.scrut, keepVar, t);
-  }
   if (
     tco === null &&
     collapse !== null &&
-    !needKeepForCollapse &&
     collapse.explicitCtors.length === 1 &&
     collapse.explicitCtors[0] !== undefined
   ) {
@@ -391,20 +312,31 @@ export function stsEmitAdtOrListMatch(
     if (eqRet !== null) return eqRet;
   }
 
+  const needKeepForCollapse =
+    ctx.isSts && ctors.length >= 3 && collapse !== null && stmtReadsVar(collapse.majorityStmt, s.scrut);
+  const needKeepForDflt =
+    ctx.isSts && ctors.length >= 3 && collapse === null && s.dflt !== null && stmtReadsVar(s.dflt, s.scrut);
+  if (needKeepForDflt && s.dflt !== null) {
+    dfltStmt = renameFreeVarStmt(s.dflt, s.scrut, keepVar, t);
+  }
+
   const iterCtors = collapse !== null ? collapse.explicitCtors : ctors;
   const useFinalDefault = collapse === null && iterCtors.length >= 2;
-  const keepPrefix =
-    needKeepForCollapse || needKeepForDflt ? `${ind}const ${keepVar}: ${stsTy(t, ctx)} = ${scrutExpr};\n` : '';
+  const adtName = t.k === 'adt' ? tyName(t) : null;
+  const selfTokenFor = (c: CtorShapeDesc): string | undefined =>
+    adtName !== null && isImmutableScrutIdent && c.fields.length === 0 ? `__C_${adtName}_${id(c.name)}` : undefined;
 
   const explicitArms: EmittedSwitchArm[] = [];
-  let defaultArm: { readonly body: string; readonly projectsScrut: boolean } | null = null;
+  let defaultArm: { readonly body: string; readonly projectsScrut: boolean; readonly ownSelfToken?: string } | null =
+    null;
   iterCtors.forEach((c, ci) => {
     const body = emitCtorDestructuredArm(c, armMap.get(c.name), `${ind}    `);
     const projectsScrut = codeProjectsIdent(body, scrutExpr);
+    const ownSelfToken = selfTokenFor(c);
     if (useFinalDefault && ci === iterCtors.length - 1) {
-      defaultArm = { body, projectsScrut };
+      defaultArm = { body, projectsScrut, ownSelfToken };
     } else {
-      explicitArms.push({ label: `case ${JSON.stringify(c.name)}`, body, projectsScrut });
+      explicitArms.push({ label: `case ${JSON.stringify(c.name)}`, body, projectsScrut, ownSelfToken });
     }
   });
   if (collapse !== null) {
@@ -429,5 +361,15 @@ export function stsEmitAdtOrListMatch(
         codeProjectsIdent(majBody, scrutExpr) || (needKeepForCollapse && codeProjectsIdent(majBody, keepVar)),
     };
   }
-  return emitFoldedSwitch(ind, `${scrutExpr}.$`, explicitArms, defaultArm, keepPrefix);
+
+  const useKeepForSelf = ctx.isSts && ctors.length >= 3;
+  return emitFoldedSwitch(ind, `${scrutExpr}.$`, explicitArms, defaultArm, {
+    selfReplacement: isImmutableScrutIdent ? (useKeepForSelf ? keepVar : scrutExpr) : undefined,
+    scrutIdent: isImmutableScrutIdent ? scrutExpr : undefined,
+    keepDecl:
+      useKeepForSelf || needKeepForCollapse || needKeepForDflt
+        ? { varName: keepVar, declLine: `${ind}const ${keepVar}: ${stsTy(t, ctx)} = ${scrutExpr};\n` }
+        : undefined,
+    allowReturnCollapse: tco === null,
+  });
 }

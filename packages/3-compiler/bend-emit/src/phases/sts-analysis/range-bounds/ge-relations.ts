@@ -114,6 +114,20 @@ export function stsExprProvenGt(a: Expr, b: Expr, ctx: StsEmitCtx): boolean {
   return Number.isFinite(bMax) && aMin > bMax;
 }
 
+export function stsExprPossibleAdtCtors(e: Expr, ctx: StsEmitCtx): ReadonlySet<string> | undefined {
+  if (e.k === 'ctor') return new Set([e.ctor]);
+  if (e.k === 'var') return ctx.possibleAdtCtors?.get(e.n);
+  const inl = expandStsInlineCall(e, ctx.condRules);
+  if (inl !== null) {
+    const tSet = stsExprPossibleAdtCtors(inl.trueExpr, ctx);
+    if (tSet === undefined) return undefined;
+    const fSet = stsExprPossibleAdtCtors(inl.falseExpr, ctx);
+    if (fSet === undefined) return undefined;
+    return new Set([...tSet, ...fSet]);
+  }
+  return undefined;
+}
+
 export function evalStaticStsCond(cond: Expr, ctx: StsEmitCtx): boolean | null {
   if (stsExprMayThrow(cond, ctx)) return null;
   const exp = expandStsInlineCall(cond, ctx.condRules);
@@ -126,6 +140,29 @@ export function evalStaticStsCond(cond: Expr, ctx: StsEmitCtx): boolean | null {
     return null;
   }
   if (cond.k === 'bool') return cond.v;
+  if (cond.k === 'call') {
+    const tp = ctx.tagPredRules?.get(cond.f);
+    if (tp !== undefined && cond.args.length === 1 && cond.args[0] !== undefined) {
+      const p0 = stsExprPossibleAdtCtors(cond.args[0], ctx);
+      if (p0 !== undefined) {
+        if (!p0.has(tp.targetCtor)) return tp.invert;
+        if (p0.size === 1) return !tp.invert;
+      }
+    }
+    const eq = ctx.nullaryEqRules?.get(cond.f);
+    if (eq !== undefined && cond.args.length === 2) {
+      const lhs = cond.args[eq.lhsIdx];
+      const rhs = cond.args[eq.rhsIdx];
+      if (lhs !== undefined && rhs !== undefined) {
+        const pL = stsExprPossibleAdtCtors(lhs, ctx);
+        const pR = stsExprPossibleAdtCtors(rhs, ctx);
+        if (pL !== undefined && pR !== undefined) {
+          if ([...pL].every((c) => !pR.has(c))) return eq.invert;
+          if (pL.size === 1 && pR.size === 1) return !eq.invert;
+        }
+      }
+    }
+  }
   if (cond.k !== 'cmp') return null;
   const aGtB = stsExprProvenGt(cond.a, cond.b, ctx);
   const bGtA = stsExprProvenGt(cond.b, cond.a, ctx);

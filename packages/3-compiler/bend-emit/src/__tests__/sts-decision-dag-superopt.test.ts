@@ -184,3 +184,118 @@ def w90_sanity_law():
     }
   });
 });
+
+test('Wave 91: 3+-ctor single-exception ternary collapse, nullary singleton switch-arm unification, and same-ctor object-return mux', async () => {
+  await withRealScriptcWorkspace(async (dir) => {
+    const bendPath = join(dir, 'wave91_mux.bend');
+    const stsPath = join(dir, 'wave91_mux.sts.ts');
+    writeFileSync(
+      bendPath,
+      `import Base
+
+type Reason is Data:
+  RNone{}
+  RCpu{}
+  RMem{}
+  RLock{}
+
+type Outcome is Data:
+  Outcome{waiting: Reason, needs_cpu: Bool, free: Nat}
+
+def first_reason(prev: Reason, next: Reason) -> Reason:
+  match prev:
+    case RNone{}:
+      next
+    case RCpu{}:
+      prev
+    case RMem{}:
+      prev
+    case RLock{}:
+      prev
+
+def finish_stop(r: Reason, +free: Nat) -> Outcome:
+  match r:
+    case RNone{}:
+      Outcome{RNone{}, False{}, free}
+    case RCpu{}:
+      Outcome{RCpu{}, True{}, free}
+    case RMem{}:
+      Outcome{RMem{}, False{}, free}
+    case RLock{}:
+      Outcome{RLock{}, False{}, free}
+
+def blocked_outcome(+has_items: Bool, +free: Nat) -> Outcome:
+  match has_items:
+    case True{}:
+      Outcome{RLock{}, False{}, free}
+    case False{}:
+      Outcome{RNone{}, False{}, free}
+
+law w91_sanity_law:
+  {(first_reason(RNone{}, RLock{}), finish_stop(RMem{}, 4n), blocked_outcome(True{}, 2n)) == (RLock{}, Outcome{RMem{}, False{}, 4n}, Outcome{RLock{}, False{}, 2n}) : Reason & Outcome & Outcome}
+
+def w91_sanity_law():
+  {==}
+`,
+      'utf8',
+    );
+
+    await run([
+      bendPath,
+      '--fns',
+      'first_reason,finish_stop,blocked_outcome',
+      '--laws',
+      'w91_sanity_law',
+      '--proven-kernel',
+      '--aspects-import',
+      '@smoothbricks/aspects',
+      '--sts-module',
+      stsPath,
+    ]);
+
+    const src = readFileSync(stsPath, 'utf8');
+    expect(strictTypeErrors(stsPath)).toEqual([]);
+
+    // 1. 4-ctor single-exception identity match collapses directly to ternary with zero __keep local:
+    const firstBody = src.split('export function first_reason(')[1]?.split('\n}\n')[0] ?? '';
+    expect(firstBody).not.toContain('switch');
+    expect(firstBody).not.toContain('__keep_');
+    expect(firstBody).toContain('.$ === "RNone" ?');
+
+    // 2. Nullary singleton-to-scrutinee normalization folds RNone/RMem/RLock into default -> 1-arm switch -> single Outcome object mux!
+    const finishBody = src.split('export function finish_stop(')[1]?.split('\n}\n')[0] ?? '';
+    expect(finishBody).not.toContain('case "RMem"');
+    expect(finishBody).not.toContain('case "RLock"');
+    expect(finishBody).not.toContain('switch');
+    expect(finishBody).toContain('needs_cpu:');
+
+    // 3. Same-ctor pure object-literal return mux merges two Outcome allocations into one:
+    const blockedBody = src.split('export function blocked_outcome(')[1]?.split('\n}\n')[0] ?? '';
+    expect((blockedBody.match(/\$: "Outcome"/g) ?? []).length).toBe(1);
+    expect(blockedBody).toContain('? __C_Reason_RLock : __C_Reason_RNone');
+
+    const mod: unknown = await import(stsPath);
+    const firstFn = getExportFn(mod, 'first_reason');
+    const finishFn = getExportFn(mod, 'finish_stop');
+    const blockedFn = getExportFn(mod, 'blocked_outcome');
+    expect(firstFn({ $: 'RNone' }, { $: 'RCpu' })).toEqual({ $: 'RCpu' });
+    expect(firstFn({ $: 'RMem' }, { $: 'RCpu' })).toEqual({ $: 'RMem' });
+    expect(finishFn({ $: 'RCpu' }, 7)).toEqual({ $: 'Outcome', waiting: { $: 'RCpu' }, needs_cpu: true, free: 7 });
+    expect(finishFn({ $: 'RMem' }, 7)).toEqual({ $: 'Outcome', waiting: { $: 'RMem' }, needs_cpu: false, free: 7 });
+    expect(blockedFn(true, 3)).toEqual({ $: 'Outcome', waiting: { $: 'RLock' }, needs_cpu: false, free: 3 });
+    expect(blockedFn(false, 3)).toEqual({ $: 'Outcome', waiting: { $: 'RNone' }, needs_cpu: false, free: 3 });
+
+    const scriptc = findTool('scriptc');
+    if (scriptc !== null) {
+      const llPath = join(dir, 'wave91_mux.ll');
+      const sc = spawnSync(
+        scriptc,
+        ['build', stsPath, '--tier', 'static-only', '--strict', '--keep-exports', '--emit=llvm', '-o', llPath],
+        { encoding: 'utf8' },
+      );
+      expect({ status: sc.status, stderr: sc.stderr }).toEqual({ status: 0, stderr: '' });
+      const ll = readFileSync(llPath, 'utf8');
+      expect(ll).not.toContain('retag');
+    }
+  });
+});

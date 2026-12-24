@@ -102,8 +102,27 @@ export function assembleStsHeaderAndTypes(
     }
   }
 
+  let constListOut = '';
+  if (usedHelpers.constListSingletons !== undefined) {
+    const allLists = [...usedHelpers.constListSingletons.values()];
+    const liveLists = new Set<string>();
+    let liveListRhs = fnOut;
+    for (let i = allLists.length - 1; i >= 0; i--) {
+      const l = allLists[i];
+      if (l !== undefined && new RegExp(`(?<!\\.)\\b${l.constName}\\b`).test(liveListRhs)) {
+        liveLists.add(l.constName);
+        liveListRhs += `\n${l.rhs}`;
+      }
+    }
+    for (const l of allLists) {
+      if (!liveLists.has(l.constName)) continue;
+      constListOut += `const ${l.constName}: List<${stsTy(l.elTy, tyCtx)}> = ${l.rhs};\n`;
+    }
+  }
   if (usedHelpers.zeroCtorSingletons !== undefined) {
     for (const s of usedHelpers.zeroCtorSingletons.values()) {
+      const re = new RegExp(`(?<!\\.)\\b${s.constName}\\b`);
+      if (!re.test(fnOut) && !re.test(constListOut)) continue;
       const count = adtCtorCount.get(s.adtName) ?? 1;
       const singTy = hasMem
         ? `Immutable<${count === 1 ? s.adtName : `__Adt_${s.adtName}_${id(s.ctorName)}`}>`
@@ -111,11 +130,7 @@ export function assembleStsHeaderAndTypes(
       o += `const ${s.constName}: ${singTy} = { $: ${JSON.stringify(s.ctorName)} };\n`;
     }
   }
-  if (usedHelpers.constListSingletons !== undefined) {
-    for (const l of usedHelpers.constListSingletons.values()) {
-      o += `const ${l.constName}: List<${stsTy(l.elTy, tyCtx)}> = ${l.rhs};\n`;
-    }
-  }
+  o += constListOut;
   if (usesLists) {
     for (const [elName, elTy] of usedHelpers.appendEls) {
       const elTs = stsTy(elTy, tyCtx);

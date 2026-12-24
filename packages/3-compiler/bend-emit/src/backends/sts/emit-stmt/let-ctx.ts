@@ -1,4 +1,5 @@
 // Let-binding range, relational, CSE, copy-propagation, and AdtCtorFacts context builder for STS/TS statements.
+import { adtCtors } from '../../../phases/frontend.js';
 import { type Expr, killAdtFactVars, MAX_SAFE_NAT, type Stmt, type TcoCtx } from '../../../phases/ir.js';
 import {
   expandStsInlineCall,
@@ -8,6 +9,7 @@ import {
   killVarInStsGePairs,
   refineStsGePairsForCond,
   type StsEmitCtx,
+  stsExprPossibleAdtCtors,
   stsLowerEnvFromCtx,
   stsNatMaxBound,
   stsNatMinBound,
@@ -203,7 +205,15 @@ export function buildStsLetTransition(
       }
     }
   }
-  const nextAdtFacts = killAdtFactVars(ctx.possibleAdtCtors, [s.n]);
+  let nextAdtFacts = killAdtFactVars(ctx.possibleAdtCtors, [s.n]);
+  if (s.ty.k === 'adt' && !(tco?.params.some((p) => p.name === s.n) === true)) {
+    const possible = stsExprPossibleAdtCtors(effE, ctx);
+    if (possible !== undefined && possible.size < adtCtors(s.ty).length) {
+      const updated = new Map(nextAdtFacts ?? []);
+      updated.set(s.n, possible);
+      nextAdtFacts = updated;
+    }
+  }
   return {
     effE,
     nextCtx: {
