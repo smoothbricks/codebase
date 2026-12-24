@@ -46,13 +46,13 @@ const byId = new Map<number, Currency<CurrencyCode>>(listed.map((entry) => [entr
 export const CURRENCIES: readonly Currency<CurrencyCode>[] = listed;
 
 /** @checkfree */
-export function currencyByCode(code: string): Result<Currency<CurrencyCode>, MoneyViolation> {
+export function currencyByCode(code: string): CheckFree<Result<Currency<CurrencyCode>, MoneyViolation>> {
   const found = byCode.get(code);
   return found === undefined ? err({ code: 'UNKNOWN_CURRENCY', op: 'currencyByCode', currency: code }) : ok(found);
 }
 
 /** @checkfree */
-export function currencyById(id: number): Result<Currency<CurrencyCode>, MoneyViolation> {
+export function currencyById(id: number): CheckFree<Result<Currency<CurrencyCode>, MoneyViolation>> {
   const found = byId.get(id);
   return found === undefined ? err({ code: 'UNKNOWN_CURRENCY', op: 'currencyById', currency: id }) : ok(found);
 }

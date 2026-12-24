@@ -46,19 +46,19 @@ type MoneyRecord<C extends string> = Acyclic<{ readonly currency: C; readonly am
 export type Money<C extends string> = C extends string ? MoneyRecord<C> : never;
 
 /** @checkfree */
-export function brandAmount<C extends string>(value: number | bigint): Amount<C>;
+export function brandAmount<C extends string>(value: number | bigint): NoThrow<CheckFree<Steady<Amount<C>>>>;
 export function brandAmount(value: number | bigint): number | bigint {
   return value;
 }
 
 /** @checkfree */
-export function brandMinor<C extends string>(value: number | bigint): Minor<C>;
+export function brandMinor<C extends string>(value: number | bigint): NoThrow<CheckFree<Steady<Minor<C>>>>;
 export function brandMinor(value: number | bigint): number | bigint {
   return value;
 }
 
 /** @checkfree */
-export function brandBasis<C extends string>(value: bigint): Basis<C>;
+export function brandBasis<C extends string>(value: bigint): NoThrow<CheckFree<Steady<Basis<C>>>>;
 export function brandBasis(value: bigint): bigint {
   return value;
 }
@@ -68,13 +68,16 @@ export function brandBasis(value: bigint): bigint {
  * `Money<Code>`'s currency as `string`, so the currency is taken as data here and the caller keeps it from the same value.
  */
 /** @checkfree */
-export function moneyOfCode<Code extends string>(currency: string, amount: number | bigint): Money<Code>;
+export function moneyOfCode<Code extends string>(
+  currency: string,
+  amount: number | bigint,
+): NoThrow<CheckFree<Money<Code>>>;
 export function moneyOfCode(currency: string, amount: number | bigint): { currency: string; amount: number | bigint } {
   return { currency, amount };
 }
 
 /** @checkfree */
-export function brandMoney<C extends string>(currency: C, amount: Amount<C>): Money<C>;
+export function brandMoney<C extends string>(currency: C, amount: Amount<C>): NoThrow<CheckFree<Money<C>>>;
 export function brandMoney(currency: string, amount: number | bigint): { currency: string; amount: number | bigint } {
   return { currency, amount };
 }

@@ -2,7 +2,7 @@
  * The one rounding step (specs/money/00-money.md §6): a named mode, and the remainder returned beside the value.
  */
 
-import type { Acyclic, CheckFree } from '@smoothbricks/aspects';
+import type { Acyclic, CheckFree, NoThrow } from '@smoothbricks/aspects';
 import { scaleUp } from './amount.js';
 import type { Currency } from './currencies.js';
 import { canonical, integer, pow10, toBig } from './integer.js';
@@ -79,14 +79,14 @@ export function toMinor<C extends string>(
   amount: Amount<C>,
   currency: Currency<C>,
   mode: RoundingMode,
-): { readonly minor: Minor<C>; readonly remainder: Amount<C> } {
+): CheckFree<{ readonly minor: Minor<C>; readonly remainder: Amount<C> }> {
   const { quotient, remainder } = divideRounded(toBig(amount), currency.runtimeDecimals - currency.minorDecimals, mode);
   return { minor: brandMinor<C>(canonical(quotient)), remainder: brandAmount<C>(canonical(remainder)) };
 }
 
 /** A minor-unit amount in runtime units: exact. */
 /** @checkfree */
-export function fromMinor<C extends string>(value: Minor<C>, currency: Currency<C>): Amount<C> {
+export function fromMinor<C extends string>(value: Minor<C>, currency: Currency<C>): NoThrow<CheckFree<Amount<C>>> {
   return brandAmount<C>(scaleUp(value, currency.runtimeDecimals - currency.minorDecimals));
 }
 
@@ -95,7 +95,7 @@ export function fromMinor<C extends string>(value: Minor<C>, currency: Currency<
 export function roundBasis<C extends string>(
   basis: Basis<C>,
   mode: RoundingMode,
-): { readonly amount: Amount<C>; readonly remainder: Basis<C> } {
+): CheckFree<{ readonly amount: Amount<C>; readonly remainder: Basis<C> }> {
   const { quotient, remainder } = divideRounded(basis, BASIS_EXTRA_DECIMALS, mode);
   return { amount: brandAmount<C>(canonical(quotient)), remainder: brandBasis<C>(remainder) };
 }

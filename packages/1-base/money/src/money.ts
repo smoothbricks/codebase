@@ -31,7 +31,7 @@ export function money<Code extends string>(
   registry: CurrencyRegistry<Code>,
   code: string,
   value: number | bigint,
-): Result<Money<Code>, MoneyViolation> {
+): NoThrow<CheckFree<Result<Money<Code>, MoneyViolation>>> {
   const found = registry.get(code);
   if (!found.ok) return err({ ...found.error, op: 'money' });
   if (typeof value === 'number' && !Number.isInteger(value)) {
@@ -48,7 +48,7 @@ export function money<Code extends string>(
 export function moneyFromWire<Code extends string>(
   registry: CurrencyRegistry<Code>,
   wire: { readonly currency: string; readonly amount: string },
-): Result<Money<Code>, MoneyViolation> {
+): NoThrow<CheckFree<Result<Money<Code>, MoneyViolation>>> {
   const found = registry.get(wire.currency);
   if (!found.ok) return err({ ...found.error, op: 'moneyFromWire' });
   const parsed = parseAmount(wire.amount, found.value);
@@ -61,7 +61,7 @@ export function moneyFromWire<Code extends string>(
 export function moneyToWire<Code extends string>(
   registry: CurrencyRegistry<Code>,
   value: Money<Code>,
-): Result<{ readonly currency: string; readonly amount: string }, MoneyViolation> {
+): NoThrow<CheckFree<Result<{ readonly currency: string; readonly amount: string }, MoneyViolation>>> {
   const found = registry.get(value.currency);
   if (!found.ok) return err({ ...found.error, op: 'moneyToWire' });
   return ok({ currency: value.currency, amount: formatAmount(brandAmount(value.amount), found.value) });
@@ -76,7 +76,7 @@ function mismatch(op: string, left: string, right: string): Result<never, MoneyV
 export function addMoney<Code extends string>(
   a: Money<Code>,
   b: Money<Code>,
-): CheckFree<Result<Money<Code>, MoneyViolation>> {
+): NoThrow<CheckFree<Result<Money<Code>, MoneyViolation>>> {
   if (a.currency !== b.currency) return mismatch('addMoney', a.currency, b.currency);
   return ok(moneyOfCode<Code>(a.currency, addIntegers(a.amount, b.amount)));
 }
@@ -86,7 +86,7 @@ export function addMoney<Code extends string>(
 export function sumMoney<Code extends string>(
   currency: Code,
   values: readonly Money<Code>[],
-): Result<Money<Code>, MoneyViolation> {
+): NoThrow<CheckFree<Result<Money<Code>, MoneyViolation>>> {
   const amounts: (number | bigint)[] = [];
   for (const value of values) {
     if (value.currency !== currency) return mismatch('sumMoney', currency, value.currency);
@@ -100,7 +100,7 @@ export function sumMoney<Code extends string>(
 export function compareMoney<Code extends string>(
   a: Money<Code>,
   b: Money<Code>,
-): CheckFree<Result<-1 | 0 | 1, MoneyViolation>> {
+): NoThrow<CheckFree<Result<-1 | 0 | 1, MoneyViolation>>> {
   if (a.currency !== b.currency) return mismatch('compareMoney', a.currency, b.currency);
   return ok(compare(a.amount, b.amount));
 }
@@ -110,7 +110,7 @@ export function compareMoney<Code extends string>(
 export function checkBalanced<C extends string>(
   currency: Currency<C>,
   legs: readonly Amount<C>[],
-): Result<void, MoneyViolation> {
+): NoThrow<CheckFree<Result<void, MoneyViolation>>> {
   const total = sumIntegers(legs);
   return total === 0
     ? ok(undefined)

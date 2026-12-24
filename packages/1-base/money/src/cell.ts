@@ -42,7 +42,7 @@ export function cellCurrencyId(cell: number): NoThrow<CheckFree<Steady<Int32>>> 
 export function encodeCells<C extends string>(
   currency: Currency<C>,
   amounts: readonly Amount<C>[],
-): Result<StoredMoney, MoneyViolation> {
+): NoThrow<CheckFree<Result<StoredMoney, MoneyViolation>>> {
   const base = currency.baseDecimals;
   const runtime = currency.runtimeDecimals;
   if (runtime === base && currency.policy === 'base' && amounts.every((a) => typeof a === 'number')) {
@@ -97,7 +97,7 @@ export function decodeCell<Code extends string>(
   registry: CurrencyRegistry<Code>,
   cell: number,
   value: number | bigint,
-): Result<Money<Code>, MoneyViolation> {
+): NoThrow<CheckFree<Result<Money<Code>, MoneyViolation>>> {
   if (cell < 0 || cell > 0x7fff_ffff || !Number.isInteger(cell)) {
     return err({ code: 'INVALID_CELL', op: 'decodeCell', cell, reason: 'not a u32 with bit 31 clear' });
   }
@@ -147,14 +147,18 @@ export function combineVariantSums<Code extends string>(
 
 /** A 64-bit cell read as two 32-bit words (little-endian: low word first), in its one spelling. */
 /** @checkfree */
-export function int64FromWords(lo: number, hi: number): number | bigint {
+export function int64FromWords(lo: number, hi: number): CheckFree<Steady<number | bigint>> {
   if ((hi > -0x20_0000 && hi < 0x20_0000) || (hi === -0x20_0000 && lo !== 0)) return hi * 0x1_0000_0000 + lo;
   return canonical(BigInt.asIntN(64, (BigInt(hi) << 32n) | BigInt(lo)));
 }
 
 /** Writes a 64-bit cell as two 32-bit words at `index` of a word view of the column (low word first). */
 /** @checkfree */
-export function int64ToWords(value: number | bigint, words: Uint32Array, index: number): void {
+export function int64ToWords(
+  value: number | bigint,
+  words: Uint32Array,
+  index: number,
+): NoThrow<CheckFree<Steady<void>>> {
   if (typeof value === 'number') {
     const hi = Math.floor(value / 0x1_0000_0000);
     words[2 * index] = value - hi * 0x1_0000_0000;
