@@ -12,12 +12,14 @@ import type { CheckFree, NoThrow, Steady } from '@smoothbricks/aspects';
 declare const __brand: unique symbol;
 type Brand<T, B> = T & { readonly [__brand]: B };
 
-function brandBigint<B>(value: bigint): Brand<bigint, B>;
+/** @checkfree */
+function brandBigint<B>(value: bigint): NoThrow<CheckFree<Steady<Brand<bigint, B>>>>;
 function brandBigint(value: bigint): bigint {
   return value;
 }
 
-function brandNumber<B>(value: number): Brand<number, B>;
+/** @checkfree */
+function brandNumber<B>(value: number): NoThrow<CheckFree<Steady<Brand<number, B>>>>;
 function brandNumber(value: number): number {
   return value;
 }

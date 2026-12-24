@@ -9,14 +9,28 @@ import type { CheckFree, NoThrow, Steady } from '@smoothbricks/aspects';
 import { EpochMicros, EpochMillis, EpochNanos } from './types.js';
 
 /**
- * Floored division: the unit an instant lies in. Bigint `/` truncates toward zero, which before the epoch names the
- * unit after the instant.
+ * Specialized non-zero constant floored divisions: post-1970 timestamps (`value >= 0n`)
+ * short-circuit in a single BigInt division, and literal non-zero divisors allow `stsc`
+ * to prove `NoThrow<CheckFree<Steady<...>>>` statically.
  */
 /** @checkfree */
-function floorDiv(value: bigint, unit: bigint): CheckFree<Steady<bigint>> {
-  const quotient = value / unit;
-  return value % unit < 0n ? quotient - 1n : quotient;
+function floorDiv1e3(value: bigint): NoThrow<CheckFree<Steady<bigint>>> {
+  const q = value / 1000n;
+  return value < 0n && q * 1000n !== value ? q - 1n : q;
 }
+
+/** @checkfree */
+function floorDiv1e6(value: bigint): NoThrow<CheckFree<Steady<bigint>>> {
+  const q = value / 1_000_000n;
+  return value < 0n && q * 1_000_000n !== value ? q - 1n : q;
+}
+
+/** @checkfree */
+function floorDiv1e9(value: bigint): NoThrow<CheckFree<Steady<bigint>>> {
+  const q = value / 1_000_000_000n;
+  return value < 0n && q * 1_000_000_000n !== value ? q - 1n : q;
+}
+
 /** Convert EpochMillis to EpochMicros: millis * 1000 */
 /** @checkfree */
 export function epochMillisToMicros(ms: EpochMillis): CheckFree<Steady<EpochMicros>> {
@@ -25,8 +39,8 @@ export function epochMillisToMicros(ms: EpochMillis): CheckFree<Steady<EpochMicr
 
 /** Convert EpochMicros to EpochMillis: the millisecond the instant lies in (floors, before the epoch too) */
 /** @checkfree */
-export function epochMicrosToMillis(us: EpochMicros): CheckFree<Steady<EpochMillis>> {
-  return EpochMillis(Number(floorDiv(us, 1000n)));
+export function epochMicrosToMillis(us: EpochMicros): NoThrow<CheckFree<Steady<EpochMillis>>> {
+  return EpochMillis(Number(floorDiv1e3(us)));
 }
 
 /** Convert Date to EpochMicros */
@@ -43,8 +57,8 @@ export function dateToMillis(d: Date): NoThrow<CheckFree<Steady<EpochMillis>>> {
 
 /** Convert EpochMicros to Date */
 /** @checkfree */
-export function microsToDate(us: EpochMicros): CheckFree<Date> {
-  return new Date(Number(floorDiv(us, 1000n)));
+export function microsToDate(us: EpochMicros): NoThrow<CheckFree<Date>> {
+  return new Date(Number(floorDiv1e3(us)));
 }
 
 /** Convert EpochMillis to Date */
@@ -91,14 +105,14 @@ export function epochMicrosToNanos(us: EpochMicros): NoThrow<CheckFree<Steady<Ep
 
 /** Convert EpochNanos to EpochMicros: the microsecond the instant lies in (floors) */
 /** @checkfree */
-export function epochNanosToMicros(ns: EpochNanos): CheckFree<Steady<EpochMicros>> {
-  return EpochMicros(floorDiv(ns, 1000n));
+export function epochNanosToMicros(ns: EpochNanos): NoThrow<CheckFree<Steady<EpochMicros>>> {
+  return EpochMicros(floorDiv1e3(ns));
 }
 
 /** Convert EpochNanos to EpochMillis: the millisecond the instant lies in (floors) */
 /** @checkfree */
-export function epochNanosToMillis(ns: EpochNanos): CheckFree<Steady<EpochMillis>> {
-  return EpochMillis(Number(floorDiv(ns, 1_000_000n)));
+export function epochNanosToMillis(ns: EpochNanos): NoThrow<CheckFree<Steady<EpochMillis>>> {
+  return EpochMillis(Number(floorDiv1e6(ns)));
 }
 
 /** Convert Date to EpochNanos */
@@ -109,8 +123,8 @@ export function dateToNanos(d: Date): CheckFree<Steady<EpochNanos>> {
 
 /** Convert EpochNanos to Date: the millisecond the instant lies in (floors) */
 /** @checkfree */
-export function nanosToDate(ns: EpochNanos): CheckFree<Date> {
-  return new Date(Number(floorDiv(ns, 1_000_000n)));
+export function nanosToDate(ns: EpochNanos): NoThrow<CheckFree<Date>> {
+  return new Date(Number(floorDiv1e6(ns)));
 }
 
 /** Current time as EpochNanos, at the wall clock's millisecond resolution */
@@ -128,7 +142,7 @@ export function nanosToISODate(ns: EpochNanos): CheckFree<string> {
 /** Convert EpochNanos to an RFC 3339 instant with all nine fraction digits, so the text names the instant exactly. */
 /** @checkfree */
 export function nanosToISOString(ns: EpochNanos): CheckFree<string> {
-  const seconds = floorDiv(ns, 1_000_000_000n);
+  const seconds = floorDiv1e9(ns);
   const fraction = (ns - seconds * 1_000_000_000n).toString().padStart(9, '0');
   return `${new Date(Number(seconds) * 1000).toISOString().slice(0, 19)}.${fraction}Z`;
 }

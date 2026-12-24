@@ -157,3 +157,11 @@ describe('microsToISOString', () => {
     expect(microsToISOString(dateToMicros(d))).toBe('2024-06-15T12:30:45.123Z');
   });
 });
+
+describe('pre-1970 negative floor division conversions', () => {
+  it('floors negative EpochMicros across exact and non-exact millisecond boundaries', () => {
+    expect(microsToISOString(EpochMicros(-1n))).toBe('1969-12-31T23:59:59.999Z');
+    expect(microsToISOString(EpochMicros(-1000n))).toBe('1969-12-31T23:59:59.999Z');
+    expect(microsToISOString(EpochMicros(-1001n))).toBe('1969-12-31T23:59:59.998Z');
+  });
+});

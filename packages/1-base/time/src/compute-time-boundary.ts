@@ -1,16 +1,83 @@
 /**
  * Civil time-boundary computation in the EpochMicros domain.
  *
- * Calendar/TZ math uses Date internally; the public contract is µs in / µs out.
+ * Calendar/TZ math uses Date and cached `Intl.DateTimeFormat#format` internally so the entire
+ * module compiles 100% statically under `scriptc --tier static-only --strict`.
  */
 
-import type { Acyclic, CheckFree, NoThrow, Steady } from '@smoothbricks/aspects';
+import type { Acyclic, CheckFree, Int32, NoThrow, Steady } from '@smoothbricks/aspects';
 import { dateToMicros, dateToNanos, microsToDate, nanosToDate } from './conversions.js';
 import type { TimeBoundary } from './time-boundaries.js';
 import type { EpochMicros, EpochNanos } from './types.js';
 
 type NormalizedBoundary = 'EOD' | 'EOW' | 'EOM' | 'EOQ' | 'EOY';
-type LocalDate = Acyclic<{ readonly year: number; readonly month: number; readonly day: number }>;
+type LocalDateTime = Acyclic<{
+  readonly year: number;
+  readonly month: number;
+  readonly day: number;
+  readonly hour: number;
+  readonly minute: number;
+}>;
+
+const MAX_CACHED_TIMEZONES: Int32 = 64;
+const tzFormatterCache = new Map<string, Intl.DateTimeFormat>();
+
+function getTzFormatter(timezone: string): Intl.DateTimeFormat {
+  const hit = tzFormatterCache.get(timezone);
+  if (hit !== undefined) return hit;
+  const created = new Intl.DateTimeFormat('en-CA', {
+    timeZone: timezone,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+    hourCycle: 'h23',
+  });
+  if (tzFormatterCache.size >= MAX_CACHED_TIMEZONES) {
+    tzFormatterCache.clear();
+  }
+  tzFormatterCache.set(timezone, created);
+  return created;
+}
+
+/** @checkfree */
+function parseEnCaDateTime(formatted: string): NoThrow<CheckFree<LocalDateTime>> {
+  const n: Int32 = formatted.length;
+  let i: Int32 = 0;
+  let year: Int32 = 0;
+  let month: Int32 = 0;
+  let day: Int32 = 0;
+  let rawHour: Int32 = 0;
+  let minute: Int32 = 0;
+  for (let field: Int32 = 0; field < 5; field = (field + 1) | 0) {
+    while (i < n) {
+      const d: Int32 = (formatted.charCodeAt(i) - 0x30) | 0;
+      if (d >= 0 && d <= 9) break;
+      i = (i + 1) | 0;
+    }
+    let acc: Int32 = 0;
+    while (i < n) {
+      const d: Int32 = (formatted.charCodeAt(i) - 0x30) | 0;
+      if (d < 0 || d > 9) break;
+      acc = (Math.imul(acc, 10) + d) | 0;
+      i = (i + 1) | 0;
+    }
+    if (field === 0) year = acc;
+    else if (field === 1) month = acc;
+    else if (field === 2) day = acc;
+    else if (field === 3) rawHour = acc;
+    else minute = acc;
+  }
+  return {
+    year,
+    month,
+    day,
+    hour: rawHour === 24 ? 0 : rawHour,
+    minute,
+  };
+}
 
 /** @checkfree */
 function normalize(boundary: TimeBoundary): NoThrow<CheckFree<Steady<NormalizedBoundary>>> {
@@ -32,13 +99,15 @@ function normalize(boundary: TimeBoundary): NoThrow<CheckFree<Steady<NormalizedB
   }
 }
 
-function setEndOfDayUTC(date: Date): Date {
+/** @checkfree */
+function setEndOfDayUTC(date: Date): CheckFree<Date> {
   const d = new Date(date);
   d.setUTCHours(23, 59, 59, 999);
   return d;
 }
 
-function computeUTC(now: Date, boundary: NormalizedBoundary): Date {
+/** @checkfree */
+function computeUTC(now: Date, boundary: NormalizedBoundary): CheckFree<Date> {
   const year = now.getUTCFullYear();
   const month = now.getUTCMonth();
 
@@ -61,7 +130,7 @@ function computeUTC(now: Date, boundary: NormalizedBoundary): Date {
     }
 
     case 'EOQ': {
-      const quarterEndMonth = Math.floor(month / 3) * 3 + 2;
+      const quarterEndMonth = ((month / 3) | 0) * 3 + 2;
       const lastDay = new Date(Date.UTC(year, quarterEndMonth + 1, 0));
       return setEndOfDayUTC(lastDay);
     }
@@ -73,78 +142,41 @@ function computeUTC(now: Date, boundary: NormalizedBoundary): Date {
   }
 }
 
-function getLocalComponents(now: Date, timezone: string): LocalDate {
-  const formatter = new Intl.DateTimeFormat('en-US', {
-    timeZone: timezone,
-    year: 'numeric',
-    month: 'numeric',
-    day: 'numeric',
-    hour12: false,
-  });
-  const parts = formatter.formatToParts(now);
-
-  let year = 0;
-  let month = 0;
-  let day = 0;
-  for (const part of parts) {
-    if (part.type === 'year') year = Number(part.value);
-    if (part.type === 'month') month = Number(part.value);
-    if (part.type === 'day') day = Number(part.value);
-  }
-
-  return { year, month, day };
-}
-
-function getMinute(parts: Intl.DateTimeFormatPart[]): number {
-  for (const part of parts) {
-    if (part.type === 'minute') return Number(part.value);
-  }
-  return 0;
+function getLocalComponents(now: Date, formatter: Intl.DateTimeFormat): LocalDateTime {
+  return parseEnCaDateTime(formatter.format(now));
 }
 
 function localToUTC(
-  year: number,
-  month: number,
-  day: number,
-  hour: number,
-  minute: number,
-  second: number,
-  ms: number,
-  timezone: string,
+  year: Int32,
+  month: Int32,
+  day: Int32,
+  hour: Int32,
+  minute: Int32,
+  second: Int32,
+  ms: Int32,
+  formatter: Intl.DateTimeFormat,
 ): Date {
-  const guess = new Date(Date.UTC(year, month - 1, day, hour, minute, second, ms));
-  const guessLocal = getLocalComponents(guess, timezone);
-
-  const guessFormatter = new Intl.DateTimeFormat('en-US', {
-    timeZone: timezone,
-    year: 'numeric',
-    month: 'numeric',
-    day: 'numeric',
-    hour: 'numeric',
-    minute: 'numeric',
-    second: 'numeric',
-    hour12: false,
-  });
-  const guessParts = guessFormatter.formatToParts(guess);
-
-  let guessHour = 0;
-  for (const part of guessParts) {
-    if (part.type === 'hour') guessHour = Number(part.value);
-  }
-
-  const dayDiff = day - guessLocal.day;
-  const hourDiff = hour - guessHour;
-  const offsetMs = (dayDiff * 24 + hourDiff) * 3600 * 1000 + (minute - getMinute(guessParts)) * 60 * 1000;
-
-  return new Date(guess.getTime() + offsetMs);
+  const guessMs = Date.UTC(year, month - 1, day, hour, minute, second, ms);
+  const guessLocal = getLocalComponents(new Date(guessMs), formatter);
+  const guessLocalAsUtcMs = Date.UTC(
+    guessLocal.year,
+    guessLocal.month - 1,
+    guessLocal.day,
+    guessLocal.hour,
+    guessLocal.minute,
+    second,
+    ms,
+  );
+  return new Date(guessMs + (guessMs - guessLocalAsUtcMs));
 }
 
 function computeWithTimezone(now: Date, boundary: NormalizedBoundary, timezone: string): Date {
-  const local = getLocalComponents(now, timezone);
+  const formatter = getTzFormatter(timezone);
+  const local = getLocalComponents(now, formatter);
 
-  let targetYear = local.year;
-  let targetMonth = local.month;
-  let targetDay = local.day;
+  let targetYear: Int32 = local.year | 0;
+  let targetMonth: Int32 = local.month | 0;
+  let targetDay: Int32 = local.day | 0;
 
   switch (boundary) {
     case 'EOD': {
@@ -152,29 +184,29 @@ function computeWithTimezone(now: Date, boundary: NormalizedBoundary, timezone: 
     }
 
     case 'EOW': {
-      const localDate = new Date(Date.UTC(local.year, local.month - 1, local.day, 12, 0, 0));
-      const dayOfWeek = localDate.getUTCDay();
-      const daysUntilSunday = dayOfWeek === 0 ? 0 : 7 - dayOfWeek;
-      targetDay = local.day + daysUntilSunday;
+      const localDate = new Date(Date.UTC(targetYear, targetMonth - 1, targetDay, 12, 0, 0));
+      const dayOfWeek: Int32 = localDate.getUTCDay() | 0;
+      const daysUntilSunday: Int32 = dayOfWeek === 0 ? 0 : (7 - dayOfWeek) | 0;
+      targetDay = (targetDay + daysUntilSunday) | 0;
       const normalized = new Date(Date.UTC(targetYear, targetMonth - 1, targetDay));
-      targetYear = normalized.getUTCFullYear();
-      targetMonth = normalized.getUTCMonth() + 1;
-      targetDay = normalized.getUTCDate();
+      targetYear = normalized.getUTCFullYear() | 0;
+      targetMonth = (normalized.getUTCMonth() + 1) | 0;
+      targetDay = normalized.getUTCDate() | 0;
       break;
     }
 
     case 'EOM': {
-      const lastDay = new Date(Date.UTC(local.year, local.month, 0));
-      targetDay = lastDay.getUTCDate();
+      const lastDay = new Date(Date.UTC(targetYear, targetMonth, 0));
+      targetDay = lastDay.getUTCDate() | 0;
       break;
     }
 
     case 'EOQ': {
-      const m0 = local.month - 1;
-      const quarterEndMonth = Math.floor(m0 / 3) * 3 + 2;
-      const lastDay = new Date(Date.UTC(local.year, quarterEndMonth + 1, 0));
-      targetMonth = quarterEndMonth + 1;
-      targetDay = lastDay.getUTCDate();
+      const m0: Int32 = (targetMonth - 1) | 0;
+      const quarterEndMonth: Int32 = (((m0 / 3) | 0) * 3 + 2) | 0;
+      const lastDay = new Date(Date.UTC(targetYear, quarterEndMonth + 1, 0));
+      targetMonth = (quarterEndMonth + 1) | 0;
+      targetDay = lastDay.getUTCDate() | 0;
       break;
     }
 
@@ -185,7 +217,7 @@ function computeWithTimezone(now: Date, boundary: NormalizedBoundary, timezone: 
     }
   }
 
-  return localToUTC(targetYear, targetMonth, targetDay, 23, 59, 59, 999, timezone);
+  return localToUTC(targetYear, targetMonth, targetDay, 23, 59, 59, 999, formatter);
 }
 
 /**

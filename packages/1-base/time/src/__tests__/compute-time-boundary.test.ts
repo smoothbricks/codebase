@@ -25,6 +25,12 @@ const CASES: readonly (readonly [string, TimeBoundary, string | undefined, strin
   // New York in winter (UTC-5), and the day of the March 2026 spring-forward.
   ['2026-02-06T20:00:00Z', 'EOD', 'America/New_York', '2026-02-07T04:59:59.999Z'],
   ['2026-03-08T10:00:00Z', 'EOD', 'America/New_York', '2026-03-09T03:59:59.999Z'],
+  // Positive-UTC month and year wraparounds (Asia/Tokyo UTC+9, Pacific/Auckland UTC+13).
+  ['2026-01-31T18:00:00Z', 'EOD', 'Asia/Tokyo', '2026-02-01T14:59:59.999Z'],
+  ['2026-01-31T12:00:00Z', 'EOD', 'Asia/Tokyo', '2026-01-31T14:59:59.999Z'],
+  ['2026-01-15T12:00:00Z', 'EOM', 'Asia/Tokyo', '2026-01-31T14:59:59.999Z'],
+  ['2026-12-31T10:00:00Z', 'EOY', 'Asia/Tokyo', '2026-12-31T14:59:59.999Z'],
+  ['2026-01-31T12:00:00Z', 'EOD', 'Pacific/Auckland', '2026-02-01T10:59:59.999Z'],
 ];
 
 describe('computeTimeBoundary', () => {
@@ -36,5 +42,12 @@ describe('computeTimeBoundary', () => {
         microsToISOString(computeTimeBoundary(dateToMicros(new Date(now)), boundary, timezone)),
       ]).toEqual([now, boundary, end]);
     }
+  });
+
+  it('reuses_cached_timezone_formatters_deterministically', () => {
+    const base = dateToMicros(new Date('2026-02-06T20:00:00Z'));
+    const first = computeTimeBoundary(base, 'EOD', 'America/New_York');
+    const second = computeTimeBoundary(base, 'EOD', 'America/New_York');
+    expect(second).toBe(first);
   });
 });
