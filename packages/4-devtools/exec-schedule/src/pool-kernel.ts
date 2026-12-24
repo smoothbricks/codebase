@@ -435,9 +435,10 @@ function lpt_ends_desc(
       if ('head' in free_asc_789) {
         const head_1622: number = free_asc_789.head;
         const tail_1623: List<number> = free_asc_789.tail;
+        const __s0: number = nat_add(head_1622, head_1620);
         walls_desc_788 = tail_1621;
-        free_asc_789 = insert_asc(nat_add(head_1622, head_1620), tail_1623);
-        acc_desc_790 = insert_desc(nat_add(head_1622, head_1620), acc_desc_790);
+        free_asc_789 = insert_asc(__s0, tail_1623);
+        acc_desc_790 = insert_desc(__s0, acc_desc_790);
         continue tail;
       } else {
         return acc_desc_790;
@@ -466,7 +467,7 @@ function find_liveness_go(
         const __v0: number = cur_776 + 1;
         remaining_772 = pred_1288;
         done_773 = keeps_finishing_desc(lpt_ends_desc(walls_desc_774, replicate_zero(__v0), NIL), idle_ms_775);
-        cur_776 = cur_776 + 1;
+        cur_776 = __v0;
         continue tail;
       }
     }
@@ -612,10 +613,8 @@ export function whole_suite_minimum(
       if (has_idle_700) {
         const c0__: number = nat_list_len(walls_desc_698);
         const c1__: number = want_699 < c0__ ? want_699 : c0__;
-        const __v2: number = c1__;
-        const __v3: number = __v2 < c0__ ? __v2 : c0__;
         const __v4: number = find_liveness_go(
-          __v3 - 1,
+          c1__ - 1,
           keeps_finishing_desc(lpt_ends_desc(walls_desc_698, __L0, NIL), idle_ms_701),
           walls_desc_698,
           idle_ms_701,
@@ -805,16 +804,12 @@ function stage_after(
         const slots_1417: number = grant_1412.slots;
         const mem_kib_1418: number = grant_1412.mem_kib;
         __trmc_buf_0.push(grant_1412);
+        const __s0: number = free_slots_883 > slots_1417 ? free_slots_883 - slots_1417 : 0;
+        const __s1: number = nat_add(held_kib_886, mem_kib_1418);
         rest_881 = tail_1404;
-        st_882 = stage_step(
-          head_1403,
-          free_slots_883 > slots_1417 ? free_slots_883 - slots_1417 : 0,
-          has_mem_884,
-          cap_kib_885,
-          nat_add(held_kib_886, mem_kib_1418),
-        );
-        free_slots_883 = free_slots_883 > slots_1417 ? free_slots_883 - slots_1417 : 0;
-        held_kib_886 = nat_add(held_kib_886, mem_kib_1418);
+        st_882 = stage_step(head_1403, __s0, has_mem_884, cap_kib_885, __s1);
+        free_slots_883 = __s0;
+        held_kib_886 = __s1;
         continue tail;
       } else {
         const reason_1406: StageWait = st_882.reason;
@@ -1374,20 +1369,14 @@ function admit_after(
           } else {
             const c1__: List<number> = list_append_Nat(locks_1887, active_locks_1530);
             __trmc_buf_0.push(grant_1875);
+            const __s0: number = free_1525 > tokens_1884 ? free_1525 - tokens_1884 : 0;
+            const __s1: number = nat_add(held_kib_1528, charge_kib_1885);
+            const __s2: number = nat_add(holders_1529, 1);
             rest_1523 = tail_1777;
-            st_1524 = admit_step(
-              head_1776,
-              free_1525 > tokens_1884 ? free_1525 - tokens_1884 : 0,
-              has_mem_1526,
-              cap_kib_1527,
-              nat_add(held_kib_1528, charge_kib_1885),
-              nat_add(holders_1529, 1),
-              c1__,
-              lendable_1531,
-            );
-            free_1525 = free_1525 > tokens_1884 ? free_1525 - tokens_1884 : 0;
-            held_kib_1528 = nat_add(held_kib_1528, charge_kib_1885);
-            holders_1529 = nat_add(holders_1529, 1);
+            st_1524 = admit_step(head_1776, __s0, has_mem_1526, cap_kib_1527, __s1, __s2, c1__, lendable_1531);
+            free_1525 = __s0;
+            held_kib_1528 = __s1;
+            holders_1529 = __s2;
             active_locks_1530 = c1__;
             continue tail;
           }

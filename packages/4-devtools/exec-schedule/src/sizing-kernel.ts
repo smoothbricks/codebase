@@ -385,7 +385,7 @@ function step_cpu_active_gate(
               };
             } else {
               const __v0: number = nat_add(at_452, v_1050_m1);
-              const __v1: number = opt_or(cac_445, nat_add(at_452, v_1050_m1));
+              const __v1: number = opt_or(cac_445, __v0);
               const __it_0_m1_m3: number = __v0 < __v1 ? __v0 : __v1;
               if (__it_0_m1_m3 <= v_1048_m0) {
                 return {
