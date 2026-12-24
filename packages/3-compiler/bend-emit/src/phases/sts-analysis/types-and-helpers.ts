@@ -54,7 +54,9 @@ export interface StsEmitCtx {
   readonly scalarRightFold?: boolean;
   readonly noThrowFns?: ReadonlySet<string>;
   readonly int32LocalVars?: ReadonlySet<string>;
+  readonly int32ParamFns?: ReadonlyMap<string, ReadonlySet<number>>;
   readonly mustReturnNonZero?: boolean;
+  readonly baseRetTy?: string;
   readonly returnAspectSuffix?: string;
   readonly varCopyMap?: ReadonlyMap<string, string>;
   readonly cseExprToVar?: ReadonlyMap<string, { readonly varName: string; readonly deps: ReadonlySet<string> }>;
@@ -89,35 +91,51 @@ export function stsTy(t: Ty, ctx: Pick<StsEmitCtx, 'natRepr' | 'isSts'>): string
 }
 
 /** @checkfree */
+export function fmtStsInt32Arg(ex: Expr, code: string, ctx: Pick<StsEmitCtx, 'int32LocalVars' | 'varCopyMap'>): string {
+  if (ex.k === 'nat' && ex.v >= 0 && ex.v <= 0x7fffffff) return code;
+  if (ex.k === 'var' && ctx.int32LocalVars?.has(ctx.varCopyMap?.get(ex.n) ?? ex.n) === true) return code;
+  if (code.endsWith(' | 0)')) return code;
+  return `((${code}) | 0)`;
+}
+
+/** @checkfree */
 export function stsAmbientTypes(
   scriptcTypesImport: string,
   aspectsImport?: string,
   hasMemoryContracts = true,
 ): CheckFree<string> {
   const scImports = hasMemoryContracts ? 'Acyclic, Immutable, Int32, NoThrow' : 'Int32, NoThrow';
+  const aspectTagImports =
+    'AspectMarker, BitWidth as _AspectsBitWidth, BoundedInt as _AspectsBoundedInt, CheckFree, NonEmpty as _AspectsNonEmpty, NonEscaping as _AspectsNonEscaping, NonNegative as _AspectsNonNegative, NonZero as _AspectsNonZero, Steady';
+  const aspectAliasLines =
+    'export type BitWidth<W extends number> = AspectMarker<_AspectsBitWidth<W>>;\n' +
+    'export type BoundedInt<Min extends number, Max extends number> = AspectMarker<_AspectsBoundedInt<Min, Max>>;\n' +
+    'export type NonEmpty = AspectMarker<_AspectsNonEmpty>;\n' +
+    'export type NonEscaping = AspectMarker<_AspectsNonEscaping>;\n' +
+    'export type NonNegative = AspectMarker<_AspectsNonNegative>;\n' +
+    'export type NonZero = AspectMarker<_AspectsNonZero>;\n';
   if (aspectsImport !== undefined && scriptcTypesImport === aspectsImport) {
     return (
-      `import type { ${scImports}, AspectMarker, BoundedInt as _AspectsBoundedInt, CheckFree, NonEscaping as _AspectsNonEscaping, NonZero as _AspectsNonZero, Steady } from ${JSON.stringify(aspectsImport)};\n` +
+      `import type { ${scImports}, ${aspectTagImports} } from ${JSON.stringify(aspectsImport)};\n` +
       `export type { ${scImports}, CheckFree, Steady };\n` +
-      'export type BoundedInt<Min extends number, Max extends number> = AspectMarker<_AspectsBoundedInt<Min, Max>>;\n' +
-      'export type NonZero = AspectMarker<_AspectsNonZero>;\n' +
-      'export type NonEscaping = AspectMarker<_AspectsNonEscaping>;\n' +
+      aspectAliasLines +
       'export type UInt32 = number & { readonly __uint32?: true };\n'
     );
   }
   const aspectDecls =
     aspectsImport !== undefined
-      ? `import type { AspectMarker, BoundedInt as _AspectsBoundedInt, CheckFree, NonEscaping as _AspectsNonEscaping, NonZero as _AspectsNonZero, Steady } from ${JSON.stringify(aspectsImport)};\n` +
+      ? `import type { ${aspectTagImports} } from ${JSON.stringify(aspectsImport)};\n` +
         'export type { CheckFree, Steady };\n' +
-        'export type BoundedInt<Min extends number, Max extends number> = AspectMarker<_AspectsBoundedInt<Min, Max>>;\n' +
-        'export type NonZero = AspectMarker<_AspectsNonZero>;\n' +
-        'export type NonEscaping = AspectMarker<_AspectsNonEscaping>;\n'
+        aspectAliasLines
       : 'declare const ASPECT_BRAND: unique symbol;\n' +
         'export type CheckFree<T> = T;\n' +
         'export type Steady<T> = T;\n' +
+        'export type BitWidth<W extends number> = { readonly [ASPECT_BRAND]: { readonly BitWidth: W } };\n' +
         'export type BoundedInt<Min extends number, Max extends number> = { readonly [ASPECT_BRAND]: { readonly BoundedInt: readonly [Min, Max] } };\n' +
-        'export type NonZero = { readonly [ASPECT_BRAND]: { readonly NonZero: true } };\n' +
-        'export type NonEscaping = { readonly [ASPECT_BRAND]: { readonly NonEscaping: true } };\n';
+        'export type NonEmpty = { readonly [ASPECT_BRAND]: { readonly NonEmpty: true } };\n' +
+        'export type NonEscaping = { readonly [ASPECT_BRAND]: { readonly NonEscaping: true } };\n' +
+        'export type NonNegative = { readonly [ASPECT_BRAND]: { readonly NonNegative: true } };\n' +
+        'export type NonZero = { readonly [ASPECT_BRAND]: { readonly NonZero: true } };\n';
   return (
     `import type { ${scImports} } from ${JSON.stringify(scriptcTypesImport)};\n` +
     `export type { ${scImports} };\n` +

@@ -98,13 +98,14 @@ def w81_sanity_law():
 
     // 1. Exact NonZero & BoundedInt<Min, Max> return aspects:
     expect(src).toMatch(
-      /export function sample_interval\([^)]*\): NoThrow<CheckFree<Steady<number & NonZero & BoundedInt<250, 15000>>>>/,
+      /export function sample_interval\([^)]*\): NoThrow<CheckFree<Steady<number & NonNegative & NonZero & BitWidth<14> & BoundedInt<250, 15000>>>>/,
     );
-    expect(src).toMatch(/export function step_tco\([^)]*\): NoThrow<CheckFree<Steady<number & BoundedInt<0, 200>>>>/);
+    expect(src).toMatch(
+      /export function step_tco\([^)]*\): NoThrow<CheckFree<Steady<number & NonNegative & BitWidth<8> & BoundedInt<0, 200>>>>/,
+    );
 
-    // 2. Unboxed Int32 TCO loop parameter registers (`fuel` and `acc` + `pred`):
-    expect(src).toMatch(/let fuel_\d+: Int32 = \(__in_fuel_\d+ \| 0\);/);
-    expect(src).toMatch(/let acc_\d+: Int32 = \(__in_acc_\d+ \| 0\);/);
+    // 2. Direct Int32 parameter ABI specialization (`fuel: Int32`, `acc: Int32`, and `pred: Int32`):
+    expect(src).toMatch(/function step_tco_go\(fuel_\d+: Int32, [^,]+, acc_\d+: Int32\)/);
     expect(src).toMatch(/const pred_\d+: Int32 = \(fuel_\d+ - 1\) \| 0;/);
 
     // 3. Nat.sub(now, looked) > 20000 strength-reduces to `now > (looked + 20000)` and proves `now >= 20001 >= 10000`,
@@ -253,6 +254,88 @@ def w82_sanity_law():
         { encoding: 'utf8' },
       );
       expect({ status: sc.status, stderr: sc.stderr }).toEqual({ status: 0, stderr: '' });
+    }
+  });
+});
+
+test('Wave 84: specializes non-exported bounded parameters directly to Int32 GPR ABIs across helper/TRMC/TCO fns and synthesizes NonNegative, BitWidth<W>, and NonEmpty list return aspects', async () => {
+  await withRealScriptcWorkspace(async (dir) => {
+    const bendPath = join(dir, 'wave84_aspects.bend');
+    const stsPath = join(dir, 'wave84_aspects.sts.ts');
+    writeFileSync(
+      bendPath,
+      `import Base
+
+def clamp_slot(+x: Nat) -> Nat:
+  Nat.min(x, 63n)
+
+def mix_lane(+slot: Nat, +bias: Nat) -> Nat:
+  Nat.add(Nat.mul(slot, 3n), bias)
+
+def score_lane(+x: Nat, +y: Nat) -> Nat:
+  mix_lane(clamp_slot(x), Nat.min(y, 15n))
+
+def prepend_nonempty(+head: Nat, rest: List<Nat>) -> List<Nat>:
+  Nat.min(head, 127n) <> rest
+
+def build_header(+a: Nat, +b: Nat, tail: List<Nat>) -> List<Nat>:
+  prepend_nonempty(clamp_slot(a), prepend_nonempty(clamp_slot(b), tail))
+
+law w84_sanity_law:
+  {(score_lane(10n, 5n), build_header(4n, 9n, [])) == (35n, [4n, 9n]) : Nat & List<Nat>}
+
+def w84_sanity_law():
+  {==}
+`,
+      'utf8',
+    );
+
+    await run([
+      bendPath,
+      '--fns',
+      'score_lane,build_header',
+      '--laws',
+      'w84_sanity_law',
+      '--proven-kernel',
+      '--aspects-import',
+      '@smoothbricks/aspects',
+      '--sts-module',
+      stsPath,
+    ]);
+
+    const src = readFileSync(stsPath, 'utf8');
+    expect(strictTypeErrors(stsPath)).toEqual([]);
+
+    // 1. Rich covariant return aspects: NonNegative + BitWidth<8> + BoundedInt<0, 204> on score_lane, and List<number> & NonEmpty on build_header:
+    expect(src).toMatch(
+      /export function score_lane\([^)]*\): NoThrow<CheckFree<Steady<number & NonNegative & BitWidth<8> & BoundedInt<0, 204>>>>/,
+    );
+    expect(src).toMatch(/export function build_header\([^)]*\): NoThrow<CheckFree<List<number> & NonEmpty>>/);
+
+    // 2. Internal helper `prepend_nonempty` (or `mix_lane` if not inlined) receives direct `: Int32` parameter specialization:
+    expect(src).toMatch(/function prepend_nonempty\(head_\d+: Int32,/);
+
+    // 3. Bun runtime parity & real scriptc native LLVM IR `i32` parameter specialization:
+    const mod: unknown = await import(stsPath);
+    expect(getExportFn(mod, 'score_lane')(10, 5)).toBe(35);
+    expect(getExportFn(mod, 'score_lane')(100, 99)).toBe(204);
+    expect(getExportFn(mod, 'build_header')(4, 9, { $: 'Nil' })).toEqual({
+      $: 'Con',
+      head: 4,
+      tail: { $: 'Con', head: 9, tail: { $: 'Nil' } },
+    });
+
+    const scriptc = findTool('scriptc');
+    if (scriptc !== null) {
+      const llPath = join(dir, 'wave84.ll');
+      const sc = spawnSync(
+        scriptc,
+        ['build', stsPath, '--tier', 'static-only', '--strict', '--keep-exports', '--emit=llvm', '-o', llPath],
+        { encoding: 'utf8' },
+      );
+      expect({ status: sc.status, stderr: sc.stderr }).toEqual({ status: 0, stderr: '' });
+      const ll = readFileSync(llPath, 'utf8');
+      expect(ll).toMatch(/@sc_f_prepend_nonempty\.i32\(i32 /);
     }
   });
 });

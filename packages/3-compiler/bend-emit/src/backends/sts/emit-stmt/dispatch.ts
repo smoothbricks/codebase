@@ -56,13 +56,13 @@ export function stsStmt(s: Stmt, ind: string, tco: TcoCtx | null, ctx: StsEmitCt
         ctx.used.usesMaxSafeNat = true;
         const rawCode = stsUncheckedF64MonotoneExpr(s.e, ctx, stsExpr);
         const sfx = ctx.returnAspectSuffix ?? (ctx.mustReturnNonZero === true ? ' & NonZero' : '');
-        const retR = sfx !== '' ? `(__r as number${sfx})` : '__r';
+        const retR = sfx !== '' ? `(__r as ${ctx.baseRetTy ?? 'number'}${sfx})` : '__r';
         return `${ind}const __r: number = ${rawCode};\n${ind}if (!(__r <= MAX_SAFE_NAT)) throw new Error("Nat past 2^48");\n${ind}return ${retR};\n`;
       }
       const rawRetCode = ctx.mustReturnU32 === true ? stsU32OperandWith(s.e, ctx) : stsExpr(s.e, ctx);
       const sfx = ctx.returnAspectSuffix ?? (ctx.mustReturnNonZero === true ? ' & NonZero' : '');
-      const retCode =
-        sfx !== '' ? `(${rawRetCode} as ${stsTy(ctx.mustReturnU32 === true ? U32 : NAT, ctx)}${sfx})` : rawRetCode;
+      const retBase = ctx.baseRetTy ?? stsTy(ctx.mustReturnU32 === true ? U32 : NAT, ctx);
+      const retCode = sfx !== '' ? `(${rawRetCode} as ${retBase}${sfx})` : rawRetCode;
       return `${ind}return ${retCode};\n`;
     }
     case 'let': {

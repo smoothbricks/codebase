@@ -4,6 +4,7 @@ import { type Expr, id, refuse, tyName } from '../../../phases/ir.js';
 import {
   evalStaticStsCond,
   expandStsInlineCall,
+  fmtStsInt32Arg,
   refineStsBoundsForCond,
   refineStsGePairsForCond,
   refineStsMinBoundsForCond,
@@ -153,5 +154,10 @@ export function stsEmitCallExpr(
     }
     return `(${cCode} ? ${emitExpr(exp.trueExpr, tCtx)} : ${emitExpr(exp.falseExpr, fCtx)})`;
   }
-  return `${id(e.f)}(${e.args.map((a) => emitExpr(a, ctx)).join(', ')})`;
+  const i32Slots = ctx.int32ParamFns?.get(e.f);
+  const fmtArgs = e.args.map((a, idx) => {
+    const code = emitExpr(a, ctx);
+    return i32Slots?.has(idx) === true ? fmtStsInt32Arg(a, code, ctx) : code;
+  });
+  return `${id(e.f)}(${fmtArgs.join(', ')})`;
 }

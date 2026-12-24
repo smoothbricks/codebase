@@ -209,9 +209,23 @@ export function computeStsLoopVarMinBounds(
     walkBody(f.body, f, new Map(), initialFnVarBounds(f, fnLoopVarMaxBounds.get(f.name)), new Set(), new Map());
   }
 
+  const rightFoldStepFns = new Set(fns.flatMap((fn) => (fn.rightFold?.k === 'call' ? [fn.rightFold.stepFn] : [])));
   const out = new Map<string, Map<string, number>>();
   for (const f of fns) {
-    if (!f.tailRecursive || exportedNames.has(f.name) || (extCallCounts.get(f.name) ?? 0) === 0) continue;
+    if (exportedNames.has(f.name) || rightFoldStepFns.has(f.name) || (extCallCounts.get(f.name) ?? 0) === 0) continue;
+    if (!f.recursive) {
+      const entryMins = extArgMin.get(f.name);
+      if (entryMins !== undefined) {
+        const finalMap = new Map<string, number>();
+        f.params.forEach((p, idx) => {
+          const m = entryMins[idx] ?? 0;
+          if (m > 0 && m < MAX_SAFE_NAT && (p.ty.k === 'nat' || p.ty.k === 'u32')) finalMap.set(p.name, m);
+        });
+        if (finalMap.size > 0) out.set(f.name, finalMap);
+      }
+      continue;
+    }
+    if (!f.tailRecursive) continue;
     const entryMins = extArgMin.get(f.name);
     if (entryMins === undefined || entryMins.every((v) => v <= 0)) continue;
     const curMins = [...entryMins];

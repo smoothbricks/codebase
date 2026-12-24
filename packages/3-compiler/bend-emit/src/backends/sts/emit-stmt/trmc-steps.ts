@@ -12,7 +12,13 @@ import {
   tyName,
 } from '../../../phases/ir.js';
 import { type MatchedRecordTrmcStep, matchOptionTrmcStep, matchRightFoldStep } from '../../../phases/loop-superopt.js';
-import { type StsEmitCtx, stsNatMaxBound, type StsNatRepr, stsTy } from '../../../phases/sts-analysis.js';
+import {
+  fmtStsInt32Arg,
+  type StsEmitCtx,
+  stsNatMaxBound,
+  type StsNatRepr,
+  stsTy,
+} from '../../../phases/sts-analysis.js';
 import { stsExpr, stsU32OperandWith } from '../emit-expr.js';
 import { hoistEagerSelfStepCse } from './step-cse.js';
 
@@ -78,13 +84,7 @@ export function stsEmitSelfStepAssigns(args: readonly Expr[], tco: TcoCtx, ind: 
     const p = op.param;
     const isI32Local = ctx.int32LocalVars?.has(p.name) === true;
     const keepU32 = ctx.knownU32Vars.has(p.name) && (p.ty.k === 'u32' || (p.ty.k === 'nat' && ctx.natRepr === 'u32'));
-    const fmtI32Rhs = (ex: Expr): string => {
-      const code = stsExpr(ex, ctx);
-      if (ex.k === 'nat' && ex.v >= 0 && ex.v <= 0x7fffffff) return code;
-      if (ex.k === 'var' && ctx.int32LocalVars?.has(ctx.varCopyMap?.get(ex.n) ?? ex.n) === true) return code;
-      if (code.endsWith(' | 0)')) return code;
-      return `((${code}) | 0)`;
-    };
+    const fmtI32Rhs = (ex: Expr): string => fmtStsInt32Arg(ex, stsExpr(ex, ctx), ctx);
     if (op.k === 'direct') {
       const rhs = isI32Local ? fmtI32Rhs(op.expr) : keepU32 ? stsU32OperandWith(op.expr, ctx) : stsExpr(op.expr, ctx);
       out += `${ind}${p.name} = ${rhs};\n`;
@@ -163,7 +163,9 @@ export function stsEmitRetTrmcOrFold(
         return `${loopCode}${stsEmitSelfStepAssigns(s.e.b.args, tco, ind, ctx)}${ind}continue tail;\n`;
       }
       const baseCode = s.e.k === 'nil' ? 'NIL' : stsExpr(s.e, ctx);
-      return `${emitBackToFrontFold(ind, '__trmc_head', elTy, baseCode, '__trmc_buf', '__i', bSpec)}${ind}return __trmc_head;\n`;
+      const sfx = ctx.returnAspectSuffix ?? '';
+      const retHead = sfx !== '' ? `(__trmc_head as List<${elTy}>${sfx})` : '__trmc_head';
+      return `${emitBackToFrontFold(ind, '__trmc_head', elTy, baseCode, '__trmc_buf', '__i', bSpec)}${ind}return ${retHead};\n`;
     }
     if (s.e.k === 'cons' && s.e.t.k === 'call' && s.e.t.f === tco.name) {
       const nodeDecl = `${ind}const __node: { $: "Con"; head: ${elTy}; tail: List<${elTy}> } = { $: "Con", head: ${stsExpr(s.e.h, ctx)}, tail: NIL };\n`;
@@ -368,7 +370,9 @@ export function stsEmitRetTrmcOrFold(
         for (const inv of spec.invariantArgs ?? []) {
           argsArr[inv.argIdx] = tco.params[inv.paramIdx]?.name ?? inv.paramName;
         }
-        foldExpr = `${id(spec.stepFn)}(${argsArr.join(', ')})`;
+        const stepI32 = ctx.int32ParamFns?.get(spec.stepFn);
+        const fmtRfArgs = argsArr.map((c, idx) => (stepI32?.has(idx) === true ? `((${c}) | 0)` : c));
+        foldExpr = `${id(spec.stepFn)}(${fmtRfArgs.join(', ')})`;
       } else {
         const a0Code = slotRead(0);
         const lhs = spec.recIdx === 0 ? '__res' : a0Code;
@@ -382,7 +386,9 @@ export function stsEmitRetTrmcOrFold(
         }
       }
       const baseCode = ctx.mustReturnU32 === true ? stsU32OperandWith(s.e, ctx) : stsExpr(s.e, ctx);
-      return `${ind}let __res: ${tco.recordRetTy} = ${baseCode};\n${ind}for (let __rf_i: Int32 = (__rf_0.length - 1) | 0; __rf_i >= 0; __rf_i = (__rf_i - 1) | 0) { __res = ${foldExpr}; }\n${ind}return __res;\n`;
+      const sfx = ctx.returnAspectSuffix ?? '';
+      const retRes = sfx !== '' ? `(__res as ${tco.recordRetTy}${sfx})` : '__res';
+      return `${ind}let __res: ${tco.recordRetTy} = ${baseCode};\n${ind}for (let __rf_i: Int32 = (__rf_0.length - 1) | 0; __rf_i >= 0; __rf_i = (__rf_i - 1) | 0) { __res = ${foldExpr}; }\n${ind}return ${retRes};\n`;
     }
     if (step !== null) {
       const fields = step.capturedExprs.map((ce, i) => `a${i}: ${stsExpr(ce, ctx)}, `).join('');
@@ -398,7 +404,9 @@ export function stsEmitRetTrmcOrFold(
       for (const inv of spec.invariantArgs ?? []) {
         argsArr[inv.argIdx] = tco.params[inv.paramIdx]?.name ?? inv.paramName;
       }
-      foldExpr = `${id(spec.stepFn)}(${argsArr.join(', ')})`;
+      const stepI32 = ctx.int32ParamFns?.get(spec.stepFn);
+      const fmtRfArgs = argsArr.map((c, idx) => (stepI32?.has(idx) === true ? `((${c}) | 0)` : c));
+      foldExpr = `${id(spec.stepFn)}(${fmtRfArgs.join(', ')})`;
     } else {
       const lhs = spec.recIdx === 0 ? '__res' : '__rf_top.a0';
       const rhs = spec.recIdx === 0 ? '__rf_top.a0' : '__res';
@@ -411,7 +419,9 @@ export function stsEmitRetTrmcOrFold(
       }
     }
     const baseCode = ctx.mustReturnU32 === true ? stsU32OperandWith(s.e, ctx) : stsExpr(s.e, ctx);
-    return `${ind}let __res: ${tco.recordRetTy} = ${baseCode};\n${ind}while (__rf_top !== null) { __res = ${foldExpr}; __rf_top = __rf_top.prev; }\n${ind}return __res;\n`;
+    const sfx = ctx.returnAspectSuffix ?? '';
+    const retRes = sfx !== '' ? `(__res as ${tco.recordRetTy}${sfx})` : '__res';
+    return `${ind}let __res: ${tco.recordRetTy} = ${baseCode};\n${ind}while (__rf_top !== null) { __res = ${foldExpr}; __rf_top = __rf_top.prev; }\n${ind}return ${retRes};\n`;
   }
   return null;
 }

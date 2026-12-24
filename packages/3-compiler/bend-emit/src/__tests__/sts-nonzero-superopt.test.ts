@@ -170,8 +170,12 @@ def w79_sanity_law():
     expect(f64Src).not.toContain('function rep_zero(');
 
     // 4. Automatic `& NonZero` return aspect on proven-positive `min_workers` & `Int32` unboxed bounded accumulator:
-    expect(f64Src).toMatch(/export function min_workers\([^)]*\): NoThrow<CheckFree<Steady<number & NonZero>>>/);
-    expect(u32Src).toMatch(/export function min_workers\([^)]*\): NoThrow<CheckFree<Steady<UInt32 & NonZero>>>/);
+    expect(f64Src).toMatch(
+      /export function min_workers\([^)]*\): NoThrow<CheckFree<Steady<number & NonNegative & NonZero & BitWidth<44>>>>/,
+    );
+    expect(u32Src).toMatch(
+      /export function min_workers\([^)]*\): NoThrow<CheckFree<Steady<UInt32 & NonNegative & NonZero & BitWidth<32>>>>/,
+    );
     expect(f64Src).toContain(': Int32 = (0 | 0);');
 
     // 5. Bun runtime parity:
