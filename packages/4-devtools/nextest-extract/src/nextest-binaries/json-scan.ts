@@ -3,6 +3,7 @@ import type { Acyclic, AspectMarker, CheckFree, NonEmpty } from '@smoothbricks/a
 import {
   expectByte,
   type JsonCursor,
+  readNullableString,
   readSepByte,
   readString,
   skipJsonValue,
@@ -173,7 +174,7 @@ export function scanBinariesMetadataJson(text: string): CheckFree<ScannedBinarie
   return { targetDirectory, testEntries, nonTestEntries };
 }
 
-/** @checkfree @establish */
+/** @boundary @checkfree @establish NonEmpty */
 function isNonEmptyDir(s: string): s is string & AspectMarker<NonEmpty> {
   return s.length > 0;
 }
@@ -189,7 +190,7 @@ export function scanCargoTargetDirectoryJson(text: string): CheckFree<string & A
       const k = readString(c, 'cargo metadata named no target_directory');
       expectByte(c, 0x3a);
       if (k === 'target_directory') {
-        directory = tryConsumeNull(c) ? undefined : readString(c, 'cargo metadata named no target_directory');
+        directory = readNullableString(c, 'cargo metadata named no target_directory') ?? undefined;
       } else {
         skipJsonValue(c);
       }
