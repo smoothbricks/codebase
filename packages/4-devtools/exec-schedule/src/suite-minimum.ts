@@ -291,8 +291,10 @@ export async function readLastWalls(
     return new Map();
   }
   const walls = new Map<string, number>();
-  for (const line of text.split('\n')) {
-    if (line === '') continue;
+  const lines = text.split('\n');
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i];
+    if (line === undefined || line === '') continue;
     let row: unknown;
     try {
       row = JSON.parse(line);
@@ -300,7 +302,8 @@ export async function readLastWalls(
       return new Map();
     }
     if (typeof row !== 'object' || row === null || !('durationMs' in row) || !('id' in row)) continue;
-    const { id, durationMs: wall } = row;
+    const id: unknown = row.id;
+    const wall: unknown = row.durationMs;
     if (typeof id === 'string' && typeof wall === 'number' && Number.isFinite(wall) && wall >= 0) walls.set(id, wall);
   }
   return walls;
@@ -397,54 +400,32 @@ export function wholeSuiteMinimum(
   const normWant = Math.floor(want);
   const n = recordedWallsMs.length;
   const cap = Math.min(normWant, n);
+  const hasAging = agingMs !== undefined && agingMs !== null;
   const stride = inferSafeStride(recordedWallsMs);
   if (stride !== null) {
     const liveMin = idleMs !== undefined ? closedFormStrideMinimum(stride, cap, idleMs) : 1;
-    let floorMin = 1;
-    if (agingMs !== undefined && agingMs !== null) {
-      const targetMs = closedFormStrideWall(stride, cap) + agingMs;
-      if (targetMs < MAX_KERNEL_NAT) {
-        floorMin = closedFormStrideFewestWithin(stride, cap, targetMs);
-      } else {
-        return whole_suite_minimum(
-          wallsDescList(recordedWallsMs),
-          normWant,
-          idleMs !== undefined,
-          idleMs ?? 0,
-          true,
-          agingMs,
-        );
-      }
+    if (!hasAging) return liveMin;
+    const targetMs = closedFormStrideWall(stride, cap) + agingMs;
+    if (targetMs < MAX_KERNEL_NAT) {
+      return Math.max(liveMin, closedFormStrideFewestWithin(stride, cap, targetMs));
     }
-    return Math.max(liveMin, floorMin);
-  }
-  const descWalls = prepareSafeDescWalls(recordedWallsMs);
-  if (descWalls !== null) {
-    const liveMin = idleMs !== undefined ? heapSuiteMinimum(descWalls, cap, idleMs) : 1;
-    let floorMin = 1;
-    if (agingMs !== undefined && agingMs !== null) {
+  } else {
+    const descWalls = prepareSafeDescWalls(recordedWallsMs);
+    if (descWalls !== null) {
+      const liveMin = idleMs !== undefined ? heapSuiteMinimum(descWalls, cap, idleMs) : 1;
+      if (!hasAging) return liveMin;
       const targetMs = heapLptMakespan(descWalls, cap) + agingMs;
       if (targetMs < MAX_KERNEL_NAT) {
-        floorMin = heapFewestThreadsWithin(descWalls, cap, targetMs);
-      } else {
-        return whole_suite_minimum(
-          wallsDescList(recordedWallsMs),
-          normWant,
-          idleMs !== undefined,
-          idleMs ?? 0,
-          true,
-          agingMs,
-        );
+        return Math.max(liveMin, heapFewestThreadsWithin(descWalls, cap, targetMs));
       }
     }
-    return Math.max(liveMin, floorMin);
   }
   return whole_suite_minimum(
     wallsDescList(recordedWallsMs),
     normWant,
     idleMs !== undefined,
     idleMs ?? 0,
-    agingMs !== undefined && agingMs !== null,
+    hasAging,
     agingMs ?? 0,
   );
 }

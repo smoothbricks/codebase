@@ -1,6 +1,6 @@
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { availableParallelism } from 'node:os';
-import type { CheckFree } from '@smoothbricks/aspects';
+import type { CheckFree, Int32, NoThrow } from '@smoothbricks/aspects';
 
 const CPUINFO = '/proc/cpuinfo';
 const SYSFS_CPU_DIR = '/sys/devices/system/cpu';
@@ -10,24 +10,98 @@ const SYSFS_CPU_DIR = '/sys/devices/system/cpu';
  * Returns `null` when the kernel does not report core topology (e.g. minimal ARM64/VM cpuinfo).
  */
 /** @checkfree */
-export function parseLinuxPhysicalCores(cpuinfo: string): CheckFree<number | null> {
-  const corePairs = new Set<string>();
-  const socketCores = new Map<string, number>();
+function parseTrimmedUint(line: string, start: Int32, end: Int32): NoThrow<CheckFree<Int32>> {
+  let lo: Int32 = start;
+  let hi: Int32 = end;
+  while (lo < hi) {
+    const ch: Int32 = line.charCodeAt(lo) | 0;
+    if (ch !== 32 && ch !== 9 && ch !== 13) break;
+    lo = (lo + 1) | 0;
+  }
+  while (hi > lo) {
+    const ch: Int32 = line.charCodeAt((hi - 1) | 0) | 0;
+    if (ch !== 32 && ch !== 9 && ch !== 13) break;
+    hi = (hi - 1) | 0;
+  }
+  if (lo >= hi) return -1;
+  let acc = 0;
+  for (let i: Int32 = lo; i < hi; i = (i + 1) | 0) {
+    const d: Int32 = ((line.charCodeAt(i) | 0) - 48) | 0;
+    if (d < 0 || d > 9) return -1;
+    acc = acc * 10 + d;
+    if (acc > 0x3fffffff) return -1;
+  }
+  return acc | 0;
+}
 
-  for (const stanza of cpuinfo.split(/\n\s*\n/)) {
-    const physicalId = /^physical id\s*:\s*(\d+)\s*$/m.exec(stanza)?.[1];
-    const coreId = /^core id\s*:\s*(\d+)\s*$/m.exec(stanza)?.[1];
-    const cpuCores = /^cpu cores\s*:\s*(\d+)\s*$/m.exec(stanza)?.[1];
-    if (physicalId !== undefined && coreId !== undefined) {
-      corePairs.add(`${physicalId}:${coreId}`);
-    }
-    if (physicalId !== undefined && cpuCores !== undefined) {
-      const count = Number(cpuCores);
-      if (Number.isSafeInteger(count) && count > 0) {
-        socketCores.set(physicalId, count);
+/** @checkfree */
+function matchKeyBeforeColon(src: string, lineStart: Int32, colonIdx: Int32, key: string): NoThrow<CheckFree<boolean>> {
+  let lo: Int32 = lineStart;
+  while (lo < colonIdx) {
+    const ch: Int32 = src.charCodeAt(lo) | 0;
+    if (ch !== 32 && ch !== 9) break;
+    lo = (lo + 1) | 0;
+  }
+  let hi: Int32 = colonIdx;
+  while (hi > lo) {
+    const ch: Int32 = src.charCodeAt((hi - 1) | 0) | 0;
+    if (ch !== 32 && ch !== 9) break;
+    hi = (hi - 1) | 0;
+  }
+  const kLen: Int32 = key.length | 0;
+  if (((hi - lo) | 0) !== kLen) return false;
+  for (let i: Int32 = 0; i < kLen; i = (i + 1) | 0) {
+    if ((src.charCodeAt((lo + i) | 0) | 0) !== (key.charCodeAt(i) | 0)) return false;
+  }
+  return true;
+}
+
+/** @checkfree */
+export function parseLinuxPhysicalCores(cpuinfo: string): NoThrow<CheckFree<number | null>> {
+  const corePairs = new Set<string>();
+  const socketCores = new Map<number, number>();
+  const len: Int32 = cpuinfo.length | 0;
+  let pos: Int32 = 0;
+  let physicalId: Int32 = -1;
+  let coreId: Int32 = -1;
+  let cpuCores: Int32 = -1;
+
+  const flushStanza = (): void => {
+    if (physicalId >= 0 && coreId >= 0) corePairs.add(`${physicalId}:${coreId}`);
+    if (physicalId >= 0 && cpuCores > 0) socketCores.set(physicalId, cpuCores);
+    physicalId = -1;
+    coreId = -1;
+    cpuCores = -1;
+  };
+
+  while (pos <= len) {
+    let nl: Int32 = cpuinfo.indexOf('\n', pos) | 0;
+    if (nl < 0) nl = len;
+    let isBlank = true;
+    for (let i: Int32 = pos; i < nl; i = (i + 1) | 0) {
+      const ch: Int32 = cpuinfo.charCodeAt(i) | 0;
+      if (ch !== 32 && ch !== 9 && ch !== 13) {
+        isBlank = false;
+        break;
       }
     }
+    if (isBlank) {
+      flushStanza();
+    } else {
+      const colon: Int32 = cpuinfo.indexOf(':', pos) | 0;
+      if (colon >= pos && colon < nl) {
+        const val: Int32 = parseTrimmedUint(cpuinfo, (colon + 1) | 0, nl);
+        if (val >= 0) {
+          if (matchKeyBeforeColon(cpuinfo, pos, colon, 'physical id')) physicalId = val;
+          else if (matchKeyBeforeColon(cpuinfo, pos, colon, 'core id')) coreId = val;
+          else if (matchKeyBeforeColon(cpuinfo, pos, colon, 'cpu cores')) cpuCores = val;
+        }
+      }
+    }
+    if (nl >= len) break;
+    pos = (nl + 1) | 0;
   }
+  flushStanza();
 
   let socketTotal = 0;
   for (const count of socketCores.values()) socketTotal += count;

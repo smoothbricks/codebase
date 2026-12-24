@@ -33,7 +33,7 @@ import {
   type PoolGrant,
   type ReleaseGrantResult,
   resolveMemoryModel,
-  toNonNegInt,
+  toNonNegNum,
 } from './types.js';
 
 const PLACEMENT_DUMMY_MEM: Immutable<KernelMemoryModel> = { $: 'MemFlat', kib: 0 };
@@ -131,8 +131,8 @@ function admitWideViaKernel<Ask extends PoolAsk>(
   const hasMem = memory !== null;
   const capBig = memory === null ? 0n : toNonNegBigInt(memory.capacity);
   let heldBig = memory === null ? 0n : toNonNegBigInt(memory.held);
-  let free = Math.min(toNonNegInt(available), MAX_KERNEL_NAT);
-  let holders = Math.min(toNonNegInt(holding.holders), MAX_KERNEL_NAT);
+  let free = Math.min(toNonNegNum(available), MAX_KERNEL_NAT);
+  let holders = Math.min(toNonNegNum(holding.holders ?? 0), MAX_KERNEL_NAT);
   const alone = holding.alone;
   const activeLocks = new Set<string>(holding.locks ?? []);
   let remaining = queue.map((request, index) => ({ index, request }));
@@ -156,7 +156,7 @@ function admitWideViaKernel<Ask extends PoolAsk>(
 
     const surrogateAsks: KernelAsk[] = remaining.map((entry, i) => {
       const req = entry.request;
-      const rawWant = toNonNegInt(req.want);
+      const rawWant = toNonNegNum(req.want);
       const boundedWant = Math.min(rawWant, MAX_KERNEL_NAT);
       let surrogateMem: KernelMemoryModel = PLACEMENT_DUMMY_MEM;
       let surrogateWant = boundedWant;
@@ -184,7 +184,7 @@ function admitWideViaKernel<Ask extends PoolAsk>(
         alone: req.alone === true,
         gated: req.gated === true,
         lend: req.lend === true,
-        left: Math.min(toNonNegInt(req.left), MAX_KERNEL_NAT),
+        left: Math.min(toNonNegNum(req.left ?? 0), MAX_KERNEL_NAT),
       };
     });
 
@@ -293,10 +293,10 @@ export function admitKib<Ask extends PoolAsk>(
   if (qLen === 0) {
     return { grants: [], waiting: null, needsCpu: false };
   }
-  const avail = Math.min(toNonNegInt(available), MAX_KERNEL_NAT);
+  const avail = Math.min(toNonNegNum(available), MAX_KERNEL_NAT);
   const maxJobs = avail >= 1 ? avail : 1;
-  const capExact = memory === null ? 0 : toNonNegInt(memory.capacity);
-  const heldExact = memory === null ? 0 : toNonNegInt(memory.held);
+  const capExact = memory === null ? 0 : toNonNegNum(memory.capacity);
+  const heldExact = memory === null ? 0 : toNonNegNum(memory.held);
   if (capExact > MAX_KERNEL_NAT || heldExact > MAX_KERNEL_NAT) {
     return admitWideViaKernel(queue, avail, memory, holding, lendable, allowBackfill);
   }
@@ -326,9 +326,9 @@ export function admitKib<Ask extends PoolAsk>(
   for (let i = qLen - 1; i >= 0; i -= 1) {
     const req = queue[i];
     if (req === undefined) continue;
-    const rawWant = toNonNegInt(req.want);
-    const floorInt = toNonNegInt(req.floor);
-    const leftInt = toNonNegInt(req.left);
+    const rawWant = toNonNegNum(req.want);
+    const floorInt = toNonNegNum(req.floor ?? 0);
+    const leftInt = toNonNegNum(req.left ?? 0);
     const effJobs = rawWant === 0 ? 1 : rawWant < maxJobs ? rawWant : maxJobs;
     const model = resolveMemoryModel(req);
     if (!modelFitsKernelExactInQueue(model, floorInt, leftInt, effJobs, heldExact, roomExact)) {
@@ -359,7 +359,7 @@ export function admitKib<Ask extends PoolAsk>(
     memory !== null,
     capExact,
     heldExact,
-    Math.min(toNonNegInt(holding.holders), MAX_KERNEL_NAT),
+    Math.min(toNonNegNum(holding.holders ?? 0), MAX_KERNEL_NAT),
     holding.alone,
     heldLocks,
     lendable,
@@ -415,16 +415,16 @@ export function releaseHeldGrant(
   held: number,
   holders: readonly HeldGrant[],
 ): ReleaseGrantResult {
-  const targetId = toNonNegInt(id);
+  const targetId = toNonNegNum(id);
   let target: HeldGrant | undefined;
-  let allFitExact = toNonNegInt(held) <= MAX_KERNEL_NAT;
+  let allFitExact = toNonNegNum(held) <= MAX_KERNEL_NAT;
   for (let i = 0; i < holders.length; i += 1) {
     const h = holders[i];
     if (h === undefined) continue;
-    if (target === undefined && toNonNegInt(h.id) === targetId) {
+    if (target === undefined && toNonNegNum(h.id) === targetId) {
       target = h;
     }
-    if (allFitExact && toNonNegInt(h.charge) > MAX_KERNEL_NAT) {
+    if (allFitExact && toNonNegNum(h.charge) > MAX_KERNEL_NAT) {
       allFitExact = false;
     }
   }
@@ -439,9 +439,9 @@ export function releaseHeldGrant(
       $: 'Con',
       head: {
         $: 'Holder',
-        id: toNonNegInt(h.id),
-        tokens: Math.min(toNonNegInt(h.tokens), MAX_KERNEL_NAT),
-        charge_kib: allFitExact ? toNonNegInt(h.charge) : 0,
+        id: toNonNegNum(h.id),
+        tokens: Math.min(toNonNegNum(h.tokens), MAX_KERNEL_NAT),
+        charge_kib: allFitExact ? toNonNegNum(h.charge) : 0,
         exclusive: h.exclusive,
       },
       tail: list,
@@ -449,8 +449,8 @@ export function releaseHeldGrant(
   }
   const res = release_holder(
     targetId,
-    Math.min(toNonNegInt(free), MAX_KERNEL_NAT),
-    allFitExact ? toNonNegInt(held) : 0,
+    Math.min(toNonNegNum(free), MAX_KERNEL_NAT),
+    allFitExact ? toNonNegNum(held) : 0,
     list,
   );
   if (allFitExact) {
@@ -474,7 +474,7 @@ export function releaseHeldGrant(
   for (let node = res.holders; node.$ === 'Con'; node = node.tail) {
     remainingIds.add(node.head.id);
   }
-  const remaining = holders.filter((h) => remainingIds.has(toNonNegInt(h.id)));
+  const remaining = holders.filter((h) => remainingIds.has(toNonNegNum(h.id)));
   const heldBig = toNonNegBigInt(held);
   const targetChargeBig = toNonNegBigInt(target.charge);
   const nextHeldBig = heldBig > targetChargeBig ? heldBig - targetChargeBig : 0n;
@@ -504,10 +504,10 @@ export function place(queue: readonly PoolAsk[], ask: PoolAsk): number {
         alone: req.alone === true,
         gated: req.gated === true,
         lend: req.lend === true,
-        left: Math.min(toNonNegInt(req.left), MAX_KERNEL_NAT),
+        left: Math.min(toNonNegNum(req.left ?? 0), MAX_KERNEL_NAT),
       },
       tail: list,
     };
   }
-  return place_index(list, ask.alone === true, ask.lend === true, Math.min(toNonNegInt(ask.left), MAX_KERNEL_NAT));
+  return place_index(list, ask.alone === true, ask.lend === true, Math.min(toNonNegNum(ask.left ?? 0), MAX_KERNEL_NAT));
 }

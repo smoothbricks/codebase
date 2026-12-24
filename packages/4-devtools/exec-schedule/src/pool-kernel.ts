@@ -107,10 +107,6 @@ function nat_mul(a: number, b: number): number {
   if (!(p < 281474976710656)) throw new Error('Nat past 2^48');
   return p;
 }
-/** @checkfree */
-function nat_div(a: number, b: number): NoThrow<CheckFree<Steady<number>>> {
-  return b === 0 ? 0 : Math.floor(a / b);
-}
 export type CompileBudget = Acyclic<{
   readonly $: 'CompileBudget';
   readonly want: number;
@@ -219,15 +215,16 @@ export type AdmitResult = Acyclic<{
   readonly free: number;
   readonly held_kib: number;
 }>;
+const __C_WaitReason_WaitAlone: Immutable<__Adt_WaitReason_WaitAlone> = { $: 'WaitAlone' };
+const __C_WaitReason_WaitNone: Immutable<__Adt_WaitReason_WaitNone> = { $: 'WaitNone' };
+const __C_WaitReason_WaitCpu: Immutable<__Adt_WaitReason_WaitCpu> = { $: 'WaitCpu' };
+const __C_WaitReason_WaitMemory: Immutable<__Adt_WaitReason_WaitMemory> = { $: 'WaitMemory' };
+const __C_WaitReason_WaitSettle: Immutable<__Adt_WaitReason_WaitSettle> = { $: 'WaitSettle' };
+const __C_WaitReason_WaitLock: Immutable<__Adt_WaitReason_WaitLock> = { $: 'WaitLock' };
+const __C_StageWait_StageWaitNone: Immutable<__Adt_StageWait_StageWaitNone> = { $: 'StageWaitNone' };
 const __C_StageWait_StageWaitMemory: Immutable<__Adt_StageWait_StageWaitMemory> = { $: 'StageWaitMemory' };
 const __C_StageWait_StageWaitSlots: Immutable<__Adt_StageWait_StageWaitSlots> = { $: 'StageWaitSlots' };
-const __C_StageWait_StageWaitNone: Immutable<__Adt_StageWait_StageWaitNone> = { $: 'StageWaitNone' };
-const __C_WaitReason_WaitAlone: Immutable<__Adt_WaitReason_WaitAlone> = { $: 'WaitAlone' };
-const __C_WaitReason_WaitSettle: Immutable<__Adt_WaitReason_WaitSettle> = { $: 'WaitSettle' };
-const __C_WaitReason_WaitMemory: Immutable<__Adt_WaitReason_WaitMemory> = { $: 'WaitMemory' };
-const __C_WaitReason_WaitCpu: Immutable<__Adt_WaitReason_WaitCpu> = { $: 'WaitCpu' };
-const __C_WaitReason_WaitLock: Immutable<__Adt_WaitReason_WaitLock> = { $: 'WaitLock' };
-const __C_WaitReason_WaitNone: Immutable<__Adt_WaitReason_WaitNone> = { $: 'WaitNone' };
+const __L0: List<number> = { $: 'Con', head: 0, tail: NIL };
 /** @checkfree */
 function list_append_Nat(a: List<number>, b: List<number>): NoThrow<CheckFree<List<number>>> {
   if (!('head' in a)) return b;
@@ -457,21 +454,18 @@ function find_liveness_go(
   walls_desc_774: List<number>,
   idle_ms_775: number,
   cur_776: number,
-): number {
+): number & NonZero {
   tail: for (;;) {
     if (remaining_772 === 0) {
-      return cur_776;
+      return cur_776 as number & NonZero;
     } else {
       const pred_1288: number = remaining_772 - 1;
       if (done_773) {
-        return cur_776;
+        return cur_776 as number & NonZero;
       } else {
         const __v0: number = cur_776 + 1;
         remaining_772 = pred_1288;
-        done_773 = keeps_finishing_desc(
-          lpt_ends_desc(walls_desc_774, replicate_zero(__v0 > 1 ? __v0 : 1), NIL),
-          idle_ms_775,
-        );
+        done_773 = keeps_finishing_desc(lpt_ends_desc(walls_desc_774, replicate_zero(__v0), NIL), idle_ms_775);
         cur_776 = cur_776 + 1;
         continue tail;
       }
@@ -479,20 +473,20 @@ function find_liveness_go(
   }
 }
 
-export function suite_minimum(walls_desc_674: List<number>, want_675: number, idle_ms_676: number): number {
+export function suite_minimum(walls_desc_674: List<number>, want_675: number, idle_ms_676: number): number & NonZero {
   if ('head' in walls_desc_674) {
     const __v0: number = want_675 > 1 ? want_675 : 1;
     const __v1: number = nat_list_len(walls_desc_674);
     const __v2: number = __v0 < __v1 ? __v0 : __v1;
     return find_liveness_go(
-      __v2 > 0 ? __v2 - 1 : 0,
-      keeps_finishing_desc(lpt_ends_desc(walls_desc_674, replicate_zero(1), NIL), idle_ms_676),
+      __v2 - 1,
+      keeps_finishing_desc(lpt_ends_desc(walls_desc_674, __L0, NIL), idle_ms_676),
       walls_desc_674,
       idle_ms_676,
       1,
-    );
+    ) as number & NonZero;
   } else {
-    return 1;
+    return 1 as number & NonZero;
   }
 }
 
@@ -507,16 +501,16 @@ function find_within_go(
   best_t_758: number,
   best_w_759: number,
   has_best_760: boolean,
-): number {
+): number & NonZero {
   tail: for (;;) {
     if (steps_751 === 0) {
       if (phase_752) {
-        return best_t_758;
+        return best_t_758 as number & NonZero;
       } else {
         if (hit_753) {
-          return cur_756;
+          return cur_756 as number & NonZero;
         } else {
-          return best_t_758;
+          return best_t_758 as number & NonZero;
         }
       }
     } else {
@@ -529,7 +523,7 @@ function find_within_go(
         continue tail;
       } else {
         if (hit_753) {
-          return cur_756;
+          return cur_756 as number & NonZero;
         } else {
           const c0__: boolean = !has_best_760;
           const c1__: boolean = c0__ || wall_757 < best_w_759;
@@ -547,7 +541,11 @@ function find_within_go(
   }
 }
 
-export function fewest_threads_within(walls_desc_683: List<number>, want_684: number, target_ms_685: number): number {
+export function fewest_threads_within(
+  walls_desc_683: List<number>,
+  want_684: number,
+  target_ms_685: number,
+): number & NonZero {
   if ('head' in walls_desc_683) {
     const __v0: number = want_684 > 1 ? want_684 : 1;
     const __v1: number = nat_list_len(walls_desc_683);
@@ -562,13 +560,18 @@ export function fewest_threads_within(walls_desc_683: List<number>, want_684: nu
       1,
       0,
       false,
-    );
+    ) as number & NonZero;
   } else {
-    return 1;
+    return 1 as number & NonZero;
   }
 }
 
-function opt_floor(has_aging_1237: boolean, ws_1238: List<number>, cap_1239: number, aging_ms_1240: number): number {
+function opt_floor(
+  has_aging_1237: boolean,
+  ws_1238: List<number>,
+  cap_1239: number,
+  aging_ms_1240: number,
+): number & NonZero {
   if (has_aging_1237) {
     if ('head' in ws_1238) {
       const c0__: number = nat_list_len(ws_1238);
@@ -585,12 +588,12 @@ function opt_floor(has_aging_1237: boolean, ws_1238: List<number>, cap_1239: num
         1,
         0,
         false,
-      );
+      ) as number & NonZero;
     } else {
-      return 1;
+      return 1 as number & NonZero;
     }
   } else {
-    return 1;
+    return 1 as number & NonZero;
   }
 }
 
@@ -601,33 +604,33 @@ export function whole_suite_minimum(
   idle_ms_701: number,
   has_aging_702: boolean,
   aging_ms_703: number,
-): number {
+): number & NonZero {
   if ('head' in walls_desc_698) {
     if (want_699 <= 1) {
-      return 1;
+      return 1 as number & NonZero;
     } else {
       if (has_idle_700) {
         const c0__: number = nat_list_len(walls_desc_698);
         const c1__: number = want_699 < c0__ ? want_699 : c0__;
-        const __v2: number = c1__ > 1 ? c1__ : 1;
+        const __v2: number = c1__;
         const __v3: number = __v2 < c0__ ? __v2 : c0__;
         const __v4: number = find_liveness_go(
-          __v3 > 0 ? __v3 - 1 : 0,
-          keeps_finishing_desc(lpt_ends_desc(walls_desc_698, replicate_zero(1), NIL), idle_ms_701),
+          __v3 - 1,
+          keeps_finishing_desc(lpt_ends_desc(walls_desc_698, __L0, NIL), idle_ms_701),
           walls_desc_698,
           idle_ms_701,
           1,
         );
         const __v5: number = opt_floor(has_aging_702, walls_desc_698, c1__, aging_ms_703);
-        return __v4 > __v5 ? __v4 : __v5;
+        return (__v4 > __v5 ? __v4 : __v5) as number & NonZero;
       } else {
         const __v0: number = nat_list_len(walls_desc_698);
         const __v1: number = opt_floor(has_aging_702, walls_desc_698, want_699 < __v0 ? want_699 : __v0, aging_ms_703);
-        return 1 > __v1 ? 1 : __v1;
+        return __v1 as number & NonZero;
       }
     }
   } else {
-    return 1;
+    return 1 as number & NonZero;
   }
 }
 
@@ -658,12 +661,12 @@ export function killed_from_outside(
 }
 
 /** @checkfree */
-function clamp_positive(value_822: number, ceiling_823: number): NoThrow<CheckFree<Steady<number>>> {
+function clamp_positive(value_822: number, ceiling_823: number): NoThrow<CheckFree<Steady<number & NonZero>>> {
   if (ceiling_823 === 0) {
-    return 1 > value_822 ? 1 : value_822;
+    return (1 > value_822 ? 1 : value_822) as number & NonZero;
   } else {
     const __v0: number = value_822 < ceiling_823 ? value_822 : ceiling_823;
-    return 1 > __v0 ? 1 : __v0;
+    return (1 > __v0 ? 1 : __v0) as number & NonZero;
   }
 }
 
@@ -1003,12 +1006,8 @@ function charge_raw(mem_1208: MemoryModel, tokens_1209: number): Steady<number> 
         if (tokens_1209 <= measured_1565) {
           return peak_kib_1564;
         } else {
-          if (measured_1565 === 0) {
-            return 0;
-          } else {
-            const __mp_0_m1_m2: number = measured_1565 - 1;
-            return nat_div(nat_add(nat_mul(tokens_1209, peak_kib_1564), __mp_0_m1_m2), measured_1565);
-          }
+          const __mp_0_m1_m2: number = measured_1565 - 1;
+          return Math.floor(nat_add(nat_mul(tokens_1209, peak_kib_1564), __mp_0_m1_m2) / measured_1565);
         }
       }
     }
@@ -1054,7 +1053,7 @@ export function tokens_fitting(
               return peak_kib_1942_m1_m2 <= room_kib_48 ? most_47 : 0;
             } else {
               if (peak_kib_1942_m1_m2 <= room_kib_48) {
-                const __v0: number = nat_div(nat_mul(room_kib_48, measured_1943_m2_m3), peak_kib_1942_m1_m2);
+                const __v0: number = Math.floor(nat_mul(room_kib_48, measured_1943_m2_m3) / peak_kib_1942_m1_m2);
                 return most_47 < __v0 ? most_47 : __v0;
               } else {
                 return 0;
@@ -1069,10 +1068,7 @@ export function tokens_fitting(
             if (per_job_kib_1955_m7_m8 === 0) {
               return most_47;
             } else {
-              const __v1: number = nat_div(
-                room_kib_48 > base_kib_1954_m6_m7 ? room_kib_48 - base_kib_1954_m6_m7 : 0,
-                per_job_kib_1955_m7_m8,
-              );
+              const __v1: number = Math.floor((room_kib_48 - base_kib_1954_m6_m7) / per_job_kib_1955_m7_m8);
               return most_47 < __v1 ? most_47 : __v1;
             }
           } else {

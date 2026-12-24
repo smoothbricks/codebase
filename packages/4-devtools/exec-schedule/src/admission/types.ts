@@ -109,8 +109,8 @@ export interface ReleaseGrantResult extends Acyclic {
 }
 
 /** @checkfree */
-export function toNonNegInt(value: number | undefined): CheckFree<Steady<number>> {
-  return value === undefined || !Number.isFinite(value) || value <= 0 ? 0 : Math.floor(value);
+export function toNonNegNum(value: number): NoThrow<CheckFree<Steady<number>>> {
+  return !(value > 0) || value === Number.POSITIVE_INFINITY ? 0 : Math.floor(value);
 }
 
 /** Normalize a `PoolAsk`'s `memory` (and optional legacy `parallelism`) into the explicit tagged `MemoryModel`. */
@@ -119,8 +119,8 @@ export function resolveMemoryModel(ask: Pick<PoolAsk, 'memory' | 'parallelism'>)
   if (typeof ask.memory === 'object') {
     return ask.memory;
   }
-  const bytes = toNonNegInt(ask.memory);
-  const measured = toNonNegInt(ask.parallelism);
+  const bytes = toNonNegNum(ask.memory ?? 0);
+  const measured = toNonNegNum(ask.parallelism ?? 0);
   return measured >= 1 ? { kind: 'proportional', peakBytes: bytes, measuredJobs: measured } : { kind: 'flat', bytes };
 }
 

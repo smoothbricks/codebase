@@ -66,8 +66,6 @@ export type ParentBirthStatus =
   | __Adt_ParentBirthStatus_BirthUnchanged
   | __Adt_ParentBirthStatus_BirthRecycled
   | __Adt_ParentBirthStatus_BirthDisappeared;
-const __C_RetirementVerdict_TaintLocks: Immutable<__Adt_RetirementVerdict_TaintLocks> = { $: 'TaintLocks' };
-const __C_RetirementVerdict_ClearOwner: Immutable<__Adt_RetirementVerdict_ClearOwner> = { $: 'ClearOwner' };
 const __C_ChildExpansionDecision_AdmitChildren: Immutable<__Adt_ChildExpansionDecision_AdmitChildren> = {
   $: 'AdmitChildren',
 };
@@ -77,6 +75,8 @@ const __C_ChildExpansionDecision_DiscardRecycled: Immutable<__Adt_ChildExpansion
 const __C_ChildExpansionDecision_RecordUnresolvedGap: Immutable<__Adt_ChildExpansionDecision_RecordUnresolvedGap> = {
   $: 'RecordUnresolvedGap',
 };
+const __C_RetirementVerdict_TaintLocks: Immutable<__Adt_RetirementVerdict_TaintLocks> = { $: 'TaintLocks' };
+const __C_RetirementVerdict_ClearOwner: Immutable<__Adt_RetirementVerdict_ClearOwner> = { $: 'ClearOwner' };
 
 /** @checkfree */
 export function decide_lock_retirement(

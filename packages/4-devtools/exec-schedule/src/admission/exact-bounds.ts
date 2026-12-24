@@ -3,7 +3,7 @@ import type { CheckFree, Immutable, NoThrow, Steady } from '@smoothbricks/aspect
  * Zero-BigInt IEEE-754 exact 48-bit Bend2 Nat bounds checks and arbitrary-precision BigInt fallback math.
  */
 import { charge_at, type MemoryModel as KernelMemoryModel, tokens_fitting } from '../pool-kernel.js';
-import { type MemoryModel, type PoolAsk, resolveMemoryModel, toNonNegInt } from './types.js';
+import { type MemoryModel, type PoolAsk, resolveMemoryModel, toNonNegNum } from './types.js';
 
 /** Safe upper bound for any single operand passed into Bend2's 48-bit Nat kernel (`2^44 - 1`). */
 export const MAX_KERNEL_NAT = 0x0000_0fff_ffff_ffff;
@@ -49,11 +49,11 @@ export function fitsKernelExactScalar(
   if (floorInt > MAX_KERNEL_NAT || roomInt > MAX_KERNEL_NAT) return false;
   switch (model.kind) {
     case 'flat':
-      return toNonNegInt(model.bytes) <= MAX_KERNEL_NAT;
+      return toNonNegNum(model.bytes) <= MAX_KERNEL_NAT;
     case 'proportional': {
-      const peak = toNonNegInt(model.peakBytes);
+      const peak = toNonNegNum(model.peakBytes);
       if (peak > MAX_KERNEL_NAT) return false;
-      const measuredRaw = toNonNegInt(model.measuredJobs);
+      const measuredRaw = toNonNegNum(model.measuredJobs);
       const measured = measuredRaw >= 1 ? measuredRaw : 1;
       if (measured < effWidth) {
         if (measured > MAX_KERNEL_NAT) return false;
@@ -63,8 +63,8 @@ export function fitsKernelExactScalar(
       return true;
     }
     default: {
-      const base = toNonNegInt(model.baseBytes);
-      const perJob = toNonNegInt(model.perJobBytes);
+      const base = toNonNegNum(model.baseBytes);
+      const perJob = toNonNegNum(model.perJobBytes);
       if (base > MAX_KERNEL_NAT || perJob > MAX_KERNEL_NAT) return false;
       if (!productFitsKernel(perJob, effWidth)) return false;
       return base + perJob * effWidth <= MAX_KERNEL_NAT;
@@ -89,13 +89,13 @@ export function modelFitsKernelExactInQueue(
   }
   switch (model.kind) {
     case 'flat': {
-      const flat = toNonNegInt(model.bytes);
+      const flat = toNonNegNum(model.bytes);
       return flat <= MAX_KERNEL_NAT && flat + heldInt <= MAX_KERNEL_NAT;
     }
     case 'proportional': {
-      const peak = toNonNegInt(model.peakBytes);
+      const peak = toNonNegNum(model.peakBytes);
       if (peak > MAX_KERNEL_NAT || peak + heldInt > MAX_KERNEL_NAT) return false;
-      const measuredRaw = toNonNegInt(model.measuredJobs);
+      const measuredRaw = toNonNegNum(model.measuredJobs);
       const measured = measuredRaw >= 1 ? measuredRaw : 1;
       if (measured < effJobs) {
         if (measured > MAX_KERNEL_NAT) return false;
@@ -105,8 +105,8 @@ export function modelFitsKernelExactInQueue(
       return true;
     }
     case 'affine': {
-      const base = toNonNegInt(model.baseBytes);
-      const perJob = toNonNegInt(model.perJobBytes);
+      const base = toNonNegNum(model.baseBytes);
+      const perJob = toNonNegNum(model.perJobBytes);
       if (base > MAX_KERNEL_NAT || perJob > MAX_KERNEL_NAT) return false;
       if (!productFitsKernel(perJob, effJobs)) return false;
       const maxCharge = base + perJob * effJobs;
@@ -125,7 +125,7 @@ export function chargeAtBig(model: MemoryModel, floor: bigint, tokens: bigint): 
       break;
     case 'proportional': {
       const peak = toNonNegBigInt(model.peakBytes);
-      const measured = BigInt(Math.max(1, toNonNegInt(model.measuredJobs)));
+      const measured = BigInt(Math.max(1, toNonNegNum(model.measuredJobs)));
       const scaled = (peak * tokens + measured - 1n) / measured;
       raw = scaled > peak ? scaled : peak;
       break;
@@ -149,7 +149,7 @@ export function tokensFittingBig(model: MemoryModel, floor: bigint, most: bigint
       const peak = toNonNegBigInt(model.peakBytes);
       if (peak === 0n) return most;
       if (room < peak) return 0n;
-      const measured = BigInt(Math.max(1, toNonNegInt(model.measuredJobs)));
+      const measured = BigInt(Math.max(1, toNonNegNum(model.measuredJobs)));
       const fit = (room * measured) / peak;
       return fit < most ? fit : most;
     }
@@ -169,13 +169,13 @@ const ZERO_FLAT_KERNEL_MEM: Immutable<KernelMemoryModel> = { $: 'MemFlat', kib: 
 export function toKernelMemory(model: MemoryModel, maxEffectiveJobs: number): KernelMemoryModel {
   switch (model.kind) {
     case 'flat': {
-      const kib = Math.min(toNonNegInt(model.bytes), MAX_KERNEL_NAT);
+      const kib = Math.min(toNonNegNum(model.bytes), MAX_KERNEL_NAT);
       return kib === 0 ? ZERO_FLAT_KERNEL_MEM : { $: 'MemFlat', kib };
     }
     case 'proportional': {
-      const peak = Math.min(toNonNegInt(model.peakBytes), MAX_KERNEL_NAT);
+      const peak = Math.min(toNonNegNum(model.peakBytes), MAX_KERNEL_NAT);
       if (peak === 0) return ZERO_FLAT_KERNEL_MEM;
-      const measured = Math.max(1, toNonNegInt(model.measuredJobs));
+      const measured = Math.max(1, toNonNegNum(model.measuredJobs));
       if (measured >= maxEffectiveJobs) {
         return { $: 'MemFlat', kib: peak };
       }
@@ -188,8 +188,8 @@ export function toKernelMemory(model: MemoryModel, maxEffectiveJobs: number): Ke
     case 'affine':
       return {
         $: 'MemAffine',
-        base_kib: Math.min(toNonNegInt(model.baseBytes), MAX_KERNEL_NAT),
-        per_job_kib: Math.min(toNonNegInt(model.perJobBytes), MAX_KERNEL_NAT),
+        base_kib: Math.min(toNonNegNum(model.baseBytes), MAX_KERNEL_NAT),
+        per_job_kib: Math.min(toNonNegNum(model.perJobBytes), MAX_KERNEL_NAT),
       };
   }
 }
@@ -197,10 +197,10 @@ export function toKernelMemory(model: MemoryModel, maxEffectiveJobs: number): Ke
 /** Memory charged in KiB when `ask` (fields interpreted in KiB) is lent `tokens`. Exact with zero byte normalization. */
 /** @checkfree */
 export function chargeAtKib(ask: PoolAsk, tokens: number): number {
-  const k = toNonNegInt(tokens);
+  const k = toNonNegNum(tokens);
   if (k <= 0) return 0;
   const model = resolveMemoryModel(ask);
-  const floorInt = toNonNegInt(ask.floor);
+  const floorInt = toNonNegNum(ask.floor ?? 0);
   if (fitsKernelExactScalar(model, floorInt, k, 0)) {
     return charge_at(toKernelMemory(model, k), floorInt, k);
   }
@@ -210,11 +210,11 @@ export function chargeAtKib(ask: PoolAsk, tokens: number): number {
 /** Maximum tokens up to `most` fitting in `roomKib` KiB (ask fields in KiB). Exact with zero byte normalization. */
 /** @checkfree */
 export function tokensFittingKib(ask: PoolAsk, most: number, roomKib: number): number {
-  const m = toNonNegInt(most);
-  const room = toNonNegInt(roomKib);
+  const m = toNonNegNum(most);
+  const room = toNonNegNum(roomKib);
   if (m <= 0) return 0;
   const model = resolveMemoryModel(ask);
-  const floorInt = toNonNegInt(ask.floor);
+  const floorInt = toNonNegNum(ask.floor ?? 0);
   if (fitsKernelExactScalar(model, floorInt, m, room)) {
     return tokens_fitting(toKernelMemory(model, m), floorInt, m, room);
   }

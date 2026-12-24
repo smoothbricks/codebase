@@ -182,14 +182,27 @@ export function earliestBound(
   awakeNow: number,
   wallNow: number,
 ): NoThrow<CheckFree<{ readonly kind: BoundKind; readonly remainingMs: number } | null>> {
-  let earliest: { kind: BoundKind; remainingMs: number } | null = null;
-  for (const kind of ['total', 'fixture', 'idle'] as const) {
-    const at = bounds[kind];
-    if (at === null) continue;
-    const remainingMs = at - (kind === 'idle' ? awakeNow : wallNow);
-    if (earliest === null || remainingMs < earliest.remainingMs) earliest = { kind, remainingMs };
+  let bestKind: BoundKind | null = null;
+  let bestRem = 0;
+  if (bounds.total !== null) {
+    bestKind = 'total';
+    bestRem = bounds.total - wallNow;
   }
-  return earliest;
+  if (bounds.fixture !== null) {
+    const rem = bounds.fixture - wallNow;
+    if (bestKind === null || rem < bestRem) {
+      bestKind = 'fixture';
+      bestRem = rem;
+    }
+  }
+  if (bounds.idle !== null) {
+    const rem = bounds.idle - awakeNow;
+    if (bestKind === null || rem < bestRem) {
+      bestKind = 'idle';
+      bestRem = rem;
+    }
+  }
+  return bestKind === null ? null : { kind: bestKind, remainingMs: bestRem };
 }
 
 export type AdmissionWait =

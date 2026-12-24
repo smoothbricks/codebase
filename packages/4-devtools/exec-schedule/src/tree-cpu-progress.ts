@@ -1,4 +1,4 @@
-import type { Acyclic, CheckFree, Steady } from '@smoothbricks/aspects';
+import type { Acyclic, CheckFree, NoThrow, Steady } from '@smoothbricks/aspects';
 import { cpu_progress_threshold_ms, cpu_sample_interval_ms } from './sizing-kernel.js';
 
 /**
@@ -40,7 +40,7 @@ export interface CpuProgressReading extends Acyclic {
 
 /** Sampling cadence for an idle bound: one quarter of `idleMs`, clamped to `[250 ms, 15 s]`. */
 /** @checkfree */
-export function cpuSampleIntervalMs(idleMs: AwakeMs): CheckFree<Steady<AwakeMs>> {
+export function cpuSampleIntervalMs(idleMs: AwakeMs): NoThrow<CheckFree<Steady<AwakeMs>>> {
   return cpu_sample_interval_ms(Math.max(0, Math.floor(idleMs)));
 }
 
