@@ -29,7 +29,11 @@ export function emitTs(p: Program, module: string | null = null): string {
   );
   const zeroCtors = new Map<
     string,
-    { readonly constName: string; readonly adtName: string; readonly ctorName: string }
+    {
+      readonly constName: string;
+      readonly adtName: string;
+      readonly ctorName: string;
+    }
   >();
   const constLists = new Map<string, { readonly constName: string; readonly elTy: Ty; readonly rhs: string }>();
   setActiveTsRules({ conds, tagPreds, nullaryEqs, zeroCtors, constLists });
@@ -49,12 +53,19 @@ export function emitTs(p: Program, module: string | null = null): string {
     o += `export type ${an} = ${ctors
       .map((c) => `{ readonly $: "${c.name}"${c.fields.map((f) => `; readonly ${f.name}: ${tsTy(f.ty)}`).join('')} }`)
       .join(' | ')};\n`;
-    o += `${ex}function show_${an}(x: ${an}): string {\n  switch (x.$) {\n${ctors
-      .map(
-        (c) =>
-          `    case "${c.name}": return ${c.fields.length ? `"${c.name}(" + ${c.fields.map((f) => `show_${tyName(f.ty)}(x.${f.name})`).join(` + "," + `)} + ")"` : `"${c.name}"`};\n`,
-      )
-      .join('')}  }\n}\n`;
+    const fmtShowCtor = (c: (typeof ctors)[number]): string =>
+      c.fields.length
+        ? `"${c.name}(" + ${c.fields.map((f) => `show_${tyName(f.ty)}(x.${f.name})`).join(` + "," + `)} + ")"`
+        : `"${c.name}"`;
+    if (ctors.length === 1 && ctors[0] !== undefined) {
+      const c0 = ctors[0];
+      const xParam = c0.fields.length > 0 ? 'x' : '_x';
+      o += `${ex}function show_${an}(${xParam}: ${an}): string { return ${fmtShowCtor(c0)}; }\n`;
+    } else {
+      o += `${ex}function show_${an}(x: ${an}): string {\n  switch (x.$) {\n${ctors
+        .map((c, ci) => `    ${ci === ctors.length - 1 ? 'default' : `case "${c.name}"`}: return ${fmtShowCtor(c)};\n`)
+        .join('')}  }\n}\n`;
+    }
   }
   for (const l of p.lists) {
     if (l.k !== 'list') continue;
@@ -127,6 +138,13 @@ export function emitTs(p: Program, module: string | null = null): string {
     }
     return `__RF_${id(fn.name)}`;
   };
+  const fmtTsParams = (params: readonly { readonly name: string; readonly ty: Ty }[], bodyCode: string): string =>
+    params
+      .map((x) => {
+        const used = x.name.startsWith('_') || new RegExp(`\\b${x.name}\\b`).test(bodyCode);
+        return `${used ? x.name : `_${x.name}`}: ${tsTy(x.ty)}`;
+      })
+      .join(', ');
   const rfTaType = (k: string): string => (k === 'u32' ? 'Uint32Array' : k === 'bool' ? 'Uint8Array' : 'Float64Array');
   for (const f of p.fns) {
     if (f.tailRecursive) {
@@ -142,15 +160,22 @@ export function emitTs(p: Program, module: string | null = null): string {
             };\n`
           : '';
       const tco: TcoCtx = { name: f.name, params: tcoParams };
-      o += `\nexport function ${id(f.name)}(${f.params.map((x) => `${x.name}: ${tsTy(x.ty)}`).join(', ')}): ${tsTy(f.ret)} {\n${accDecl}  tail: for (;;) {\n${tsStmt(f.body, '    ', tco)}  }\n}\n`;
+      const inner = `${accDecl}  tail: for (;;) {\n${tsStmt(f.body, '    ', tco)}  }\n`;
+      o += `\nexport function ${id(f.name)}(${fmtTsParams(f.params, inner)}): ${tsTy(f.ret)} {\n${inner}}\n`;
     } else if (f.trmc === true && f.ret.k === 'list') {
       const elTy = tsTy(f.ret.el);
       const tco: TcoCtx = { name: f.name, params: f.params, trmcElTy: elTy };
       const trmcDecls = `  let __trmc_head: List<${elTy}> = NIL;\n  let __trmc_last: { $: "Con"; head: ${elTy}; tail: List<${elTy}> } | null = null;\n`;
-      o += `\nexport function ${id(f.name)}(${f.params.map((x) => `${x.name}: ${tsTy(x.ty)}`).join(', ')}): ${tsTy(f.ret)} {\n${trmcDecls}  tail: for (;;) {\n${tsStmt(f.body, '    ', tco)}  }\n}\n`;
+      const inner = `${trmcDecls}  tail: for (;;) {\n${tsStmt(f.body, '    ', tco)}  }\n`;
+      o += `\nexport function ${id(f.name)}(${fmtTsParams(f.params, inner)}): ${tsTy(f.ret)} {\n${inner}}\n`;
     } else if (f.recordTrmc !== undefined) {
       const retTs = tsTy(f.ret);
-      const tco: TcoCtx = { name: f.name, params: f.params, recordTrmc: f.recordTrmc, recordRetTy: retTs };
+      const tco: TcoCtx = {
+        name: f.name,
+        params: f.params,
+        recordTrmc: f.recordTrmc,
+        recordRetTy: retTs,
+      };
       const trmcDecls = [
         ...f.recordTrmc.listFields.map((lf) => {
           const elTy = tsTy(lf.elTy);
@@ -158,13 +183,20 @@ export function emitTs(p: Program, module: string | null = null): string {
         }),
         ...f.recordTrmc.addFields.map((af) => `  let __trmc_a_${af.idx}: number = 0;\n`),
       ].join('');
-      o += `\nexport function ${id(f.name)}(${f.params.map((x) => `${x.name}: ${tsTy(x.ty)}`).join(', ')}): ${retTs} {\n${trmcDecls}  tail: for (;;) {\n${tsStmt(f.body, '    ', tco)}  }\n}\n`;
+      const inner = `${trmcDecls}  tail: for (;;) {\n${tsStmt(f.body, '    ', tco)}  }\n`;
+      o += `\nexport function ${id(f.name)}(${fmtTsParams(f.params, inner)}): ${retTs} {\n${inner}}\n`;
     } else if (f.optionTrmc !== undefined) {
       const elTy = tsTy(f.optionTrmc.elTy);
       const retTs = tsTy(f.ret);
-      const tco: TcoCtx = { name: f.name, params: f.params, optionTrmc: f.optionTrmc, recordRetTy: retTs };
+      const tco: TcoCtx = {
+        name: f.name,
+        params: f.params,
+        optionTrmc: f.optionTrmc,
+        recordRetTy: retTs,
+      };
       const trmcDecls = `  let __trmc_head: List<${elTy}> = NIL;\n  let __trmc_last: { $: "Con"; head: ${elTy}; tail: List<${elTy}> } | null = null;\n`;
-      o += `\nexport function ${id(f.name)}(${f.params.map((x) => `${x.name}: ${tsTy(x.ty)}`).join(', ')}): ${retTs} {\n${trmcDecls}  tail: for (;;) {\n${tsStmt(f.body, '    ', tco)}  }\n}\n`;
+      const inner = `${trmcDecls}  tail: for (;;) {\n${tsStmt(f.body, '    ', tco)}  }\n`;
+      o += `\nexport function ${id(f.name)}(${fmtTsParams(f.params, inner)}): ${retTs} {\n${inner}}\n`;
     } else if (f.rightFold !== undefined) {
       const retTs = tsTy(f.ret);
       const scalarRfPrefix = resolveScalarRfPrefix(f);
@@ -186,16 +218,24 @@ export function emitTs(p: Program, module: string | null = null): string {
           recordRetTy: retTs,
           rfScalarPrefix: prefix,
         };
-        o += `\n${modBufs}export function ${id(f.name)}(${f.params.map((x) => `${x.name}: ${tsTy(x.ty)}`).join(', ')}): ${retTs} {\n${locBufs}  let __rf_sp: number = 0;\n  tail: for (;;) {\n${tsStmt(f.body, '    ', tco)}  }\n}\n`;
+        const inner = `${locBufs}  let __rf_sp: number = 0;\n  tail: for (;;) {\n${tsStmt(f.body, '    ', tco)}  }\n`;
+        o += `\n${modBufs}export function ${id(f.name)}(${fmtTsParams(f.params, inner)}): ${retTs} {\n${inner}}\n`;
       } else {
         const rfTyName = `__Rf_${id(f.name)}`;
         const rfFields = f.rightFold.captured.map((c, i) => `readonly a${i}: ${tsTy(c.ty)}; `).join('');
         const rfTypeDecl = `type ${rfTyName} = { ${rfFields}readonly prev: ${rfTyName} | null };\n`;
-        const tco: TcoCtx = { name: f.name, params: f.params, rightFold: f.rightFold, recordRetTy: retTs };
-        o += `\n${rfTypeDecl}export function ${id(f.name)}(${f.params.map((x) => `${x.name}: ${tsTy(x.ty)}`).join(', ')}): ${retTs} {\n  let __rf_top: ${rfTyName} | null = null;\n  tail: for (;;) {\n${tsStmt(f.body, '    ', tco)}  }\n}\n`;
+        const tco: TcoCtx = {
+          name: f.name,
+          params: f.params,
+          rightFold: f.rightFold,
+          recordRetTy: retTs,
+        };
+        const inner = `  let __rf_top: ${rfTyName} | null = null;\n  tail: for (;;) {\n${tsStmt(f.body, '    ', tco)}  }\n`;
+        o += `\n${rfTypeDecl}export function ${id(f.name)}(${fmtTsParams(f.params, inner)}): ${retTs} {\n${inner}}\n`;
       }
     } else {
-      o += `\nexport function ${id(f.name)}(${f.params.map((x) => `${x.name}: ${tsTy(x.ty)}`).join(', ')}): ${tsTy(f.ret)} {\n${tsStmt(f.body, '  ', null)}}\n`;
+      const inner = tsStmt(f.body, '  ', null);
+      o += `\nexport function ${id(f.name)}(${fmtTsParams(f.params, inner)}): ${tsTy(f.ret)} {\n${inner}}\n`;
     }
   }
   const fnByName = new Map(p.fns.map((f) => [f.name, f]));
@@ -245,23 +285,25 @@ export function emitTs(p: Program, module: string | null = null): string {
       lawA = rep(lawA);
       lawB = rep(lawB);
     }
-    const sigParams = l.params.map((x) => `${x.name}: ${tsTy(x.ty)}`).join(', ');
     const cseCode = cseDecls.join('');
     const aCode = tsExpr(lawA);
     const bCode = tsExpr(lawB);
-    o += `\nexport function law_${id(l.name)}(${sigParams}): [boolean, string] {\n`;
+    let lawInner = '';
     for (const h of l.hyps) {
-      o += `  if (!(${tsEqExpr(h.ty, tsExpr(h.a), tsExpr(h.b))})) return [true, "vacuous"];\n`;
+      lawInner += `  if (!(${tsEqExpr(h.ty, tsExpr(h.a), tsExpr(h.b))})) return [true, "vacuous"];\n`;
     }
-    o += cseCode;
-    o += `  const __la: ${tsTy(l.ty)} = ${aCode};\n  return [${tsEqExpr(l.ty, '__la', bCode)}, show_${tyName(l.ty)}(__la)];\n}\n`;
+    lawInner += cseCode;
+    lawInner += `  const __la: ${tsTy(l.ty)} = ${aCode};\n  return [${tsEqExpr(l.ty, '__la', bCode)}, show_${tyName(l.ty)}(__la)];\n`;
+    const sigParams = fmtTsParams(l.params, lawInner);
+    o += `\nexport function law_${id(l.name)}(${sigParams}): [boolean, string] {\n${lawInner}}\n`;
     if (module !== null) {
-      o += `function __eval_${id(l.name)}(${sigParams}): 0 | 1 | 2 {\n`;
+      let evalInner = '';
       for (const h of l.hyps) {
-        o += `  if (!(${tsEqExpr(h.ty, tsExpr(h.a), tsExpr(h.b))})) return 2;\n`;
+        evalInner += `  if (!(${tsEqExpr(h.ty, tsExpr(h.a), tsExpr(h.b))})) return 2;\n`;
       }
-      o += cseCode;
-      o += `  return (${tsEqExpr(l.ty, aCode, bCode)}) ? 1 : 0;\n}\n`;
+      evalInner += cseCode;
+      evalInner += `  return (${tsEqExpr(l.ty, aCode, bCode)}) ? 1 : 0;\n`;
+      o += `function __eval_${id(l.name)}(${fmtTsParams(l.params, evalInner)}): 0 | 1 | 2 {\n${evalInner}}\n`;
     }
   }
   const buildSingletons = (): string => {

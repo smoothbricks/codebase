@@ -9,7 +9,24 @@ import {
   type StsNatRepr,
   stsTy,
 } from '../../../../phases/sts-analysis.js';
+import { maxPathU32Coercions } from '../../emit-stmt/match-adt.js';
 import type { StsPreparedModule } from '../reachability.js';
+
+export function normalizeLoopU32Params(
+  f: Fn,
+  prep: StsPreparedModule,
+): { readonly initLines: string; readonly knownVars: Set<string> } {
+  let initLines = '';
+  const knownVars = new Set<string>();
+  for (const param of f.params) {
+    const isU32Param = param.ty.k === 'u32' || (param.ty.k === 'nat' && prep.natRepr === 'u32');
+    if (isU32Param && maxPathU32Coercions(f.body, param.name, prep.natRepr, prep.condRules) >= 1) {
+      initLines += `  ${param.name} = ${param.name} >>> 0;\n`;
+      knownVars.add(param.name);
+    }
+  }
+  return { initLines, knownVars };
+}
 
 export function stsScalarBitWidth(maxBound: number): number {
   if (!Number.isSafeInteger(maxBound) || maxBound <= 0) return 0;
@@ -120,6 +137,7 @@ export function computeNonEmptyListReturnFns(prep: StsPreparedModule): ReadonlyS
           : varMinBounds;
       return stmtAllNonEmpty(s.body, f, nextNE, nextMin, varMaxBounds);
     }
+    if (s.k === 'unreachable') return true;
     const isListMatch =
       s.dflt === null &&
       s.arms.length === 2 &&

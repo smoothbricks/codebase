@@ -1,6 +1,6 @@
 // Path-sensitive lower-bound (NonZero) & transitive relational (a >= b) analysis for STS/TS.
 import { type Expr, MAX_SAFE_NAT, type Rel } from '../../ir.js';
-import type { StsCondInlineRule, StsConstReplicateRule, StsEmitCtx, StsNatRepr } from '../types-and-helpers.js';
+import type { StsCondInlineRule, StsConstReplicateRule, StsNatRepr } from '../types-and-helpers.js';
 import {
   expandStsInlineCall,
   flipStsRel,
@@ -224,8 +224,16 @@ export function stsNatMinBound(e: Expr, env: StsLowerBoundEnv): number {
         const fMinMap = refineStsMinBoundsForCond(exp.cond, false, env);
         const tMaxMap = refineStsBoundsForCond(exp.cond, true, env.varMaxBounds, env.condRules, env.fnReturnMaxBounds);
         const fMaxMap = refineStsBoundsForCond(exp.cond, false, env.varMaxBounds, env.condRules, env.fnReturnMaxBounds);
-        const tVal = stsNatMinBound(exp.trueExpr, { ...env, varMinBounds: tMinMap, varMaxBounds: tMaxMap });
-        const fVal = stsNatMinBound(exp.falseExpr, { ...env, varMinBounds: fMinMap, varMaxBounds: fMaxMap });
+        const tVal = stsNatMinBound(exp.trueExpr, {
+          ...env,
+          varMinBounds: tMinMap,
+          varMaxBounds: tMaxMap,
+        });
+        const fVal = stsNatMinBound(exp.falseExpr, {
+          ...env,
+          varMinBounds: fMinMap,
+          varMaxBounds: fMaxMap,
+        });
         return Math.min(tVal, fVal);
       }
       return env.fnReturnMinBounds?.get(e.f) ?? 0;
@@ -262,12 +270,20 @@ export function refineStsMinBoundsForCond(
     if (whenTrue && exp.falseExpr.k === 'bool' && !exp.falseExpr.v) {
       const b1 = refineStsMinBoundsForCond(exp.cond, true, env);
       const m1 = refineStsBoundsForCond(exp.cond, true, env.varMaxBounds, env.condRules, env.fnReturnMaxBounds);
-      return refineStsMinBoundsForCond(exp.trueExpr, true, { ...env, varMinBounds: b1, varMaxBounds: m1 });
+      return refineStsMinBoundsForCond(exp.trueExpr, true, {
+        ...env,
+        varMinBounds: b1,
+        varMaxBounds: m1,
+      });
     }
     if (!whenTrue && exp.trueExpr.k === 'bool' && exp.trueExpr.v) {
       const b1 = refineStsMinBoundsForCond(exp.cond, false, env);
       const m1 = refineStsBoundsForCond(exp.cond, false, env.varMaxBounds, env.condRules, env.fnReturnMaxBounds);
-      return refineStsMinBoundsForCond(exp.falseExpr, false, { ...env, varMinBounds: b1, varMaxBounds: m1 });
+      return refineStsMinBoundsForCond(exp.falseExpr, false, {
+        ...env,
+        varMinBounds: b1,
+        varMaxBounds: m1,
+      });
     }
     return env.varMinBounds;
   }

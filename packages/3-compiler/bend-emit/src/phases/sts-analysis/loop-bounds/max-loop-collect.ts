@@ -1,6 +1,6 @@
 // Acyclic list-spine trip bounds and unexported countdown-fuel loop conservation bounds for STS/TS.
-import type { Acyclic, CheckFree } from '@smoothbricks/aspects';
-import { children, type Expr, type Fn, MAX_SAFE_NAT, type Param, type Stmt } from '../../ir.js';
+import type { Acyclic } from '@smoothbricks/aspects';
+import { children, type Expr, type Fn, MAX_SAFE_NAT, type Stmt } from '../../ir.js';
 import { initialFnVarBounds } from '../nothrow-and-hoist.js';
 import {
   expandStsInlineCall,
@@ -86,7 +86,13 @@ export function collectSelfTailCalls(
         return;
       case 'ret':
         if (s.e.k === 'call' && s.e.f === f.name) {
-          sites.push({ args: s.e.args, listTailOf, natPredOf, varBounds, letEnv });
+          sites.push({
+            args: s.e.args,
+            listTailOf,
+            natPredOf,
+            varBounds,
+            letEnv,
+          });
         }
         return;
       case 'let': {

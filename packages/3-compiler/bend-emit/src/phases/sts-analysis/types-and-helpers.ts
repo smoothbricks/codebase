@@ -1,7 +1,17 @@
 // Scoped TypeScript (STS) & proven-kernel TS emit context types and checked runtime helpers.
 import type { Acyclic, CheckFree } from '@smoothbricks/aspects';
 import type { AdtTagPredRule, NullaryAdtEqRule } from '../interproc-superopt.js';
-import { type Expr, type NatBinOp, type NatUnOp, type Param, rtId, type Ty, tyName, type U32Op } from '../ir.js';
+import {
+  type AdtCtorFacts,
+  type Expr,
+  type NatBinOp,
+  type NatUnOp,
+  type Param,
+  rtId,
+  type Ty,
+  tyName,
+  type U32Op,
+} from '../ir.js';
 import type { StsGePairs } from './range-bounds/ge-relations.js';
 
 export type StsNatRepr = 'u32' | 'u64' | 'f64';
@@ -34,7 +44,11 @@ export interface StsUsedHelpers {
   usesMaxSafeNat: boolean;
   readonly zeroCtorSingletons?: Map<
     string,
-    { readonly constName: string; readonly adtName: string; readonly ctorName: string }
+    {
+      readonly constName: string;
+      readonly adtName: string;
+      readonly ctorName: string;
+    }
   >;
   readonly constListSingletons?: Map<string, { readonly constName: string; readonly elTy: Ty; readonly rhs: string }>;
 }
@@ -64,6 +78,7 @@ export interface StsEmitCtx {
   readonly varMinBounds?: ReadonlyMap<string, number>;
   readonly varGeVars?: StsGePairs;
   readonly nonEmptyListVars?: ReadonlySet<string>;
+  readonly possibleAdtCtors?: AdtCtorFacts;
   readonly nonEmptyListPosFns?: ReadonlySet<string>;
   readonly exactListLenFns?: ReadonlySet<string>;
   readonly constReplicateRules?: ReadonlyMap<string, StsConstReplicateRule>;
@@ -151,7 +166,8 @@ export function stsNatHelpers(
   isSts: boolean,
   useSteady = false,
 ): CheckFree<string> {
-  const cf = isSts ? '/** @checkfree */\n' : '';
+  const cf = isSts ? (useSteady ? '/** @checkfree @establish */\n' : '/** @checkfree */\n') : '';
+  const est = isSts && useSteady ? '/** @establish */\n' : '';
   const u32T = isSts ? 'UInt32' : 'number';
   const i32Decl = isSts ? ': Int32' : '';
   const ret = (t: string): string =>
@@ -221,21 +237,21 @@ export function stsNatHelpers(
   }
   const rN = ret('number');
   if (ops.has('add') || ops.has('double'))
-    o += `function ${rtId('nat_add')}(a: number, b: number): number { const s = a + b; if (!(s < 281474976710656)) throw new Error("Nat past 2^48"); return s; }\n`;
+    o += `${est}function ${rtId('nat_add')}(a: number, b: number): number { const s = a + b; if (!(s < 281474976710656)) throw new Error("Nat past 2^48"); return s; }\n`;
   if (ops.has('double'))
-    o += `function ${rtId('nat_double')}(a: number): number { return ${rtId('nat_add')}(a, a); }\n`;
+    o += `${est}function ${rtId('nat_double')}(a: number): number { return ${rtId('nat_add')}(a, a); }\n`;
   if (ops.has('tri'))
-    o += `function ${rtId('nat_tri')}(a: number): number { if (a > 23726566) throw new Error("Nat past 2^48"); return a <= 1 ? 0 : (a * (a - 1)) / 2; }\n`;
+    o += `${est}function ${rtId('nat_tri')}(a: number): number { if (a > 23726566) throw new Error("Nat past 2^48"); return a <= 1 ? 0 : (a * (a - 1)) / 2; }\n`;
   if (ops.has('sum_sq'))
-    o += `function ${rtId('nat_sum_sq')}(a: number): number { if (a > 94519) throw new Error("Nat past 2^48"); if (a <= 1) return 0; const p = (a & 1) === 0 ? (a / 2) * (a - 1) : a * ((a - 1) / 2); const q = 2 * a - 1; return p % 3 === 0 ? (p / 3) * q : p * (q / 3); }\n`;
+    o += `${est}function ${rtId('nat_sum_sq')}(a: number): number { if (a > 94519) throw new Error("Nat past 2^48"); if (a <= 1) return 0; const p = (a & 1) === 0 ? (a / 2) * (a - 1) : a * ((a - 1) / 2); const q = 2 * a - 1; return p % 3 === 0 ? (p / 3) * q : p * (q / 3); }\n`;
   if (ops.has('tetra'))
-    o += `function ${rtId('nat_tetra')}(a: number): number { if (a > 119086) throw new Error("Nat past 2^48"); if (a <= 1) return 0; const p = (a & 1) === 0 ? (a / 2) * (a - 1) : a * ((a - 1) / 2); const q = a + 1; return p % 3 === 0 ? (p / 3) * q : p * (q / 3); }\n`;
+    o += `${est}function ${rtId('nat_tetra')}(a: number): number { if (a > 119086) throw new Error("Nat past 2^48"); if (a <= 1) return 0; const p = (a & 1) === 0 ? (a / 2) * (a - 1) : a * ((a - 1) / 2); const q = a + 1; return p % 3 === 0 ? (p / 3) * q : p * (q / 3); }\n`;
   if (ops.has('prefix_xor'))
     o += `${cf}function ${rtId('nat_prefix_xor')}(a: number): ${rN} { if (a <= 0) return 0; const r = a % 4; return r === 0 ? 0 : r === 1 ? a - 1 : r === 2 ? 1 : a; }\n`;
   if (ops.has('sub'))
     o += `${cf}function ${rtId('nat_sub')}(a: number, b: number): ${rN} { return a > b ? a - b : 0; }\n`;
   if (ops.has('mul'))
-    o += `function ${rtId('nat_mul')}(a: number, b: number): number { const p = a * b; if (!(p < 281474976710656)) throw new Error("Nat past 2^48"); return p; }\n`;
+    o += `${est}function ${rtId('nat_mul')}(a: number, b: number): number { const p = a * b; if (!(p < 281474976710656)) throw new Error("Nat past 2^48"); return p; }\n`;
   if (ops.has('div'))
     o += `${cf}function ${rtId('nat_div')}(a: number, b: number): ${rN} { return b === 0 ? 0 : Math.floor(a / b); }\n`;
   if (ops.has('mod'))
@@ -249,13 +265,13 @@ export function stsNatHelpers(
   if (ops.has('bit_xor'))
     o += `${cf}function ${rtId('nat_bit_xor')}(a: number, b: number): ${rN} { const aLo = a % 16777216; const bLo = b % 16777216; const aHi = Math.floor(a / 16777216); const bHi = Math.floor(b / 16777216); return (((aHi ^ bHi) >>> 0) * 16777216) + ((aLo ^ bLo) >>> 0); }\n`;
   if (ops.has('shl'))
-    o += `function ${rtId('nat_shl')}(a: number, b: number): number { if (a === 0) return 0; if (b >= 48) throw new Error("Nat past 2^48"); const r = a * (2 ** b); if (!(r < 281474976710656)) throw new Error("Nat past 2^48"); return r; }\n`;
+    o += `${est}function ${rtId('nat_shl')}(a: number, b: number): number { if (a === 0) return 0; if (b >= 48) throw new Error("Nat past 2^48"); const r = a * (2 ** b); if (!(r < 281474976710656)) throw new Error("Nat past 2^48"); return r; }\n`;
   if (ops.has('shr'))
     o += `${cf}function ${rtId('nat_shr')}(a: number, b: number): ${rN} { return b >= 48 ? 0 : Math.floor(a / (2 ** b)); }\n`;
   if (ops.has('pow'))
-    o += `function ${rtId('nat_pow')}(a: number, b: number): number { if (b === 0 || a === 1) return 1; if (a === 0) return 0; if (b > 47) throw new Error("Nat past 2^48"); let res = 1; let base = a; let exp = b; for (;;) { if ((exp & 1) !== 0) { res *= base; if (!(res < 281474976710656)) throw new Error("Nat past 2^48"); } exp = Math.floor(exp / 2); if (exp === 0) return res; base *= base; if (!(base < 281474976710656)) throw new Error("Nat past 2^48"); } }\n`;
+    o += `${est}function ${rtId('nat_pow')}(a: number, b: number): number { if (b === 0 || a === 1) return 1; if (a === 0) return 0; if (b > 47) throw new Error("Nat past 2^48"); let res = 1; let base = a; let exp = b; for (;;) { if ((exp & 1) !== 0) { res *= base; if (!(res < 281474976710656)) throw new Error("Nat past 2^48"); } exp = Math.floor(exp / 2); if (exp === 0) return res; base *= base; if (!(base < 281474976710656)) throw new Error("Nat past 2^48"); } }\n`;
   if (ops.has('geom'))
-    o += `function ${rtId('nat_geom')}(a: number, b: number): number { if (b === 0) return 0; if (a === 0) return 1; if (a === 1) return b; if (b > 48) throw new Error("Nat past 2^48"); if (a === 2) return (2 ** b) - 1; let s = 1; for (let i = 1; i < b; i++) { s = s * a + 1; if (!(s < 281474976710656)) throw new Error("Nat past 2^48"); } return s; }\n`;
+    o += `${est}function ${rtId('nat_geom')}(a: number, b: number): number { if (b === 0) return 0; if (a === 0) return 1; if (a === 1) return b; if (b > 48) throw new Error("Nat past 2^48"); if (a === 2) return (2 ** b) - 1; let s = 1; for (let i = 1; i < b; i++) { s = s * a + 1; if (!(s < 281474976710656)) throw new Error("Nat past 2^48"); } return s; }\n`;
   if (ops.has('popcount'))
     o += `${cf}function ${rtId('nat_pop24')}(v: number): ${rN} { let x = v >>> 0; x = (x - ((x >>> 1) & 0x55555555)) >>> 0; x = ((x & 0x33333333) + ((x >>> 2) & 0x33333333)) >>> 0; return (Math.imul(((x + (x >>> 4)) & 0x0f0f0f0f) >>> 0, 0x01010101) >>> 24); }\n${cf}function ${rtId('nat_popcount')}(a: number): ${rN} { return ${rtId('nat_pop24')}(a % 16777216) + ${rtId('nat_pop24')}(Math.floor(a / 16777216)); }\n`;
   if (ops.has('ctz_z0'))
@@ -273,11 +289,16 @@ export function stsNatHelpers(
 export function stsU32Helpers(
   ops: ReadonlySet<U32Op>,
   natRepr: StsNatRepr,
-  usedDivMod: { readonly div: boolean; readonly divNz: boolean; readonly mod: boolean; readonly modNz: boolean },
+  usedDivMod: {
+    readonly div: boolean;
+    readonly divNz: boolean;
+    readonly mod: boolean;
+    readonly modNz: boolean;
+  },
   isSts: boolean,
   useSteady = false,
 ): CheckFree<string> {
-  const cf = isSts ? '/** @checkfree */\n' : '';
+  const cf = isSts ? (useSteady ? '/** @checkfree @establish */\n' : '/** @checkfree */\n') : '';
   const u32T = isSts ? 'UInt32' : 'number';
   const nzU32T = isSts ? 'UInt32 & NonZero' : 'number';
   const natTy = natRepr === 'u32' ? u32T : 'number';

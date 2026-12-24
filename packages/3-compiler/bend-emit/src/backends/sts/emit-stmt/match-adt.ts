@@ -1,11 +1,15 @@
 import type { Acyclic, CheckFree } from '@smoothbricks/aspects';
-// ADT and List pattern-match emission with O(1) shape-tag `in` narrowing and bound-site UInt32 coercion.
+// ADT and List pattern-match emission with O(1) shape-tag `in` narrowing, path-sensitive constructor pruning, and bound-site UInt32 coercion.
 import { adtCtors } from '../../../phases/frontend.js';
 import {
   analyzeAdtMatchCollapse,
   type Arm,
   children,
   type Expr,
+  filterPossibleCtors,
+  killAdtFactVars,
+  narrowAdtFactExclude,
+  narrowAdtFactOnly,
   refuse,
   type Stmt,
   stmtReadsVar,
@@ -48,14 +52,6 @@ function pickUniqueCtorField(primary: CtorShapeDesc, secondary: CtorShapeDesc): 
   return null;
 }
 
-/**
- * Computes the maximum number of UInt32 (`>>> 0`) coercions that `varName` would undergo along
- * any single execution path through `s` if not pre-coerced.
- * - For non-loop destructured bindings, hoisting `>>> 0` is strictly profitable when `maxPathCoercions >= 2`
- *   (avoiding eager coercion on branches that merely forward `varName` untouched!).
- * - For loop parameters, hoisting `param = param >>> 0` before `tail: for (;;)` is profitable whenever
- *   `maxPathCoercions >= 1` (hoisting N in-loop coercions out to 1 entry coercion).
- */
 export function maxPathU32Coercions(
   s: Stmt,
   varName: string,
@@ -171,33 +167,62 @@ export function stsEmitAdtOrListMatch(
   if (t.k === 'adt') {
     const nullaryMap = ctx.nullaryAdts.get(tyName(t));
     if (nullaryMap !== undefined) {
-      const ctors = adtCtors(t);
+      const ctors = filterPossibleCtors(s.scrut, adtCtors(t), ctx.possibleAdtCtors);
+      if (ctors.length === 0) return `${ind}throw new Error("unreachable");\n`;
+      if (ctors.length === 1 && ctors[0] !== undefined) {
+        const cOnly = ctors[0];
+        return emitArmBody(armMap.get(cOnly.name), ind, {
+          ...ctx,
+          possibleAdtCtors: narrowAdtFactOnly(ctx.possibleAdtCtors, s.scrut, cOnly.name),
+        });
+      }
       const collapse = analyzeAdtMatchCollapse(s, ctors);
+      if (collapse !== null && collapse.explicitCtors.length === 0) {
+        return emitStmt(collapse.majorityStmt, ind, tco, ctx);
+      }
       let out = `${ind}switch (${scrutExpr}) {\n`;
       if (collapse !== null) {
         for (const c of collapse.explicitCtors) {
           const tag = nullaryMap.get(c.name) ?? 0;
-          out += `${ind}  case ${tag}: {\n${emitArmBody(armMap.get(c.name), `${ind}    `, ctx)}${ind}  }\n`;
+          const armCtx: StsEmitCtx = {
+            ...ctx,
+            possibleAdtCtors: narrowAdtFactOnly(ctx.possibleAdtCtors, s.scrut, c.name),
+          };
+          out += `${ind}  case ${tag}: {\n${emitArmBody(armMap.get(c.name), `${ind}    `, armCtx)}${ind}  }\n`;
         }
-        out += `${ind}  default: {\n${emitStmt(collapse.majorityStmt, `${ind}    `, tco, ctx)}${ind}  }\n`;
+        const dfltCtx: StsEmitCtx = {
+          ...ctx,
+          possibleAdtCtors: narrowAdtFactExclude(
+            ctx.possibleAdtCtors,
+            s.scrut,
+            ctors.map((c) => c.name),
+            new Set(collapse.explicitCtors.map((c) => c.name)),
+          ),
+        };
+        out += `${ind}  default: {\n${emitStmt(collapse.majorityStmt, `${ind}    `, tco, dfltCtx)}${ind}  }\n`;
         return `${out}${ind}}\n`;
       }
       ctors.forEach((c, ci) => {
         const tag = nullaryMap.get(c.name) ?? 0;
         const label = ci === ctors.length - 1 ? 'default' : `case ${tag}`;
-        out += `${ind}  ${label}: {\n${emitArmBody(armMap.get(c.name), `${ind}    `, ctx)}${ind}  }\n`;
+        const armCtx: StsEmitCtx = {
+          ...ctx,
+          possibleAdtCtors: narrowAdtFactOnly(ctx.possibleAdtCtors, s.scrut, c.name),
+        };
+        out += `${ind}  ${label}: {\n${emitArmBody(armMap.get(c.name), `${ind}    `, armCtx)}${ind}  }\n`;
       });
       return `${out}${ind}}\n`;
     }
   }
 
-  const ctors: readonly CtorShapeDesc[] =
+  const allCtors: readonly CtorShapeDesc[] =
     t.k === 'adt'
       ? adtCtors(t)
       : [
           { name: 'Nil', fields: [] },
           { name: 'Con', fields: [{ name: 'head' }, { name: 'tail' }] },
         ];
+  const ctors = t.k === 'adt' ? filterPossibleCtors(s.scrut, allCtors, ctx.possibleAdtCtors) : allCtors;
 
   const emitCtorDestructuredArm = (c: CtorShapeDesc, a: Arm | undefined, armInd: string): string => {
     const coercedBinds = new Set<string>();
@@ -214,6 +239,7 @@ export function stsEmitAdtOrListMatch(
     let armGe = ctx.varGeVars;
     let armNe =
       t.k === 'list' && c.name === 'Con' ? new Set([...(ctx.nonEmptyListVars ?? []), s.scrut]) : ctx.nonEmptyListVars;
+    let armFacts = t.k === 'adt' ? narrowAdtFactOnly(ctx.possibleAdtCtors, s.scrut, c.name) : ctx.possibleAdtCtors;
     if (a !== undefined && a.binds.length > 0) {
       const nextMax = new Map(armMax);
       const nextMin = new Map(armMin ?? []);
@@ -225,6 +251,10 @@ export function stsEmitAdtOrListMatch(
         nextNe.delete(b.n);
         armGe = killVarInStsGePairs(armGe, b.n);
       }
+      armFacts = killAdtFactVars(
+        armFacts,
+        a.binds.map((b) => b.n),
+      );
       armMax = nextMax;
       armMin = nextMin;
       armNe = nextNe;
@@ -236,6 +266,7 @@ export function stsEmitAdtOrListMatch(
       varMinBounds: armMin,
       varGeVars: armGe,
       nonEmptyListVars: armNe,
+      possibleAdtCtors: armFacts,
     };
     const bodyCode = emitArmBody(a, armInd, armCtx);
     let bindsOut = '';
@@ -249,6 +280,7 @@ export function stsEmitAdtOrListMatch(
     return `${bindsOut}${bodyCode}`;
   };
 
+  if (ctors.length === 0) return `${ind}throw new Error("unreachable");\n`;
   const [onlyCtor] = ctors;
   if (ctors.length === 1 && onlyCtor !== undefined) {
     return emitCtorDestructuredArm(onlyCtor, armMap.get(onlyCtor.name), ind);
@@ -275,6 +307,9 @@ export function stsEmitAdtOrListMatch(
   }
 
   const collapse = t.k === 'adt' ? analyzeAdtMatchCollapse(s, ctors) : null;
+  if (collapse !== null && collapse.explicitCtors.length === 0) {
+    return emitStmt(collapse.majorityStmt, ind, tco, ctx);
+  }
   const needKeepForCollapse =
     ctx.isSts && ctors.length >= 3 && collapse !== null && stmtReadsVar(collapse.majorityStmt, s.scrut);
   const needKeepForDflt =
@@ -283,7 +318,7 @@ export function stsEmitAdtOrListMatch(
     dfltStmt = renameFreeVarStmt(s.dflt, s.scrut, keepVar, t);
   }
   const iterCtors = collapse !== null ? collapse.explicitCtors : ctors;
-  const useFinalDefault = ctx.isSts && collapse === null && isExhaustive && iterCtors.length >= 2;
+  const useFinalDefault = collapse === null && iterCtors.length >= 2;
   let out = needKeepForCollapse || needKeepForDflt ? `${ind}const ${keepVar}: ${stsTy(t, ctx)} = ${scrutExpr};\n` : '';
   out += `${ind}switch (${scrutExpr}.$) {\n`;
   iterCtors.forEach((c, ci) => {
@@ -297,7 +332,18 @@ export function stsEmitAdtOrListMatch(
     const majStmt = needKeepForCollapse
       ? renameFreeVarStmt(collapse.majorityStmt, s.scrut, keepVar, t)
       : collapse.majorityStmt;
-    out += `${ind}  default: {\n${emitStmt(majStmt, `${ind}    `, tco, ctx)}${ind}  }\n`;
+    const dfltCtx: StsEmitCtx = needKeepForCollapse
+      ? ctx
+      : {
+          ...ctx,
+          possibleAdtCtors: narrowAdtFactExclude(
+            ctx.possibleAdtCtors,
+            s.scrut,
+            ctors.map((c) => c.name),
+            new Set(collapse.explicitCtors.map((c) => c.name)),
+          ),
+        };
+    out += `${ind}  default: {\n${emitStmt(majStmt, `${ind}    `, tco, dfltCtx)}${ind}  }\n`;
   }
   return `${out}${ind}}\n`;
 }

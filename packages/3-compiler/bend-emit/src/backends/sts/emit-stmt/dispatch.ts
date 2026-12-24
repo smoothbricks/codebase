@@ -2,7 +2,9 @@
 import {
   type Arm,
   type Expr,
+  killAdtFactVars,
   MAX_SAFE_NAT,
+  narrowAdtFactsForTagCond,
   NAT,
   refuse,
   type Stmt,
@@ -167,14 +169,26 @@ export function stsStmt(s: Stmt, ind: string, tco: TcoCtx | null, ctx: StsEmitCt
         if (isMin) {
           if (tN !== s.n)
             nextGeVars = refineStsGePairsForCond(
-              { k: 'cmp', op: '>=', ty: cmpTy, a: inlinedLet.trueExpr, b: selfVar },
+              {
+                k: 'cmp',
+                op: '>=',
+                ty: cmpTy,
+                a: inlinedLet.trueExpr,
+                b: selfVar,
+              },
               true,
               nextGeVars,
               ctx.condRules,
             );
           if (fN !== s.n)
             nextGeVars = refineStsGePairsForCond(
-              { k: 'cmp', op: '>=', ty: cmpTy, a: inlinedLet.falseExpr, b: selfVar },
+              {
+                k: 'cmp',
+                op: '>=',
+                ty: cmpTy,
+                a: inlinedLet.falseExpr,
+                b: selfVar,
+              },
               true,
               nextGeVars,
               ctx.condRules,
@@ -182,14 +196,26 @@ export function stsStmt(s: Stmt, ind: string, tco: TcoCtx | null, ctx: StsEmitCt
         } else if (isMax) {
           if (tN !== s.n)
             nextGeVars = refineStsGePairsForCond(
-              { k: 'cmp', op: '>=', ty: cmpTy, a: selfVar, b: inlinedLet.trueExpr },
+              {
+                k: 'cmp',
+                op: '>=',
+                ty: cmpTy,
+                a: selfVar,
+                b: inlinedLet.trueExpr,
+              },
               true,
               nextGeVars,
               ctx.condRules,
             );
           if (fN !== s.n)
             nextGeVars = refineStsGePairsForCond(
-              { k: 'cmp', op: '>=', ty: cmpTy, a: selfVar, b: inlinedLet.falseExpr },
+              {
+                k: 'cmp',
+                op: '>=',
+                ty: cmpTy,
+                a: selfVar,
+                b: inlinedLet.falseExpr,
+              },
               true,
               nextGeVars,
               ctx.condRules,
@@ -233,10 +259,14 @@ export function stsStmt(s: Stmt, ind: string, tco: TcoCtx | null, ctx: StsEmitCt
         if (cseInfo !== null && !cseInfo.deps.has(s.n)) {
           const targetVar = nextCopyMap.get(s.n) ?? s.n;
           if (!(tco?.params.some((p) => p.name === targetVar) === true)) {
-            nextCseMap.set(cseInfo.key, { varName: targetVar, deps: cseInfo.deps });
+            nextCseMap.set(cseInfo.key, {
+              varName: targetVar,
+              deps: cseInfo.deps,
+            });
           }
         }
       }
+      const nextAdtFacts = killAdtFactVars(ctx.possibleAdtCtors, [s.n]);
       const nextCtx: StsEmitCtx = {
         ...ctx,
         knownU32Vars: nextKnown,
@@ -244,6 +274,7 @@ export function stsStmt(s: Stmt, ind: string, tco: TcoCtx | null, ctx: StsEmitCt
         varMinBounds: nextMinBounds,
         varGeVars: nextGeVars,
         nonEmptyListVars: nextNonEmpty,
+        possibleAdtCtors: nextAdtFacts,
         varCopyMap: nextCopyMap,
         cseExprToVar: nextCseMap,
         letEnv: nextLetEnv,
@@ -260,12 +291,14 @@ export function stsStmt(s: Stmt, ind: string, tco: TcoCtx | null, ctx: StsEmitCt
             varMaxBounds: refineStsBoundsForCond(s.e, true, nextBounds, ctx.condRules, ctx.fnReturnMaxBounds),
             varMinBounds: refineStsMinBoundsForCond(s.e, true, nextLowerEnv),
             varGeVars: refineStsGePairsForCond(s.e, true, nextGeVars, ctx.condRules),
+            possibleAdtCtors: narrowAdtFactsForTagCond(s.e, true, nextAdtFacts, ctx.tagPredRules, ctx.nullaryAdts),
           };
           const fCtx: StsEmitCtx = {
             ...nextCtx,
             varMaxBounds: refineStsBoundsForCond(s.e, false, nextBounds, ctx.condRules, ctx.fnReturnMaxBounds),
             varMinBounds: refineStsMinBoundsForCond(s.e, false, nextLowerEnv),
             varGeVars: refineStsGePairsForCond(s.e, false, nextGeVars, ctx.condRules),
+            possibleAdtCtors: narrowAdtFactsForTagCond(s.e, false, nextAdtFacts, ctx.tagPredRules, ctx.nullaryAdts),
           };
           const staticCond = evalStaticStsCond(s.e, ctx);
           if (staticCond === true) return stsStmt(tArm, ind, tco, tCtx);
@@ -371,6 +404,13 @@ export function stsStmt(s: Stmt, ind: string, tco: TcoCtx | null, ctx: StsEmitCt
                 ),
                 varMinBounds: refineStsMinBoundsForCond(condExpr, true, lowerEnv),
                 varGeVars: refineStsGePairsForCond(condExpr, true, ctx.varGeVars, ctx.condRules),
+                possibleAdtCtors: narrowAdtFactsForTagCond(
+                  condExpr,
+                  true,
+                  ctx.possibleAdtCtors,
+                  ctx.tagPredRules,
+                  ctx.nullaryAdts,
+                ),
               }
             : ctx;
         const fCtx: StsEmitCtx =
@@ -386,6 +426,13 @@ export function stsStmt(s: Stmt, ind: string, tco: TcoCtx | null, ctx: StsEmitCt
                 ),
                 varMinBounds: refineStsMinBoundsForCond(condExpr, false, lowerEnv),
                 varGeVars: refineStsGePairsForCond(condExpr, false, ctx.varGeVars, ctx.condRules),
+                possibleAdtCtors: narrowAdtFactsForTagCond(
+                  condExpr,
+                  false,
+                  ctx.possibleAdtCtors,
+                  ctx.tagPredRules,
+                  ctx.nullaryAdts,
+                ),
               }
             : ctx;
         if (condExpr !== undefined) {

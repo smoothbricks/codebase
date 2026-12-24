@@ -1,6 +1,6 @@
 // Inductive loop-parameter lower-bound (NonZero) inference with countdown widening for STS/TS.
 import type { Acyclic, CheckFree } from '@smoothbricks/aspects';
-import { children, type Expr, type Fn, MAX_SAFE_NAT, type Stmt } from '../../ir.js';
+import { children, type Expr, type Fn, MAX_SAFE_NAT, type Stmt, type Ty } from '../../ir.js';
 import { initialFnVarBounds } from '../nothrow-and-hoist.js';
 import {
   expandStsInlineCall,
@@ -13,7 +13,7 @@ import {
   stsNatMaxBound,
   stsNatMinBound,
 } from '../range-bounds.js';
-import type { StsCondInlineRule, StsNatRepr } from '../types-and-helpers.js';
+import type { StsCondInlineRule, StsConstReplicateRule, StsNatRepr } from '../types-and-helpers.js';
 
 interface MinSelfSite extends Acyclic {
   readonly args: readonly Expr[];
@@ -36,6 +36,8 @@ export function computeStsLoopVarMinBounds(
   fnReturnMaxBounds: ReadonlyMap<string, number>,
   fnLoopVarMaxBounds: ReadonlyMap<string, ReadonlyMap<string, number>>,
   nonEmptyListPosFns: ReadonlySet<string>,
+  exactListLenFns?: ReadonlySet<string>,
+  constReplicateRules?: ReadonlyMap<string, StsConstReplicateRule>,
 ): CheckFree<Map<string, Map<string, number>>> {
   const fnMap = new Map(fns.map((f) => [f.name, f]));
   const extCallCounts = new Map<string, number>();
@@ -53,6 +55,8 @@ export function computeStsLoopVarMinBounds(
     fnReturnMaxBounds,
     nonEmptyListVars,
     nonEmptyListPosFns,
+    exactListLenFns,
+    constReplicateRules,
     natRepr,
   });
 
@@ -119,7 +123,12 @@ export function computeStsLoopVarMinBounds(
     if (s.k === 'ret') {
       if (owner.tailRecursive && s.e.k === 'call' && s.e.f === owner.name) {
         if (onSelfTail !== undefined) {
-          onSelfTail({ args: s.e.args, varMinBounds: varMin, varMaxBounds: varMax, nonEmptyListVars: nonEmpty });
+          onSelfTail({
+            args: s.e.args,
+            varMinBounds: varMin,
+            varMaxBounds: varMax,
+            nonEmptyListVars: nonEmpty,
+          });
         } else {
           for (const a of s.e.args) visitExtExpr(a, owner.name, varMin, varMax, nonEmpty);
         }

@@ -62,9 +62,10 @@ export function tsEqHelpers(p: Program, ex = ''): string {
       const payloadCtors = ctors.filter((c) => c.fields.length > 0);
       const hasNullary = payloadCtors.length < ctors.length;
       const arms = payloadCtors
-        .map((c) => {
+        .map((c, ci) => {
           const cmp = c.fields.map((f) => tsEqExpr(f.ty, `a.${f.name}`, `b.${f.name}`)).join(' && ');
-          return `    case "${c.name}": return b.$ === "${c.name}" && ${cmp};\n`;
+          const lbl = !hasNullary && ci === payloadCtors.length - 1 ? 'default' : `case "${c.name}"`;
+          return `    ${lbl}: return b.$ === "${c.name}" && ${cmp};\n`;
         })
         .join('');
       const dflt = hasNullary ? '    default: return a.$ === b.$;\n' : '';
@@ -131,6 +132,8 @@ const TS_FAST_RNG_CLASS = `class Rng {
 }`;
 
 export function tsGens(p: Program, ex: string): string {
+  const tys = genTys(p);
+  if (ex === '' && tys.length === 0 && p.laws.every((l) => l.params.length === 0)) return '';
   let o = `\n${ex}${TS_FAST_RNG_CLASS}\n`;
   const emitPickCtors = (
     adtName: string,
@@ -167,7 +170,7 @@ export function tsGens(p: Program, ex: string): string {
     return `${indent}switch (${idxExpr}) {\n${cases}${indent}}\n`;
   };
 
-  for (const t of genTys(p)) {
+  for (const t of tys) {
     const n = tyName(t);
     if (t.k === 'nat') o += `${ex}function gen_Nat(r: Rng, _m: number): number { return r.nextMod(3); }\n`;
     else if (t.k === 'u32') o += `${ex}function gen_U32(r: Rng, _m: number): number { return r.stepLo(); }\n`;
@@ -367,7 +370,12 @@ export function emitTsStandaloneMain(p: Program): string {
       m += `    { const [ok, v] = law_${id(l.name)}(${row.map((v) => tsExpr(valExpr(v))).join(', ')}); console.log(\`law ${l.name} ${i} \${ok} \${v}\${ok ? "" : " | args ${row.map(showVal).join(' ; ')}"}\`); if (!ok) { tested++; } else if (v === "vacuous") { pass++; vacuous++; } else { pass++; tested++; } }\n`;
     });
     m += `    console.log(\`summary ${l.name} \${pass}/${cs.length} tested=\${tested} vacuous=\${vacuous}\`);\n`;
-    m += `    const r = new Rng(${seedOf(li)}n);\n    let ppass = 0; let ptested = 0; let pvacuous = 0;\n    for (let i = 0; i < ${p.props}; i++) {\n${l.params.map((x) => `      const ${x.name} = gen_${tyName(x.ty)}(r, ${p.propLen});\n`).join('')}      const [ok, v] = law_${id(l.name)}(${l.params.map((x) => x.name).join(', ')});\n      console.log(\`prop ${l.name} \${i} \${ok} \${v}\${ok ? "" : " | args " + [${l.params.map((x) => `show_${tyName(x.ty)}(${x.name})`).join(', ')}].join(" ; ")}\`);\n      if (!ok) { ptested++; } else if (v === "vacuous") { ppass++; pvacuous++; } else { ppass++; ptested++; }\n    }\n    console.log(\`propsummary ${l.name} \${ppass}/${p.props} tested=\${ptested} vacuous=\${pvacuous}\`);\n`;
+    const rngDecl = l.params.length > 0 ? `    const r = new Rng(${seedOf(li)}n);\n` : '';
+    const failArgsExpr =
+      l.params.length > 0
+        ? `" | args " + [${l.params.map((x) => `show_${tyName(x.ty)}(${x.name})`).join(', ')}].join(" ; ")`
+        : `""`;
+    m += `${rngDecl}    let ppass = 0; let ptested = 0; let pvacuous = 0;\n    for (let i = 0; i < ${p.props}; i++) {\n${l.params.map((x) => `      const ${x.name} = gen_${tyName(x.ty)}(r, ${p.propLen});\n`).join('')}      const [ok, v] = law_${id(l.name)}(${l.params.map((x) => x.name).join(', ')});\n      console.log(\`prop ${l.name} \${i} \${ok} \${v}\${ok ? "" : ${failArgsExpr}}\`);\n      if (!ok) { ptested++; } else if (v === "vacuous") { ppass++; pvacuous++; } else { ppass++; ptested++; }\n    }\n    console.log(\`propsummary ${l.name} \${ppass}/${p.props} tested=\${ptested} vacuous=\${pvacuous}\`);\n`;
     m += `    const tot = ${cs.length + p.props}; const totTested = tested + ptested; const totVacuous = vacuous + pvacuous; const lawFailed = (${cs.length} - pass) + (${p.props} - ppass);\n    console.log(\`definedness ${l.name} total=\${tot} tested=\${totTested} vacuous=\${totVacuous} failed=\${lawFailed}\`);\n    failed += lawFailed;\n    if (!allowVacuous && tot > 0 && totTested === 0) failed++;\n  }\n`;
   });
   m += '  process.exit(failed === 0 ? 0 : 1);\n}\n';

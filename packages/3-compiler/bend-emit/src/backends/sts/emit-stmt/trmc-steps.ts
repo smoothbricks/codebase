@@ -1,4 +1,5 @@
 // TCO parallel-move scheduling and zero-mutation Acyclic array-buffered TRMC / Right-Fold emission for STS/TS.
+import { adtCtors } from '../../../phases/frontend.js';
 import {
   type Expr,
   id,
@@ -23,8 +24,12 @@ import { stsExpr, stsU32OperandWith } from '../emit-expr.js';
 import { hoistEagerSelfStepCse } from './step-cse.js';
 
 export interface StsTrmcBufSpec {
+  readonly useRevList: boolean;
   readonly arrElemTy: string;
-  readonly pushExpr: (e: Expr, ctx: StsEmitCtx) => string;
+  readonly declLine: (ind: string, bufVar: string) => string;
+  readonly pushStmt: (ind: string, bufVar: string, e: Expr, ctx: StsEmitCtx) => string;
+  readonly pushHeadStmt: (bufVar: string, headAccess: string) => string;
+  readonly isEmptyCode: (bufVar: string) => string;
   readonly pushHeadCode: (headAccess: string) => string;
   readonly fromRawElem: (elemVar: string) => string;
 }
@@ -36,28 +41,28 @@ export function stsTrmcBufSpec(
   nullaryAdts: ReadonlyMap<string, ReadonlyMap<string, number>>,
 ): StsTrmcBufSpec {
   const isU32Slot = elIrTy?.k === 'u32' || (elIrTy?.k === 'nat' && natRepr === 'u32');
-  if (isU32Slot) {
-    return {
-      arrElemTy: 'Int32',
-      pushExpr: (e, ctx) => `(${stsU32OperandWith(e, ctx)} | 0)`,
-      pushHeadCode: (h) => `(${h} | 0)`,
-      fromRawElem: (v) => `(${v} >>> 0)`,
-    };
-  }
   const isNullarySlot = elIrTy?.k === 'adt' && nullaryAdts.has(tyName(elIrTy));
-  if (isNullarySlot) {
-    return {
-      arrElemTy: 'Int32',
-      pushExpr: (e, ctx) => `(${stsExpr(e, ctx)} | 0)`,
-      pushHeadCode: (h) => `(${h} | 0)`,
-      fromRawElem: (v) => `(${v} as ${elTs})`,
-    };
-  }
+  const useRevList =
+    !isU32Slot && !isNullarySlot && (elIrTy?.k === 'list' || (elIrTy?.k === 'adt' && adtCtors(elIrTy).length > 1));
+  const arrElemTy = isU32Slot || isNullarySlot ? 'Int32' : elTs;
+  const pushExpr = (e: Expr, ctx: StsEmitCtx): string =>
+    isU32Slot ? `(${stsU32OperandWith(e, ctx)} | 0)` : isNullarySlot ? `(${stsExpr(e, ctx)} | 0)` : stsExpr(e, ctx);
+  const pushHeadCode = (h: string): string => (isU32Slot || isNullarySlot ? `(${h} | 0)` : h);
+  const fromRawElem = (v: string): string => (isU32Slot ? `(${v} >>> 0)` : isNullarySlot ? `(${v} as ${elTs})` : v);
   return {
-    arrElemTy: elTs,
-    pushExpr: (e, ctx) => stsExpr(e, ctx),
-    pushHeadCode: (h) => h,
-    fromRawElem: (v) => v,
+    useRevList,
+    arrElemTy,
+    declLine: (ind, bufVar) =>
+      useRevList ? `${ind}let ${bufVar}: List<${elTs}> = NIL;\n` : `${ind}const ${bufVar}: ${arrElemTy}[] = [];\n`,
+    pushStmt: (ind, bufVar, e, ctx) =>
+      useRevList
+        ? `${ind}${bufVar} = { $: "Con", head: ${stsExpr(e, ctx)}, tail: ${bufVar} };\n`
+        : `${ind}${bufVar}.push(${pushExpr(e, ctx)});\n`,
+    pushHeadStmt: (bufVar, h) =>
+      useRevList ? `${bufVar} = { $: "Con", head: ${h}, tail: ${bufVar} };` : `${bufVar}.push(${pushHeadCode(h)});`,
+    isEmptyCode: (bufVar) => (useRevList ? `!("head" in ${bufVar})` : `${bufVar}.length === 0`),
+    pushHeadCode,
+    fromRawElem,
   };
 }
 
@@ -70,6 +75,12 @@ function emitBackToFrontFold(
   idxVar: string,
   spec: StsTrmcBufSpec,
 ): string {
+  if (spec.useRevList) {
+    return (
+      `${ind}let ${headVar}: List<${elTs}> = ${baseTailCode};\n` +
+      `${ind}for (; "head" in ${bufVar}; ${bufVar} = ${bufVar}.tail) { ${headVar} = { $: "Con", head: ${bufVar}.head, tail: ${headVar} }; }\n`
+    );
+  }
   const elVar = `__e${idxVar}`;
   return (
     `${ind}let ${headVar}: List<${elTs}> = ${baseTailCode};\n` +
@@ -113,7 +124,7 @@ export function stsEmitRecordTrmcStep(
       const elTy = stsTy(lf.elTy, ctx);
       if (ctx.isSts) {
         const bSpec = stsTrmcBufSpec(lf.elTy, elTy, ctx.natRepr, ctx.nullaryAdts);
-        code += `${ind}__trmc_buf_${lf.idx}.push(${bSpec.pushExpr(up.elem, ctx)});\n`;
+        code += bSpec.pushStmt(ind, `__trmc_buf_${lf.idx}`, up.elem, ctx);
       } else {
         code += `${ind}const __node_${lf.idx}: { $: "Con"; head: ${elTy}; tail: List<${elTy}> } = { $: "Con", head: ${stsExpr(up.elem, ctx)}, tail: NIL };\n`;
         code += `${ind}if (__trmc_last_${lf.idx} !== null) { __trmc_last_${lf.idx}.tail = __node_${lf.idx}; } else { __trmc_head_${lf.idx} = __node_${lf.idx}; }\n${ind}__trmc_last_${lf.idx} = __node_${lf.idx};\n`;
@@ -156,10 +167,10 @@ export function stsEmitRetTrmcOrFold(
     if (ctx.isSts) {
       const bSpec = stsTrmcBufSpec(tco.trmcElIrTy, elTy, ctx.natRepr, ctx.nullaryAdts);
       if (s.e.k === 'cons' && s.e.t.k === 'call' && s.e.t.f === tco.name) {
-        return `${ind}__trmc_buf.push(${bSpec.pushExpr(s.e.h, ctx)});\n${stsEmitSelfStepAssigns(s.e.t.args, tco, ind, ctx)}${ind}continue tail;\n`;
+        return `${bSpec.pushStmt(ind, '__trmc_buf', s.e.h, ctx)}${stsEmitSelfStepAssigns(s.e.t.args, tco, ind, ctx)}${ind}continue tail;\n`;
       }
       if (s.e.k === 'append' && s.e.b.k === 'call' && s.e.b.f === tco.name) {
-        const loopCode = `${ind}for (let __c: List<${elTy}> = ${stsExpr(s.e.a, ctx)}; "head" in __c; __c = __c.tail) { __trmc_buf.push(${bSpec.pushHeadCode('__c.head')}); }\n`;
+        const loopCode = `${ind}for (let __c: List<${elTy}> = ${stsExpr(s.e.a, ctx)}; "head" in __c; __c = __c.tail) { ${bSpec.pushHeadStmt('__trmc_buf', '__c.head')} }\n`;
         return `${loopCode}${stsEmitSelfStepAssigns(s.e.b.args, tco, ind, ctx)}${ind}continue tail;\n`;
       }
       const baseCode = s.e.k === 'nil' ? 'NIL' : stsExpr(s.e, ctx);
@@ -235,7 +246,11 @@ export function stsEmitRetTrmcOrFold(
     }
     if (ctx.isSts) {
       const emptyCond = [
-        ...spec.listFields.map((lf) => `__trmc_buf_${lf.idx}.length === 0`),
+        ...spec.listFields.map((lf) =>
+          stsTrmcBufSpec(lf.elTy, stsTy(lf.elTy, ctx), ctx.natRepr, ctx.nullaryAdts).isEmptyCode(
+            `__trmc_buf_${lf.idx}`,
+          ),
+        ),
         ...spec.addFields.map((af) => `__trmc_a_${af.idx} === 0`),
       ].join(' && ');
       let mergeCode = '';
@@ -316,7 +331,7 @@ export function stsEmitRetTrmcOrFold(
     if (ctx.isSts) {
       const bSpec = stsTrmcBufSpec(spec.elTy, elTy, ctx.natRepr, ctx.nullaryAdts);
       if (step !== null) {
-        return `${ind}__trmc_buf.push(${bSpec.pushExpr(step.elem, ctx)});\n${stsEmitSelfStepAssigns(step.selfArgs, tco, ind, ctx)}${ind}continue tail;\n`;
+        return `${bSpec.pushStmt(ind, '__trmc_buf', step.elem, ctx)}${stsEmitSelfStepAssigns(step.selfArgs, tco, ind, ctx)}${ind}continue tail;\n`;
       }
       if (s.e.k === 'ctor' && s.e.ctor === spec.noneCtor) {
         return `${ind}return ${stsExpr(s.e, ctx)};\n`;
@@ -325,7 +340,7 @@ export function stsEmitRetTrmcOrFold(
         const tailArg = s.e.args[0].k === 'nil' ? 'NIL' : stsExpr(s.e.args[0], ctx);
         return `${emitBackToFrontFold(ind, '__trmc_head', elTy, tailArg, '__trmc_buf', '__i', bSpec)}${ind}return { $: "${spec.someCtor}", ${spec.someFieldName}: __trmc_head };\n`;
       }
-      return `${ind}const __res: ${tco.recordRetTy} = ${stsExpr(s.e, ctx)};\n${ind}if (__trmc_buf.length === 0) return __res;\n${ind}if (${JSON.stringify(spec.someFieldName)} in __res) {\n${emitBackToFrontFold(`${ind}  `, '__trmc_head', elTy, `__res.${spec.someFieldName}`, '__trmc_buf', '__i', bSpec)}${ind}  return { $: "${spec.someCtor}", ${spec.someFieldName}: __trmc_head };\n${ind}}\n${ind}return __res;\n`;
+      return `${ind}const __res: ${tco.recordRetTy} = ${stsExpr(s.e, ctx)};\n${ind}if (${bSpec.isEmptyCode('__trmc_buf')}) return __res;\n${ind}if (${JSON.stringify(spec.someFieldName)} in __res) {\n${emitBackToFrontFold(`${ind}  `, '__trmc_head', elTy, `__res.${spec.someFieldName}`, '__trmc_buf', '__i', bSpec)}${ind}  return { $: "${spec.someCtor}", ${spec.someFieldName}: __trmc_head };\n${ind}}\n${ind}return __res;\n`;
     }
     if (step !== null) {
       const nodeDecl = `${ind}const __node: { $: "Con"; head: ${elTy}; tail: List<${elTy}> } = { $: "Con", head: ${stsExpr(step.elem, ctx)}, tail: NIL };\n`;
@@ -338,7 +353,7 @@ export function stsEmitRetTrmcOrFold(
     if (s.e.k === 'ctor' && s.e.ctor === spec.someCtor && s.e.args[0] !== undefined) {
       return `${ind}const __tail: List<${elTy}> = ${stsExpr(s.e.args[0], ctx)};\n${ind}if (__trmc_last !== null) { __trmc_last.tail = __tail; return { $: "${spec.someCtor}", ${spec.someFieldName}: __trmc_head }; }\n${ind}return { $: "${spec.someCtor}", ${spec.someFieldName}: __tail };\n`;
     }
-    return `${ind}const __res: ${tco.recordRetTy} = ${stsExpr(s.e, ctx)};\n${ind}if (__trmc_last === null) return __res;\n${ind}switch (__res.$) { case "${spec.noneCtor}": return __res; case "${spec.someCtor}": { __trmc_last.tail = __res.${spec.someFieldName}; return { $: "${spec.someCtor}", ${spec.someFieldName}: __trmc_head }; } }\n`;
+    return `${ind}const __res: ${tco.recordRetTy} = ${stsExpr(s.e, ctx)};\n${ind}if (__trmc_last === null) return __res;\n${ind}switch (__res.$) { case "${spec.noneCtor}": return __res; default: { __trmc_last.tail = __res.${spec.someFieldName}; return { $: "${spec.someCtor}", ${spec.someFieldName}: __trmc_head }; } }\n`;
   }
   if (tco.rightFold !== undefined && tco.recordRetTy !== undefined) {
     const spec = tco.rightFold;

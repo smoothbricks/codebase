@@ -3,11 +3,11 @@ import type { CheckFree } from '@smoothbricks/aspects';
 import { type Arm, type Expr, exprCalls, exprReadsVar, type Fn, isExhaustiveNatMatch } from '../../ir.js';
 import type { StsConstReplicateRule, StsNatRepr } from '../types-and-helpers.js';
 
-function isClosedConstAtom(e: Expr): boolean {
-  if (e.k === 'nat' || e.k === 'u32' || e.k === 'bool' || e.k === 'nil') return true;
-  if (e.k === 'ctor') return e.args.length === 0;
-  if (e.k === 'cons') return isClosedConstAtom(e.h) && isClosedConstAtom(e.t);
-  return false;
+function closedConstAtomTag(e: Expr): string | null {
+  if (e.k === 'nat' || e.k === 'u32' || e.k === 'bool' || e.k === 'nil') return e.k;
+  if (e.k === 'ctor') return e.args[0] === undefined ? e.ctor : null;
+  if (e.k === 'cons') return closedConstAtomTag(e.h) !== null && closedConstAtomTag(e.t) !== null ? 'cons' : null;
+  return null;
 }
 
 /**
@@ -47,7 +47,7 @@ export function computeConstReplicateRules(fns: readonly Fn[]): CheckFree<Map<st
       sArm.body.e.t.args[0].n === pb.n &&
       !exprReadsVar(sArm.body.e.h, pb.n) &&
       !exprCalls(sArm.body.e.h, f.name) &&
-      isClosedConstAtom(sArm.body.e.h)
+      closedConstAtomTag(sArm.body.e.h) !== null
     ) {
       rules.set(f.name, { elTy: f.ret.el, elemExpr: sArm.body.e.h });
     }

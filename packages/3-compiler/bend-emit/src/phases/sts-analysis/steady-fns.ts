@@ -5,20 +5,20 @@ import { expandStsInlineCall } from './range-bounds.js';
 import type { StsCondInlineRule, StsConstReplicateRule } from './types-and-helpers.js';
 
 /** @checkfree */
-function isClosedConstAtom(e: Expr): CheckFree<boolean> {
-  if (e.k === 'nat' || e.k === 'u32' || e.k === 'bool' || e.k === 'nil') return true;
-  if (e.k === 'ctor') return e.args.length === 0;
-  return isClosedConstList(e);
+function closedConstAtomTag(e: Expr): CheckFree<string | null> {
+  if (e.k === 'nat' || e.k === 'u32' || e.k === 'bool' || e.k === 'nil') return e.k;
+  if (e.k === 'ctor') return e.args[0] === undefined ? e.ctor : null;
+  return closedConstListTag(e);
 }
 
 /** @checkfree */
-function isClosedConstList(e: Expr): CheckFree<boolean> {
+function closedConstListTag(e: Expr): CheckFree<string | null> {
   let cur: Expr = e;
   while (cur.k === 'cons') {
-    if (!isClosedConstAtom(cur.h)) return false;
+    if (closedConstAtomTag(cur.h) === null) return null;
     cur = cur.t;
   }
-  return cur.k === 'nil';
+  return cur.k === 'nil' ? 'nil' : null;
 }
 
 /** @checkfree */
@@ -46,7 +46,7 @@ export function computeSteadyFns(
     switch (e.k) {
       case 'cons':
         // Closed constant list literals hoist to module-level `const __L*` singletons in STS mode.
-        return !isClosedConstList(e);
+        return closedConstListTag(e) === null;
       case 'append':
         return true;
       case 'nil':
@@ -64,7 +64,7 @@ export function computeSteadyFns(
           e.args[0]?.k === 'nat' &&
           e.args[0].v >= 0 &&
           e.args[0].v <= 4 &&
-          isClosedConstAtom(repRule.elemExpr)
+          closedConstAtomTag(repRule.elemExpr) !== null
         ) {
           return false; // Unrolls to `NIL` or module-level `const __L*` singleton
         }

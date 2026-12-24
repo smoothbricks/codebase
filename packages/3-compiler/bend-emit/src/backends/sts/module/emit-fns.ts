@@ -23,32 +23,17 @@ import {
 } from '../../../phases/sts-analysis.js';
 import { stsExpr } from '../emit-expr.js';
 import { stsStmt } from '../emit-stmt.js';
-import { maxPathU32Coercions } from '../emit-stmt/match-adt.js';
 import { stsTrmcBufSpec } from '../emit-stmt/trmc-steps.js';
 import type { emitSts } from '../module.js';
 import {
   buildStsFnReturnSig,
   computeInt32ParamFns,
   computeNonEmptyListReturnFns,
+  normalizeLoopU32Params,
 } from './emit-fns/aspects-and-params.js';
 import type { StsPreparedModule } from './reachability.js';
-type StsModuleMeta = Parameters<typeof emitSts>[1];
 
-function normalizeLoopU32Params(
-  f: Fn,
-  prep: StsPreparedModule,
-): { readonly initLines: string; readonly knownVars: Set<string> } {
-  let initLines = '';
-  const knownVars = new Set<string>();
-  for (const param of f.params) {
-    const isU32Param = param.ty.k === 'u32' || (param.ty.k === 'nat' && prep.natRepr === 'u32');
-    if (isU32Param && maxPathU32Coercions(f.body, param.name, prep.natRepr, prep.condRules) >= 1) {
-      initLines += `  ${param.name} = ${param.name} >>> 0;\n`;
-      knownVars.add(param.name);
-    }
-  }
-  return { initLines, knownVars };
-}
+type StsModuleMeta = Parameters<typeof emitSts>[1];
 
 export function emitStsFunctions(prep: StsPreparedModule, meta: StsModuleMeta, usedHelpers: StsUsedHelpers): string {
   const isSts = meta.targetLabel === 'sts-module';
@@ -80,24 +65,37 @@ export function emitStsFunctions(prep: StsPreparedModule, meta: StsModuleMeta, u
     const isExported = meta.exportedNames.has(f.name);
     const exp = isExported ? 'export ' : '';
     const fnIdent = id(f.name);
-    const checkFreeDoc = noThrowFns.has(f.name) ? '/** @checkfree */\n' : '';
+    const checkFreeDoc = noThrowFns.has(f.name)
+      ? hasAspects
+        ? '/** @checkfree @establish */\n'
+        : '/** @checkfree */\n'
+      : hasAspects
+        ? '/** @establish */\n'
+        : '';
     const { baseRet, returnAspectSuffix, mustReturnNonZero, retTy } = buildStsFnReturnSig(
       f,
       prep,
       nonEmptyListReturnFns,
-      { isSts, hasAspects },
+      {
+        isSts,
+        hasAspects,
+      },
     );
     const i32Slots = int32ParamFns.get(f.name);
     const baseI32Vars = new Set<string>();
-    const paramsStr = f.params
-      .map((x, idx) => {
-        if (i32Slots?.has(idx) === true) {
-          baseI32Vars.add(x.name);
-          return `${x.name}: Int32`;
-        }
-        return `${x.name}: ${stsTy(x.ty, tyCtx)}`;
-      })
-      .join(', ');
+    f.params.forEach((x, idx) => {
+      if (i32Slots?.has(idx) === true) baseI32Vars.add(x.name);
+    });
+    const fmtFnWithBody = (prefixDecls: string, innerBody: string): string => {
+      const paramsStr = f.params
+        .map((x, idx) => {
+          const pTy = i32Slots?.has(idx) === true ? 'Int32' : stsTy(x.ty, tyCtx);
+          const used = x.name.startsWith('_') || new RegExp(`\\b${x.name}\\b`).test(innerBody);
+          return `${used ? x.name : `_${x.name}`}: ${pTy}`;
+        })
+        .join(', ');
+      return `\n${prefixDecls}${checkFreeDoc}${exp}function ${fnIdent}(${paramsStr}): ${retTy} {\n${innerBody}}\n`;
+    };
     const loopOverrides = fnLoopVarBounds.get(f.name);
     const loopMinOverrides = fnLoopVarMinBounds.get(f.name);
     const varMaxBounds = initialFnVarBounds(f, loopOverrides);
@@ -166,7 +164,10 @@ export function emitStsFunctions(prep: StsPreparedModule, meta: StsModuleMeta, u
         const accInit = useI32 ? `(${rawInit} | 0)` : rawInit;
         accDecl = `  let ${f.additiveAcc.name}: ${accTy} = ${accInit};\n`;
       }
-      return `\n${checkFreeDoc}${exp}function ${fnIdent}(${paramsStr}): ${retTy} {\n${norm.initLines}${accDecl}  tail: for (;;) {\n${stsStmt(f.body, '    ', tco, tcoCtx)}  }\n}\n`;
+      return fmtFnWithBody(
+        '',
+        `${norm.initLines}${accDecl}  tail: for (;;) {\n${stsStmt(f.body, '    ', tco, tcoCtx)}  }\n`,
+      );
     }
 
     const varUses = new Map<string, number>();
@@ -219,7 +220,10 @@ export function emitStsFunctions(prep: StsPreparedModule, meta: StsModuleMeta, u
         varMaxBounds.set(alias, 0xffffffff);
         const pMin = varMinBounds.get(param.name);
         if (pMin !== undefined) varMinBounds.set(alias, pMin);
-        hoistedAliases.push({ alias, decl: `  const ${alias}: ${hoistedU32Ty} = ${param.name} >>> 0;\n` });
+        hoistedAliases.push({
+          alias,
+          decl: `  const ${alias}: ${hoistedU32Ty} = ${param.name} >>> 0;\n`,
+        });
       }
     }
     const fnCtx: StsEmitCtx = {
@@ -274,12 +278,21 @@ export function emitStsFunctions(prep: StsPreparedModule, meta: StsModuleMeta, u
     if (customBody === null && f.trmc === true && f.ret.k === 'list') {
       const elTy = stsTy(f.ret.el, tyCtx);
       const norm = normalizeLoopU32Params(f, prep);
-      const trmcCtx: StsEmitCtx = { ...fnCtx, u32VarMap: new Map(), knownU32Vars: norm.knownVars };
-      const trmcTco: TcoCtx = { name: f.name, params: f.params, trmcElTy: elTy, trmcElIrTy: f.ret.el };
+      const trmcCtx: StsEmitCtx = {
+        ...fnCtx,
+        u32VarMap: new Map(),
+        knownU32Vars: norm.knownVars,
+      };
+      const trmcTco: TcoCtx = {
+        name: f.name,
+        params: f.params,
+        trmcElTy: elTy,
+        trmcElIrTy: f.ret.el,
+      };
       const trmcDecls = isSts
-        ? `${norm.initLines}  const __trmc_buf: ${stsTrmcBufSpec(f.ret.el, elTy, natRepr, nullaryAdts).arrElemTy}[] = [];\n`
+        ? `${norm.initLines}${stsTrmcBufSpec(f.ret.el, elTy, natRepr, nullaryAdts).declLine('  ', '__trmc_buf')}`
         : `${norm.initLines}  let __trmc_head: List<${elTy}> = NIL;\n  let __trmc_last: { $: "Con"; head: ${elTy}; tail: List<${elTy}> } | null = null;\n`;
-      return `\n${checkFreeDoc}${exp}function ${fnIdent}(${paramsStr}): ${retTy} {\n${trmcDecls}  tail: for (;;) {\n${stsStmt(f.body, '    ', trmcTco, trmcCtx)}  }\n}\n`;
+      return fmtFnWithBody('', `${trmcDecls}  tail: for (;;) {\n${stsStmt(f.body, '    ', trmcTco, trmcCtx)}  }\n`);
     }
     if (customBody === null && f.recordTrmc !== undefined) {
       const norm = normalizeLoopU32Params(f, prep);
@@ -312,8 +325,7 @@ export function emitStsFunctions(prep: StsPreparedModule, meta: StsModuleMeta, u
         ...f.recordTrmc.listFields.map((lf) => {
           const elTy = stsTy(lf.elTy, tyCtx);
           if (isSts) {
-            const bSpec = stsTrmcBufSpec(lf.elTy, elTy, natRepr, nullaryAdts);
-            return `  const __trmc_buf_${lf.idx}: ${bSpec.arrElemTy}[] = [];\n`;
+            return stsTrmcBufSpec(lf.elTy, elTy, natRepr, nullaryAdts).declLine('  ', `__trmc_buf_${lf.idx}`);
           }
           return `  let __trmc_head_${lf.idx}: List<${elTy}> = NIL;\n  let __trmc_last_${lf.idx}: { $: "Con"; head: ${elTy}; tail: List<${elTy}> } | null = null;\n`;
         }),
@@ -323,12 +335,16 @@ export function emitStsFunctions(prep: StsPreparedModule, meta: StsModuleMeta, u
           return `  let ${afVar}: ${afTy} = 0;\n`;
         }),
       ].join('');
-      return `\n${checkFreeDoc}${exp}function ${fnIdent}(${paramsStr}): ${retTy} {\n${trmcDecls}  tail: for (;;) {\n${stsStmt(f.body, '    ', trmcTco, trmcCtx)}  }\n}\n`;
+      return fmtFnWithBody('', `${trmcDecls}  tail: for (;;) {\n${stsStmt(f.body, '    ', trmcTco, trmcCtx)}  }\n`);
     }
     if (customBody === null && f.optionTrmc !== undefined) {
       const elTy = stsTy(f.optionTrmc.elTy, tyCtx);
       const norm = normalizeLoopU32Params(f, prep);
-      const trmcCtx: StsEmitCtx = { ...fnCtx, u32VarMap: new Map(), knownU32Vars: norm.knownVars };
+      const trmcCtx: StsEmitCtx = {
+        ...fnCtx,
+        u32VarMap: new Map(),
+        knownU32Vars: norm.knownVars,
+      };
       const trmcTco: TcoCtx = {
         name: f.name,
         params: f.params,
@@ -336,9 +352,9 @@ export function emitStsFunctions(prep: StsPreparedModule, meta: StsModuleMeta, u
         recordRetTy: baseRet,
       };
       const trmcDecls = isSts
-        ? `${norm.initLines}  const __trmc_buf: ${stsTrmcBufSpec(f.optionTrmc.elTy, elTy, natRepr, nullaryAdts).arrElemTy}[] = [];\n`
+        ? `${norm.initLines}${stsTrmcBufSpec(f.optionTrmc.elTy, elTy, natRepr, nullaryAdts).declLine('  ', '__trmc_buf')}`
         : `${norm.initLines}  let __trmc_head: List<${elTy}> = NIL;\n  let __trmc_last: { $: "Con"; head: ${elTy}; tail: List<${elTy}> } | null = null;\n`;
-      return `\n${checkFreeDoc}${exp}function ${fnIdent}(${paramsStr}): ${retTy} {\n${trmcDecls}  tail: for (;;) {\n${stsStmt(f.body, '    ', trmcTco, trmcCtx)}  }\n}\n`;
+      return fmtFnWithBody('', `${trmcDecls}  tail: for (;;) {\n${stsStmt(f.body, '    ', trmcTco, trmcCtx)}  }\n`);
     }
     if (customBody === null && f.rightFold !== undefined) {
       const norm = normalizeLoopU32Params(f, prep);
@@ -370,13 +386,19 @@ export function emitStsFunctions(prep: StsPreparedModule, meta: StsModuleMeta, u
             return `  const __rf_${i}: ${elT}[] = [];\n`;
           })
           .join('');
-        return `\n${checkFreeDoc}${exp}function ${fnIdent}(${paramsStr}): ${retTy} {\n${norm.initLines}${arrDecls}  tail: for (;;) {\n${stsStmt(f.body, '    ', rfTco, rfCtx)}  }\n}\n`;
+        return fmtFnWithBody(
+          '',
+          `${norm.initLines}${arrDecls}  tail: for (;;) {\n${stsStmt(f.body, '    ', rfTco, rfCtx)}  }\n`,
+        );
       }
       const rfTyName = `__Rf_${fnIdent}`;
       const rfFields = f.rightFold.captured.map((c, i) => `readonly a${i}: ${stsTy(c.ty, tyCtx)}; `).join('');
       const rfBodyShape = `{ ${rfFields}readonly prev: ${rfTyName} | null }`;
       const rfTypeDecl = `type ${rfTyName} = ${hasMem ? `Acyclic<${rfBodyShape}>` : rfBodyShape};\n`;
-      return `\n${rfTypeDecl}${checkFreeDoc}${exp}function ${fnIdent}(${paramsStr}): ${retTy} {\n${norm.initLines}  let __rf_top: ${rfTyName} | null = null;\n  tail: for (;;) {\n${stsStmt(f.body, '    ', rfTco, rfCtx)}  }\n}\n`;
+      return fmtFnWithBody(
+        rfTypeDecl,
+        `${norm.initLines}  let __rf_top: ${rfTyName} | null = null;\n  tail: for (;;) {\n${stsStmt(f.body, '    ', rfTco, rfCtx)}  }\n`,
+      );
     }
 
     const bodyStr = customBody ?? stsStmt(f.body, '  ', null, fnCtx);
@@ -384,7 +406,7 @@ export function emitStsFunctions(prep: StsPreparedModule, meta: StsModuleMeta, u
       .filter((h) => new RegExp(`\\b${h.alias}\\b`).test(bodyStr))
       .map((h) => h.decl)
       .join('');
-    return `\n${checkFreeDoc}${exp}function ${fnIdent}(${paramsStr}): ${retTy} {\n${hoisted}${bodyStr}}\n`;
+    return fmtFnWithBody('', `${hoisted}${bodyStr}`);
   };
 
   const fnByName = new Map(emittedFns.map((f) => [f.name, f]));
