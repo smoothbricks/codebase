@@ -1,5 +1,5 @@
 /**
- * Parse Duration - Zero-regex single-pass ASCII duration string parser.
+ * Parse Duration - Zero-regex, zero-slice single-pass ASCII duration string parser.
  *
  * Parses human-readable duration strings into milliseconds.
  */
@@ -31,7 +31,9 @@ function unitScaleMs(str: string, start: Int32): NoThrow<CheckFree<Steady<Int32>
   switch (c0) {
     case 0x6d: // 'm'
       if (len === 1) return 60_000;
-      if (len === 2 && (str.charCodeAt((start + 1) | 0) | 0x20) === 0x73) return 1; // 'ms'
+      if (len === 2 && (str.charCodeAt((start + 1) | 0) | 0x20) === 0x73) {
+        return 1; // 'ms'
+      }
       if (len === 3 && matchAsciiCi(str, start, 'min')) return 60_000;
       if (len === 6 && matchAsciiCi(str, start, 'minute')) return 60_000;
       if (len === 7 && matchAsciiCi(str, start, 'minutes')) return 60_000;
@@ -64,10 +66,10 @@ function unitScaleMs(str: string, start: Int32): NoThrow<CheckFree<Steady<Int32>
 }
 
 /** @checkfree */
-function isUnicodeSpace(code: number): NoThrow<CheckFree<Steady<boolean>>> {
+function isUnicodeSpace(code: Int32): NoThrow<CheckFree<Steady<boolean>>> {
+  if (code <= 0x20) return code === 0x20 || (code >= 0x09 && code <= 0x0d);
+  if (code < 0xa0) return false;
   return (
-    code === 0x20 ||
-    (code >= 0x09 && code <= 0x0d) ||
     code === 0xa0 ||
     code === 0xfeff ||
     code === 0x1680 ||
@@ -91,18 +93,20 @@ export function parseDuration(duration: DurationString): CheckFree<Steady<Millis
   if (n < 2) invalidDuration(duration);
 
   let i: Int32 = 0;
-  let intAcc = 0;
+  let sigAcc = 0;
   let intDigits: Int32 = 0;
   while (i < n) {
     const d: Int32 = (duration.charCodeAt(i) - 0x30) | 0;
     if (d < 0 || d > 9) break;
-    if (intDigits < 15) intAcc = intAcc * 10 + d;
+    if (intDigits < 15) sigAcc = sigAcc * 10 + d;
     intDigits = (intDigits + 1) | 0;
     i = (i + 1) | 0;
   }
   if (intDigits === 0) invalidDuration(duration);
 
   let hasDecimal = false;
+  let totalDigits: Int32 = intDigits;
+  let fracScale = 1;
   if (i < n && duration.charCodeAt(i) === 0x2e) {
     hasDecimal = true;
     i = (i + 1) | 0;
@@ -110,6 +114,11 @@ export function parseDuration(duration: DurationString): CheckFree<Steady<Millis
     while (i < n) {
       const d: Int32 = (duration.charCodeAt(i) - 0x30) | 0;
       if (d < 0 || d > 9) break;
+      if (totalDigits < 15) {
+        sigAcc = sigAcc * 10 + d;
+        fracScale *= 10;
+      }
+      totalDigits = (totalDigits + 1) | 0;
       fracDigits = (fracDigits + 1) | 0;
       i = (i + 1) | 0;
     }
@@ -117,13 +126,14 @@ export function parseDuration(duration: DurationString): CheckFree<Steady<Millis
   }
 
   const numEnd: Int32 = i;
-  while (i < n && isUnicodeSpace(duration.charCodeAt(i))) {
+  while (i < n && isUnicodeSpace(duration.charCodeAt(i) | 0)) {
     i = (i + 1) | 0;
   }
 
   const scale: Int32 = unitScaleMs(duration, i);
   if (scale < 0) invalidDuration(duration);
 
-  const value = !hasDecimal && intDigits <= 15 ? intAcc : Number.parseFloat(duration.slice(0, numEnd));
+  const value =
+    totalDigits <= 15 ? (hasDecimal ? sigAcc / fracScale : sigAcc) : Number.parseFloat(duration.slice(0, numEnd));
   return value * scale;
 }

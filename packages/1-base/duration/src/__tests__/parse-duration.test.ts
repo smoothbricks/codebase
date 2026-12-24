@@ -108,6 +108,12 @@ describe('parseDuration', () => {
     it('parses decimal seconds', () => {
       expect(parseDuration('0.5 seconds')).toBe(500);
     });
+
+    it('parses multi-place and >15-digit decimals identically to IEEE-754 parseFloat', () => {
+      expect(parseDuration('1.25 hours')).toBe(4_500_000);
+      expect(parseDuration('0.125 seconds')).toBe(125);
+      expect(parseDuration('1.5000000000000002 seconds')).toBe(Number.parseFloat('1.5000000000000002') * 1000);
+    });
   });
 
   describe('case insensitivity', () => {

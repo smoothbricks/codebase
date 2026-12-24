@@ -38,12 +38,14 @@ export type Milliseconds = number;
 declare const durationUnit: unique symbol;
 type DurationBrand<T, U> = T & { readonly [durationUnit]: U };
 
-function brandBigint<U>(value: bigint): DurationBrand<bigint, U>;
+/** @checkfree */
+function brandBigint<U>(value: bigint): NoThrow<CheckFree<Steady<DurationBrand<bigint, U>>>>;
 function brandBigint(value: bigint): bigint {
   return value;
 }
 
-function brandNumber<U>(value: number): DurationBrand<number, U>;
+/** @checkfree */
+function brandNumber<U>(value: number): NoThrow<CheckFree<Steady<DurationBrand<number, U>>>>;
 function brandNumber(value: number): number {
   return value;
 }
