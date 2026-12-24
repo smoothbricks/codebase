@@ -1188,15 +1188,7 @@ function admit_step(
 
 /** @checkfree @establish */
 function first_wait(prev_1735: WaitReason, next_1736: WaitReason): NoThrow<CheckFree<Steady<WaitReason>>> {
-  const __keep_prev_1735: WaitReason = prev_1735;
-  switch (prev_1735.$) {
-    case 'WaitNone': {
-      return next_1736;
-    }
-    default: {
-      return __keep_prev_1735;
-    }
-  }
+  return prev_1735.$ === 'WaitNone' ? next_1736 : prev_1735;
 }
 
 /** @establish */
@@ -1221,24 +1213,8 @@ function admit_after(
       switch (st_1524.$) {
         case 'Stop': {
           const reason_1808: WaitReason = st_1524.reason;
+          const __keep_reason_1808: WaitReason = reason_1808;
           switch (reason_1808.$) {
-            case 'WaitNone': {
-              let __trmc_head_0: List<Grant> = NIL;
-              for (let __i_0: Int32 = (__trmc_buf_0.length - 1) | 0; __i_0 >= 0; __i_0 = (__i_0 - 1) | 0) {
-                const __e__i_0 = __trmc_buf_0[__i_0];
-                if (__e__i_0 !== undefined) {
-                  __trmc_head_0 = { $: 'Con', head: __e__i_0, tail: __trmc_head_0 };
-                }
-              }
-              return {
-                $: 'AdmitResult',
-                grants: __trmc_head_0,
-                waiting: first_wait(wait_acc_1533, __C_WaitReason_WaitNone),
-                needs_cpu: false,
-                free: free_1525,
-                held_kib: held_kib_1528,
-              };
-            }
             case 'WaitCpu': {
               let __trmc_head_0: List<Grant> = NIL;
               for (let __i_0: Int32 = (__trmc_buf_0.length - 1) | 0; __i_0 >= 0; __i_0 = (__i_0 - 1) | 0) {
@@ -1291,40 +1267,6 @@ function admit_after(
                 };
               }
             }
-            case 'WaitAlone': {
-              let __trmc_head_0: List<Grant> = NIL;
-              for (let __i_0: Int32 = (__trmc_buf_0.length - 1) | 0; __i_0 >= 0; __i_0 = (__i_0 - 1) | 0) {
-                const __e__i_0 = __trmc_buf_0[__i_0];
-                if (__e__i_0 !== undefined) {
-                  __trmc_head_0 = { $: 'Con', head: __e__i_0, tail: __trmc_head_0 };
-                }
-              }
-              return {
-                $: 'AdmitResult',
-                grants: __trmc_head_0,
-                waiting: first_wait(wait_acc_1533, __C_WaitReason_WaitAlone),
-                needs_cpu: false,
-                free: free_1525,
-                held_kib: held_kib_1528,
-              };
-            }
-            case 'WaitSettle': {
-              let __trmc_head_0: List<Grant> = NIL;
-              for (let __i_0: Int32 = (__trmc_buf_0.length - 1) | 0; __i_0 >= 0; __i_0 = (__i_0 - 1) | 0) {
-                const __e__i_0 = __trmc_buf_0[__i_0];
-                if (__e__i_0 !== undefined) {
-                  __trmc_head_0 = { $: 'Con', head: __e__i_0, tail: __trmc_head_0 };
-                }
-              }
-              return {
-                $: 'AdmitResult',
-                grants: __trmc_head_0,
-                waiting: first_wait(wait_acc_1533, __C_WaitReason_WaitSettle),
-                needs_cpu: false,
-                free: free_1525,
-                held_kib: held_kib_1528,
-              };
-            }
             default: {
               let __trmc_head_0: List<Grant> = NIL;
               for (let __i_0: Int32 = (__trmc_buf_0.length - 1) | 0; __i_0 >= 0; __i_0 = (__i_0 - 1) | 0) {
@@ -1336,7 +1278,7 @@ function admit_after(
               return {
                 $: 'AdmitResult',
                 grants: __trmc_head_0,
-                waiting: first_wait(wait_acc_1533, __C_WaitReason_WaitLock),
+                waiting: first_wait(wait_acc_1533, __keep_reason_1808),
                 needs_cpu: false,
                 free: free_1525,
                 held_kib: held_kib_1528,
@@ -1477,25 +1419,14 @@ export function admit_queue(
   allow_backfill_115: boolean,
 ): AdmitResult {
   if (alone_held_112) {
-    if ('head' in queue_106) {
-      return {
-        $: 'AdmitResult',
-        grants: NIL,
-        waiting: __C_WaitReason_WaitAlone,
-        needs_cpu: false,
-        free: free_107,
-        held_kib: held_kib_110,
-      };
-    } else {
-      return {
-        $: 'AdmitResult',
-        grants: NIL,
-        waiting: __C_WaitReason_WaitNone,
-        needs_cpu: false,
-        free: free_107,
-        held_kib: held_kib_110,
-      };
-    }
+    return {
+      $: 'AdmitResult',
+      grants: NIL,
+      waiting: 'head' in queue_106 ? __C_WaitReason_WaitAlone : __C_WaitReason_WaitNone,
+      needs_cpu: false,
+      free: free_107,
+      held_kib: held_kib_110,
+    };
   } else {
     if ('head' in queue_106) {
       return admit_after(
