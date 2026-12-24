@@ -7,19 +7,25 @@
 import type {
   Acyclic,
   AspectMarker,
+  BitWidth as _AspectsBitWidth,
   BoundedInt as _AspectsBoundedInt,
   CheckFree,
   Immutable,
   Int32,
+  NonEmpty as _AspectsNonEmpty,
   NonEscaping as _AspectsNonEscaping,
+  NonNegative as _AspectsNonNegative,
   NonZero as _AspectsNonZero,
   NoThrow,
   Steady,
 } from '@smoothbricks/aspects';
 export type { Acyclic, Immutable, Int32, NoThrow, CheckFree, Steady };
+export type BitWidth<W extends number> = AspectMarker<_AspectsBitWidth<W>>;
 export type BoundedInt<Min extends number, Max extends number> = AspectMarker<_AspectsBoundedInt<Min, Max>>;
-export type NonZero = AspectMarker<_AspectsNonZero>;
+export type NonEmpty = AspectMarker<_AspectsNonEmpty>;
 export type NonEscaping = AspectMarker<_AspectsNonEscaping>;
+export type NonNegative = AspectMarker<_AspectsNonNegative>;
+export type NonZero = AspectMarker<_AspectsNonZero>;
 export type UInt32 = number & { readonly __uint32?: true };
 export const BEND_MODEL_NAME: string = 'specs/cowshed/laws/bounded_exec_schedule.bend';
 export const BEND_CLOSURE_DIGEST: string = 'd1646a94e561587df38f73b6bb18aec7146cd8b96cbe7fbc2c6051c14671cfef';
@@ -243,7 +249,7 @@ function list_append_Nat(a: List<number>, b: List<number>): NoThrow<CheckFree<Li
 }
 
 /** @checkfree */
-function list_last(xs_1212: List<number>, def_val_1213: number): NoThrow<CheckFree<Steady<number>>> {
+function list_last(xs_1212: List<number>, def_val_1213: number): NoThrow<CheckFree<Steady<number & NonNegative>>> {
   tail: for (;;) {
     if ('head' in xs_1212) {
       const head_1576: number = xs_1212.head;
@@ -252,13 +258,13 @@ function list_last(xs_1212: List<number>, def_val_1213: number): NoThrow<CheckFr
       def_val_1213 = head_1576;
       continue tail;
     } else {
-      return def_val_1213;
+      return def_val_1213 as number & NonNegative;
     }
   }
 }
 
 /** @checkfree */
-function insert_asc(x_1588: number, xs_1589: List<number>): NoThrow<CheckFree<List<number>>> {
+function insert_asc(x_1588: number, xs_1589: List<number>): NoThrow<CheckFree<List<number> & NonEmpty>> {
   const __trmc_buf: number[] = [];
   tail: for (;;) {
     if ('head' in xs_1589) {
@@ -272,7 +278,7 @@ function insert_asc(x_1588: number, xs_1589: List<number>): NoThrow<CheckFree<Li
             __trmc_head = { $: 'Con', head: __e__i, tail: __trmc_head };
           }
         }
-        return __trmc_head;
+        return __trmc_head as List<number> & NonEmpty;
       } else {
         __trmc_buf.push(head_1995);
         xs_1589 = tail_1996;
@@ -286,7 +292,7 @@ function insert_asc(x_1588: number, xs_1589: List<number>): NoThrow<CheckFree<Li
           __trmc_head = { $: 'Con', head: __e__i, tail: __trmc_head };
         }
       }
-      return __trmc_head;
+      return __trmc_head as List<number> & NonEmpty;
     }
   }
 }
@@ -320,12 +326,13 @@ function replicate_zero(n_792: number): NoThrow<CheckFree<List<number>>> {
   return __acc;
 }
 
-function lpt_makespan(walls_desc_713: List<number>, threads_714: number): number {
-  return list_last(lpt_free_after(walls_desc_713, replicate_zero(threads_714 > 1 ? threads_714 : 1)), 0);
+function lpt_makespan(walls_desc_713: List<number>, threads_714: number): number & NonNegative {
+  return list_last(lpt_free_after(walls_desc_713, replicate_zero(threads_714 > 1 ? threads_714 : 1)), 0) as number &
+    NonNegative;
 }
 
 /** @checkfree */
-function nat_list_len(xs_722: List<number>): NoThrow<CheckFree<Steady<number>>> {
+function nat_list_len(xs_722: List<number>): NoThrow<CheckFree<Steady<number & NonNegative & BitWidth<44>>>> {
   let __acc__: number = 0;
   tail: for (;;) {
     if ('head' in xs_722) {
@@ -334,18 +341,18 @@ function nat_list_len(xs_722: List<number>): NoThrow<CheckFree<Steady<number>>> 
       __acc__ = __acc__ + 1;
       continue tail;
     } else {
-      return __acc__;
+      return __acc__ as number & NonNegative & BitWidth<44>;
     }
   }
 }
 
-export function suite_wall(walls_desc_707: List<number>, threads_708: number): number {
+export function suite_wall(walls_desc_707: List<number>, threads_708: number): number & NonNegative {
   if ('head' in walls_desc_707) {
     const __v0: number = threads_708 > 1 ? threads_708 : 1;
     const __v1: number = nat_list_len(walls_desc_707);
-    return lpt_makespan(walls_desc_707, __v0 < __v1 ? __v0 : __v1);
+    return lpt_makespan(walls_desc_707, __v0 < __v1 ? __v0 : __v1) as number & NonNegative;
   } else {
-    return 0;
+    return 0 as number & NonNegative;
   }
 }
 
@@ -390,7 +397,7 @@ function keeps_finishing_desc(ends_desc_783: List<number>, idle_ms_784: number):
 }
 
 /** @checkfree */
-function insert_desc(x_1631: number, xs_1632: List<number>): NoThrow<CheckFree<List<number>>> {
+function insert_desc(x_1631: number, xs_1632: List<number>): NoThrow<CheckFree<List<number> & NonEmpty>> {
   const __trmc_buf: number[] = [];
   tail: for (;;) {
     if ('head' in xs_1632) {
@@ -404,7 +411,7 @@ function insert_desc(x_1631: number, xs_1632: List<number>): NoThrow<CheckFree<L
             __trmc_head = { $: 'Con', head: __e__i, tail: __trmc_head };
           }
         }
-        return __trmc_head;
+        return __trmc_head as List<number> & NonEmpty;
       } else {
         __trmc_buf.push(head_1981);
         xs_1632 = tail_1982;
@@ -418,7 +425,7 @@ function insert_desc(x_1631: number, xs_1632: List<number>): NoThrow<CheckFree<L
           __trmc_head = { $: 'Con', head: __e__i, tail: __trmc_head };
         }
       }
-      return __trmc_head;
+      return __trmc_head as List<number> & NonEmpty;
     }
   }
 }
@@ -455,14 +462,14 @@ function find_liveness_go(
   walls_desc_774: List<number>,
   idle_ms_775: number,
   cur_776: number,
-): number & NonZero {
+): number & NonNegative & NonZero & BitWidth<44> {
   tail: for (;;) {
     if (remaining_772 === 0) {
-      return cur_776 as number & NonZero;
+      return cur_776 as number & NonNegative & NonZero & BitWidth<44>;
     } else {
       const pred_1288: number = remaining_772 - 1;
       if (done_773) {
-        return cur_776 as number & NonZero;
+        return cur_776 as number & NonNegative & NonZero & BitWidth<44>;
       } else {
         const __v0: number = cur_776 + 1;
         remaining_772 = pred_1288;
@@ -474,7 +481,11 @@ function find_liveness_go(
   }
 }
 
-export function suite_minimum(walls_desc_674: List<number>, want_675: number, idle_ms_676: number): number & NonZero {
+export function suite_minimum(
+  walls_desc_674: List<number>,
+  want_675: number,
+  idle_ms_676: number,
+): number & NonNegative & NonZero & BitWidth<44> {
   if ('head' in walls_desc_674) {
     const __v0: number = want_675 > 1 ? want_675 : 1;
     const __v1: number = nat_list_len(walls_desc_674);
@@ -485,9 +496,9 @@ export function suite_minimum(walls_desc_674: List<number>, want_675: number, id
       walls_desc_674,
       idle_ms_676,
       1,
-    ) as number & NonZero;
+    ) as number & NonNegative & NonZero & BitWidth<44>;
   } else {
-    return 1 as number & NonZero;
+    return 1 as number & NonNegative & NonZero & BitWidth<44>;
   }
 }
 
@@ -502,16 +513,16 @@ function find_within_go(
   best_t_758: number,
   best_w_759: number,
   has_best_760: boolean,
-): number & NonZero {
+): number & NonNegative & NonZero {
   tail: for (;;) {
     if (steps_751 === 0) {
       if (phase_752) {
-        return best_t_758 as number & NonZero;
+        return best_t_758 as number & NonNegative & NonZero;
       } else {
         if (hit_753) {
-          return cur_756 as number & NonZero;
+          return cur_756 as number & NonNegative & NonZero;
         } else {
-          return best_t_758 as number & NonZero;
+          return best_t_758 as number & NonNegative & NonZero;
         }
       }
     } else {
@@ -524,7 +535,7 @@ function find_within_go(
         continue tail;
       } else {
         if (hit_753) {
-          return cur_756 as number & NonZero;
+          return cur_756 as number & NonNegative & NonZero;
         } else {
           const c0__: boolean = !has_best_760;
           const c1__: boolean = c0__ || wall_757 < best_w_759;
@@ -546,7 +557,7 @@ export function fewest_threads_within(
   walls_desc_683: List<number>,
   want_684: number,
   target_ms_685: number,
-): number & NonZero {
+): number & NonNegative & NonZero {
   if ('head' in walls_desc_683) {
     const __v0: number = want_684 > 1 ? want_684 : 1;
     const __v1: number = nat_list_len(walls_desc_683);
@@ -561,9 +572,9 @@ export function fewest_threads_within(
       1,
       0,
       false,
-    ) as number & NonZero;
+    ) as number & NonNegative & NonZero;
   } else {
-    return 1 as number & NonZero;
+    return 1 as number & NonNegative & NonZero;
   }
 }
 
@@ -572,12 +583,11 @@ function opt_floor(
   ws_1238: List<number>,
   cap_1239: number,
   aging_ms_1240: number,
-): number & NonZero {
+): number & NonNegative & NonZero {
   if (has_aging_1237) {
     if ('head' in ws_1238) {
       const c0__: number = nat_list_len(ws_1238);
-      const __v0: number = cap_1239 > 1 ? cap_1239 : 1;
-      const c1__: number = __v0 < c0__ ? __v0 : c0__;
+      const c1__: number = cap_1239 < c0__ ? cap_1239 : c0__;
       return find_within_go(
         c1__ * 2 + 1,
         true,
@@ -589,12 +599,12 @@ function opt_floor(
         1,
         0,
         false,
-      ) as number & NonZero;
+      ) as number & NonNegative & NonZero;
     } else {
-      return 1 as number & NonZero;
+      return 1 as number & NonNegative & NonZero;
     }
   } else {
-    return 1 as number & NonZero;
+    return 1 as number & NonNegative & NonZero;
   }
 }
 
@@ -605,10 +615,10 @@ export function whole_suite_minimum(
   idle_ms_701: number,
   has_aging_702: boolean,
   aging_ms_703: number,
-): number & NonZero {
+): number & NonNegative & NonZero {
   if ('head' in walls_desc_698) {
     if (want_699 <= 1) {
-      return 1 as number & NonZero;
+      return 1 as number & NonNegative & NonZero;
     } else {
       if (has_idle_700) {
         const c0__: number = nat_list_len(walls_desc_698);
@@ -621,26 +631,31 @@ export function whole_suite_minimum(
           1,
         );
         const __v5: number = opt_floor(has_aging_702, walls_desc_698, c1__, aging_ms_703);
-        return (__v4 > __v5 ? __v4 : __v5) as number & NonZero;
+        return (__v4 > __v5 ? __v4 : __v5) as number & NonNegative & NonZero;
       } else {
         const __v0: number = nat_list_len(walls_desc_698);
         const __v1: number = opt_floor(has_aging_702, walls_desc_698, want_699 < __v0 ? want_699 : __v0, aging_ms_703);
-        return __v1 as number & NonZero;
+        return __v1 as number & NonNegative & NonZero;
       }
     }
   } else {
-    return 1 as number & NonZero;
+    return 1 as number & NonNegative & NonZero;
   }
 }
 
 /** @checkfree */
-export function lease_remaining_ms(due_666: number, now_667: number): NoThrow<CheckFree<Steady<number>>> {
-  return due_666 > now_667 ? due_666 - now_667 : 0;
+export function lease_remaining_ms(due_666: number, now_667: number): NoThrow<CheckFree<Steady<number & NonNegative>>> {
+  return (due_666 > now_667 ? due_666 - now_667 : 0) as number & NonNegative;
 }
 
 /** @checkfree */
-export function lease_look_at(at_658: number, now_659: number, looked_660: number): NoThrow<CheckFree<Steady<number>>> {
-  return now_659 > looked_660 + 20000 ? (at_658 > now_659 - 10000 ? at_658 : now_659 - 10000) : at_658;
+export function lease_look_at(
+  at_658: number,
+  now_659: number,
+  looked_660: number,
+): NoThrow<CheckFree<Steady<number & NonNegative>>> {
+  return (now_659 > looked_660 + 20000 ? (at_658 > now_659 - 10000 ? at_658 : now_659 - 10000) : at_658) as number &
+    NonNegative;
 }
 
 /** @checkfree */
@@ -654,13 +669,12 @@ export function killed_from_outside(
 }
 
 /** @checkfree */
-function clamp_positive(value_822: number, ceiling_823: number): NoThrow<CheckFree<Steady<number & NonZero>>> {
-  if (ceiling_823 === 0) {
-    return (1 > value_822 ? 1 : value_822) as number & NonZero;
-  } else {
-    const __v0: number = value_822 < ceiling_823 ? value_822 : ceiling_823;
-    return (1 > __v0 ? 1 : __v0) as number & NonZero;
-  }
+function clamp_positive(
+  value_822: number,
+  ceiling_823: number,
+): NoThrow<CheckFree<Steady<number & NonNegative & NonZero & BitWidth<36>>>> {
+  const __v0: number = value_822 < ceiling_823 ? value_822 : ceiling_823;
+  return (1 > __v0 ? 1 : __v0) as number & NonNegative & NonZero & BitWidth<36>;
 }
 
 export function compile_budget(cores_627: number, run_mem_mib_628: number): CompileBudget {
@@ -677,7 +691,7 @@ export function compile_budget(cores_627: number, run_mem_mib_628: number): Comp
 }
 
 /** @checkfree */
-function place_alone(queue_837: List<Ask>): NoThrow<CheckFree<Steady<number>>> {
+function place_alone(queue_837: List<Ask>): NoThrow<CheckFree<Steady<number & NonNegative & BitWidth<44>>>> {
   let __acc__: number = 0;
   tail: for (;;) {
     if ('head' in queue_837) {
@@ -689,16 +703,16 @@ function place_alone(queue_837: List<Ask>): NoThrow<CheckFree<Steady<number>>> {
         __acc__ = __acc__ + 1;
         continue tail;
       } else {
-        return __acc__;
+        return __acc__ as number & NonNegative & BitWidth<44>;
       }
     } else {
-      return __acc__;
+      return __acc__ as number & NonNegative & BitWidth<44>;
     }
   }
 }
 
 /** @checkfree */
-function place_leaf(queue_839: List<Ask>): NoThrow<CheckFree<Steady<number>>> {
+function place_leaf(queue_839: List<Ask>): NoThrow<CheckFree<Steady<number & NonNegative & BitWidth<44>>>> {
   let __acc__: number = 0;
   tail: for (;;) {
     if ('head' in queue_839) {
@@ -706,20 +720,23 @@ function place_leaf(queue_839: List<Ask>): NoThrow<CheckFree<Steady<number>>> {
       const tail_1336: List<Ask> = queue_839.tail;
       const lend_1353: boolean = head_1335.lend;
       if (lend_1353) {
-        return __acc__;
+        return __acc__ as number & NonNegative & BitWidth<44>;
       } else {
         queue_839 = tail_1336;
         __acc__ = __acc__ + 1;
         continue tail;
       }
     } else {
-      return __acc__;
+      return __acc__ as number & NonNegative & BitWidth<44>;
     }
   }
 }
 
 /** @checkfree */
-function place_lend(queue_842: List<Ask>, new_left_843: number): NoThrow<CheckFree<Steady<number>>> {
+function place_lend(
+  queue_842: List<Ask>,
+  new_left_843: number,
+): NoThrow<CheckFree<Steady<number & NonNegative & BitWidth<44>>>> {
   let __acc__: number = 0;
   tail: for (;;) {
     if ('head' in queue_842) {
@@ -728,14 +745,14 @@ function place_lend(queue_842: List<Ask>, new_left_843: number): NoThrow<CheckFr
       const lend_1325: boolean = head_1307.lend;
       const left_1326: number = head_1307.left;
       if (lend_1325 && left_1326 < new_left_843) {
-        return __acc__;
+        return __acc__ as number & NonNegative & BitWidth<44>;
       } else {
         queue_842 = tail_1308;
         __acc__ = __acc__ + 1;
         continue tail;
       }
     } else {
-      return __acc__;
+      return __acc__ as number & NonNegative & BitWidth<44>;
     }
   }
 }
@@ -746,14 +763,14 @@ export function place_index(
   alone_616: boolean,
   lend_617: boolean,
   left_618: number,
-): NoThrow<CheckFree<Steady<number>>> {
+): NoThrow<CheckFree<Steady<number & NonNegative & BitWidth<44>>>> {
   if (alone_616) {
-    return place_alone(queue_615);
+    return place_alone(queue_615) as number & NonNegative & BitWidth<44>;
   } else {
     if (lend_617) {
-      return place_lend(queue_615, left_618);
+      return place_lend(queue_615, left_618) as number & NonNegative & BitWidth<44>;
     } else {
-      return place_leaf(queue_615);
+      return place_leaf(queue_615) as number & NonNegative & BitWidth<44>;
     }
   }
 }
@@ -980,40 +997,41 @@ function locks_disjoint(a_238: List<number>, b_239: List<number>): NoThrow<Check
   }
 }
 
-function charge_raw(mem_1208: MemoryModel, tokens_1209: number): Steady<number> {
+function charge_raw(mem_1208: MemoryModel, tokens_1209: number): Steady<number & NonNegative> {
   switch (mem_1208.$) {
     case 'MemFlat': {
       const kib_1561: number = mem_1208.kib;
-      return kib_1561;
+      return kib_1561 as number & NonNegative;
     }
     case 'MemProportional': {
       const peak_kib_1564: number = mem_1208.peak_kib;
       const measured_1565: number = mem_1208.measured;
       if (measured_1565 === 0) {
-        return peak_kib_1564;
+        return peak_kib_1564 as number & NonNegative;
       } else {
         if (tokens_1209 <= measured_1565) {
-          return peak_kib_1564;
+          return peak_kib_1564 as number & NonNegative;
         } else {
           const __mp_0_m1_m2: number = measured_1565 - 1;
-          return Math.floor(nat_add(nat_mul(tokens_1209, peak_kib_1564), __mp_0_m1_m2) / measured_1565);
+          return Math.floor(nat_add(nat_mul(tokens_1209, peak_kib_1564), __mp_0_m1_m2) / measured_1565) as number &
+            NonNegative;
         }
       }
     }
     default: {
       const base_kib_1574: number = mem_1208.base_kib;
       const per_job_kib_1575: number = mem_1208.per_job_kib;
-      return nat_add(base_kib_1574, nat_mul(tokens_1209, per_job_kib_1575));
+      return nat_add(base_kib_1574, nat_mul(tokens_1209, per_job_kib_1575)) as number & NonNegative;
     }
   }
 }
 
-export function charge_at(mem_6: MemoryModel, floor_kib_7: number, tokens_8: number): Steady<number> {
+export function charge_at(mem_6: MemoryModel, floor_kib_7: number, tokens_8: number): Steady<number & NonNegative> {
   if (tokens_8 === 0) {
-    return 0;
+    return 0 as number & NonNegative;
   } else {
     const __v0: number = charge_raw(mem_6, tokens_8);
-    return __v0 > floor_kib_7 ? __v0 : floor_kib_7;
+    return (__v0 > floor_kib_7 ? __v0 : floor_kib_7) as number & NonNegative;
   }
 }
 
@@ -1022,30 +1040,30 @@ export function tokens_fitting(
   floor_kib_46: number,
   most_47: number,
   room_kib_48: number,
-): Steady<number> {
+): Steady<number & NonNegative> {
   if (most_47 === 0) {
-    return 0;
+    return 0 as number & NonNegative;
   } else {
     if (floor_kib_46 <= room_kib_48) {
       switch (mem_45.$) {
         case 'MemFlat': {
           const kib_1933_m0_m1: number = mem_45.kib;
-          return kib_1933_m0_m1 <= room_kib_48 ? most_47 : 0;
+          return (kib_1933_m0_m1 <= room_kib_48 ? most_47 : 0) as number & NonNegative;
         }
         case 'MemProportional': {
           const peak_kib_1942_m1_m2: number = mem_45.peak_kib;
           const measured_1943_m2_m3: number = mem_45.measured;
           if (peak_kib_1942_m1_m2 === 0) {
-            return most_47;
+            return most_47 as number & NonNegative;
           } else {
             if (measured_1943_m2_m3 === 0) {
-              return peak_kib_1942_m1_m2 <= room_kib_48 ? most_47 : 0;
+              return (peak_kib_1942_m1_m2 <= room_kib_48 ? most_47 : 0) as number & NonNegative;
             } else {
               if (peak_kib_1942_m1_m2 <= room_kib_48) {
                 const __v0: number = Math.floor(nat_mul(room_kib_48, measured_1943_m2_m3) / peak_kib_1942_m1_m2);
-                return most_47 < __v0 ? most_47 : __v0;
+                return (most_47 < __v0 ? most_47 : __v0) as number & NonNegative;
               } else {
-                return 0;
+                return 0 as number & NonNegative;
               }
             }
           }
@@ -1055,18 +1073,18 @@ export function tokens_fitting(
           const per_job_kib_1955_m7_m8: number = mem_45.per_job_kib;
           if (base_kib_1954_m6_m7 <= room_kib_48) {
             if (per_job_kib_1955_m7_m8 === 0) {
-              return most_47;
+              return most_47 as number & NonNegative;
             } else {
               const __v1: number = Math.floor((room_kib_48 - base_kib_1954_m6_m7) / per_job_kib_1955_m7_m8);
-              return most_47 < __v1 ? most_47 : __v1;
+              return (most_47 < __v1 ? most_47 : __v1) as number & NonNegative;
             }
           } else {
-            return 0;
+            return 0 as number & NonNegative;
           }
         }
       }
     } else {
-      return 0;
+      return 0 as number & NonNegative;
     }
   }
 }

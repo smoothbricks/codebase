@@ -3,23 +3,29 @@
 // Closure digest (blake3): f1569a0e68302e5c7df103589bf1e723990f75e523755d435dc2462ae0ac5128
 // Proven laws: recycled_parent_never_admits, invalid_prebirth_never_admits, disappeared_parent_with_children_records_gap, gap_is_monotone, probe_failure_introduces_gap, unresolved_expansion_introduces_gap, outside_survivor_always_taints, in_group_survivor_always_taints, unproved_gap_always_taints, missing_guard_ack_always_taints, clean_retirement_clears_owner
 // Negative counterexample checks: falsified-law:recycled_parent_never_admits, falsified-law:invalid_prebirth_never_admits, falsified-law:disappeared_parent_with_children_records_gap, falsified-law:gap_is_monotone, falsified-law:probe_failure_introduces_gap, falsified-law:unresolved_expansion_introduces_gap, falsified-law:outside_survivor_always_taints, falsified-law:in_group_survivor_always_taints, falsified-law:unproved_gap_always_taints, falsified-law:missing_guard_ack_always_taints, falsified-law:clean_retirement_clears_owner
-// Emitted by: bend-emit --fns evaluate_parent_expansion,merge_observation_gap,decide_lock_retirement --laws recycled_parent_never_admits,invalid_prebirth_never_admits,disappeared_parent_with_children_records_gap,gap_is_monotone,probe_failure_introduces_gap,unresolved_expansion_introduces_gap,outside_survivor_always_taints,in_group_survivor_always_taints,unproved_gap_always_taints,missing_guard_ack_always_taints,clean_retirement_clears_owner --proven-kernel --sts-module --model-name specs/cowshed/laws/owned_retirement.bend
+// Emitted by: bend-emit --fns evaluate_parent_expansion,merge_observation_gap,decide_lock_retirement --laws recycled_parent_never_admits,invalid_prebirth_never_admits,disappeared_parent_with_children_records_gap,gap_is_monotone,probe_failure_introduces_gap,unresolved_expansion_introduces_gap,outside_survivor_always_taints,in_group_survivor_always_taints,unproved_gap_always_taints,missing_guard_ack_always_taints,clean_retirement_clears_owner --proven-kernel --scriptc-types-import @smoothbricks/aspects --aspects-import @smoothbricks/aspects --sts-module --model-name specs/cowshed/laws/owned_retirement.bend
 import type {
   Acyclic,
   AspectMarker,
+  BitWidth as _AspectsBitWidth,
   BoundedInt as _AspectsBoundedInt,
   CheckFree,
   Immutable,
   Int32,
+  NonEmpty as _AspectsNonEmpty,
   NonEscaping as _AspectsNonEscaping,
+  NonNegative as _AspectsNonNegative,
   NonZero as _AspectsNonZero,
   NoThrow,
   Steady,
 } from '@smoothbricks/aspects';
 export type { Acyclic, Immutable, Int32, NoThrow, CheckFree, Steady };
+export type BitWidth<W extends number> = AspectMarker<_AspectsBitWidth<W>>;
 export type BoundedInt<Min extends number, Max extends number> = AspectMarker<_AspectsBoundedInt<Min, Max>>;
-export type NonZero = AspectMarker<_AspectsNonZero>;
+export type NonEmpty = AspectMarker<_AspectsNonEmpty>;
 export type NonEscaping = AspectMarker<_AspectsNonEscaping>;
+export type NonNegative = AspectMarker<_AspectsNonNegative>;
+export type NonZero = AspectMarker<_AspectsNonZero>;
 export type UInt32 = number & { readonly __uint32?: true };
 export const BEND_MODEL_NAME: string = 'specs/cowshed/laws/owned_retirement.bend';
 export const BEND_CLOSURE_DIGEST: string = 'f1569a0e68302e5c7df103589bf1e723990f75e523755d435dc2462ae0ac5128';

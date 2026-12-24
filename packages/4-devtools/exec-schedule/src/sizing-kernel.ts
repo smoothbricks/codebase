@@ -7,19 +7,25 @@
 import type {
   Acyclic,
   AspectMarker,
+  BitWidth as _AspectsBitWidth,
   BoundedInt as _AspectsBoundedInt,
   CheckFree,
   Immutable,
   Int32,
+  NonEmpty as _AspectsNonEmpty,
   NonEscaping as _AspectsNonEscaping,
+  NonNegative as _AspectsNonNegative,
   NonZero as _AspectsNonZero,
   NoThrow,
   Steady,
 } from '@smoothbricks/aspects';
 export type { Acyclic, Immutable, Int32, NoThrow, CheckFree, Steady };
+export type BitWidth<W extends number> = AspectMarker<_AspectsBitWidth<W>>;
 export type BoundedInt<Min extends number, Max extends number> = AspectMarker<_AspectsBoundedInt<Min, Max>>;
-export type NonZero = AspectMarker<_AspectsNonZero>;
+export type NonEmpty = AspectMarker<_AspectsNonEmpty>;
 export type NonEscaping = AspectMarker<_AspectsNonEscaping>;
+export type NonNegative = AspectMarker<_AspectsNonNegative>;
+export type NonZero = AspectMarker<_AspectsNonZero>;
 export type UInt32 = number & { readonly __uint32?: true };
 export const BEND_MODEL_NAME: string = 'specs/cowshed/laws/bounded_exec_schedule.bend';
 export const BEND_CLOSURE_DIGEST: string = '156c24fe96b28bac8283209fac4466909bc8109ec712c54e4c4c3fec54bd22bf';
@@ -163,12 +169,12 @@ function opt_add(o_743: OptNat, at_744: number): OptNat {
 }
 
 /** @checkfree */
-function opt_or(o_54: OptNat, fallback_55: number): NoThrow<CheckFree<Steady<number>>> {
+function opt_or(o_54: OptNat, fallback_55: number): NoThrow<CheckFree<Steady<number & NonNegative>>> {
   if ('v' in o_54) {
     const v_352: number = o_54.v;
-    return v_352;
+    return v_352 as number & NonNegative;
   } else {
-    return fallback_55;
+    return fallback_55 as number & NonNegative;
   }
 }
 
@@ -885,7 +891,7 @@ export function step_bounds(b_83: BoundsState, limits_84: BoundLimits, ev_85: Bo
   }
 }
 
-export function admission_wait_ms(wait_73: AdmWait, at_74: number): Steady<number> {
+export function admission_wait_ms(wait_73: AdmWait, at_74: number): Steady<number & NonNegative> {
   if ('since' in wait_73) {
     const since_334: OptNat = wait_73.since;
     const waited_ms_335: number = wait_73.waited_ms;
@@ -893,13 +899,13 @@ export function admission_wait_ms(wait_73: AdmWait, at_74: number): Steady<numbe
       const v_337: number = since_334.v;
       const __r: number = waited_ms_335 + (at_74 > v_337 ? at_74 - v_337 : 0);
       if (!(__r <= MAX_SAFE_NAT)) throw new Error('Nat past 2^48');
-      return __r;
+      return __r as number & NonNegative;
     } else {
-      return waited_ms_335;
+      return waited_ms_335 as number & NonNegative;
     }
   } else {
     const waited_ms_331: number = wait_73.waited_ms;
-    return waited_ms_331;
+    return waited_ms_331 as number & NonNegative;
   }
 }
 
@@ -945,26 +951,28 @@ export function step_admission_wait(wait_65: AdmWait, ev_66: AdmEvent): AdmWait 
   }
 }
 
-export function cpu_progress_threshold_ms(elapsed_ms_49: number): Steady<number & NonZero> {
+export function cpu_progress_threshold_ms(
+  elapsed_ms_49: number,
+): Steady<number & NonNegative & NonZero & BitWidth<44>> {
   const __v0: number = Math.floor(nat_add(nat_mul(elapsed_ms_49, 5), 50) / 100);
-  return (100 > __v0 ? 100 : __v0) as number & NonZero;
+  return (100 > __v0 ? 100 : __v0) as number & NonNegative & NonZero & BitWidth<44>;
 }
 
 /** @checkfree */
 export function cpu_sample_interval_ms(
   idle_ms_44: number,
-): NoThrow<CheckFree<Steady<number & NonZero & BoundedInt<250, 15000>>>> {
+): NoThrow<CheckFree<Steady<number & NonNegative & NonZero & BitWidth<14> & BoundedInt<250, 15000>>>> {
   const __v0: number = Math.floor(idle_ms_44 / 4);
   const __v1: number = 15000 < __v0 ? 15000 : __v0;
-  return (250 > __v1 ? 250 : __v1) as number & NonZero & BoundedInt<250, 15000>;
+  return (250 > __v1 ? 250 : __v1) as number & NonNegative & NonZero & BitWidth<14> & BoundedInt<250, 15000>;
 }
 
 /** @checkfree */
-export function cap_ceiling(value_3: number, ceiling_4: number): NoThrow<CheckFree<Steady<number>>> {
+export function cap_ceiling(value_3: number, ceiling_4: number): NoThrow<CheckFree<Steady<number & NonNegative>>> {
   if (ceiling_4 === 0) {
-    return value_3;
+    return value_3 as number & NonNegative;
   } else {
-    return value_3 < ceiling_4 ? value_3 : ceiling_4;
+    return (value_3 < ceiling_4 ? value_3 : ceiling_4) as number & NonNegative;
   }
 }
 
@@ -974,29 +982,35 @@ export function size_grant(
   grant_39: number,
   ceiling_40: number,
   gated_41: boolean,
-): NoThrow<CheckFree<Steady<number>>> {
+): NoThrow<CheckFree<Steady<number & NonNegative>>> {
   if (gated_41) {
-    return cap_ceiling(want_38, ceiling_40);
+    return cap_ceiling(want_38, ceiling_40) as number & NonNegative;
   } else {
-    return cap_ceiling(want_38 < grant_39 ? want_38 : grant_39, ceiling_40);
+    return cap_ceiling(want_38 < grant_39 ? want_38 : grant_39, ceiling_40) as number & NonNegative;
   }
 }
 
 /** @checkfree */
-export function combine_ceilings(inherited_22: number, configured_23: number): NoThrow<CheckFree<Steady<number>>> {
+export function combine_ceilings(
+  inherited_22: number,
+  configured_23: number,
+): NoThrow<CheckFree<Steady<number & NonNegative>>> {
   if (inherited_22 === 0) {
-    return configured_23;
+    return configured_23 as number & NonNegative;
   } else {
     if (configured_23 === 0) {
-      return inherited_22;
+      return inherited_22 as number & NonNegative;
     } else {
-      return inherited_22 < configured_23 ? inherited_22 : configured_23;
+      return (inherited_22 < configured_23 ? inherited_22 : configured_23) as number & NonNegative;
     }
   }
 }
 
 /** @checkfree */
-export function clamp_positive(value_17: number, ceiling_18: number): NoThrow<CheckFree<Steady<number & NonZero>>> {
+export function clamp_positive(
+  value_17: number,
+  ceiling_18: number,
+): NoThrow<CheckFree<Steady<number & NonNegative & NonZero>>> {
   const __v0: number = cap_ceiling(value_17, ceiling_18);
-  return (1 > __v0 ? 1 : __v0) as number & NonZero;
+  return (1 > __v0 ? 1 : __v0) as number & NonNegative & NonZero;
 }

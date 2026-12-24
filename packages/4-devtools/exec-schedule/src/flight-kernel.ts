@@ -3,23 +3,29 @@
 // Closure digest (blake3): 7e973d990e7f1db3223039a206c2b8665707572de098143e8d3a8cd2fc7f4894
 // Proven laws: closing_rejects_all_new_joins, running_flight_never_spawns_second_leader, join_leader_increments_running_by_one, join_cache_hit_increments_readers_by_one, complete_success_adds_all_readers_and_decrements_running, complete_failure_decrements_running_and_preserves_readers, no_delete_while_running, no_delete_while_readers_active, no_delete_before_shutdown, success_completion_blocks_delete, failure_adds_zero_readers, shutdown_preserves_inflight_counts, release_reader_saturates_at_zero, release_reader_decrements_active
 // Negative counterexample checks: falsified-law:closing_rejects_all_new_joins, falsified-law:running_flight_never_spawns_second_leader, falsified-law:join_leader_increments_running_by_one, falsified-law:join_cache_hit_increments_readers_by_one, falsified-law:complete_success_adds_all_readers_and_decrements_running, falsified-law:complete_failure_decrements_running_and_preserves_readers, falsified-law:no_delete_while_running, falsified-law:no_delete_while_readers_active, falsified-law:no_delete_before_shutdown, falsified-law:success_completion_blocks_delete, falsified-law:failure_adds_zero_readers, falsified-law:shutdown_preserves_inflight_counts, falsified-law:release_reader_saturates_at_zero, falsified-law:release_reader_decrements_active
-// Emitted by: bend-emit --fns flight_join_step,flight_complete_step,flight_release_reader_step,pool_begin_shutdown,pool_can_delete_dir --laws closing_rejects_all_new_joins,running_flight_never_spawns_second_leader,join_leader_increments_running_by_one,join_cache_hit_increments_readers_by_one,complete_success_adds_all_readers_and_decrements_running,complete_failure_decrements_running_and_preserves_readers,no_delete_while_running,no_delete_while_readers_active,no_delete_before_shutdown,success_completion_blocks_delete,failure_adds_zero_readers,shutdown_preserves_inflight_counts,release_reader_saturates_at_zero,release_reader_decrements_active --proven-kernel --sts-module --model-name specs/cowshed/laws/singleflight_drain.bend
+// Emitted by: bend-emit --fns flight_join_step,flight_complete_step,flight_release_reader_step,pool_begin_shutdown,pool_can_delete_dir --laws closing_rejects_all_new_joins,running_flight_never_spawns_second_leader,join_leader_increments_running_by_one,join_cache_hit_increments_readers_by_one,complete_success_adds_all_readers_and_decrements_running,complete_failure_decrements_running_and_preserves_readers,no_delete_while_running,no_delete_while_readers_active,no_delete_before_shutdown,success_completion_blocks_delete,failure_adds_zero_readers,shutdown_preserves_inflight_counts,release_reader_saturates_at_zero,release_reader_decrements_active --proven-kernel --scriptc-types-import @smoothbricks/aspects --aspects-import @smoothbricks/aspects --sts-module --model-name specs/cowshed/laws/singleflight_drain.bend
 import type {
   Acyclic,
   AspectMarker,
+  BitWidth as _AspectsBitWidth,
   BoundedInt as _AspectsBoundedInt,
   CheckFree,
   Immutable,
   Int32,
+  NonEmpty as _AspectsNonEmpty,
   NonEscaping as _AspectsNonEscaping,
+  NonNegative as _AspectsNonNegative,
   NonZero as _AspectsNonZero,
   NoThrow,
   Steady,
 } from '@smoothbricks/aspects';
 export type { Acyclic, Immutable, Int32, NoThrow, CheckFree, Steady };
+export type BitWidth<W extends number> = AspectMarker<_AspectsBitWidth<W>>;
 export type BoundedInt<Min extends number, Max extends number> = AspectMarker<_AspectsBoundedInt<Min, Max>>;
-export type NonZero = AspectMarker<_AspectsNonZero>;
+export type NonEmpty = AspectMarker<_AspectsNonEmpty>;
 export type NonEscaping = AspectMarker<_AspectsNonEscaping>;
+export type NonNegative = AspectMarker<_AspectsNonNegative>;
+export type NonZero = AspectMarker<_AspectsNonZero>;
 export type UInt32 = number & { readonly __uint32?: true };
 export const BEND_MODEL_NAME: string = 'specs/cowshed/laws/singleflight_drain.bend';
 export const BEND_CLOSURE_DIGEST: string = '7e973d990e7f1db3223039a206c2b8665707572de098143e8d3a8cd2fc7f4894';
