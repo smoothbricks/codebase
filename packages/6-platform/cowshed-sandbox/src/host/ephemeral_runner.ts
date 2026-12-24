@@ -8,7 +8,7 @@ import { randomBytes } from 'node:crypto';
 import { chmodSync, mkdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
-import type { Acyclic, CheckFree, Int32, NoThrow } from '@smoothbricks/aspects';
+import type { Acyclic, CheckFree, Int32 } from '@smoothbricks/aspects';
 import { buildSandboxEnv, type EnvEntry } from '../core/environment_plan.js';
 import { compileLinuxProfile, serializeLinuxProfile } from '../core/landlock_linux.js';
 import { COWSHED_ROOT, defaultMountRoot, pathsIntersect } from '../core/paths_and_denies.js';
@@ -100,7 +100,7 @@ export interface EphemeralTaskSandbox {
 }
 
 /** @checkfree */
-export function envEntriesToObject(entries: readonly EnvEntry[]): NoThrow<CheckFree<Record<string, string>>> {
+export function envEntriesToObject(entries: readonly EnvEntry[]): CheckFree<Record<string, string>> {
   const out: Record<string, string> = {};
   for (let i: Int32 = 0; i < (entries.length | 0); i = (i + 1) | 0) {
     const entry = entries[i];
