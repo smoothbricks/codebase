@@ -2,6 +2,7 @@
  * Exact decimal text (specs/money/00-money.md §3, §5): one formatter and its parser, driven by the currency list.
  */
 
+import type { CheckFree, Int32 } from '@smoothbricks/aspects';
 import type { Currency } from './currencies.js';
 import type { MoneyViolation } from './errors.js';
 import { canonical, toBig } from './integer.js';
@@ -11,7 +12,7 @@ import { type Amount, brandAmount } from './types.js';
 
 /** `value / 10^scale` as decimal text with at least `minFraction` fraction digits and no other trailing zero. */
 /** @checkfree */
-export function decimalText(value: number | bigint, scale: number, minFraction: number): string {
+export function decimalText(value: number | bigint, scale: number, minFraction: number): CheckFree<string> {
   const n = toBig(value);
   const negative = n < 0n;
   const digits = (negative ? -n : n).toString().padStart(scale + 1, '0');
@@ -25,7 +26,7 @@ export function decimalText(value: number | bigint, scale: number, minFraction: 
 
 /** The exact amount: at least the currency's minor digits, and every nonzero digit to its runtime scale. */
 /** @checkfree */
-export function formatAmount<C extends string>(amount: Amount<C>, currency: Currency<C>): string {
+export function formatAmount<C extends string>(amount: Amount<C>, currency: Currency<C>): CheckFree<string> {
   return decimalText(amount, currency.runtimeDecimals, currency.minorDecimals);
 }
 
@@ -34,7 +35,7 @@ export function formatAmount<C extends string>(amount: Amount<C>, currency: Curr
  * Equality, dedup keys and content hashes use it with the currency id.
  */
 /** @checkfree */
-export function identityText<C extends string>(amount: Amount<C>, currency: Currency<C>): string {
+export function identityText<C extends string>(amount: Amount<C>, currency: Currency<C>): CheckFree<string> {
   return decimalText(amount, currency.runtimeDecimals, 0);
 }
 
@@ -42,20 +43,25 @@ const DECIMAL = /^(-?)(0|[1-9][0-9]*)(?:\.([0-9]+))?$/;
 
 /** Exact decimal text of C into an amount; refuses other text and a nonzero digit past the runtime scale. */
 /** @checkfree */
-export function parseAmount<C extends string>(text: string, currency: Currency<C>): Result<Amount<C>, MoneyViolation> {
+export function parseAmount<C extends string>(
+  text: string,
+  currency: Currency<C>,
+): CheckFree<Result<Amount<C>, MoneyViolation>> {
   const match = DECIMAL.exec(text);
   if (match === null) return err({ code: 'INVALID_TEXT', op: 'parseAmount', text });
   const [, sign, whole, given = ''] = match;
   const scale = currency.runtimeDecimals;
-  const extra = given.slice(scale);
-  if (/[1-9]/.test(extra)) {
-    return err({
-      code: 'FINER_THAN_RUNTIME',
-      op: 'parseAmount',
-      currency: currency.code,
-      text,
-      runtimeDecimals: scale,
-    });
+  const givenLen: Int32 = given.length | 0;
+  for (let i: Int32 = scale | 0; i < givenLen; i = (i + 1) | 0) {
+    if ((given.charCodeAt(i) | 0) !== 48) {
+      return err({
+        code: 'FINER_THAN_RUNTIME',
+        op: 'parseAmount',
+        currency: currency.code,
+        text,
+        runtimeDecimals: scale,
+      });
+    }
   }
   const n = BigInt(whole + given.slice(0, scale).padEnd(scale, '0'));
   return ok(brandAmount<C>(canonical(sign === '-' ? -n : n)));

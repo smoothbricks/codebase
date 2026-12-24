@@ -3,6 +3,7 @@
  * that return a currency mismatch or an imbalance as a value.
  */
 
+import type { CheckFree, NoThrow, Steady } from '@smoothbricks/aspects';
 import { addIntegers, compare, sumIntegers } from './amount.js';
 import { encodeCells } from './cell.js';
 import type { Currency, CurrencyRegistry } from './currencies.js';
@@ -14,7 +15,10 @@ import { type Amount, brandAmount, brandMoney, type Money, moneyOfCode } from '.
 
 /** A money value of a currency known in the type. */
 /** @checkfree */
-export function moneyOf<C extends string>(currency: Currency<C>, amount: Amount<C>): Money<C> {
+export function moneyOf<C extends string>(
+  currency: Currency<C>,
+  amount: Amount<C>,
+): NoThrow<CheckFree<Steady<Money<C>>>> {
   return brandMoney(currency.code, amount);
 }
 
@@ -69,7 +73,10 @@ function mismatch(op: string, left: string, right: string): Result<never, MoneyV
 
 /** The sum of two money values of one currency. */
 /** @checkfree */
-export function addMoney<Code extends string>(a: Money<Code>, b: Money<Code>): Result<Money<Code>, MoneyViolation> {
+export function addMoney<Code extends string>(
+  a: Money<Code>,
+  b: Money<Code>,
+): CheckFree<Result<Money<Code>, MoneyViolation>> {
   if (a.currency !== b.currency) return mismatch('addMoney', a.currency, b.currency);
   return ok(moneyOfCode<Code>(a.currency, addIntegers(a.amount, b.amount)));
 }
@@ -90,7 +97,10 @@ export function sumMoney<Code extends string>(
 
 /** -1, 0 or 1 as `a` is below, equal to or above `b`, of one currency. */
 /** @checkfree */
-export function compareMoney<Code extends string>(a: Money<Code>, b: Money<Code>): Result<-1 | 0 | 1, MoneyViolation> {
+export function compareMoney<Code extends string>(
+  a: Money<Code>,
+  b: Money<Code>,
+): CheckFree<Result<-1 | 0 | 1, MoneyViolation>> {
   if (a.currency !== b.currency) return mismatch('compareMoney', a.currency, b.currency);
   return ok(compare(a.amount, b.amount));
 }
