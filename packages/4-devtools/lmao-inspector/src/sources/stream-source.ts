@@ -26,7 +26,7 @@ export interface StreamSource {
 export function createStreamSource(config: StreamSourceConfig): StreamSource {
   const batchCallbacks: Array<(ipcBytes: Uint8Array, parsed: ReturnType<typeof tableFromIPC>) => void> = [];
   let ws: WebSocket | null = null;
-  let eventSource: EventSource | null = null;
+  let eventSource: InstanceType<typeof window.EventSource> | null = null;
   let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   let reconnectDelay = 1000;
   let shouldReconnect = false;
@@ -79,24 +79,27 @@ export function createStreamSource(config: StreamSourceConfig): StreamSource {
 
   function connectSSE(): void {
     const sseUrl = `${config.url}/subscribe?topic=${encodeURIComponent(config.topic)}`;
-    eventSource = new EventSource(sseUrl);
+    const es = new window.EventSource(sseUrl);
+    eventSource = es;
 
-    eventSource.onopen = () => {
+    es.onopen = () => {
       resetBackoff();
     };
 
-    eventSource.onmessage = (event: MessageEvent) => {
+    es.onmessage = (event) => {
       // SSE transport sends base64-encoded Arrow IPC in the data field
+      if (typeof event.data !== 'string') return;
       const binary = atob(event.data);
-      const bytes = new Uint8Array(binary.length);
-      for (let i = 0; i < binary.length; i++) {
-        bytes[i] = binary.charCodeAt(i);
+      const len = binary.length | 0;
+      const bytes = new Uint8Array(len);
+      for (let i = 0; i < len; i = (i + 1) | 0) {
+        bytes[i] = binary.charCodeAt(i) & 0xff;
       }
       notifyBatch(bytes);
     };
 
-    eventSource.onerror = () => {
-      eventSource?.close();
+    es.onerror = () => {
+      es.close();
       eventSource = null;
       scheduleReconnect();
     };
