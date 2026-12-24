@@ -116,7 +116,7 @@ export function tsExpr(e: Expr): string {
     case 'cons': {
       const hCode = tsExpr(e.h);
       const tCode = tsExpr(e.t);
-      const rhs = `{ $: "Con", head: ${hCode}, tail: ${tCode} }`;
+      const rhs = `{ $: "Con", head: ${hCode}, tail: ${tCode} } as const`;
       if (activeTsRules.constLists !== undefined && tsClosedListTail(e) !== null) {
         const key = `${tsTy(e.el)}::${rhs}`;
         let entry = activeTsRules.constLists.get(key);
@@ -440,6 +440,9 @@ export function tsStmt(s: Stmt, ind: string, tco: TcoCtx | null): string {
         if (tArm !== null && fArm !== null && !stmtReadsVar(tArm, s.n) && !stmtReadsVar(fArm, s.n)) {
           return `${ind}if (${tsExpr(s.e)}) {\n${tsStmt(tArm, `${ind}  `, tco)}${ind}} else {\n${tsStmt(fArm, `${ind}  `, tco)}${ind}}\n`;
         }
+      }
+      if (!stmtReadsVar(s.body, s.n)) {
+        return `${ind}${tsExpr(s.e)};\n${tsStmt(s.body, ind, tco)}`;
       }
       return `${ind}const ${s.n} = ${tsExpr(s.e)};\n${tsStmt(s.body, ind, tco)}`;
     }

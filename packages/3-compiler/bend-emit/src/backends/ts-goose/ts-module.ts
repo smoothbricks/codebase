@@ -60,7 +60,7 @@ export function emitTs(p: Program, module: string | null = null): string {
     if (l.k !== 'list') continue;
     o += `${ex}function show_${tyName(l)}(x: ${tsTy(l)}): string { const xs: string[] = []; for (let c = x; c.$ === "Con"; c = c.tail) xs.push(show_${tyName(l.el)}(c.head)); return "[" + xs.join(",") + "]"; }\n`;
   }
-  o += tsEqHelpers(p);
+  o += tsEqHelpers(p, ex);
   const headerOut = o;
   o = '';
   const fnMapForRf = new Map(p.fns.map((fn) => [fn.name, fn]));

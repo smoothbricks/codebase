@@ -22,7 +22,7 @@ export function tsEqExpr(t: Ty, a: string, b: string): string {
   return `__eq_${tyName(t)}(${a}, ${b})`;
 }
 
-export function tsEqHelpers(p: Program): string {
+export function tsEqHelpers(p: Program, ex = ''): string {
   if (p.laws.length === 0) return '';
   const needed = new Set<string>();
   const adtByName = new Map(p.adts.map((a) => [tyName(a), a]));
@@ -53,11 +53,11 @@ export function tsEqHelpers(p: Program): string {
     const an = tyName(a);
     const ctors = adtCtors(a);
     if (ctors.every((c) => c.fields.length === 0)) {
-      o += `function __eq_${an}(a: ${an}, b: ${an}): boolean { return a.$ === b.$; }\n`;
+      o += `${ex}function __eq_${an}(a: ${an}, b: ${an}): boolean { return a.$ === b.$; }\n`;
     } else if (ctors.length === 1 && ctors[0] !== undefined) {
       const c0 = ctors[0];
       const cmp = c0.fields.map((f) => tsEqExpr(f.ty, `a.${f.name}`, `b.${f.name}`)).join(' && ');
-      o += `function __eq_${an}(a: ${an}, b: ${an}): boolean { return a === b || (${cmp}); }\n`;
+      o += `${ex}function __eq_${an}(a: ${an}, b: ${an}): boolean { return a === b || (${cmp}); }\n`;
     } else {
       const payloadCtors = ctors.filter((c) => c.fields.length > 0);
       const hasNullary = payloadCtors.length < ctors.length;
@@ -68,13 +68,13 @@ export function tsEqHelpers(p: Program): string {
         })
         .join('');
       const dflt = hasNullary ? '    default: return a.$ === b.$;\n' : '';
-      o += `function __eq_${an}(a: ${an}, b: ${an}): boolean {\n  if (a === b) return true;\n  switch (a.$) {\n${arms}${dflt}  }\n}\n`;
+      o += `${ex}function __eq_${an}(a: ${an}, b: ${an}): boolean {\n  if (a === b) return true;\n  switch (a.$) {\n${arms}${dflt}  }\n}\n`;
     }
   }
   for (const l of p.lists) {
     if (l.k !== 'list' || !needed.has(tyName(l))) continue;
     const lt = tsTy(l);
-    o += `function __eq_${tyName(l)}(a: ${lt}, b: ${lt}): boolean {\n  let ca: ${lt} = a;\n  let cb: ${lt} = b;\n  while (ca !== cb) {\n    if (ca.$ === "Nil" || cb.$ === "Nil") return ca.$ === cb.$;\n    if (!(${tsEqExpr(l.el, 'ca.head', 'cb.head')})) return false;\n    ca = ca.tail;\n    cb = cb.tail;\n  }\n  return true;\n}\n`;
+    o += `${ex}function __eq_${tyName(l)}(a: ${lt}, b: ${lt}): boolean {\n  let ca: ${lt} = a;\n  let cb: ${lt} = b;\n  while (ca !== cb) {\n    if (ca.$ === "Nil" || cb.$ === "Nil") return ca.$ === cb.$;\n    if (!(${tsEqExpr(l.el, 'ca.head', 'cb.head')})) return false;\n    ca = ca.tail;\n    cb = cb.tail;\n  }\n  return true;\n}\n`;
   }
   return o;
 }
