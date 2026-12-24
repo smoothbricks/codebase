@@ -8,7 +8,10 @@ import {
   exprReadsVarName,
   refineStsBoundsForCond,
   refineStsBoundsForNatMatch,
+  refineStsMinBoundsForCond,
+  refineStsMinBoundsForNatMatch,
   stsNatMaxBound,
+  stsNatMinBound,
 } from './range-bounds.js';
 import type { StsCondInlineRule, StsNatRepr } from './types-and-helpers.js';
 
@@ -32,11 +35,40 @@ export function initialFnVarBounds(f: Fn, loopOverrides?: ReadonlyMap<string, nu
   return bounds;
 }
 
-function isStsMatchExhaustive(s: Stmt & { readonly k: 'match' }): boolean {
+/** @checkfree */
+export function initialFnVarMinBounds(
+  f: Fn,
+  loopMinOverrides?: ReadonlyMap<string, number>,
+): CheckFree<Map<string, number>> {
+  const mins = new Map<string, number>();
+  for (const param of f.params) {
+    if (param.ty.k === 'nat' || param.ty.k === 'u32') {
+      const m = loopMinOverrides?.get(param.name);
+      if (m !== undefined && m > 0) mins.set(param.name, m);
+    }
+  }
+  if (loopMinOverrides !== undefined) {
+    for (const [k, v] of loopMinOverrides) {
+      if (v > 0 && !mins.has(k)) mins.set(k, v);
+    }
+  }
+  return mins;
+}
+
+function isStsMatchExhaustive(
+  s: Stmt & { readonly k: 'match' },
+  varMinBounds: ReadonlyMap<string, number>,
+  varMaxBounds: ReadonlyMap<string, number>,
+): boolean {
   const covered = new Set(s.arms.map((a) => a.ctor));
   switch (s.ty.k) {
-    case 'nat':
-      return s.dflt !== null || (covered.has('Zero') && covered.has('Succ'));
+    case 'nat': {
+      const sMin = varMinBounds.get(s.scrut) ?? 0;
+      const sMax = varMaxBounds.get(s.scrut) ?? MAX_SAFE_NAT;
+      const needZero = sMin === 0;
+      const needSucc = sMax > 0;
+      return s.dflt !== null || ((!needZero || covered.has('Zero')) && (!needSucc || covered.has('Succ')));
+    }
     case 'bool':
       return s.dflt !== null || (covered.has('True') && covered.has('False'));
     case 'list':
@@ -61,6 +93,8 @@ export function computeNoThrowFns(
   inlineBoolCalls?: ReadonlySet<string>,
   fnReturnBounds?: ReadonlyMap<string, number>,
   fnLoopVarBounds?: ReadonlyMap<string, ReadonlyMap<string, number>>,
+  fnReturnMinBounds?: ReadonlyMap<string, number>,
+  fnLoopVarMinBounds?: ReadonlyMap<string, ReadonlyMap<string, number>>,
 ): CheckFree<Set<string>> {
   const noThrow = new Set<string>();
   const mayThrowExpr = (e: Expr, current: ReadonlySet<string>, varBounds: ReadonlyMap<string, number>): boolean => {
@@ -105,6 +139,7 @@ export function computeNoThrowFns(
     fnItem: Fn,
     isLoop: boolean,
     varBounds: ReadonlyMap<string, number>,
+    varMinBounds: ReadonlyMap<string, number>,
     boolCondEnv: ReadonlyMap<string, Expr>,
   ): boolean => {
     if (fnItem.recordTrmc !== undefined) {
@@ -171,11 +206,24 @@ export function computeNoThrowFns(
       case 'let': {
         if (mayThrowExpr(s.e, current, varBounds)) return true;
         const nextBounds = new Map(varBounds);
-        if (s.ty.k === 'u32') nextBounds.set(s.n, 0xffffffff);
-        else if (s.ty.k === 'nat') {
+        const nextMin = new Map(varMinBounds);
+        const minEnv = {
+          varMinBounds,
+          varMaxBounds: varBounds,
+          condRules,
+          fnReturnMinBounds,
+          fnReturnMaxBounds: fnReturnBounds,
+          natRepr,
+        };
+        if (s.ty.k === 'u32') {
+          nextBounds.set(s.n, 0xffffffff);
+          nextMin.set(s.n, stsNatMinBound(s.e, minEnv));
+        } else if (s.ty.k === 'nat') {
           nextBounds.set(s.n, Math.min(MAX_SAFE_NAT, stsNatMaxBound(s.e, varBounds, condRules, fnReturnBounds)));
+          nextMin.set(s.n, stsNatMinBound(s.e, minEnv));
         } else {
           nextBounds.delete(s.n);
+          nextMin.delete(s.n);
         }
         const nextCondEnv = new Map<string, Expr>();
         for (const [k, expr] of boolCondEnv) {
@@ -186,12 +234,20 @@ export function computeNoThrowFns(
         if (s.ty.k === 'bool') {
           nextCondEnv.set(s.n, s.e);
         }
-        return mayThrowStmt(s.body, current, fnItem, isLoop, nextBounds, nextCondEnv);
+        return mayThrowStmt(s.body, current, fnItem, isLoop, nextBounds, nextMin, nextCondEnv);
       }
       case 'match': {
-        if (!isStsMatchExhaustive(s)) return true;
+        if (!isStsMatchExhaustive(s, varMinBounds, varBounds)) return true;
         if (s.ty.k === 'bool') {
           const condExpr = boolCondEnv.get(s.scrut);
+          const minEnv = {
+            varMinBounds,
+            varMaxBounds: varBounds,
+            condRules,
+            fnReturnMinBounds,
+            fnReturnMaxBounds: fnReturnBounds,
+            natRepr,
+          };
           const tBounds =
             condExpr !== undefined
               ? refineStsBoundsForCond(condExpr, true, varBounds, condRules, fnReturnBounds)
@@ -200,35 +256,49 @@ export function computeNoThrowFns(
             condExpr !== undefined
               ? refineStsBoundsForCond(condExpr, false, varBounds, condRules, fnReturnBounds)
               : varBounds;
+          const tMin = condExpr !== undefined ? refineStsMinBoundsForCond(condExpr, true, minEnv) : varMinBounds;
+          const fMin = condExpr !== undefined ? refineStsMinBoundsForCond(condExpr, false, minEnv) : varMinBounds;
           for (const a of s.arms) {
             const armBounds = a.ctor === 'True' ? tBounds : a.ctor === 'False' ? fBounds : varBounds;
-            if (mayThrowStmt(a.body, current, fnItem, isLoop, armBounds, boolCondEnv)) return true;
+            const armMin = a.ctor === 'True' ? tMin : a.ctor === 'False' ? fMin : varMinBounds;
+            if (mayThrowStmt(a.body, current, fnItem, isLoop, armBounds, armMin, boolCondEnv)) return true;
           }
           if (s.dflt !== null) {
             const hasTrue = s.arms.some((a) => a.ctor === 'True');
             const hasFalse = s.arms.some((a) => a.ctor === 'False');
             const dfltBounds = !hasTrue && hasFalse ? tBounds : hasTrue && !hasFalse ? fBounds : varBounds;
-            if (mayThrowStmt(s.dflt, current, fnItem, isLoop, dfltBounds, boolCondEnv)) return true;
+            const dfltMin = !hasTrue && hasFalse ? tMin : hasTrue && !hasFalse ? fMin : varMinBounds;
+            if (mayThrowStmt(s.dflt, current, fnItem, isLoop, dfltBounds, dfltMin, boolCondEnv)) return true;
           }
           return false;
         }
         if (s.ty.k === 'nat') {
+          const scrutMin = varMinBounds.get(s.scrut) ?? 0;
+          const scrutMax = varBounds.get(s.scrut) ?? MAX_SAFE_NAT;
           for (const a of s.arms) {
+            if (a.ctor === 'Zero' && scrutMin >= 1) continue;
+            if (a.ctor === 'Succ' && scrutMax === 0) continue;
             const armBounds =
               a.ctor === 'Zero'
                 ? refineStsBoundsForNatMatch(s.scrut, undefined, 'Zero', varBounds)
                 : a.ctor === 'Succ'
                   ? refineStsBoundsForNatMatch(s.scrut, a.binds[0]?.n, 'Succ', varBounds)
                   : varBounds;
-            if (mayThrowStmt(a.body, current, fnItem, isLoop, armBounds, boolCondEnv)) return true;
+            const armMin =
+              a.ctor === 'Succ'
+                ? refineStsMinBoundsForNatMatch(s.scrut, a.binds[0]?.n, 'Succ', varMinBounds)
+                : varMinBounds;
+            if (mayThrowStmt(a.body, current, fnItem, isLoop, armBounds, armMin, boolCondEnv)) return true;
           }
-          if (s.dflt !== null && mayThrowStmt(s.dflt, current, fnItem, isLoop, varBounds, boolCondEnv)) return true;
+          if (s.dflt !== null && mayThrowStmt(s.dflt, current, fnItem, isLoop, varBounds, varMinBounds, boolCondEnv))
+            return true;
           return false;
         }
         for (const a of s.arms) {
-          if (mayThrowStmt(a.body, current, fnItem, isLoop, varBounds, boolCondEnv)) return true;
+          if (mayThrowStmt(a.body, current, fnItem, isLoop, varBounds, varMinBounds, boolCondEnv)) return true;
         }
-        if (s.dflt !== null && mayThrowStmt(s.dflt, current, fnItem, isLoop, varBounds, boolCondEnv)) return true;
+        if (s.dflt !== null && mayThrowStmt(s.dflt, current, fnItem, isLoop, varBounds, varMinBounds, boolCondEnv))
+          return true;
         return false;
       }
     }
@@ -262,7 +332,15 @@ export function computeNoThrowFns(
         }
       }
       if (
-        !mayThrowStmt(f.body, noThrow, f, isLoop, initialFnVarBounds(f, fnLoopVarBounds?.get(f.name)), emptyCondEnv)
+        !mayThrowStmt(
+          f.body,
+          noThrow,
+          f,
+          isLoop,
+          initialFnVarBounds(f, fnLoopVarBounds?.get(f.name)),
+          initialFnVarMinBounds(f, fnLoopVarMinBounds?.get(f.name)),
+          emptyCondEnv,
+        )
       ) {
         noThrow.add(f.name);
         changed = true;

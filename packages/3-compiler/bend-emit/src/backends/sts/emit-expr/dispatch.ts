@@ -1,6 +1,6 @@
 // Main expression code generator dispatcher for Scoped TypeScript (--sts-module) and TS (--ts-module).
 import { type Expr, rtId, tsRel, tyName } from '../../../phases/ir.js';
-import type { StsEmitCtx } from '../../../phases/sts-analysis.js';
+import { evalStaticStsCond, type StsEmitCtx } from '../../../phases/sts-analysis.js';
 import { stsU32Operand } from '../u32-expr.js';
 import { stsEmitCallExpr, stsEmitConsExpr, stsEmitCtorExpr } from './adt-and-call.js';
 import { stsEmitNatBinExpr, stsEmitNatUnExpr } from './nat-ops.js';
@@ -38,10 +38,13 @@ export function stsExpr(e: Expr, ctx: StsEmitCtx): string {
       return `${rtId(`u32_${e.op}`)}(${stsExpr(e.a, ctx)})`;
     case 'u32fromnat':
       return stsEmitU32FromNatExpr(e, ctx, stsExpr, stsU32OperandWith);
-    case 'cmp':
+    case 'cmp': {
+      const folded = evalStaticStsCond(e, ctx);
+      if (folded !== null) return String(folded);
       return e.ty === 'u32' || ctx.natRepr === 'u32'
         ? `(${stsU32OperandWith(e.a, ctx)} ${tsRel(e.op)} ${stsU32OperandWith(e.b, ctx)})`
         : `(${stsExpr(e.a, ctx)} ${tsRel(e.op)} ${stsExpr(e.b, ctx)})`;
+    }
     case 'append': {
       const elName = tyName(e.el);
       ctx.used.appendEls.set(elName, e.el);

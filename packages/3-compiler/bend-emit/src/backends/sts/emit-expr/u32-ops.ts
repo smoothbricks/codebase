@@ -1,8 +1,12 @@
-// First-class U32 binary, unary, shift, and conversion lowering for STS/TS modules.
+// First-class U32 binary, unary, shift, and conversion lowering with NonZero aspect promotion for STS/TS.
 import { type Expr, powerOfTwoShiftU32, rtId } from '../../../phases/ir.js';
 import {
   canEvalModU32,
   type StsEmitCtx,
+  stsExprMayThrow,
+  stsExprProvenGe,
+  stsLowerEnvFromCtx,
+  stsNatMinBound,
   stsNatSubtreeMayOverflow,
   u32ModMaskExpr,
 } from '../../../phases/sts-analysis.js';
@@ -26,7 +30,8 @@ export function stsEmitU32BinExpr(
     return `((${u32Op(e.a, ctx)} & ${maskCode}) >>> 0)`;
   }
   if (e.op === 'div' || e.op === 'mod') {
-    const isNz = e.b.k === 'u32' && e.b.v >>> 0 !== 0;
+    const bMin = stsNatMinBound(e.b, stsLowerEnvFromCtx(ctx));
+    const isNz = (e.b.k === 'u32' && e.b.v >>> 0 !== 0) || bMin >= 1;
     if (e.op === 'div') {
       if (isNz) ctx.used.divNz = true;
       else ctx.used.div = true;
@@ -40,6 +45,14 @@ export function stsEmitU32BinExpr(
       return `${rtId(`u32_${e.op}_nz`)}(${emitExpr(e.a, ctx)}, ${nzCast})`;
     }
     return `${rtId(`u32_${e.op}`)}(${emitExpr(e.a, ctx)}, ${emitExpr(e.b, ctx)})`;
+  }
+  if (e.op === 'min') {
+    if (stsExprProvenGe(e.b, e.a, ctx) && !stsExprMayThrow(e.b, ctx)) return u32Op(e.a, ctx);
+    if (stsExprProvenGe(e.a, e.b, ctx) && !stsExprMayThrow(e.a, ctx)) return u32Op(e.b, ctx);
+  }
+  if (e.op === 'max') {
+    if (stsExprProvenGe(e.a, e.b, ctx) && !stsExprMayThrow(e.b, ctx)) return u32Op(e.a, ctx);
+    if (stsExprProvenGe(e.b, e.a, ctx) && !stsExprMayThrow(e.a, ctx)) return u32Op(e.b, ctx);
   }
   const ua = u32Op(e.a, ctx);
   const ub = u32Op(e.b, ctx);

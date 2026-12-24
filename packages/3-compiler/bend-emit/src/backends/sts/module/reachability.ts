@@ -1,4 +1,4 @@
-// Pre-emission recurrence folding, scalar helper inlining, NoThrow fixed-point, and reachability pruning for STS/TS.
+// Pre-emission recurrence folding, scalar helper inlining, NoThrow/NonZero fixed-points, and reachability pruning for STS/TS.
 import { simplifyLinearNatExpr } from '../../../phases/canonical-superopt.js';
 import { adtCtors } from '../../../phases/frontend.js';
 import {
@@ -12,14 +12,20 @@ import { children, type Expr, type Fn, type Program, type Stmt, tyName } from '.
 import { matchOptionTrmcStep, matchRecordTrmcStmt, matchRightFoldStep } from '../../../phases/loop-superopt.js';
 import { structuralNatTailOrPolyMulti, verifyMultiNatExprCandidate } from '../../../phases/recurrence-superopt.js';
 import {
+  computeConstReplicateRules,
+  computeExactListLenFns,
   computeFnNatReturnBounds,
+  computeFnNatReturnMinBounds,
+  computeNonEmptyListPosFns,
   computeNoThrowFns,
   computeSteadyFns,
   computeStsLoopVarBounds,
+  computeStsLoopVarMinBounds,
   expandStsInlineCall,
   hoistStsTernaryOperands,
   inlineStsPureScalarFns,
   type StsCondInlineRule,
+  type StsConstReplicateRule,
   type StsNatRepr,
 } from '../../../phases/sts-analysis.js';
 
@@ -29,11 +35,16 @@ export interface StsPreparedModule {
   readonly condRules: ReadonlyMap<string, StsCondInlineRule>;
   readonly tagPredRules: ReadonlyMap<string, AdtTagPredRule>;
   readonly nullaryEqRules: ReadonlyMap<string, NullaryAdtEqRule>;
+  readonly constReplicateRules: ReadonlyMap<string, StsConstReplicateRule>;
+  readonly nonEmptyListPosFns: ReadonlySet<string>;
+  readonly exactListLenFns: ReadonlySet<string>;
   readonly noThrowFns: ReadonlySet<string>;
   readonly steadyFns: ReadonlySet<string>;
   readonly u32RetFns: ReadonlySet<string>;
   readonly fnReturnMaxBounds: ReadonlyMap<string, number>;
+  readonly fnReturnMinBounds: ReadonlyMap<string, number>;
   readonly fnLoopVarBounds: ReadonlyMap<string, ReadonlyMap<string, number>>;
+  readonly fnLoopVarMinBounds: ReadonlyMap<string, ReadonlyMap<string, number>>;
   readonly emittedFns: readonly Fn[];
 }
 
@@ -70,14 +81,54 @@ export function prepareStsModule(
     return f;
   });
   const preparedFns = inlineStsPureScalarFns(preFoldedFns);
+  const constReplicateRules = computeConstReplicateRules(preparedFns);
+  const nonEmptyListPosFns = computeNonEmptyListPosFns(preparedFns, natRepr);
+  const exactListLenFns = computeExactListLenFns(preparedFns);
   const tagPredRules: ReadonlyMap<string, AdtTagPredRule> = collectAdtTagPredRules(preparedFns);
   const nullaryEqRules: ReadonlyMap<string, NullaryAdtEqRule> = collectNullaryAdtEqRules(preparedFns, tagPredRules);
   const inlineBoolCalls = new Set<string>([...tagPredRules.keys(), ...nullaryEqRules.keys()]);
+
   let condRules: Map<string, StsCondInlineRule> = new Map();
   let fnLoopVarBounds = computeStsLoopVarBounds(preparedFns, exportedNames, condRules, new Map());
   let fnReturnMaxBounds = computeFnNatReturnBounds(preparedFns, condRules, fnLoopVarBounds);
   fnLoopVarBounds = computeStsLoopVarBounds(preparedFns, exportedNames, condRules, fnReturnMaxBounds, fnLoopVarBounds);
   fnReturnMaxBounds = computeFnNatReturnBounds(preparedFns, condRules, fnLoopVarBounds);
+
+  let fnReturnMinBounds = computeFnNatReturnMinBounds(
+    preparedFns,
+    natRepr,
+    condRules,
+    fnReturnMaxBounds,
+    fnLoopVarBounds,
+    undefined,
+    nonEmptyListPosFns,
+    exactListLenFns,
+    constReplicateRules,
+  );
+  let fnLoopVarMinBounds = computeStsLoopVarMinBounds(
+    preparedFns,
+    exportedNames,
+    natRepr,
+    condRules,
+    fnReturnMinBounds,
+    fnReturnMaxBounds,
+    fnLoopVarBounds,
+    nonEmptyListPosFns,
+    exactListLenFns,
+    constReplicateRules,
+  );
+  fnReturnMinBounds = computeFnNatReturnMinBounds(
+    preparedFns,
+    natRepr,
+    condRules,
+    fnReturnMaxBounds,
+    fnLoopVarBounds,
+    fnLoopVarMinBounds,
+    nonEmptyListPosFns,
+    exactListLenFns,
+    constReplicateRules,
+  );
+
   let noThrowFns = computeNoThrowFns(
     preparedFns,
     natRepr,
@@ -86,6 +137,8 @@ export function prepareStsModule(
     inlineBoolCalls,
     fnReturnMaxBounds,
     fnLoopVarBounds,
+    fnReturnMinBounds,
+    fnLoopVarMinBounds,
   );
   condRules = collectCondInlineRules(preparedFns, (fn) => noThrowFns.has(fn.name));
   if (condRules.size > 0) {
@@ -105,6 +158,40 @@ export function prepareStsModule(
       fnLoopVarBounds,
     );
     fnReturnMaxBounds = computeFnNatReturnBounds(preparedFns, condRules, fnLoopVarBounds);
+    fnReturnMinBounds = computeFnNatReturnMinBounds(
+      preparedFns,
+      natRepr,
+      condRules,
+      fnReturnMaxBounds,
+      fnLoopVarBounds,
+      fnLoopVarMinBounds,
+      nonEmptyListPosFns,
+      exactListLenFns,
+      constReplicateRules,
+    );
+    fnLoopVarMinBounds = computeStsLoopVarMinBounds(
+      preparedFns,
+      exportedNames,
+      natRepr,
+      condRules,
+      fnReturnMinBounds,
+      fnReturnMaxBounds,
+      fnLoopVarBounds,
+      nonEmptyListPosFns,
+      exactListLenFns,
+      constReplicateRules,
+    );
+    fnReturnMinBounds = computeFnNatReturnMinBounds(
+      preparedFns,
+      natRepr,
+      condRules,
+      fnReturnMaxBounds,
+      fnLoopVarBounds,
+      fnLoopVarMinBounds,
+      nonEmptyListPosFns,
+      exactListLenFns,
+      constReplicateRules,
+    );
     noThrowFns = computeNoThrowFns(
       preparedFns,
       natRepr,
@@ -113,9 +200,11 @@ export function prepareStsModule(
       inlineBoolCalls,
       fnReturnMaxBounds,
       fnLoopVarBounds,
+      fnReturnMinBounds,
+      fnLoopVarMinBounds,
     );
   }
-  const steadyFns = computeSteadyFns(preparedFns, condRules, inlineBoolCalls);
+  const steadyFns = computeSteadyFns(preparedFns, condRules, inlineBoolCalls, constReplicateRules);
 
   const hoistedFns = preparedFns.map((f) => hoistStsTernaryOperands(f, condRules));
   const fnByName = new Map(hoistedFns.map((f) => [f.name, f]));
@@ -210,11 +299,16 @@ export function prepareStsModule(
     condRules,
     tagPredRules,
     nullaryEqRules,
+    constReplicateRules,
+    nonEmptyListPosFns,
+    exactListLenFns,
     noThrowFns,
     steadyFns,
     u32RetFns,
     fnReturnMaxBounds,
+    fnReturnMinBounds,
     fnLoopVarBounds,
+    fnLoopVarMinBounds,
     emittedFns,
   };
 }

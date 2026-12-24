@@ -1,4 +1,4 @@
-// Per-function code emission (TCO, zero-mutation Acyclic TRMC, flat-array Right-Fold, and UInt32 hoisting) for STS/TS.
+// Per-function code emission (TCO, Acyclic TRMC, Int32 bounded accumulators, NonZero returns, and demand pruning) for STS/TS.
 import {
   type Arm,
   children,
@@ -16,6 +16,7 @@ import {
 import {
   expandStsInlineCall,
   initialFnVarBounds,
+  initialFnVarMinBounds,
   type StsEmitCtx,
   stsTy,
   type StsUsedHelpers,
@@ -53,41 +54,76 @@ export function emitStsFunctions(prep: StsPreparedModule, meta: StsModuleMeta, u
     condRules,
     tagPredRules,
     nullaryEqRules,
+    constReplicateRules,
+    nonEmptyListPosFns,
+    exactListLenFns,
     noThrowFns,
     steadyFns,
     u32RetFns,
     fnReturnMaxBounds,
+    fnReturnMinBounds,
     fnLoopVarBounds,
+    fnLoopVarMinBounds,
     emittedFns,
   } = prep;
   const tyCtx = { natRepr, isSts };
   const hoistedU32Ty = isSts ? 'UInt32' : 'number';
 
-  let fnOut = '';
-  for (const f of emittedFns) {
-    const exp = meta.exportedNames.has(f.name) ? 'export ' : '';
+  const renderOneFn = (f: Fn): string => {
+    const isExported = meta.exportedNames.has(f.name);
+    const exp = isExported ? 'export ' : '';
+    const fnIdent = id(f.name);
     const isNoThrow = noThrowFns.has(f.name);
     const isSteady = steadyFns.has(f.name);
-    const useSteady = isSts && meta.aspectsImport !== undefined && isSteady;
+    const hasAspects = isSts && meta.aspectsImport !== undefined;
+    const useSteady = hasAspects && isSteady;
+    const mustReturnNonZero =
+      hasAspects && (f.ret.k === 'nat' || f.ret.k === 'u32') && (fnReturnMinBounds.get(f.name) ?? 0) >= 1;
     const checkFreeDoc = isNoThrow ? '/** @checkfree */\n' : '';
-    const rawRet = stsTy(f.ret, tyCtx);
+    const baseRet = stsTy(f.ret, tyCtx);
+    const rawRet = mustReturnNonZero ? `${baseRet} & NonZero` : baseRet;
     const innerRet = useSteady ? `Steady<${rawRet}>` : rawRet;
     const retTy = isSts && isNoThrow ? `NoThrow<CheckFree<${innerRet}>>` : innerRet;
     const paramsStr = f.params.map((x) => `${x.name}: ${stsTy(x.ty, tyCtx)}`).join(', ');
     const loopOverrides = fnLoopVarBounds.get(f.name);
+    const loopMinOverrides = fnLoopVarMinBounds.get(f.name);
     const varMaxBounds = initialFnVarBounds(f, loopOverrides);
+    const varMinBounds = initialFnVarMinBounds(f, loopMinOverrides);
     const mustReturnU32 = f.ret.k === 'u32' || (f.ret.k === 'nat' && natRepr === 'u32');
+
+    const sharedCtxBase = {
+      isSts,
+      hasMemoryContracts: hasMem,
+      natRepr,
+      nullaryAdts,
+      condRules,
+      tagPredRules,
+      nullaryEqRules,
+      constReplicateRules,
+      nonEmptyListPosFns,
+      exactListLenFns,
+      noThrowFns,
+      u32RetFns,
+      mustReturnU32,
+      mustReturnNonZero,
+      fnReturnMaxBounds,
+      fnReturnMinBounds,
+      used: usedHelpers,
+    };
 
     if (f.tailRecursive) {
       const tcoParams = f.additiveAcc !== undefined ? [...f.params, f.additiveAcc] : f.params;
       const isScalarAcc = f.additiveAcc !== undefined && (f.additiveAcc.ty.k === 'nat' || f.additiveAcc.ty.k === 'u32');
+      const int32LocalVars = new Set<string>();
       if (f.additiveAcc !== undefined && isScalarAcc) {
-        varMaxBounds.set(
-          f.additiveAcc.name,
+        const accBound =
           f.additiveAcc.ty.k === 'u32' || natRepr === 'u32'
             ? 0xffffffff
-            : (loopOverrides?.get(f.additiveAcc.name) ?? MAX_SAFE_NAT),
-        );
+            : (loopOverrides?.get(f.additiveAcc.name) ?? MAX_SAFE_NAT);
+        varMaxBounds.set(f.additiveAcc.name, accBound);
+        if (isSts && natRepr !== 'u32' && f.additiveAcc.ty.k === 'nat' && accBound <= 0x7fffffff) {
+          int32LocalVars.add(f.additiveAcc.name);
+        }
       }
       const norm = normalizeLoopU32Params(f, prep);
       if (f.additiveAcc !== undefined && isScalarAcc && (f.additiveAcc.ty.k === 'u32' || natRepr === 'u32')) {
@@ -95,34 +131,26 @@ export function emitStsFunctions(prep: StsPreparedModule, meta: StsModuleMeta, u
       }
       const tco: TcoCtx = { name: f.name, params: tcoParams };
       const tcoCtx: StsEmitCtx = {
-        isSts,
-        hasMemoryContracts: hasMem,
-        natRepr,
-        nullaryAdts,
-        condRules,
-        tagPredRules,
-        nullaryEqRules,
+        ...sharedCtxBase,
         u32VarMap: new Map(),
         knownU32Vars: norm.knownVars,
-        u32RetFns,
-        mustReturnU32,
+        int32LocalVars,
         varMaxBounds,
-        fnReturnMaxBounds,
+        varMinBounds,
         letEnv: new Map(),
-        used: usedHelpers,
       };
-      const accDecl =
-        f.additiveAcc !== undefined
-          ? `  let ${f.additiveAcc.name}: ${stsTy(f.additiveAcc.ty, tyCtx)} = ${
-              f.additiveAcc.initExpr !== undefined
-                ? stsExpr(f.additiveAcc.initExpr, tcoCtx)
-                : f.additiveAcc.ty.k === 'u32'
-                  ? (f.additiveAcc.init ?? 0) >>> 0
-                  : (f.additiveAcc.init ?? 0)
-            };\n`
-          : '';
-      fnOut += `\n${checkFreeDoc}${exp}function ${id(f.name)}(${paramsStr}): ${retTy} {\n${norm.initLines}${accDecl}  tail: for (;;) {\n${stsStmt(f.body, '    ', tco, tcoCtx)}  }\n}\n`;
-      continue;
+      let accDecl = '';
+      if (f.additiveAcc !== undefined) {
+        const useI32 = int32LocalVars.has(f.additiveAcc.name);
+        const accTy = useI32 ? 'Int32' : stsTy(f.additiveAcc.ty, tyCtx);
+        const rawInit =
+          f.additiveAcc.initExpr !== undefined
+            ? stsExpr(f.additiveAcc.initExpr, tcoCtx)
+            : String(f.additiveAcc.ty.k === 'u32' ? (f.additiveAcc.init ?? 0) >>> 0 : (f.additiveAcc.init ?? 0));
+        const accInit = useI32 ? `(${rawInit} | 0)` : rawInit;
+        accDecl = `  let ${f.additiveAcc.name}: ${accTy} = ${accInit};\n`;
+      }
+      return `\n${checkFreeDoc}${exp}function ${fnIdent}(${paramsStr}): ${retTy} {\n${norm.initLines}${accDecl}  tail: for (;;) {\n${stsStmt(f.body, '    ', tco, tcoCtx)}  }\n}\n`;
     }
 
     const varUses = new Map<string, number>();
@@ -163,7 +191,7 @@ export function emitStsFunctions(prep: StsPreparedModule, meta: StsModuleMeta, u
 
     const u32VarMap = new Map<string, string>();
     const knownU32Vars = new Set<string>();
-    let hoisted = '';
+    const hoistedAliases: { readonly alias: string; readonly decl: string }[] = [];
     for (const param of f.params) {
       if (
         (param.ty.k === 'u32' || (param.ty.k === 'nat' && natRepr === 'u32')) &&
@@ -173,25 +201,18 @@ export function emitStsFunctions(prep: StsPreparedModule, meta: StsModuleMeta, u
         u32VarMap.set(param.name, alias);
         knownU32Vars.add(alias);
         varMaxBounds.set(alias, 0xffffffff);
-        hoisted += `  const ${alias}: ${hoistedU32Ty} = ${param.name} >>> 0;\n`;
+        const pMin = varMinBounds.get(param.name);
+        if (pMin !== undefined) varMinBounds.set(alias, pMin);
+        hoistedAliases.push({ alias, decl: `  const ${alias}: ${hoistedU32Ty} = ${param.name} >>> 0;\n` });
       }
     }
     const fnCtx: StsEmitCtx = {
-      isSts,
-      hasMemoryContracts: hasMem,
-      natRepr,
-      nullaryAdts,
-      condRules,
-      tagPredRules,
-      nullaryEqRules,
+      ...sharedCtxBase,
       u32VarMap,
       knownU32Vars,
-      u32RetFns,
-      mustReturnU32,
       varMaxBounds,
-      fnReturnMaxBounds,
+      varMinBounds,
       letEnv: new Map(),
-      used: usedHelpers,
     };
 
     let customBody: string | null = null;
@@ -222,10 +243,13 @@ export function emitStsFunctions(prep: StsPreparedModule, meta: StsModuleMeta, u
         !exprReadsVar(sArm.body.e.h, pb.n) &&
         !exprCalls(sArm.body.e.h, f.name)
       ) {
-        const nCode = fnCtx.u32VarMap.get(f.params[0].name) ?? f.params[0].name;
+        const paramName = f.params[0].name;
+        const nCode = fnCtx.u32VarMap.get(paramName) ?? paramName;
         const hCode = stsExpr(sArm.body.e.h, fnCtx);
-        const idxTy = stsTy(NAT, tyCtx);
-        customBody = `  let __acc: ${rawRet} = NIL;\n  for (let __i: ${idxTy} = 0; __i < ${nCode}; __i = (__i + 1)${natRepr === 'u32' ? ' >>> 0' : ''}) {\n    __acc = { $: "Con", head: ${hCode}, tail: __acc };\n  }\n  return __acc;\n`;
+        const useI32Idx = isSts && natRepr !== 'u32' && (varMaxBounds.get(paramName) ?? MAX_SAFE_NAT) <= 0x7fffffff;
+        const idxTy = useI32Idx ? 'Int32' : stsTy(NAT, tyCtx);
+        const stepExpr = useI32Idx ? '(__i + 1) | 0' : natRepr === 'u32' ? '(__i + 1) >>> 0' : '__i + 1';
+        customBody = `  let __acc: ${baseRet} = NIL;\n  for (let __i: ${idxTy} = 0; __i < ${nCode}; __i = ${stepExpr}) {\n    __acc = { $: "Con", head: ${hCode}, tail: __acc };\n  }\n  return __acc;\n`;
       }
     }
 
@@ -237,15 +261,33 @@ export function emitStsFunctions(prep: StsPreparedModule, meta: StsModuleMeta, u
       const trmcDecls = isSts
         ? `${norm.initLines}  const __trmc_buf: ${stsTrmcBufSpec(f.ret.el, elTy, natRepr, nullaryAdts).arrElemTy}[] = [];\n`
         : `${norm.initLines}  let __trmc_head: List<${elTy}> = NIL;\n  let __trmc_last: { $: "Con"; head: ${elTy}; tail: List<${elTy}> } | null = null;\n`;
-      fnOut += `\n${checkFreeDoc}${exp}function ${id(f.name)}(${paramsStr}): ${retTy} {\n${trmcDecls}  tail: for (;;) {\n${stsStmt(f.body, '    ', trmcTco, trmcCtx)}  }\n}\n`;
-    } else if (customBody === null && f.recordTrmc !== undefined) {
+      return `\n${checkFreeDoc}${exp}function ${fnIdent}(${paramsStr}): ${retTy} {\n${trmcDecls}  tail: for (;;) {\n${stsStmt(f.body, '    ', trmcTco, trmcCtx)}  }\n}\n`;
+    }
+    if (customBody === null && f.recordTrmc !== undefined) {
       const norm = normalizeLoopU32Params(f, prep);
-      const trmcCtx: StsEmitCtx = { ...fnCtx, u32VarMap: new Map(), knownU32Vars: norm.knownVars };
+      const int32LocalVars = new Set<string>();
+      for (const af of f.recordTrmc.addFields) {
+        const afVar = `__trmc_a_${af.idx}`;
+        if (
+          isSts &&
+          natRepr !== 'u32' &&
+          af.scalarKind === 'nat' &&
+          (varMaxBounds.get(afVar) ?? MAX_SAFE_NAT) <= 0x7fffffff
+        ) {
+          int32LocalVars.add(afVar);
+        }
+      }
+      const trmcCtx: StsEmitCtx = {
+        ...fnCtx,
+        u32VarMap: new Map(),
+        knownU32Vars: norm.knownVars,
+        int32LocalVars,
+      };
       const trmcTco: TcoCtx = {
         name: f.name,
         params: f.params,
         recordTrmc: f.recordTrmc,
-        recordRetTy: rawRet,
+        recordRetTy: baseRet,
       };
       const trmcDecls = [
         norm.initLines,
@@ -257,10 +299,15 @@ export function emitStsFunctions(prep: StsPreparedModule, meta: StsModuleMeta, u
           }
           return `  let __trmc_head_${lf.idx}: List<${elTy}> = NIL;\n  let __trmc_last_${lf.idx}: { $: "Con"; head: ${elTy}; tail: List<${elTy}> } | null = null;\n`;
         }),
-        ...f.recordTrmc.addFields.map((af) => `  let __trmc_a_${af.idx}: ${stsTy(af.ty, tyCtx)} = 0;\n`),
+        ...f.recordTrmc.addFields.map((af) => {
+          const afVar = `__trmc_a_${af.idx}`;
+          const afTy = int32LocalVars.has(afVar) ? 'Int32' : stsTy(af.ty, tyCtx);
+          return `  let ${afVar}: ${afTy} = 0;\n`;
+        }),
       ].join('');
-      fnOut += `\n${checkFreeDoc}${exp}function ${id(f.name)}(${paramsStr}): ${retTy} {\n${trmcDecls}  tail: for (;;) {\n${stsStmt(f.body, '    ', trmcTco, trmcCtx)}  }\n}\n`;
-    } else if (customBody === null && f.optionTrmc !== undefined) {
+      return `\n${checkFreeDoc}${exp}function ${fnIdent}(${paramsStr}): ${retTy} {\n${trmcDecls}  tail: for (;;) {\n${stsStmt(f.body, '    ', trmcTco, trmcCtx)}  }\n}\n`;
+    }
+    if (customBody === null && f.optionTrmc !== undefined) {
       const elTy = stsTy(f.optionTrmc.elTy, tyCtx);
       const norm = normalizeLoopU32Params(f, prep);
       const trmcCtx: StsEmitCtx = { ...fnCtx, u32VarMap: new Map(), knownU32Vars: norm.knownVars };
@@ -268,13 +315,14 @@ export function emitStsFunctions(prep: StsPreparedModule, meta: StsModuleMeta, u
         name: f.name,
         params: f.params,
         optionTrmc: f.optionTrmc,
-        recordRetTy: rawRet,
+        recordRetTy: baseRet,
       };
       const trmcDecls = isSts
         ? `${norm.initLines}  const __trmc_buf: ${stsTrmcBufSpec(f.optionTrmc.elTy, elTy, natRepr, nullaryAdts).arrElemTy}[] = [];\n`
         : `${norm.initLines}  let __trmc_head: List<${elTy}> = NIL;\n  let __trmc_last: { $: "Con"; head: ${elTy}; tail: List<${elTy}> } | null = null;\n`;
-      fnOut += `\n${checkFreeDoc}${exp}function ${id(f.name)}(${paramsStr}): ${retTy} {\n${trmcDecls}  tail: for (;;) {\n${stsStmt(f.body, '    ', trmcTco, trmcCtx)}  }\n}\n`;
-    } else if (customBody === null && f.rightFold !== undefined) {
+      return `\n${checkFreeDoc}${exp}function ${fnIdent}(${paramsStr}): ${retTy} {\n${trmcDecls}  tail: for (;;) {\n${stsStmt(f.body, '    ', trmcTco, trmcCtx)}  }\n}\n`;
+    }
+    if (customBody === null && f.rightFold !== undefined) {
       const norm = normalizeLoopU32Params(f, prep);
       const useScalarArrays =
         isSts &&
@@ -290,7 +338,7 @@ export function emitStsFunctions(prep: StsPreparedModule, meta: StsModuleMeta, u
         name: f.name,
         params: f.params,
         rightFold: f.rightFold,
-        recordRetTy: rawRet,
+        recordRetTy: baseRet,
       };
       if (useScalarArrays) {
         const arrDecls = f.rightFold.captured
@@ -304,17 +352,45 @@ export function emitStsFunctions(prep: StsPreparedModule, meta: StsModuleMeta, u
             return `  const __rf_${i}: ${elT}[] = [];\n`;
           })
           .join('');
-        fnOut += `\n${checkFreeDoc}${exp}function ${id(f.name)}(${paramsStr}): ${retTy} {\n${norm.initLines}${arrDecls}  tail: for (;;) {\n${stsStmt(f.body, '    ', rfTco, rfCtx)}  }\n}\n`;
-      } else {
-        const rfTyName = `__Rf_${id(f.name)}`;
-        const rfFields = f.rightFold.captured.map((c, i) => `readonly a${i}: ${stsTy(c.ty, tyCtx)}; `).join('');
-        const rfBodyShape = `{ ${rfFields}readonly prev: ${rfTyName} | null }`;
-        const rfTypeDecl = `type ${rfTyName} = ${hasMem ? `Acyclic<${rfBodyShape}>` : rfBodyShape};\n`;
-        fnOut += `\n${rfTypeDecl}${checkFreeDoc}${exp}function ${id(f.name)}(${paramsStr}): ${retTy} {\n${norm.initLines}  let __rf_top: ${rfTyName} | null = null;\n  tail: for (;;) {\n${stsStmt(f.body, '    ', rfTco, rfCtx)}  }\n}\n`;
+        return `\n${checkFreeDoc}${exp}function ${fnIdent}(${paramsStr}): ${retTy} {\n${norm.initLines}${arrDecls}  tail: for (;;) {\n${stsStmt(f.body, '    ', rfTco, rfCtx)}  }\n}\n`;
       }
-    } else {
-      fnOut += `\n${checkFreeDoc}${exp}function ${id(f.name)}(${paramsStr}): ${retTy} {\n${hoisted}${customBody ?? stsStmt(f.body, '  ', null, fnCtx)}}\n`;
+      const rfTyName = `__Rf_${fnIdent}`;
+      const rfFields = f.rightFold.captured.map((c, i) => `readonly a${i}: ${stsTy(c.ty, tyCtx)}; `).join('');
+      const rfBodyShape = `{ ${rfFields}readonly prev: ${rfTyName} | null }`;
+      const rfTypeDecl = `type ${rfTyName} = ${hasMem ? `Acyclic<${rfBodyShape}>` : rfBodyShape};\n`;
+      return `\n${rfTypeDecl}${checkFreeDoc}${exp}function ${fnIdent}(${paramsStr}): ${retTy} {\n${norm.initLines}  let __rf_top: ${rfTyName} | null = null;\n  tail: for (;;) {\n${stsStmt(f.body, '    ', rfTco, rfCtx)}  }\n}\n`;
+    }
+
+    const bodyStr = customBody ?? stsStmt(f.body, '  ', null, fnCtx);
+    const hoisted = hoistedAliases
+      .filter((h) => new RegExp(`\\b${h.alias}\\b`).test(bodyStr))
+      .map((h) => h.decl)
+      .join('');
+    return `\n${checkFreeDoc}${exp}function ${fnIdent}(${paramsStr}): ${retTy} {\n${hoisted}${bodyStr}}\n`;
+  };
+
+  const fnByName = new Map(emittedFns.map((f) => [f.name, f]));
+  const callRegexByName = new Map(emittedFns.map((f) => [f.name, new RegExp(`\\b${id(f.name)}\\s*\\(`)]));
+  const renderedByName = new Map<string, string>();
+  const queue: string[] = [];
+  for (const f of emittedFns) {
+    if (meta.exportedNames.has(f.name)) queue.push(f.name);
+  }
+  while (queue.length > 0) {
+    const curName = queue.pop();
+    if (curName === undefined || renderedByName.has(curName)) continue;
+    const fnObj = fnByName.get(curName);
+    if (fnObj === undefined) continue;
+    const code = renderOneFn(fnObj);
+    renderedByName.set(curName, code);
+    for (const cand of emittedFns) {
+      if (!renderedByName.has(cand.name) && callRegexByName.get(cand.name)?.test(code) === true) {
+        queue.push(cand.name);
+      }
     }
   }
-  return fnOut;
+  return emittedFns
+    .filter((f) => renderedByName.has(f.name))
+    .map((f) => renderedByName.get(f.name) ?? '')
+    .join('');
 }

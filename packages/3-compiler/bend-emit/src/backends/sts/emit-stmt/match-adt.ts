@@ -14,7 +14,13 @@ import {
   type Ty,
   tyName,
 } from '../../../phases/ir.js';
-import { expandStsInlineCall, type StsEmitCtx, type StsNatRepr, stsTy } from '../../../phases/sts-analysis.js';
+import {
+  expandStsInlineCall,
+  killVarInStsGePairs,
+  type StsEmitCtx,
+  type StsNatRepr,
+  stsTy,
+} from '../../../phases/sts-analysis.js';
 
 const OBJECT_PROTO_PROPS = new Set([
   'constructor',
@@ -203,8 +209,34 @@ export function stsEmitAdtOrListMatch(
         }
       }
     }
-    const armCtx: StsEmitCtx =
-      coercedBinds.size > 0 ? { ...ctx, knownU32Vars: new Set([...ctx.knownU32Vars, ...coercedBinds]) } : ctx;
+    let armMax = ctx.varMaxBounds;
+    let armMin = ctx.varMinBounds;
+    let armGe = ctx.varGeVars;
+    let armNe =
+      t.k === 'list' && c.name === 'Con' ? new Set([...(ctx.nonEmptyListVars ?? []), s.scrut]) : ctx.nonEmptyListVars;
+    if (a !== undefined && a.binds.length > 0) {
+      const nextMax = new Map(armMax);
+      const nextMin = new Map(armMin ?? []);
+      const nextNe = new Set(armNe ?? []);
+      for (const b of a.binds) {
+        if (b.ty.k === 'u32') nextMax.set(b.n, 0xffffffff);
+        else nextMax.delete(b.n);
+        nextMin.delete(b.n);
+        nextNe.delete(b.n);
+        armGe = killVarInStsGePairs(armGe, b.n);
+      }
+      armMax = nextMax;
+      armMin = nextMin;
+      armNe = nextNe;
+    }
+    const armCtx: StsEmitCtx = {
+      ...ctx,
+      knownU32Vars: coercedBinds.size > 0 ? new Set([...ctx.knownU32Vars, ...coercedBinds]) : ctx.knownU32Vars,
+      varMaxBounds: armMax,
+      varMinBounds: armMin,
+      varGeVars: armGe,
+      nonEmptyListVars: armNe,
+    };
     const bodyCode = emitArmBody(a, armInd, armCtx);
     let bindsOut = '';
     a?.binds.forEach((b, i) => {
@@ -220,6 +252,9 @@ export function stsEmitAdtOrListMatch(
   const [onlyCtor] = ctors;
   if (ctors.length === 1 && onlyCtor !== undefined) {
     return emitCtorDestructuredArm(onlyCtor, armMap.get(onlyCtor.name), ind);
+  }
+  if (t.k === 'list' && ctx.nonEmptyListVars?.has(s.scrut) === true && ctors[1] !== undefined) {
+    return emitCtorDestructuredArm(ctors[1], armMap.get('Con'), ind);
   }
 
   const isExhaustive = s.dflt !== null || ctors.every((c) => armMap.has(c.name));

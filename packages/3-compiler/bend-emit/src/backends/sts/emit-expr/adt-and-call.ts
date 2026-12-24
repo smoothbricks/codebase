@@ -1,7 +1,16 @@
-// ADT/List constructor singletons and interprocedural inlined call emission for STS/TS modules.
+// ADT/List constructor singletons, constant-replicate unrolling, and path-refined inline call emission for STS/TS.
 import { ctorInfoFor } from '../../../phases/frontend.js';
 import { type Expr, id, refuse, tyName } from '../../../phases/ir.js';
-import { expandStsInlineCall, refineStsBoundsForCond, type StsEmitCtx, stsTy } from '../../../phases/sts-analysis.js';
+import {
+  evalStaticStsCond,
+  expandStsInlineCall,
+  refineStsBoundsForCond,
+  refineStsGePairsForCond,
+  refineStsMinBoundsForCond,
+  type StsEmitCtx,
+  stsLowerEnvFromCtx,
+  stsTy,
+} from '../../../phases/sts-analysis.js';
 import { tryCollapseStsContiguousEqChain } from '../u32-expr.js';
 
 function closedConstAtomTag(e: Expr): string | null {
@@ -68,6 +77,17 @@ export function stsEmitCallExpr(
   ctx: StsEmitCtx,
   emitExpr: (x: Expr, c: StsEmitCtx) => string,
 ): string {
+  const repRule = ctx.constReplicateRules?.get(e.f);
+  if (repRule !== undefined && e.args.length === 1 && e.args[0]?.k === 'nat') {
+    const n = ctx.natRepr === 'u32' ? e.args[0].v >>> 0 : e.args[0].v;
+    if (n >= 0 && n <= 4 && ctx.used.constListSingletons !== undefined) {
+      let acc: Expr = { k: 'nil', el: repRule.elTy };
+      for (let i = 0; i < n; i++) {
+        acc = { k: 'cons', el: repRule.elTy, h: repRule.elemExpr, t: acc };
+      }
+      return emitExpr(acc, ctx);
+    }
+  }
   const eqRule = ctx.nullaryEqRules?.get(e.f);
   if (eqRule !== undefined && e.args.length === 2) {
     const lhsArg = e.args[eqRule.lhsIdx];
@@ -94,20 +114,28 @@ export function stsEmitCallExpr(
   if (rangeCollapsed !== null) return rangeCollapsed;
   const exp = expandStsInlineCall(e, ctx.condRules);
   if (exp !== null) {
+    const lowerEnv = stsLowerEnvFromCtx(ctx);
+    const tCtx: StsEmitCtx = {
+      ...ctx,
+      varMaxBounds: refineStsBoundsForCond(exp.cond, true, ctx.varMaxBounds, ctx.condRules, ctx.fnReturnMaxBounds),
+      varMinBounds: refineStsMinBoundsForCond(exp.cond, true, lowerEnv),
+      varGeVars: refineStsGePairsForCond(exp.cond, true, ctx.varGeVars, ctx.condRules),
+    };
+    const fCtx: StsEmitCtx = {
+      ...ctx,
+      varMaxBounds: refineStsBoundsForCond(exp.cond, false, ctx.varMaxBounds, ctx.condRules, ctx.fnReturnMaxBounds),
+      varMinBounds: refineStsMinBoundsForCond(exp.cond, false, lowerEnv),
+      varGeVars: refineStsGePairsForCond(exp.cond, false, ctx.varGeVars, ctx.condRules),
+    };
+    const staticCond = evalStaticStsCond(exp.cond, ctx);
+    if (staticCond === true) return emitExpr(exp.trueExpr, tCtx);
+    if (staticCond === false) return emitExpr(exp.falseExpr, fCtx);
     const cCode = emitExpr(exp.cond, ctx);
     if (exp.trueExpr.k === 'bool' && exp.falseExpr.k === 'bool') {
       if (!exp.trueExpr.v && exp.falseExpr.v) return `(!${cCode})`;
       if (exp.trueExpr.v && !exp.falseExpr.v) return cCode;
       return String(exp.trueExpr.v);
     }
-    const tCtx: StsEmitCtx = {
-      ...ctx,
-      varMaxBounds: refineStsBoundsForCond(exp.cond, true, ctx.varMaxBounds, ctx.condRules),
-    };
-    const fCtx: StsEmitCtx = {
-      ...ctx,
-      varMaxBounds: refineStsBoundsForCond(exp.cond, false, ctx.varMaxBounds, ctx.condRules),
-    };
     if (exp.falseExpr.k === 'bool' && !exp.falseExpr.v) {
       return `(${cCode} && ${emitExpr(exp.trueExpr, tCtx)})`;
     }

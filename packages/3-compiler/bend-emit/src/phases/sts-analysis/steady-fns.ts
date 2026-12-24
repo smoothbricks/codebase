@@ -2,13 +2,31 @@
 import type { CheckFree } from '@smoothbricks/aspects';
 import { children, type Expr, type Fn, type Stmt } from '../ir.js';
 import { expandStsInlineCall } from './range-bounds.js';
-import type { StsCondInlineRule } from './types-and-helpers.js';
+import type { StsCondInlineRule, StsConstReplicateRule } from './types-and-helpers.js';
+
+/** @checkfree */
+function isClosedConstAtom(e: Expr): CheckFree<boolean> {
+  if (e.k === 'nat' || e.k === 'u32' || e.k === 'bool' || e.k === 'nil') return true;
+  if (e.k === 'ctor') return e.args.length === 0;
+  return isClosedConstList(e);
+}
+
+/** @checkfree */
+function isClosedConstList(e: Expr): CheckFree<boolean> {
+  let cur: Expr = e;
+  while (cur.k === 'cons') {
+    if (!isClosedConstAtom(cur.h)) return false;
+    cur = cur.t;
+  }
+  return cur.k === 'nil';
+}
 
 /** @checkfree */
 export function computeSteadyFns(
   fns: readonly Fn[],
   condRules: ReadonlyMap<string, StsCondInlineRule>,
   inlineBoolCalls?: ReadonlySet<string>,
+  constReplicateRules?: ReadonlyMap<string, StsConstReplicateRule>,
 ): CheckFree<Set<string>> {
   const steady = new Set<string>();
   const allocatesExpr = (
@@ -27,6 +45,8 @@ export function computeSteadyFns(
     }
     switch (e.k) {
       case 'cons':
+        // Closed constant list literals hoist to module-level `const __L*` singletons in STS mode.
+        return !isClosedConstList(e);
       case 'append':
         return true;
       case 'nil':
@@ -36,7 +56,18 @@ export function computeSteadyFns(
           return false; // Emitted either as BoundedInt tag or module-level Immutable __C_* singleton
         }
         return true;
-      case 'call':
+      case 'call': {
+        const repRule = constReplicateRules?.get(e.f);
+        if (
+          repRule !== undefined &&
+          e.args.length === 1 &&
+          e.args[0]?.k === 'nat' &&
+          e.args[0].v >= 0 &&
+          e.args[0].v <= 4 &&
+          isClosedConstAtom(repRule.elemExpr)
+        ) {
+          return false; // Unrolls to `NIL` or module-level `const __L*` singleton
+        }
         if (isTcoSelf && e.f === selfName) {
           return e.args.some((a) => allocatesExpr(a, selfName, false, current));
         }
@@ -45,6 +76,7 @@ export function computeSteadyFns(
         }
         if (!current.has(e.f)) return true;
         return e.args.some((a) => allocatesExpr(a, selfName, false, current));
+      }
       default:
         return children(e).some((c) => allocatesExpr(c, selfName, false, current));
     }

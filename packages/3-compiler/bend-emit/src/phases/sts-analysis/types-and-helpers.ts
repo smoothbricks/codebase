@@ -2,6 +2,7 @@
 import type { Acyclic, CheckFree } from '@smoothbricks/aspects';
 import type { AdtTagPredRule, NullaryAdtEqRule } from '../interproc-superopt.js';
 import { type Expr, type NatBinOp, type NatUnOp, type Param, rtId, type Ty, tyName, type U32Op } from '../ir.js';
+import type { StsGePairs } from './range-bounds/lower-bounds.js';
 
 export type StsNatRepr = 'u32' | 'u64' | 'f64';
 
@@ -15,6 +16,11 @@ export interface StsCondInlineRule extends Acyclic {
 export interface StsExprInlineRule extends Acyclic {
   readonly params: readonly Param[];
   readonly bodyExpr: Expr;
+}
+
+export interface StsConstReplicateRule extends Acyclic {
+  readonly elTy: Ty;
+  readonly elemExpr: Expr;
 }
 
 export interface StsUsedHelpers {
@@ -46,8 +52,18 @@ export interface StsEmitCtx {
   readonly u32RetFns?: ReadonlySet<string>;
   readonly mustReturnU32?: boolean;
   readonly scalarRightFold?: boolean;
+  readonly noThrowFns?: ReadonlySet<string>;
+  readonly int32LocalVars?: ReadonlySet<string>;
+  readonly mustReturnNonZero?: boolean;
   readonly varMaxBounds: ReadonlyMap<string, number>;
+  readonly varMinBounds?: ReadonlyMap<string, number>;
+  readonly varGeVars?: StsGePairs;
+  readonly nonEmptyListVars?: ReadonlySet<string>;
+  readonly nonEmptyListPosFns?: ReadonlySet<string>;
+  readonly exactListLenFns?: ReadonlySet<string>;
+  readonly constReplicateRules?: ReadonlyMap<string, StsConstReplicateRule>;
   readonly fnReturnMaxBounds?: ReadonlyMap<string, number>;
+  readonly fnReturnMinBounds?: ReadonlyMap<string, number>;
   readonly letEnv: ReadonlyMap<string, Expr>;
   readonly boolCondEnv?: ReadonlyMap<string, Expr>;
   readonly used: StsUsedHelpers;

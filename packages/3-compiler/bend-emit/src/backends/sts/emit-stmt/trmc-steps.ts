@@ -74,13 +74,23 @@ export function stsEmitSelfStepAssigns(args: readonly Expr[], tco: TcoCtx, ind: 
   let out = '';
   for (const op of scheduleIrTcoMoves(tco.params, args)) {
     const p = op.param;
+    const isI32Local = ctx.int32LocalVars?.has(p.name) === true;
     const keepU32 = ctx.knownU32Vars.has(p.name) && (p.ty.k === 'u32' || (p.ty.k === 'nat' && ctx.natRepr === 'u32'));
     if (op.k === 'direct') {
-      const rhs = keepU32 ? stsU32OperandWith(op.expr, ctx) : stsExpr(op.expr, ctx);
+      const rhs = isI32Local
+        ? `((${stsExpr(op.expr, ctx)}) | 0)`
+        : keepU32
+          ? stsU32OperandWith(op.expr, ctx)
+          : stsExpr(op.expr, ctx);
       out += `${ind}${p.name} = ${rhs};\n`;
     } else if (op.k === 'save_temp') {
-      const rhs = keepU32 ? stsU32OperandWith(op.expr, ctx) : stsExpr(op.expr, ctx);
-      out += `${ind}const __t${op.slot}: ${stsTy(p.ty, ctx)} = ${rhs};\n`;
+      const rhs = isI32Local
+        ? `((${stsExpr(op.expr, ctx)}) | 0)`
+        : keepU32
+          ? stsU32OperandWith(op.expr, ctx)
+          : stsExpr(op.expr, ctx);
+      const tmpTy = isI32Local ? 'Int32' : stsTy(p.ty, ctx);
+      out += `${ind}const __t${op.slot}: ${tmpTy} = ${rhs};\n`;
     } else {
       out += `${ind}${p.name} = __t${op.slot};\n`;
     }
@@ -115,7 +125,9 @@ export function stsEmitRecordTrmcStep(
       const afVar = `__trmc_a_${af.idx}`;
       const afBound = ctx.varMaxBounds.get(afVar) ?? MAX_SAFE_NAT;
       const dBound = stsNatMaxBound(up.delta, ctx.varMaxBounds, ctx.condRules, ctx.fnReturnMaxBounds);
-      if (af.scalarKind === 'u32' || ctx.natRepr === 'u32') {
+      if (ctx.int32LocalVars?.has(afVar) === true) {
+        code += `${ind}${afVar} = ((${afVar} + ${stsExpr(up.delta, ctx)}) | 0);\n`;
+      } else if (af.scalarKind === 'u32' || ctx.natRepr === 'u32') {
         code += `${ind}${afVar} = ((${afVar} + ${stsU32OperandWith(up.delta, ctx)}) >>> 0);\n`;
       } else if (afBound + dBound <= MAX_SAFE_NAT) {
         code += `${ind}${afVar} = ${afVar} + ${stsExpr(up.delta, ctx)};\n`;
