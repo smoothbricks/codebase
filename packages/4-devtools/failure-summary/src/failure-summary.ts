@@ -283,7 +283,7 @@ export function summarizeFailures(output: string): CheckFree<string> {
 }
 
 /** CLI entry shared by the installed binary and repository host entrypoints; success means reporting succeeded only. */
-export function runFailureSummary(args: readonly string[]): number {
+export function runFailureSummary(args: readonly string[]): Int32 {
   const path = args[0];
   if (path === undefined) {
     process.stderr.write('usage: smoo-nx-failures OUTPUT\n');
@@ -293,7 +293,9 @@ export function runFailureSummary(args: readonly string[]): number {
     process.stdout.write(summarizeFailures(readFileSync(path, 'utf8')));
     return 0;
   } catch (error) {
-    process.stderr.write(`smoo-nx-failures: ${error instanceof Error ? error.message : String(error)}\n`);
+    process.stderr.write(
+      `smoo-nx-failures: ${error instanceof Error ? error.message : typeof error === 'string' ? error : 'failed to read output'}\n`,
+    );
     return 1;
   }
 }
