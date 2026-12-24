@@ -42,8 +42,7 @@ export function getAlignedCapacity(elementCount: number): NoThrow<CheckFree<Stea
  * @param bitmap - Null bitmap Uint8Array
  * @param idx - Index to mark as non-null
  */
-/** @checkfree */
-export function setNullBit(bitmap: Uint8Array, idx: number): NoThrow<CheckFree<Steady<void>>> {
+export function setNullBit(bitmap: Uint8Array, idx: number): NoThrow<Steady<void>> {
   const bIdx = idx >>> 3;
   bitmap[bIdx] = (bitmap[bIdx] ?? 0) | (1 << (idx & 7));
 }
@@ -61,8 +60,7 @@ export function setNullBit(bitmap: Uint8Array, idx: number): NoThrow<CheckFree<S
  * @param startIdx - First index to mark as non-null (inclusive)
  * @param endIdx - End index (exclusive)
  */
-/** @checkfree */
-export function fillNullBitmapRange(bitmap: Uint8Array, startIdx: number, endIdx: number): CheckFree<Steady<void>> {
+export function fillNullBitmapRange(bitmap: Uint8Array, startIdx: number, endIdx: number): NoThrow<Steady<void>> {
   if (startIdx >= endIdx) return;
 
   const startByte = startIdx >>> 3;
@@ -107,13 +105,12 @@ export function fillNullBitmapRange(bitmap: Uint8Array, startIdx: number, endIdx
  * @param endIdx - End index (exclusive)
  * @param value - Boolean value to fill (true = set bits, false = clear bits)
  */
-/** @checkfree */
 export function fillBooleanBitmapRange(
   bitmap: Uint8Array,
   startIdx: number,
   endIdx: number,
   value: boolean,
-): CheckFree<Steady<void>> {
+): NoThrow<Steady<void>> {
   if (startIdx >= endIdx) return;
 
   const startByte = startIdx >>> 3;
