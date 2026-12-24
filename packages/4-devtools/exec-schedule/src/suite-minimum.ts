@@ -384,6 +384,7 @@ export function fewestThreadsWithin(
   return fewest_threads_within(wallsDescList(recordedWallsMs), normWant, targetMs);
 }
 
+/** @establish Validates suite-minimum timing parameters and returns a proven positive thread floor (>= 1). */
 export function wholeSuiteMinimum(
   recordedWallsMs: readonly number[],
   want: number,
