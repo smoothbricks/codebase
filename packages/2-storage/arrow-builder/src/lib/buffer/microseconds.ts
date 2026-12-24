@@ -48,7 +48,8 @@ declare const microsecondsBrand: unique symbol;
 
 export type Microseconds = number & { readonly [microsecondsBrand]: 'Microseconds' };
 
-function toMicroseconds(value: number): Microseconds;
+/** @checkfree */
+function toMicroseconds(value: number): NoThrow<CheckFree<Steady<Microseconds>>>;
 function toMicroseconds(value: number): number {
   return value;
 }
@@ -94,7 +95,7 @@ export namespace Microseconds {
    * ```
    */
   /** @checkfree */
-  export function fromNanos(nanos: bigint): CheckFree<Steady<Microseconds>> {
+  export function fromNanos(nanos: bigint): NoThrow<CheckFree<Steady<Microseconds>>> {
     return toMicroseconds(Number(nanos / 1000n));
   }
 

@@ -27,9 +27,9 @@ const encoder = new TextEncoder();
 /** @checkfree */
 export function utf8ByteLength(str: string): NoThrow<CheckFree<Steady<Int32>>> {
   let bytes: Int32 = 0;
-  const len: Int32 = str.length;
+  const len: Int32 = str.length | 0;
   for (let i: Int32 = 0; i < len; i = (i + 1) | 0) {
-    const c: Int32 = str.charCodeAt(i);
+    const c: Int32 = str.charCodeAt(i) | 0;
     if (c < 0x80) bytes = (bytes + 1) | 0;
     else if (c < 0x800) bytes = (bytes + 2) | 0;
     else if (c < 0xd800 || c >= 0xe000) bytes = (bytes + 3) | 0;

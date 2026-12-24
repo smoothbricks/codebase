@@ -7,29 +7,60 @@
  * 3. Determines index type (uint8/16/32) based on dictionary size
  */
 
-import type { Acyclic } from '@smoothbricks/aspects';
+import type { Acyclic, CheckFree, Int32, NoThrow, Steady } from '@smoothbricks/aspects';
 import { type IntType, uint8, uint16, uint32 } from '@uwdata/flechette';
 import { getInterned } from './interner.js';
 import type { SortedArray } from './sorted.js';
 import { defaultUtf8Encoder, utf8ByteLength, type Utf8Encoder } from './utf8.js';
 
+export type IndexArrayConstructor = Uint8ArrayConstructor | Uint16ArrayConstructor | Uint32ArrayConstructor;
+
+const ARROW_UINT8: IntType = uint8();
+const ARROW_UINT16: IntType = uint16();
+const ARROW_UINT32: IntType = uint32();
+
 /**
- * Finalized dictionary with consistent shape for V8 optimization.
- * Using a class ensures all instances share the same hidden class.
+ * Finalized dictionary with consistent shape for V8 and `scriptc` static lowering.
+ * Stores index and Arrow bit widths as unboxed `Int32` fields so `scriptc` lowers
+ * the class statically while preserving `dict.indexArrayCtor` and `dict.arrowIndexType`.
  */
-export class FinalizedDictionary {
+export class FinalizedDictionary implements Acyclic {
+  public readonly data: Uint8Array;
+  public readonly offsets: Int32Array;
+  public readonly indexMap: Map<string, number>;
+  private readonly indexBytes: number;
+  private readonly arrowBits: number;
+
   constructor(
     /** Concatenated UTF-8 bytes */
-    public readonly data: Uint8Array,
+    data: Uint8Array,
     /** Arrow-format offsets (length = uniqueCount + 1) */
-    public readonly offsets: Int32Array,
+    offsets: Int32Array,
     /** Map from string value to sorted index */
-    public readonly indexMap: Map<string, number>,
+    indexMap: Map<string, number>,
     /** TypedArray constructor for creating index arrays */
-    public readonly indexArrayCtor: Uint8ArrayConstructor | Uint16ArrayConstructor | Uint32ArrayConstructor,
+    indexArrayCtor: IndexArrayConstructor,
     /** Arrow index type for creating Dictionary types */
-    public readonly arrowIndexType: IntType,
-  ) {}
+    arrowIndexType: IntType,
+  ) {
+    this.data = data;
+    this.offsets = offsets;
+    this.indexMap = indexMap;
+    this.indexBytes = indexArrayCtor === Uint8Array ? 1 : indexArrayCtor === Uint16Array ? 2 : 4;
+    this.arrowBits = arrowIndexType.bitWidth === 8 ? 8 : arrowIndexType.bitWidth === 16 ? 16 : 32;
+  }
+
+  /** TypedArray constructor for creating index arrays */
+  /** @checkfree */
+  get indexArrayCtor(): NoThrow<CheckFree<Steady<IndexArrayConstructor>>> {
+    return this.indexBytes === 1 ? Uint8Array : this.indexBytes === 2 ? Uint16Array : Uint32Array;
+  }
+
+  /** Arrow index type for creating Dictionary types */
+  /** @checkfree */
+  get arrowIndexType(): NoThrow<CheckFree<Steady<IntType>>> {
+    return this.arrowBits === 8 ? ARROW_UINT8 : this.arrowBits === 16 ? ARROW_UINT16 : ARROW_UINT32;
+  }
 }
 
 /**
@@ -43,6 +74,39 @@ export class PreEncodedEntry implements Acyclic {
   ) {}
 }
 
+/** @checkfree */
+function buildFromPreEncodedEntries<Entries extends readonly PreEncodedEntry[]>(entries: Entries): FinalizedDictionary {
+  const uniqueCount: Int32 = entries.length | 0;
+  const indexArrayCtor: IndexArrayConstructor =
+    uniqueCount <= 255 ? Uint8Array : uniqueCount <= 65535 ? Uint16Array : Uint32Array;
+  const arrowIndexType = uniqueCount <= 255 ? ARROW_UINT8 : uniqueCount <= 65535 ? ARROW_UINT16 : ARROW_UINT32;
+
+  let totalBytes: Int32 = 0;
+  for (let i: Int32 = 0; i < uniqueCount; i = (i + 1) | 0) {
+    const entry = entries[i];
+    if (entry !== undefined) {
+      totalBytes = (totalBytes + (entry.utf8.length | 0)) | 0;
+    }
+  }
+
+  const data = new Uint8Array(totalBytes);
+  const offsets = new Int32Array((uniqueCount + 1) | 0);
+  const indexMap = new Map<string, number>();
+
+  let offset: Int32 = 0;
+  for (let i: Int32 = 0; i < uniqueCount; i = (i + 1) | 0) {
+    const entry = entries[i];
+    if (entry === undefined) continue;
+    offsets[i] = offset;
+    indexMap.set(entry.str, i);
+    data.set(entry.utf8, offset);
+    offset = (offset + (entry.utf8.length | 0)) | 0;
+  }
+  offsets[uniqueCount] = offset;
+
+  return new FinalizedDictionary(data, offsets, indexMap, indexArrayCtor, arrowIndexType);
+}
+
 /**
  * Create a finalized dictionary from pre-sorted, pre-encoded entries.
  * Use sortInPlace() to sort entries before calling this function.
@@ -51,34 +115,7 @@ export class PreEncodedEntry implements Acyclic {
  */
 /** @checkfree */
 export function createSortedDictionary(entries: SortedArray<PreEncodedEntry>): FinalizedDictionary {
-  const uniqueCount = entries.length;
-
-  // Determine index type constructors based on dictionary size
-  const indexArrayCtor = uniqueCount <= 255 ? Uint8Array : uniqueCount <= 65535 ? Uint16Array : Uint32Array;
-  const arrowIndexType = uniqueCount <= 255 ? uint8() : uniqueCount <= 65535 ? uint16() : uint32();
-
-  // Calculate total bytes needed
-  let totalBytes = 0;
-  for (const { utf8 } of entries) {
-    totalBytes += utf8.length;
-  }
-
-  // Pre-allocate output buffers
-  const data = new Uint8Array(totalBytes);
-  const offsets = new Int32Array(uniqueCount + 1);
-  const indexMap = new Map<string, number>();
-
-  let offset = 0;
-  for (let i = 0; i < entries.length; i++) {
-    const { str, utf8 } = entries[i];
-    offsets[i] = offset;
-    indexMap.set(str, i);
-    data.set(utf8, offset);
-    offset += utf8.length;
-  }
-  offsets[uniqueCount] = offset;
-
-  return new FinalizedDictionary(data, offsets, indexMap, indexArrayCtor, arrowIndexType);
+  return buildFromPreEncodedEntries(entries);
 }
 
 /**
@@ -89,34 +126,7 @@ export function createSortedDictionary(entries: SortedArray<PreEncodedEntry>): F
  */
 /** @checkfree */
 export function createDictionary(entries: readonly PreEncodedEntry[]): FinalizedDictionary {
-  const uniqueCount = entries.length;
-
-  // Determine index type constructors based on dictionary size
-  const indexArrayCtor = uniqueCount <= 255 ? Uint8Array : uniqueCount <= 65535 ? Uint16Array : Uint32Array;
-  const arrowIndexType = uniqueCount <= 255 ? uint8() : uniqueCount <= 65535 ? uint16() : uint32();
-
-  // Calculate total bytes needed
-  let totalBytes = 0;
-  for (const { utf8 } of entries) {
-    totalBytes += utf8.length;
-  }
-
-  // Pre-allocate output buffers
-  const data = new Uint8Array(totalBytes);
-  const offsets = new Int32Array(uniqueCount + 1);
-  const indexMap = new Map<string, number>();
-
-  let offset = 0;
-  for (let i = 0; i < entries.length; i++) {
-    const { str, utf8 } = entries[i];
-    offsets[i] = offset;
-    indexMap.set(str, i);
-    data.set(utf8, offset);
-    offset += utf8.length;
-  }
-  offsets[uniqueCount] = offset;
-
-  return new FinalizedDictionary(data, offsets, indexMap, indexArrayCtor, arrowIndexType);
+  return buildFromPreEncodedEntries(entries);
 }
 
 interface TrackedEntry extends Acyclic {
@@ -184,7 +194,8 @@ export class DictionaryBuilder {
   /**
    * Get number of unique strings.
    */
-  get size(): number {
+  /** @checkfree */
+  get size(): NoThrow<CheckFree<Steady<number>>> {
     return this.entries.size;
   }
 
@@ -193,38 +204,49 @@ export class DictionaryBuilder {
    * @param sorted - if true, dictionary values are sorted alphabetically
    */
   finalize(sorted: boolean): FinalizedDictionary {
-    const uniqueCount = this.entries.size;
+    const uniqueCount: Int32 = this.entries.size | 0;
+    const indexArrayCtor: IndexArrayConstructor =
+      uniqueCount <= 255 ? Uint8Array : uniqueCount <= 65535 ? Uint16Array : Uint32Array;
+    const arrowIndexType = uniqueCount <= 255 ? ARROW_UINT8 : uniqueCount <= 65535 ? ARROW_UINT16 : ARROW_UINT32;
 
-    // Get strings, skipping O(U log U) sort when insertion order was already monotonic!
-    const strings = [...this.entries.keys()];
-    if (sorted && !this.isInsertSorted) strings.sort();
-
-    // Determine index type constructors based on dictionary size
-    const indexArrayCtor = uniqueCount <= 255 ? Uint8Array : uniqueCount <= 65535 ? Uint16Array : Uint32Array;
-    const arrowIndexType = uniqueCount <= 255 ? uint8() : uniqueCount <= 65535 ? uint16() : uint32();
-
-    // Pre-allocate output buffers
     const data = new Uint8Array(this.totalBytes);
-    const offsets = new Int32Array(uniqueCount + 1);
+    const offsets = new Int32Array((uniqueCount + 1) | 0);
     const indexMap = new Map<string, number>();
 
-    let offset = 0;
-    for (let i = 0; i < strings.length; i++) {
-      const str = strings[i];
-      const entry = this.entries.get(str);
-      if (!entry) continue;
+    let offset: Int32 = 0;
+    if (!sorted || this.isInsertSorted) {
+      // Direct single-pass Map iteration: zero key-array allocation and zero secondary Map.get probes.
+      let idx: Int32 = 0;
+      for (const [str, entry] of this.entries) {
+        offsets[idx] = offset;
+        indexMap.set(str, idx);
+        if (entry.utf8) {
+          data.set(entry.utf8, offset);
+          offset = (offset + (entry.utf8.length | 0)) | 0;
+        } else {
+          const written: Int32 = (encoder.encodeInto(str, data.subarray(offset)).written ?? 0) | 0;
+          offset = (offset + written) | 0;
+        }
+        idx = (idx + 1) | 0;
+      }
+    } else {
+      const strings = [...this.entries.keys()].sort();
+      for (let i: Int32 = 0; i < (strings.length | 0); i = (i + 1) | 0) {
+        const str = strings[i];
+        if (str === undefined) continue;
+        const entry = this.entries.get(str);
+        if (!entry) continue;
 
-      offsets[i] = offset;
-      indexMap.set(str, i);
+        offsets[i] = offset;
+        indexMap.set(str, i);
 
-      if (entry.utf8) {
-        // Use cached/interned UTF-8
-        data.set(entry.utf8, offset);
-        offset += entry.utf8.length;
-      } else {
-        // Encode directly into output buffer
-        const written = encoder.encodeInto(str, data.subarray(offset)).written ?? 0;
-        offset += written;
+        if (entry.utf8) {
+          data.set(entry.utf8, offset);
+          offset = (offset + (entry.utf8.length | 0)) | 0;
+        } else {
+          const written: Int32 = (encoder.encodeInto(str, data.subarray(offset)).written ?? 0) | 0;
+          offset = (offset + written) | 0;
+        }
       }
     }
     offsets[uniqueCount] = offset;
@@ -235,7 +257,8 @@ export class DictionaryBuilder {
   /**
    * Clear the builder for reuse.
    */
-  clear(): void {
+  /** @checkfree */
+  clear(): NoThrow<CheckFree<Steady<void>>> {
     this.entries.clear();
     this.totalBytes = 0;
     this.lastUniqueStr = undefined;

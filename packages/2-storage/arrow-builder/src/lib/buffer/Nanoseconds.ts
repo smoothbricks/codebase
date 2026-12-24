@@ -70,7 +70,7 @@ export namespace Nanoseconds {
    * @returns The millisecond the instant lies in
    */
   /** @checkfree */
-  export function toMillis(nanos: Nanoseconds): CheckFree<Steady<number>> {
+  export function toMillis(nanos: Nanoseconds): NoThrow<CheckFree<Steady<number>>> {
     return epochNanosToMillis(nanos);
   }
 
@@ -81,7 +81,7 @@ export namespace Nanoseconds {
    * @returns The microsecond the instant lies in
    */
   /** @checkfree */
-  export function toMicros(nanos: Nanoseconds): CheckFree<Steady<bigint>> {
+  export function toMicros(nanos: Nanoseconds): NoThrow<CheckFree<Steady<bigint>>> {
     return epochNanosToMicros(nanos);
   }
 }
