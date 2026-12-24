@@ -702,7 +702,10 @@ export function lease_look_at(
 ): NoThrow<CheckFree<Steady<number & NonNegative>>>;
 /** @checkfree */
 export function lease_look_at(at_658: number, now_659: number, looked_660: number): NoThrow<CheckFree<number>> {
-  return now_659 > looked_660 + 20000 ? (at_658 > now_659 - 10000 ? at_658 : now_659 - 10000) : at_658;
+  if (now_659 > looked_660 + 20000) {
+    return at_658 > now_659 - 10000 ? at_658 : now_659 - 10000;
+  }
+  return at_658;
 }
 
 /** @checkfree */
@@ -1107,7 +1110,10 @@ export function tokens_fitting(
   if (floor_kib_46 <= room_kib_48) {
     switch (mem_45.$) {
       case 'MemFlat': {
-        return mem_45.kib <= room_kib_48 ? most_47 : 0;
+        if (mem_45.kib <= room_kib_48) {
+          return most_47;
+        }
+        return 0;
       }
       case 'MemProportional': {
         const peak_kib_1942_m1_m2: number = mem_45.peak_kib;
@@ -1116,7 +1122,10 @@ export function tokens_fitting(
           return most_47;
         }
         if (measured_1943_m2_m3 === 0) {
-          return peak_kib_1942_m1_m2 <= room_kib_48 ? most_47 : 0;
+          if (peak_kib_1942_m1_m2 <= room_kib_48) {
+            return most_47;
+          }
+          return 0;
         }
         if (peak_kib_1942_m1_m2 <= room_kib_48) {
           const __v0: number = Math.floor(nat_mul(room_kib_48, measured_1943_m2_m3) / peak_kib_1942_m1_m2);
