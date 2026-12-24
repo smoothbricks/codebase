@@ -8,7 +8,11 @@
  * closure gives the artifact no byte. So neither statement holds the file; both hold the closure.
  */
 import { dirname, sep } from 'node:path';
-import type { Acyclic, CheckFree } from '@smoothbricks/aspects';
+import type { Acyclic, CheckFree, NoThrow } from '@smoothbricks/aspects';
+import { scanCargoMetadataJson } from './cargo-metadata-json.js';
+
+/** How a package declares a dependency: `[dependencies]` (null), `[dev-dependencies]` or `[build-dependencies]`. */
+export type CargoDependencyKind = null | 'dev' | 'build';
 
 /** The fields of `cargo metadata --format-version 1` this module and the nx-plugin's resolution cache read. */
 export interface CargoMetadata extends Acyclic {
@@ -27,144 +31,26 @@ export interface CargoMetadata extends Acyclic {
   workspace_root: string;
 }
 
-function member(value: unknown, key: string): unknown {
-  return typeof value === 'object' && value !== null ? Reflect.get(value, key) : undefined;
-}
-
-function text(value: unknown, field: string): string {
-  if (typeof value !== 'string') throw new Error(`cargo metadata reported no valid ${field}`);
-  return value;
-}
-
-function nullableText(value: unknown, field: string): string | null {
-  if (value === null) return null;
-  if (typeof value !== 'string') throw new Error(`cargo metadata reported no valid ${field}`);
-  return value;
-}
-
-function optionalText(value: unknown, field: string): string | undefined {
-  if (value === undefined) return undefined;
-  if (typeof value !== 'string') throw new Error(`cargo metadata reported no valid ${field}`);
-  return value;
-}
-
-function list(value: unknown, field: string): unknown[] {
-  if (!Array.isArray(value)) throw new Error(`cargo metadata reported no valid ${field}`);
-  return value;
-}
-
-function parseCargoMetadataDocument(document: unknown): CargoMetadata {
-  const rawPackages = list(member(document, 'packages'), 'packages');
-  const packages: CargoMetadata['packages'] = [];
-  for (let i = 0; i < rawPackages.length; i += 1) {
-    const pkg = rawPackages[i];
-    const id = text(member(pkg, 'id'), 'package id');
-    const name = text(member(pkg, 'name'), 'package name');
-    const version = text(member(pkg, 'version'), 'package version');
-    const source = nullableText(member(pkg, 'source'), 'package source');
-    const manifestPath = text(member(pkg, 'manifest_path'), 'package manifest_path');
-    const rawTargets = list(member(pkg, 'targets'), 'package targets');
-    const targets: { src_path: string }[] = [];
-    for (let j = 0; j < rawTargets.length; j += 1) {
-      targets.push({ src_path: text(member(rawTargets[j], 'src_path'), 'target src_path') });
-    }
-    const governing = optionalText(member(pkg, 'governing_manifest_path'), 'governing manifest');
-    if (governing === undefined) {
-      packages.push({ id, name, version, source, manifest_path: manifestPath, targets });
-    } else {
-      packages.push({
-        id,
-        name,
-        version,
-        source,
-        manifest_path: manifestPath,
-        targets,
-        governing_manifest_path: governing,
-      });
-    }
-  }
-
-  const resolveGraph = member(document, 'resolve');
-  const rawResolveNodes = member(resolveGraph, 'nodes');
-  let resolve: CargoMetadata['resolve'] = null;
-  if (resolveGraph !== null) {
-    const rawNodes = list(rawResolveNodes, 'resolve');
-    const nodes: NonNullable<CargoMetadata['resolve']>['nodes'] = [];
-    for (let i = 0; i < rawNodes.length; i += 1) {
-      const node = rawNodes[i];
-      const id = text(member(node, 'id'), 'resolve node id');
-      const rawDeps = list(member(node, 'deps'), 'resolve node deps');
-      const deps: { pkg: string; dep_kinds: { kind: CargoDependencyKind }[] }[] = [];
-      for (let j = 0; j < rawDeps.length; j += 1) {
-        const dependency = rawDeps[j];
-        deps.push({
-          pkg: text(member(dependency, 'pkg'), 'resolve edge'),
-          dep_kinds: dependencyKinds(member(dependency, 'dep_kinds')),
-        });
-      }
-      nodes.push({ id, deps });
-    }
-    resolve = { nodes };
-  }
-
-  const rawMembers = list(member(document, 'workspace_members'), 'workspace_members');
-  const workspaceMembers: string[] = [];
-  for (let i = 0; i < rawMembers.length; i += 1) {
-    workspaceMembers.push(text(rawMembers[i], 'workspace member'));
-  }
-
-  return {
-    packages,
-    resolve,
-    workspace_members: workspaceMembers,
-    workspace_root: text(member(document, 'workspace_root'), 'workspace_root'),
-  };
-}
-
 /**
- * Narrowed field by field, not by typia: graph inference imports this module, and a workspace that loads the plugin
- * from its sources runs them without typia's compile-time transform.
+ * Narrowed field by field in one static JSON scan, not by typia: graph inference imports this module, and a workspace
+ * that loads the plugin from its sources runs them without typia's compile-time transform.
  */
 /** @checkfree */
 export function parseCargoMetadata(json: string): CheckFree<CargoMetadata> {
-  return parseCargoMetadataDocument(JSON.parse(json));
+  return scanCargoMetadataJson(json).metadata;
 }
 
 /**
- * Parses `cargo metadata --format-version 1` and extracts its `target_directory` in a single `JSON.parse` pass.
+ * Parses `cargo metadata --format-version 1` and extracts its `target_directory` in a single static scan pass.
  */
 /** @checkfree */
-export function parseCargoMetadataWithTarget(json: string): {
+export function parseCargoMetadataWithTarget(json: string): CheckFree<{
   readonly metadata: CargoMetadata;
   readonly targetDirectory: string;
-} {
-  const document: unknown = JSON.parse(json);
-  const targetDirectory = member(document, 'target_directory');
-  if (typeof targetDirectory !== 'string') throw new Error('cargo metadata names no target_directory');
-  return { metadata: parseCargoMetadataDocument(document), targetDirectory };
-}
-
-/** How a package declares a dependency: `[dependencies]` (null), `[dev-dependencies]` or `[build-dependencies]`. */
-type CargoDependencyKind = null | 'dev' | 'build';
-
-/** A resolve edge's `dep_kinds`. An edge Cargo reports with no kind is refused: read as dev-only, it would drop a dependency. */
-type NonEmptyDependencyKinds = [{ kind: CargoDependencyKind }, ...{ kind: CargoDependencyKind }[]];
-
-function parseDependencyKindEntry(entry: unknown): { kind: CargoDependencyKind } {
-  const kind = member(entry, 'kind');
-  if (kind !== null && kind !== 'dev' && kind !== 'build')
-    throw new Error('cargo metadata reported no valid resolve edge kind');
-  return { kind };
-}
-
-function dependencyKinds(value: unknown): NonEmptyDependencyKinds {
-  if (!Array.isArray(value) || value.length === 0)
-    throw new Error('cargo metadata reported no valid resolve edge kinds');
-  const out: NonEmptyDependencyKinds = [parseDependencyKindEntry(value[0])];
-  for (let i = 1; i < value.length; i += 1) {
-    out.push(parseDependencyKindEntry(value[i]));
-  }
-  return out;
+}> {
+  const { metadata, targetDirectory } = scanCargoMetadataJson(json);
+  if (targetDirectory === undefined) throw new Error('cargo metadata names no target_directory');
+  return { metadata, targetDirectory };
 }
 
 /** One resolved dependency of a package: the package it resolved to, and whether every declaration of it is a dev one. */
@@ -204,7 +90,7 @@ export interface CargoLockResolve extends Acyclic {
 
 /** Every dependency edge of `metadata` by package id, or null when Cargo reported no resolution. */
 /** @checkfree */
-export function cargoEdges(metadata: CargoMetadata): Map<string, CargoEdge[]> | null {
+export function cargoEdges(metadata: CargoMetadata): NoThrow<CheckFree<Map<string, CargoEdge[]> | null>> {
   if (metadata.resolve === null) return null;
   const out = new Map<string, CargoEdge[]>();
   const nodes = metadata.resolve.nodes;
@@ -234,7 +120,7 @@ export function cargoEdges(metadata: CargoMetadata): Map<string, CargoEdge[]> | 
 
 /** Every package of `metadata` that `Cargo.lock` pins, by package id. */
 /** @checkfree */
-export function pinnedPackages(metadata: CargoMetadata): Map<string, PinnedCargoPackage> {
+export function pinnedPackages(metadata: CargoMetadata): NoThrow<CheckFree<Map<string, PinnedCargoPackage>>> {
   const out = new Map<string, PinnedCargoPackage>();
   const pkgs = metadata.packages;
   for (let i = 0; i < pkgs.length; i += 1) {
@@ -247,7 +133,7 @@ export function pinnedPackages(metadata: CargoMetadata): Map<string, PinnedCargo
 
 /** The resolve of `metadata`, whose paths the caller has made canonical. */
 /** @checkfree */
-export function cargoLockResolve(metadata: CargoMetadata): CargoLockResolve {
+export function cargoLockResolve(metadata: CargoMetadata): NoThrow<CheckFree<CargoLockResolve>> {
   const local: {
     readonly id: string;
     readonly name: string;
@@ -278,7 +164,7 @@ export function cargoLockResolve(metadata: CargoMetadata): CargoLockResolve {
 export function localPackagesUnder<Package extends { readonly manifest: string }>(
   local: readonly Package[],
   directory: string,
-): Package[] {
+): NoThrow<CheckFree<Package[]>> {
   const prefix = directory.endsWith(sep) ? directory : `${directory}${sep}`;
   const out: Package[] = [];
   for (let i = 0; i < local.length; i += 1) {
@@ -290,14 +176,6 @@ export function localPackagesUnder<Package extends { readonly manifest: string }
   return out;
 }
 
-/**
- * The packages Cargo compiles to build, test or run the `selected` ones and to build the `built` ones, each with the
- * dependencies Cargo builds for it. A selected package's targets reach every dependency kind: its library and binaries
- * the normal ones, its build script the build ones, its tests, examples and benches the dev ones. Below the selection,
- * and for a package named only as `built` (an artifact's own crates, which no test of it compiled), Cargo builds a
- * package for its library and build script alone, so its dev-dependencies never compile in and are not part of the
- * closure.
- */
 const EMPTY_EDGES: readonly string[] = [];
 
 /** @checkfree */
@@ -305,15 +183,12 @@ export function buildClosure(
   cargo: Pick<CargoLockResolve, 'edges'>,
   selected: readonly string[],
   built: readonly string[] = [],
-): CargoClosure {
+): CheckFree<CargoClosure> {
   if (cargo.edges === null) throw new Error('cargo metadata reported no dependency resolution');
   const selLen = selected.length;
   const singleRoot = selLen === 1 ? selected[0] : undefined;
   const roots = selLen > 1 ? new Set(selected) : null;
   const reached = new Map<string, readonly string[]>();
-  // A cursor over a growing list, not pop and a spread push: the record writer also runs compiled by scriptc, which
-  // lowers neither on these values ("Array.prototype method is not supported yet"). Pre-seeding `reached` on enqueue
-  // preserves exact BFS first-visit insertion order while avoiding a second visited Set and leaf-array allocations.
   const pending: string[] = [];
   for (let i = 0; i < built.length; i += 1) {
     const id = built[i];
@@ -351,16 +226,8 @@ export function buildClosure(
   return reached;
 }
 
-/**
- * `closure` as `Cargo.lock` spells it: each package by the full form the lockfile gives a dependency
- * (`name version (source)`, a path package `name version`), to the packages its built dependencies resolved to, both
- * sorted. That is everything the lockfile decides for the closure, in terms a reader of the lockfile alone can check:
- * the entry is there, and its dependency list still resolves to each recorded package. A registry package's checksum
- * is left out as the task key leaves it out: a published version's bytes never change, and every `--locked` build
- * verifies them against the lockfile.
- */
 /** @checkfree */
-export function lockClosure(cargo: CargoLockResolve, closure: CargoClosure): Record<string, string[]> {
+export function lockClosure(cargo: CargoLockResolve, closure: CargoClosure): CheckFree<Record<string, string[]>> {
   if (closure.size === 0) return {};
   const localById = new Map<string, { readonly name: string; readonly version: string }>();
   for (const pkg of cargo.local) localById.set(pkg.id, pkg);
