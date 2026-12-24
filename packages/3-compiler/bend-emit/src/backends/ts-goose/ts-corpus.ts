@@ -24,8 +24,32 @@ export function tsEqExpr(t: Ty, a: string, b: string): string {
 
 export function tsEqHelpers(p: Program): string {
   if (p.laws.length === 0) return '';
+  const needed = new Set<string>();
+  const adtByName = new Map(p.adts.map((a) => [tyName(a), a]));
+  const listByName = new Map(p.lists.filter((l) => l.k === 'list').map((l) => [tyName(l), l]));
+  const markTy = (t: Ty): void => {
+    if (t.k === 'nat' || t.k === 'bool' || t.k === 'u32') return;
+    const tn = tyName(t);
+    if (needed.has(tn)) return;
+    needed.add(tn);
+    const adt = adtByName.get(tn);
+    if (adt !== undefined) {
+      for (const c of adtCtors(adt)) {
+        for (const f of c.fields) markTy(f.ty);
+      }
+      return;
+    }
+    const lst = listByName.get(tn);
+    if (lst !== undefined && lst.k === 'list') markTy(lst.el);
+  };
+  for (const l of p.laws) {
+    markTy(l.ty);
+    for (const h of l.hyps) markTy(h.ty);
+  }
+  if (needed.size === 0) return '';
   let o = '';
   for (const a of p.adts) {
+    if (!needed.has(tyName(a))) continue;
     const an = tyName(a);
     const ctors = adtCtors(a);
     if (ctors.every((c) => c.fields.length === 0)) {
@@ -48,7 +72,7 @@ export function tsEqHelpers(p: Program): string {
     }
   }
   for (const l of p.lists) {
-    if (l.k !== 'list') continue;
+    if (l.k !== 'list' || !needed.has(tyName(l))) continue;
     const lt = tsTy(l);
     o += `function __eq_${tyName(l)}(a: ${lt}, b: ${lt}): boolean {\n  let ca: ${lt} = a;\n  let cb: ${lt} = b;\n  while (ca !== cb) {\n    if (ca.$ === "Nil" || cb.$ === "Nil") return ca.$ === cb.$;\n    if (!(${tsEqExpr(l.el, 'ca.head', 'cb.head')})) return false;\n    ca = ca.tail;\n    cb = cb.tail;\n  }\n  return true;\n}\n`;
   }
