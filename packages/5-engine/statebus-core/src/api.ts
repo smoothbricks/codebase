@@ -13,9 +13,9 @@ import type {
   InitialState,
   Listener,
   ReadonlyState,
+  RegisteredStateKeys,
   StateBusConfig,
   StateBusReader,
-  StateKeys,
   Substates as ISubstates,
   Topics,
   TopLevelReducer,
@@ -91,7 +91,7 @@ export abstract class StateBus implements StateBusReader {
   readonly isolates: Record<string, ReadonlyState> = {};
   readonly reduceEvent: TopLevelReducer;
   readonly state: WritableState;
-  private readonly exactInterest = new StateInterestRegistry<StateKeys>((changes) => {
+  private readonly exactInterest = new StateInterestRegistry<RegisteredStateKeys>((changes) => {
     const subscribers: Record<string, number> = {};
     for (const { interest } of changes) {
       const count = this.substateInterestCount.get(interest.key) ?? 0;
@@ -106,7 +106,7 @@ export abstract class StateBus implements StateBusReader {
     }
     this.publish({ topic: 'statebus', type: 'substateInterest', payload: { subscribers, changes } });
   });
-  readonly substateInterestCount: ReadonlyMap<StateKeys, number> = this.exactInterest.propertyCounts;
+  readonly substateInterestCount: ReadonlyMap<RegisteredStateKeys, number> = this.exactInterest.propertyCounts;
   private readonly keyedStates = new Map<string, Substates<unknown>>();
   private initialState: InitialState;
 
@@ -146,8 +146,8 @@ export abstract class StateBus implements StateBusReader {
   }
 
   private listeners: AnyTopicListenerMap = {};
-  private readonly interestCounts = new SubscriberCountBatch<StateKeys>();
-  private readonly interestChanges = new StateInterestBatch<StateKeys>();
+  private readonly interestCounts = new SubscriberCountBatch<RegisteredStateKeys>();
+  private readonly interestChanges = new StateInterestBatch<RegisteredStateKeys>();
   private readonly queue = new DispatchQueue<AnyEvent>(
     (events, count) => {
       try {
@@ -253,11 +253,11 @@ export abstract class StateBus implements StateBusReader {
     };
   }
 
-  getStateInterests(): readonly StateInterestChange<StateKeys>[] {
+  getStateInterests(): readonly StateInterestChange<RegisteredStateKeys>[] {
     return this.exactInterest.snapshot();
   }
 
-  substateInterest<SK extends StateKeys>(keys: readonly (SK | StateInterest<SK>)[]): () => void {
+  substateInterest<SK extends RegisteredStateKeys>(keys: readonly (SK | StateInterest<SK>)[]): () => void {
     return this.exactInterest.acquire(keys);
   }
 }

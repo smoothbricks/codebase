@@ -1,4 +1,4 @@
-import type { Acyclic, CheckFree } from '@smoothbricks/aspects';
+import type { CheckFree } from '@smoothbricks/aspects';
 import type {
   ComposedRuntime,
   DeclarationMetadata,
@@ -11,16 +11,16 @@ import type {
 import { ManualScheduler } from './dispatch.js';
 import type { EffectDefinition, EffectOutcome, EffectPlan } from './effects.js';
 
-export interface StateCheckpoint extends Acyclic {
+export interface StateCheckpoint {
   readonly formatVersion: 1;
   readonly schema: readonly DeclarationMetadata[];
   readonly states: readonly EncodedState[];
 }
-export interface RecordedWave extends Acyclic {
+export interface RecordedWave {
   readonly wave: number;
   readonly events: readonly EncodedEvent[];
 }
-export interface RecordedScenario extends Acyclic {
+export interface RecordedScenario {
   readonly formatVersion: 1;
   readonly checkpoint: StateCheckpoint;
   readonly waves: readonly RecordedWave[];
@@ -63,7 +63,7 @@ export function recordScenario(
       try {
         for (let index = 0; index < length; index++) {
           const event = queue[index];
-          if (event?.kind === 'event') events.push(event.capture());
+          if (event !== undefined && event.kind === 'event') events.push(event.capture());
         }
       } catch (cause) {
         complete = false;

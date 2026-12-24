@@ -1,5 +1,5 @@
 import type { StateInterestChange } from './interest.js';
-import type { StateKeys } from './types.js';
+import type { RegisteredStateKeys } from './types.js';
 
 export type { Computed } from '@tldraw/state';
 
@@ -20,9 +20,9 @@ declare module '@smoothbricks/statebus-core' {
       // Event types
       substateInterest: {
         /** Aggregate demand per property, including keyed consumers. */
-        subscribers: Partial<Record<StateKeys, number>>;
+        subscribers: Partial<Record<RegisteredStateKeys, number>>;
         /** Exact addresses emitted by the runtime. Keyed providers must use these, never aggregate counts. */
-        changes?: readonly StateInterestChange<StateKeys>[];
+        changes?: readonly StateInterestChange<RegisteredStateKeys>[];
       };
       error: Error;
       dispatchCompleted: { reducers: number; listeners: number };
@@ -57,6 +57,7 @@ export type {
   InitialState,
   Listener,
   ReadonlyState,
+  RegisteredStateKeys,
   StateBusConfig,
   StateBusReader,
   StateBusWriter,

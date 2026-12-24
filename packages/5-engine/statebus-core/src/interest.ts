@@ -1,4 +1,4 @@
-import type { Acyclic, CheckFree, Int32, NoThrow, Steady } from '@smoothbricks/aspects';
+import type { Acyclic, CheckFree, Int32, Steady } from '@smoothbricks/aspects';
 
 /** Plain address data. An absent ID means scalar/whole-property interest. */
 export interface StateInterest<Key extends string = string> extends Acyclic {
@@ -32,25 +32,25 @@ function validateInterest(interest: StateInterest): void {
 /** Structural indexing without tuple allocation or string encoding on get/set/delete. */
 export class StateInterestMap<Value, Key extends string = string> {
   private readonly properties = new Map<string, Map<string | number | undefined, Value>>();
-  private count: Int32 = 0;
+  private count = 0;
 
   /** @checkfree */
-  get size(): NoThrow<CheckFree<Steady<Int32>>> {
+  get size(): CheckFree<Steady<number>> {
     return this.count;
   }
 
   /** @checkfree */
-  get(interest: StateInterest<Key>): NoThrow<CheckFree<Steady<Value | undefined>>> {
+  get(interest: StateInterest<Key>): CheckFree<Steady<Value | undefined>> {
     return this.getAt(interest.key, interest.id);
   }
 
   /** @checkfree */
-  getAt(key: string, id?: string | number): NoThrow<CheckFree<Steady<Value | undefined>>> {
+  getAt(key: string, id?: string | number): CheckFree<Steady<Value | undefined>> {
     return this.properties.get(key)?.get(id);
   }
 
   /** @checkfree */
-  has(interest: StateInterest<Key>): NoThrow<CheckFree<Steady<boolean>>> {
+  has(interest: StateInterest<Key>): CheckFree<Steady<boolean>> {
     return this.properties.get(interest.key)?.has(interest.id) ?? false;
   }
 
@@ -95,7 +95,7 @@ const noop = () => {};
  * The slot cache is capped between waves, never an unbounded address interner.
  */
 export class StateInterestBatch<Key extends string = string> {
-  private count: Int32 = 0;
+  private count = 0;
   private epoch = 0;
   private readonly slots = new StateInterestMap<InterestSlot, Key>();
   private readonly latest = Array.from<StateInterestChange<Key> | undefined>({ length: 32 });
@@ -119,12 +119,12 @@ export class StateInterestBatch<Key extends string = string> {
       let slot = this.slots.get(change.interest);
       if (slot === undefined) {
         validateInterest(change.interest);
-        const pos: Int32 = this.count;
+        const pos: Int32 = this.count | 0;
         this.count = (pos + 1) | 0;
         slot = { epoch: this.epoch, position: pos };
         this.slots.set(change.interest, slot);
       } else if (slot.epoch !== this.epoch) {
-        const pos: Int32 = this.count;
+        const pos: Int32 = this.count | 0;
         this.count = (pos + 1) | 0;
         slot.epoch = this.epoch;
         slot.position = pos;
@@ -139,7 +139,7 @@ export class StateInterestBatch<Key extends string = string> {
     else if (!this.multiple && this.first !== undefined && this.first.length === this.count) result = this.first;
     else {
       const owned: StateInterestChange<Key>[] = [];
-      const n: Int32 = this.count;
+      const n: Int32 = this.count | 0;
       for (let index: Int32 = 0; index < n; index = (index + 1) | 0) {
         const change = this.latest[index];
         if (change === undefined) throw new Error('Missing dirty interest slot.');
@@ -152,7 +152,7 @@ export class StateInterestBatch<Key extends string = string> {
   }
 
   clear(): void {
-    const n: Int32 = this.count;
+    const n: Int32 = this.count | 0;
     for (let index: Int32 = 0; index < n; index = (index + 1) | 0) this.latest[index] = undefined;
     this.count = 0;
     this.first = undefined;
@@ -166,7 +166,7 @@ export class StateInterestBatch<Key extends string = string> {
 
   /** Diagnostic bound, not an application state API. */
   /** @checkfree */
-  get retainedAddresses(): NoThrow<CheckFree<Steady<Int32>>> {
+  get retainedAddresses(): CheckFree<Steady<number>> {
     return this.slots.size;
   }
 }
@@ -200,12 +200,12 @@ export class StateInterestRegistry<Key extends string = string> {
   }
 
   /** @checkfree */
-  count(interest: StateInterest<Key>): NoThrow<CheckFree<Steady<number>>> {
+  count(interest: StateInterest<Key>): CheckFree<Steady<number>> {
     return this.countAt(interest.key, interest.id);
   }
 
   /** @checkfree */
-  countAt(key: string, id?: string | number): NoThrow<CheckFree<Steady<number>>> {
+  countAt(key: string, id?: string | number): CheckFree<Steady<number>> {
     return this.entries.getAt(key, id)?.subscribers ?? 0;
   }
 

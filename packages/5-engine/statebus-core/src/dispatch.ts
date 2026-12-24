@@ -1,8 +1,8 @@
-import type { CheckFree, Int32, NoThrow, Steady } from '@smoothbricks/aspects';
+import type { CheckFree, Int32, Steady } from '@smoothbricks/aspects';
 
 /** The shared, capacity-retaining dispatcher used by both public StateBus APIs. */
 export class DispatchQueue<Event> {
-  private count: Int32 = 0;
+  private count = 0;
   private pending = Array.from<Event | undefined>({ length: 32 });
   private working = Array.from<Event | undefined>({ length: 32 });
   private active = false;
@@ -14,13 +14,13 @@ export class DispatchQueue<Event> {
   ) {}
 
   /** @checkfree */
-  get idle(): NoThrow<CheckFree<Steady<boolean>>> {
+  get idle(): CheckFree<Steady<boolean>> {
     return !this.active && this.count === 0;
   }
 
   publish(event: Event): number {
     if (this.disposed) throw new Error('Cannot publish to a disposed StateBus.');
-    const index: Int32 = this.count;
+    const index: Int32 = this.count | 0;
     const length: Int32 = (index + 1) | 0;
     this.count = length;
     this.pending[index] = event;
@@ -34,7 +34,7 @@ export class DispatchQueue<Event> {
     try {
       while (this.count > 0 && !this.disposed) {
         const events = this.pending;
-        const count: Int32 = this.count;
+        const count: Int32 = this.count | 0;
         this.count = 0;
         this.pending = this.working;
         this.working = events;
@@ -54,7 +54,7 @@ export class DispatchQueue<Event> {
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
-    const n: Int32 = this.count;
+    const n: Int32 = this.count | 0;
     for (let index: Int32 = 0; index < n; index = (index + 1) | 0) this.pending[index] = undefined;
     this.count = 0;
   }
