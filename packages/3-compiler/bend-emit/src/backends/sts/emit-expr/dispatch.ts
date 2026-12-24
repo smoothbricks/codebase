@@ -2,13 +2,17 @@
 import { type Expr, rtId, tsRel, tyName } from '../../../phases/ir.js';
 import { evalStaticStsCond, type StsEmitCtx } from '../../../phases/sts-analysis.js';
 import { stsScalarCseKeyAndDeps } from '../emit-stmt/step-cse.js';
-import { stsU32Operand } from '../u32-expr.js';
+import { stsU32CmpOperand, stsU32Operand } from '../u32-expr.js';
 import { stsEmitCallExpr, stsEmitConsExpr, stsEmitCtorExpr } from './adt-and-call.js';
 import { stsEmitNatBinExpr, stsEmitNatCmpExpr, stsEmitNatUnExpr } from './nat-ops.js';
 import { stsEmitU32BinExpr, stsEmitU32FromNatExpr, stsEmitU32ShiftExpr, stsEmitU32UnExpr } from './u32-ops.js';
 
 export function stsU32OperandWith(e: Expr, ctx: StsEmitCtx): string {
   return stsU32Operand(e, ctx, stsExpr);
+}
+
+export function stsU32CmpOperandWith(e: Expr, ctx: StsEmitCtx): string {
+  return stsU32CmpOperand(e, ctx, stsExpr);
 }
 
 export function stsExpr(e: Expr, ctx: StsEmitCtx): string {
@@ -33,11 +37,11 @@ export function stsExpr(e: Expr, ctx: StsEmitCtx): string {
     case 'booltonat':
       return `(${stsExpr(e.a, ctx)} ? 1 : 0)`;
     case 'natbin':
-      return stsEmitNatBinExpr(e, ctx, stsExpr, stsU32OperandWith);
+      return stsEmitNatBinExpr(e, ctx, stsExpr, stsU32OperandWith, stsU32CmpOperandWith);
     case 'natun':
       return stsEmitNatUnExpr(e, ctx, stsExpr, stsU32OperandWith);
     case 'u32bin':
-      return stsEmitU32BinExpr(e, ctx, stsExpr, stsU32OperandWith);
+      return stsEmitU32BinExpr(e, ctx, stsExpr, stsU32OperandWith, stsU32CmpOperandWith);
     case 'u32un':
       return stsEmitU32UnExpr(e, ctx, stsU32OperandWith);
     case 'u32shift':
@@ -52,7 +56,7 @@ export function stsExpr(e: Expr, ctx: StsEmitCtx): string {
       const folded = evalStaticStsCond(e, ctx);
       if (folded !== null) return String(folded);
       if (e.ty === 'u32' || ctx.natRepr === 'u32') {
-        return `(${stsU32OperandWith(e.a, ctx)} ${tsRel(e.op)} ${stsU32OperandWith(e.b, ctx)})`;
+        return `(${stsU32CmpOperandWith(e.a, ctx)} ${tsRel(e.op)} ${stsU32CmpOperandWith(e.b, ctx)})`;
       }
       return stsEmitNatCmpExpr(e, ctx, stsExpr);
     }

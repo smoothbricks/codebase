@@ -17,6 +17,7 @@ export function stsEmitU32BinExpr(
   ctx: StsEmitCtx,
   emitExpr: (x: Expr, c: StsEmitCtx) => string,
   u32Op: (x: Expr, c: StsEmitCtx) => string,
+  u32CmpOp: (x: Expr, c: StsEmitCtx) => string = u32Op,
 ): string {
   if (e.op === 'div' && e.b.k === 'u32' && e.b.v >>> 0 > 0) {
     const sh = powerOfTwoShiftU32(e.b.v);
@@ -69,9 +70,9 @@ export function stsEmitU32BinExpr(
     case 'bit_xor':
       return `((${ua} ^ ${ub}) >>> 0)`;
     case 'min':
-      return `(${ua} < ${ub} ? ${ua} : ${ub})`;
+      return `(${u32CmpOp(e.a, ctx)} < ${u32CmpOp(e.b, ctx)} ? ${ua} : ${ub})`;
     case 'max':
-      return `(${ua} > ${ub} ? ${ua} : ${ub})`;
+      return `(${u32CmpOp(e.a, ctx)} > ${u32CmpOp(e.b, ctx)} ? ${ua} : ${ub})`;
   }
 }
 

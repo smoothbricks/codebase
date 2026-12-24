@@ -13,6 +13,7 @@ import {
   stsLowerEnvFromCtx,
   stsTy,
 } from '../../../phases/sts-analysis.js';
+import { tryFoldStsPureTernaryExpr } from '../emit-stmt/bool-short-circuit.js';
 import { collapseStsRelationalExpr } from '../emit-stmt/step-cse.js';
 import { tryCollapseStsContiguousEqChain } from '../u32-expr.js';
 
@@ -199,7 +200,9 @@ export function stsEmitCallExpr(
     if (exp.trueExpr.k === 'bool' && !exp.trueExpr.v) {
       return `((!${cCode}) && ${emitExpr(exp.falseExpr, fCtx)})`;
     }
-    return `(${cCode} ? ${emitExpr(exp.trueExpr, tCtx)} : ${emitExpr(exp.falseExpr, fCtx)})`;
+    const tOut = emitExpr(exp.trueExpr, tCtx);
+    const fOut = emitExpr(exp.falseExpr, fCtx);
+    return tryFoldStsPureTernaryExpr(cCode, tOut, fOut) ?? `(${cCode} ? ${tOut} : ${fOut})`;
   }
   const i32Slots = ctx.int32ParamFns?.get(e.f);
   const fmtArgs = e.args.map((a, idx) => {

@@ -866,7 +866,7 @@ def div_const_nz(+x: U32) -> U32:
 
     const src = readFileSync(stsPath, 'utf8');
     // Structural add/plus/min/max lowered directly to closed-form unboxed UInt32 expressions (zero recursion, zero nat_* wrappers).
-    expect(src).toContain('((7 + (__v0 < __v1 ? __v0 : __v1)) >>> 0)');
+    expect(src).toContain('((7 + ((__v0 >>> 0) < (__v1 >>> 0) ? __v0 : __v1)) >>> 0)');
     expect(src).not.toContain('nat_add(');
     expect(src).not.toContain('nat_min(');
     expect(src).not.toContain('nat_max(');

@@ -18,6 +18,7 @@ export function stsEmitNatBinExpr(
   ctx: StsEmitCtx,
   emitExpr: (x: Expr, c: StsEmitCtx) => string,
   u32Op: (x: Expr, c: StsEmitCtx) => string,
+  u32CmpOp: (x: Expr, c: StsEmitCtx) => string = u32Op,
 ): string {
   const bMin = stsNatMinBound(e.b, stsLowerEnvFromCtx(ctx));
   if (ctx.natRepr === 'u32') {
@@ -32,21 +33,21 @@ export function stsEmitNatBinExpr(
         if (e.b.k === 'nat' && e.b.v >>> 0 === 0) return ua;
         const ub = u32Op(e.b, ctx);
         if (stsExprProvenGe(e.a, e.b, ctx)) return `((${ua} - ${ub}) >>> 0)`;
-        return `(${ua} > ${ub} ? ((${ua} - ${ub}) >>> 0) : 0)`;
+        return `(${u32CmpOp(e.a, ctx)} > ${u32CmpOp(e.b, ctx)} ? ((${ua} - ${ub}) >>> 0) : 0)`;
       }
       case 'min': {
         if (stsExprProvenGe(e.b, e.a, ctx) && !stsExprMayThrow(e.b, ctx)) return u32Op(e.a, ctx);
         if (stsExprProvenGe(e.a, e.b, ctx) && !stsExprMayThrow(e.a, ctx)) return u32Op(e.b, ctx);
         const ua = u32Op(e.a, ctx);
         const ub = u32Op(e.b, ctx);
-        return `(${ua} < ${ub} ? ${ua} : ${ub})`;
+        return `(${u32CmpOp(e.a, ctx)} < ${u32CmpOp(e.b, ctx)} ? ${ua} : ${ub})`;
       }
       case 'max': {
         if (stsExprProvenGe(e.a, e.b, ctx) && !stsExprMayThrow(e.b, ctx)) return u32Op(e.a, ctx);
         if (stsExprProvenGe(e.b, e.a, ctx) && !stsExprMayThrow(e.a, ctx)) return u32Op(e.b, ctx);
         const ua = u32Op(e.a, ctx);
         const ub = u32Op(e.b, ctx);
-        return `(${ua} > ${ub} ? ${ua} : ${ub})`;
+        return `(${u32CmpOp(e.a, ctx)} > ${u32CmpOp(e.b, ctx)} ? ${ua} : ${ub})`;
       }
       case 'mul':
         return stsU32MulCode(u32Op(e.a, ctx), e.a, u32Op(e.b, ctx), e.b);
@@ -66,7 +67,7 @@ export function stsEmitNatBinExpr(
         if (isStsCheapAtom(e.a) && isStsCheapAtom(e.b)) {
           const ua = u32Op(e.a, ctx);
           const ub = u32Op(e.b, ctx);
-          return `(${ub} >= 32 ? 0 : ((${ua} << ${ub}) >>> 0))`;
+          return `(${u32CmpOp(e.b, ctx)} >= 32 ? 0 : ((${ua} << ${ub}) >>> 0))`;
         }
         ctx.used.natOps.add('shl');
         return `${rtId('nat_shl')}(${emitExpr(e.a, ctx)}, ${emitExpr(e.b, ctx)})`;
@@ -80,7 +81,7 @@ export function stsEmitNatBinExpr(
         if (isStsCheapAtom(e.a) && isStsCheapAtom(e.b)) {
           const ua = u32Op(e.a, ctx);
           const ub = u32Op(e.b, ctx);
-          return `(${ub} >= 32 ? 0 : (${ua} >>> ${ub}))`;
+          return `(${u32CmpOp(e.b, ctx)} >= 32 ? 0 : (${ua} >>> ${ub}))`;
         }
         ctx.used.natOps.add('shr');
         return `${rtId('nat_shr')}(${emitExpr(e.a, ctx)}, ${emitExpr(e.b, ctx)})`;
@@ -114,7 +115,8 @@ export function stsEmitNatBinExpr(
       case 'geom':
         if (e.a.k === 'nat' && e.a.v >>> 0 === 2 && isStsCheapAtom(e.b)) {
           const ub = u32Op(e.b, ctx);
-          return `(${ub} === 0 ? 0 : (${ub} >= 32 ? 4294967295 : (((1 << ${ub}) - 1) >>> 0)))`;
+          const cb = u32CmpOp(e.b, ctx);
+          return `(${cb} === 0 ? 0 : (${cb} >= 32 ? 4294967295 : (((1 << ${ub}) - 1) >>> 0)))`;
         }
         ctx.used.natOps.add('geom');
         return `${rtId('nat_geom')}(${emitExpr(e.a, ctx)}, ${emitExpr(e.b, ctx)})`;

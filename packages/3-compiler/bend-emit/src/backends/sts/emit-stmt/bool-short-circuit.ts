@@ -221,52 +221,6 @@ function combineBoolMux(cond: string, c1Raw: string, c2Raw: string): string | nu
   return null;
 }
 
-function splitTopLevelAsCast(raw: string): { readonly expr: string; readonly castTy: string | null } {
-  const s = stripOuterParens(raw);
-  let depth = 0;
-  let inQuote: string | null = null;
-  let asPos = -1;
-  for (let i = 0; i < s.length; i++) {
-    const ch = s[i];
-    if (inQuote !== null) {
-      if (ch === '\\') i++;
-      else if (ch === inQuote) inQuote = null;
-      continue;
-    }
-    if (ch === '"' || ch === "'") {
-      inQuote = ch;
-    } else if (ch === '(' || ch === '[' || ch === '{') {
-      depth++;
-    } else if (ch === ')' || ch === ']' || ch === '}') {
-      depth--;
-    } else if (depth === 0 && s.startsWith(' as ', i)) {
-      asPos = i;
-    }
-  }
-  if (asPos <= 0) return { expr: s, castTy: null };
-  const castTy = s.slice(asPos + 4).trim();
-  if (!/^[A-Za-z0-9_$<>, &|[\]]+$/.test(castTy)) return { expr: s, castTy: null };
-  let core = stripOuterParens(s.slice(0, asPos));
-  if (castTy.includes(' & ')) {
-    const basePrefix = ` as ${castTy.slice(0, castTy.indexOf(' & ')).trim()}`;
-    if (core.endsWith(basePrefix)) {
-      core = stripOuterParens(core.slice(0, core.length - basePrefix.length));
-    }
-  }
-  return { expr: core, castTy };
-}
-
-function wrapReturnWithCast(exprCode: string, castTy: string | null, ind: string): string {
-  if (castTy === null) return `${ind}return ${exprCode};\n`;
-  const needsParens = scanTopLevel(exprCode).hasSpacesOutside;
-  const wrapped = needsParens ? `(${exprCode})` : exprCode;
-  if (exprCode.trimStart().startsWith('{') && castTy.includes(' & ')) {
-    const baseTy = castTy.slice(0, castTy.indexOf(' & ')).trim();
-    return `${ind}return (${wrapped} as ${baseTy} as ${castTy});\n`;
-  }
-  return `${ind}return (${wrapped} as ${castTy});\n`;
-}
-
 function extractSingleReturnExpr(code: string): string | null {
   const trimmed = code.trim();
   if (!trimmed.startsWith('return ') || !trimmed.endsWith(';') || trimmed.includes('\n')) return null;
@@ -274,77 +228,23 @@ function extractSingleReturnExpr(code: string): string | null {
   return inner.includes(';') || inner === '' ? null : inner;
 }
 
-export function tryCollapseStsBoolIfReturn(condCode: string, tCode: string, fCode: string, ind: string): string | null {
-  const rawT = extractSingleReturnExpr(tCode);
-  const rawF = extractSingleReturnExpr(fCode);
-  if (rawT === null || rawF === null) return null;
-  const tExpr = stripOuterParens(rawT);
-  const fExpr = stripOuterParens(rawF);
-  if (tExpr === fExpr && isPureReturnLeafAtom(tExpr) && isPureReturnLeafAtom(condCode)) {
-    return `${ind}return ${tExpr};\n`;
-  }
-
-  const tIsBoolLit = tExpr === 'true' || tExpr === 'false';
-  const fIsBoolLit = fExpr === 'true' || fExpr === 'false';
-  if (tIsBoolLit || fIsBoolLit) {
-    if (tExpr === 'true' && fExpr === 'false') return `${ind}return ${stripOuterParens(condCode)};\n`;
-    if (tExpr === 'false' && fExpr === 'true') return `${ind}return ${negateBoolCode(condCode)};\n`;
-    if (tExpr === fExpr) return null;
-    if (tExpr === 'true') return `${ind}return ${combineDisj(condCode, fExpr)};\n`;
-    if (fExpr === 'false') return `${ind}return ${combineConj(condCode, tExpr)};\n`;
-    if (tExpr === 'false') return `${ind}return ${combineConj(negateBoolCode(condCode), fExpr)};\n`;
-    return `${ind}return ${combineDisj(negateBoolCode(condCode), tExpr)};\n`;
-  }
-
-  // Boolean common-prefix mux: `if (c) return p; else return p || q;` -> `return p || (!c && q);`
-  const directBoolMux = combineBoolMux(condCode, tExpr, fExpr);
-  if (directBoolMux !== null) return `${ind}return ${directBoolMux};\n`;
-
-  // Strip a matching outer `as <ReturnAspect>` cast so Nat/U32/ADT branded returns fold identically and re-apply once.
-  const tSplit = splitTopLevelAsCast(tExpr);
-  const fSplit = splitTopLevelAsCast(fExpr);
-  const sharedCast = tSplit.castTy === fSplit.castTy ? tSplit.castTy : null;
-  const tCore = tSplit.castTy === sharedCast ? tSplit.expr : tExpr;
-  const fCore = fSplit.castTy === sharedCast ? fSplit.expr : fExpr;
+export function tryFoldStsPureTernaryExpr(condCode: string, rawT: string, rawF: string): string | null {
+  const tCore = stripOuterParens(rawT);
+  const fCore = stripOuterParens(rawF);
   if (tCore === fCore && isPureReturnLeafAtom(tCore) && isPureReturnLeafAtom(condCode)) {
-    return wrapReturnWithCast(tCore, sharedCast, ind);
+    return tCore;
   }
-
-  // Pure 2-leaf ternary & shared-outcome DAG absorption (`__C_ClearOwner` vs `__C_TaintLocks`, `o.v` vs `fallback`, etc.)
   const tTern = scanTopLevel(tCore).ternarySplit;
   const fTern = scanTopLevel(fCore).ternarySplit;
-  if (
-    tTern === null &&
-    fTern === null &&
-    tCore !== fCore &&
-    isPureReturnLeafAtom(tCore) &&
-    isPureReturnLeafAtom(fCore)
-  ) {
-    return wrapReturnWithCast(`${stripOuterParens(condCode)} ? ${tCore} : ${fCore}`, sharedCast, ind);
-  }
   if (tTern === null && fTern !== null && isPureReturnLeafAtom(fTern.yes) && isPureReturnLeafAtom(fTern.no)) {
-    if (tCore === fTern.yes) {
-      return wrapReturnWithCast(`${combineDisj(condCode, fTern.cond)} ? ${fTern.yes} : ${fTern.no}`, sharedCast, ind);
-    }
-    if (tCore === fTern.no) {
-      return wrapReturnWithCast(
-        `${combineConj(negateBoolCode(condCode), fTern.cond)} ? ${fTern.yes} : ${fTern.no}`,
-        sharedCast,
-        ind,
-      );
-    }
+    if (tCore === fTern.yes) return `(${combineDisj(condCode, fTern.cond)} ? ${fTern.yes} : ${fTern.no})`;
+    if (tCore === fTern.no)
+      return `(${combineConj(negateBoolCode(condCode), fTern.cond)} ? ${fTern.yes} : ${fTern.no})`;
   }
   if (tTern !== null && fTern === null && isPureReturnLeafAtom(tTern.yes) && isPureReturnLeafAtom(tTern.no)) {
-    if (fCore === tTern.no) {
-      return wrapReturnWithCast(`${combineConj(condCode, tTern.cond)} ? ${tTern.yes} : ${tTern.no}`, sharedCast, ind);
-    }
-    if (fCore === tTern.yes) {
-      return wrapReturnWithCast(
-        `${combineDisj(negateBoolCode(condCode), tTern.cond)} ? ${tTern.yes} : ${tTern.no}`,
-        sharedCast,
-        ind,
-      );
-    }
+    if (fCore === tTern.no) return `(${combineConj(condCode, tTern.cond)} ? ${tTern.yes} : ${tTern.no})`;
+    if (fCore === tTern.yes)
+      return `(${combineDisj(negateBoolCode(condCode), tTern.cond)} ? ${tTern.yes} : ${tTern.no})`;
   }
   if (
     tTern !== null &&
@@ -355,9 +255,108 @@ export function tryCollapseStsBoolIfReturn(condCode: string, tCode: string, fCod
     tTern.no === fTern.no
   ) {
     const muxCond = combineBoolMux(condCode, tTern.cond, fTern.cond);
-    if (muxCond !== null) return wrapReturnWithCast(`${muxCond} ? ${tTern.yes} : ${tTern.no}`, sharedCast, ind);
+    if (muxCond !== null) return `(${muxCond} ? ${tTern.yes} : ${tTern.no})`;
+  }
+  return null;
+}
+
+/** Emit zero-alloca-double flattened early-return guard chains for inline conditional return trees in STS. */
+export function emitFoldedStsEarlyReturnIf(condCode: string, tCode: string, fCode: string, ind: string): string {
+  const tRet = extractSingleReturnExpr(tCode);
+  const fRet = extractSingleReturnExpr(fCode);
+  if (tRet !== null && fRet !== null) {
+    const tExpr = stripOuterParens(tRet);
+    const fExpr = stripOuterParens(fRet);
+    if (tExpr === fExpr && isPureReturnLeafAtom(tExpr) && isPureReturnLeafAtom(condCode)) {
+      return `${ind}return ${tExpr};\n`;
+    }
+    const tIsBool = tExpr === 'true' || tExpr === 'false';
+    const fIsBool = fExpr === 'true' || fExpr === 'false';
+    if (tIsBool || fIsBool) {
+      const boolCollapsed = tryCollapseStsBoolIfReturn(condCode, tCode, fCode, ind);
+      if (boolCollapsed !== null) return boolCollapsed;
+    }
+  }
+  // Parse single-guard `if (c2) { return A; }\n<tail>` blocks for short-circuit `&&` / `||` guard fusion:
+  const parseGuard = (
+    code: string,
+    pad: string,
+  ): { readonly c: string; readonly ret: string; readonly tail: string } | null => {
+    const prefix = `${pad}if (`;
+    if (!code.startsWith(prefix)) return null;
+    const headEnd = code.indexOf(') {\n');
+    if (headEnd <= prefix.length) return null;
+    const c = code.slice(prefix.length, headEnd);
+    const closeTag = `\n${pad}}\n`;
+    const closeIdx = code.indexOf(closeTag, headEnd + 4);
+    if (closeIdx < 0) return null;
+    const inner = code.slice(headEnd + 4, closeIdx + 1);
+    const ret = extractSingleReturnExpr(inner);
+    if (ret === null) return null;
+    return { c, ret: stripOuterParens(ret), tail: code.slice(closeIdx + closeTag.length) };
+  };
+
+  const tGuard = parseGuard(tCode, `${ind}  `);
+  if (tGuard !== null && fRet !== null) {
+    const tTailRet = extractSingleReturnExpr(tGuard.tail);
+    if (tTailRet !== null && stripOuterParens(tTailRet) === stripOuterParens(fRet)) {
+      return `${ind}if (${combineConj(condCode, tGuard.c)}) {\n${ind}  return ${tGuard.ret};\n${ind}}\n${ind}return ${stripOuterParens(fRet)};\n`;
+    }
+  }
+  const fGuard = parseGuard(fCode, ind);
+  if (tRet !== null && fGuard !== null) {
+    const tClean = stripOuterParens(tRet);
+    if (tClean === fGuard.ret) {
+      return `${ind}if (${combineDisj(condCode, fGuard.c)}) {\n${ind}  return ${tClean};\n${ind}}\n${fGuard.tail}`;
+    }
+    const fTailRet = extractSingleReturnExpr(fGuard.tail);
+    if (fTailRet !== null && tClean === stripOuterParens(fTailRet)) {
+      return `${ind}if (${combineConj(negateBoolCode(condCode), fGuard.c)}) {\n${ind}  return ${fGuard.ret};\n${ind}}\n${ind}return ${tClean};\n`;
+    }
+  }
+  return `${ind}if (${condCode}) {\n${tCode}${ind}}\n${fCode}`;
+}
+
+export function tryCollapseStsBoolIfReturn(condCode: string, tCode: string, fCode: string, ind: string): string | null {
+  const rawT = extractSingleReturnExpr(tCode);
+  const rawF = extractSingleReturnExpr(fCode);
+  if (rawT === null || rawF === null) return null;
+  const tCore = stripOuterParens(rawT);
+  const fCore = stripOuterParens(rawF);
+  if (tCore === fCore && isPureReturnLeafAtom(tCore) && isPureReturnLeafAtom(condCode)) {
+    return `${ind}return ${tCore};\n`;
+  }
+
+  const tIsBoolLit = tCore === 'true' || tCore === 'false';
+  const fIsBoolLit = fCore === 'true' || fCore === 'false';
+  if (tIsBoolLit || fIsBoolLit) {
+    if (tCore === 'true' && fCore === 'false') return `${ind}return ${stripOuterParens(condCode)};\n`;
+    if (tCore === 'false' && fCore === 'true') return `${ind}return ${negateBoolCode(condCode)};\n`;
+    if (tCore === fCore) return null;
+    if (tCore === 'true') return `${ind}return ${combineDisj(condCode, fCore)};\n`;
+    if (fCore === 'false') return `${ind}return ${combineConj(condCode, tCore)};\n`;
+    if (tCore === 'false') return `${ind}return ${combineConj(negateBoolCode(condCode), fCore)};\n`;
+    return `${ind}return ${combineDisj(negateBoolCode(condCode), tCore)};\n`;
+  }
+
+  const directBoolMux = combineBoolMux(condCode, tCore, fCore);
+  if (directBoolMux !== null) return `${ind}return ${directBoolMux};\n`;
+
+  const foldedTern = tryFoldStsPureTernaryExpr(condCode, tCore, fCore);
+  if (foldedTern !== null) return `${ind}return ${stripOuterParens(foldedTern)};\n`;
+
+  const tTern = scanTopLevel(tCore).ternarySplit;
+  const fTern = scanTopLevel(fCore).ternarySplit;
+  if (
+    tTern === null &&
+    fTern === null &&
+    tCore !== fCore &&
+    isPureReturnLeafAtom(tCore) &&
+    isPureReturnLeafAtom(fCore)
+  ) {
+    return `${ind}return ${stripOuterParens(condCode)} ? ${tCore} : ${fCore};\n`;
   }
   const objMux = tryCollapseSameCtorObjReturn(condCode, tCore, fCore, negateBoolCode);
-  if (objMux !== null) return wrapReturnWithCast(objMux, sharedCast, ind);
+  if (objMux !== null) return `${ind}return ${objMux};\n`;
   return null;
 }

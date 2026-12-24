@@ -14,6 +14,7 @@ import { matchRecordTrmcStmt } from '../../../phases/loop-superopt.js';
 import {
   canSingleCheckMonotoneF64,
   evalStaticStsCond,
+  expandStsInlineCall,
   killStsFieldAccessVars,
   killVarInStsGePairs,
   refineStsBoundsForCond,
@@ -28,10 +29,11 @@ import {
   stsTy,
 } from '../../../phases/sts-analysis.js';
 import { stsExpr, stsU32OperandWith } from '../emit-expr.js';
-import { stsUncheckedF64MonotoneExpr } from '../u32-expr.js';
-import { tryCollapseStsBoolIfReturn } from './bool-short-circuit.js';
+import { stsUncheckedF64MonotoneExpr, tryCollapseStsContiguousEqChain } from '../u32-expr.js';
+import { emitFoldedStsEarlyReturnIf, tryCollapseStsBoolIfReturn } from './bool-short-circuit.js';
 import { buildStsLetTransition } from './let-ctx.js';
 import { stsEmitAdtOrListMatch } from './match-adt.js';
+import { collapseStsRelationalExpr } from './step-cse.js';
 import { stsEmitRecordTrmcStep, stsEmitRetTrmcOrFold } from './trmc-steps.js';
 
 function codeReadsLocalIdent(code: string, ident: string): boolean {
@@ -68,6 +70,39 @@ export function stsStmt(s: Stmt, ind: string, tco: TcoCtx | null, ctx: StsEmitCt
           if (ctx.int32NullaryVars?.get(resolved) === ctx.nullaryRetAdt) {
             return `${ind}return ${resolved};\n`;
           }
+        }
+      }
+      if (
+        tco === null &&
+        ctx.isSts &&
+        s.e.k === 'call' &&
+        tryCollapseStsContiguousEqChain(s.e, ctx, stsExpr) === null
+      ) {
+        const exp = expandStsInlineCall(s.e, ctx.condRules);
+        if (exp !== null && exp.trueExpr.k !== 'bool' && exp.falseExpr.k !== 'bool') {
+          const collapsedRel = collapseStsRelationalExpr(s.e, ctx);
+          if (collapsedRel !== s.e) return stsStmt({ k: 'ret', e: collapsedRel }, ind, null, ctx);
+          const staticCond = evalStaticStsCond(exp.cond, ctx);
+          const lowerEnv = stsLowerEnvFromCtx(ctx);
+          const mkBranchCtx = (pol: boolean): StsEmitCtx => ({
+            ...ctx,
+            varMaxBounds: refineStsBoundsForCond(exp.cond, pol, ctx.varMaxBounds, ctx.condRules, ctx.fnReturnMaxBounds),
+            varMinBounds: refineStsMinBoundsForCond(exp.cond, pol, lowerEnv),
+            varGeVars: refineStsGePairsForCond(exp.cond, pol, ctx.varGeVars, ctx.condRules),
+            possibleAdtCtors: narrowAdtFactsForTagCond(
+              exp.cond,
+              pol,
+              ctx.possibleAdtCtors,
+              ctx.tagPredRules,
+              ctx.nullaryAdts,
+              ctx.nullaryEqRules,
+            ),
+          });
+          if (staticCond === true) return stsStmt({ k: 'ret', e: exp.trueExpr }, ind, null, mkBranchCtx(true));
+          if (staticCond === false) return stsStmt({ k: 'ret', e: exp.falseExpr }, ind, null, mkBranchCtx(false));
+          const tRetCode = stsStmt({ k: 'ret', e: exp.trueExpr }, `${ind}  `, null, mkBranchCtx(true));
+          const fRetCode = stsStmt({ k: 'ret', e: exp.falseExpr }, ind, null, mkBranchCtx(false));
+          return emitFoldedStsEarlyReturnIf(stsExpr(exp.cond, ctx), tRetCode, fRetCode, ind);
         }
       }
       const rawRetCode = ctx.mustReturnU32 === true ? stsU32OperandWith(s.e, ctx) : stsExpr(s.e, ctx);

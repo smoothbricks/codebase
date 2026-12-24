@@ -299,3 +299,85 @@ def w91_sanity_law():
     }
   });
 });
+
+test('Wave 92: unsigned U32 comparison polarity on hoisted vars and zero-alloca-double flattened early-return inline pick_u32 guards', async () => {
+  await withRealScriptcWorkspace(async (dir) => {
+    const bendPath = join(dir, 'wave92_u32_guards.bend');
+    const stsPath = join(dir, 'wave92_u32_guards.sts.ts');
+    writeFileSync(
+      bendPath,
+      `import Base
+
+def pick_u32(+c: Bool, +t: U32, +f: U32) -> U32:
+  match c:
+    case True{}:
+      t
+    case False{}:
+      f
+
+def can_claim_high_u32(+mask: U32, +bit: U32, +cur: U32, +hwm: U32, +need: U32, +cap: U32) -> U32:
+  pick_u32(U32.is_eq(U32.and(mask, bit), 0), 0, pick_u32(U32.is_eq(cur, hwm), pick_u32(U32.is_le(need, cap), pick_u32(U32.is_le(cur, U32.sub(cap, need)), 1, 0), 0), 0))
+
+def choose_lane_u32(+a: U32, +b: U32) -> U32:
+  pick_u32(U32.is_eq(a, 4294967295), 9, pick_u32(U32.is_le(a, b), U32.add(a, b), b))
+
+law w92_high_bit_law:
+  {(can_claim_high_u32(2147483648, 2147483648, 2147483648, 2147483648, 4, 2147483652), choose_lane_u32(2147483648, 1)) == (1, 1) : U32 & U32}
+
+def w92_high_bit_law():
+  {==}
+`,
+      'utf8',
+    );
+
+    await run([
+      bendPath,
+      '--fns',
+      'can_claim_high_u32,choose_lane_u32',
+      '--laws',
+      'w92_high_bit_law',
+      '--proven-kernel',
+      '--aspects-import',
+      '@smoothbricks/aspects',
+      '--sts-module',
+      stsPath,
+    ]);
+
+    const src = readFileSync(stsPath, 'utf8');
+    expect(strictTypeErrors(stsPath)).toEqual([]);
+    expect(src).not.toMatch(/@establish\s*\*\//);
+
+    const claimBody = src.split('export function can_claim_high_u32(').at(-1)?.split('\n}\n')[0] ?? '';
+    expect(claimBody).not.toContain('?');
+    expect(claimBody).toContain('&&');
+    expect(claimBody).toContain('(__u_need');
+    expect(claimBody).toContain('>>> 0) <= (__u_cap');
+
+    const laneBody = src.split('export function choose_lane_u32(').at(-1)?.split('\n}\n')[0] ?? '';
+    expect(laneBody).toContain('(4294967295 >>> 0)');
+    expect(laneBody).not.toContain('?');
+
+    const mod: unknown = await import(stsPath);
+    const claimFn = getExportFn(mod, 'can_claim_high_u32');
+    const laneFn = getExportFn(mod, 'choose_lane_u32');
+    expect(claimFn(0x80000000, 0x80000000, 0x80000000, 0x80000000, 4, 0x80000004)).toBe(1);
+    expect(claimFn(0x80000000, 0x80000000, 0x80000000, 0x80000000, 0x90000000, 4)).toBe(0);
+    expect(laneFn(0xffffffff, 5)).toBe(9);
+    expect(laneFn(0x80000000, 1)).toBe(1);
+
+    const scriptc = findTool('scriptc');
+    if (scriptc !== null) {
+      const llPath = join(dir, 'wave92_u32_guards.ll');
+      const sc = spawnSync(
+        scriptc,
+        ['build', stsPath, '--tier', 'static-only', '--strict', '--keep-exports', '--emit=llvm', '-o', llPath],
+        { encoding: 'utf8' },
+      );
+      expect({ status: sc.status, stderr: sc.stderr }).toEqual({ status: 0, stderr: '' });
+      const ll = readFileSync(llPath, 'utf8');
+      expect(ll).not.toMatch(/%s\d+ = alloca double/);
+      expect(ll).not.toContain('tern.t');
+      expect(ll).toContain('icmp ule i32');
+    }
+  });
+});

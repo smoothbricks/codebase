@@ -11,6 +11,16 @@ export function stsU32Operand(e: Expr, ctx: StsEmitCtx, emitExpr: (x: Expr, c: S
   return isGuaranteedStsU32Expr(e, ctx) ? emitExpr(e, ctx) : `((${emitExpr(e, ctx)}) >>> 0)`;
 }
 
+export function stsU32CmpOperand(e: Expr, ctx: StsEmitCtx, emitExpr: (x: Expr, c: StsEmitCtx) => string): string {
+  if (!ctx.isSts) return stsU32Operand(e, ctx, emitExpr);
+  if (e.k === 'u32' || e.k === 'nat') {
+    const v = e.v >>> 0;
+    return v <= 0x7fffffff ? String(v) : `(${v} >>> 0)`;
+  }
+  const code = stsU32Operand(e, ctx, emitExpr);
+  return / >>> \d+\)$/.test(code) ? code : `(${code} >>> 0)`;
+}
+
 export function stsU32MulCode(lhsCode: string, lhsExpr: Expr, rhsCode: string, rhsExpr: Expr): string {
   const cL = lhsExpr.k === 'nat' || lhsExpr.k === 'u32' ? lhsExpr.v >>> 0 : null;
   const cR = rhsExpr.k === 'nat' || rhsExpr.k === 'u32' ? rhsExpr.v >>> 0 : null;
@@ -181,7 +191,9 @@ export function tryCollapseStsContiguousEqChain(
   let rangeCond: string;
   if (u32Mode) {
     const xOp = stsU32Operand(firstEq.varExpr, ctx, emitExpr);
-    rangeCond = k0 === 0 ? `(${xOp} <= ${span})` : `(((${xOp} - ${k0}) >>> 0) <= ${span})`;
+    const xCmp = stsU32CmpOperand(firstEq.varExpr, ctx, emitExpr);
+    const spanCode = ctx.isSts && span > 0x7fffffff ? `(${span} >>> 0)` : String(span);
+    rangeCond = k0 === 0 ? `(${xCmp} <= ${spanCode})` : `(((${xOp} - ${k0}) >>> 0) <= ${spanCode})`;
   } else {
     const xOp = emitExpr(firstEq.varExpr, ctx);
     rangeCond = k0 === 0 ? `(${xOp} <= ${span})` : `((${xOp} >= ${k0}) && (${xOp} <= ${k0 + span}))`;
