@@ -183,4 +183,4 @@ def w90_sanity_law():
       expect(ll).not.toContain('@scr_cyc_alloc');
     }
   });
-}, 60_000);
+});
