@@ -103,12 +103,12 @@ export function createPortBlock(
 }
 
 /** @checkfree */
-export function portBlockLast(block: PortBlock): NoThrow<CheckFree<Steady<Int32>>> {
+export function portBlockLast(block: PortBlock): CheckFree<Steady<Int32>> {
   return (block.base + block.size - 1) | 0;
 }
 
 /** @checkfree */
-export function portBlockOverlaps(left: PortBlock, right: PortBlock): NoThrow<CheckFree<Steady<boolean>>> {
+export function portBlockOverlaps(left: PortBlock, right: PortBlock): CheckFree<Steady<boolean>> {
   return left.base <= portBlockLast(right) && right.base <= portBlockLast(left);
 }
 
@@ -123,10 +123,7 @@ export function portAllocationEnd(allocation: PortAllocation): NoThrow<CheckFree
 }
 
 /** @checkfree */
-export function portAllocationContains(
-  allocation: PortAllocation,
-  block: PortBlock,
-): NoThrow<CheckFree<Steady<boolean>>> {
+export function portAllocationContains(allocation: PortAllocation, block: PortBlock): CheckFree<Steady<boolean>> {
   if (!isMacosPortBlock(block.base, block.size)) {
     return false;
   }
