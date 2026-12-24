@@ -57,6 +57,7 @@ export interface StsEmitCtx {
   readonly mustReturnNonZero?: boolean;
   readonly returnAspectSuffix?: string;
   readonly varCopyMap?: ReadonlyMap<string, string>;
+  readonly cseExprToVar?: ReadonlyMap<string, { readonly varName: string; readonly deps: ReadonlySet<string> }>;
   readonly varMaxBounds: ReadonlyMap<string, number>;
   readonly varMinBounds?: ReadonlyMap<string, number>;
   readonly varGeVars?: StsGePairs;

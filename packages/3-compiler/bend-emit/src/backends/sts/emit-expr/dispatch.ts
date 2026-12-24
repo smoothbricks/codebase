@@ -1,6 +1,7 @@
 // Main expression code generator dispatcher for Scoped TypeScript (--sts-module) and TS (--ts-module).
 import { type Expr, rtId, tsRel, tyName } from '../../../phases/ir.js';
 import { evalStaticStsCond, type StsEmitCtx } from '../../../phases/sts-analysis.js';
+import { stsScalarCseKeyAndDeps } from '../emit-stmt/step-cse.js';
 import { stsU32Operand } from '../u32-expr.js';
 import { stsEmitCallExpr, stsEmitConsExpr, stsEmitCtorExpr } from './adt-and-call.js';
 import { stsEmitNatBinExpr, stsEmitNatCmpExpr, stsEmitNatUnExpr } from './nat-ops.js';
@@ -11,6 +12,11 @@ export function stsU32OperandWith(e: Expr, ctx: StsEmitCtx): string {
 }
 
 export function stsExpr(e: Expr, ctx: StsEmitCtx): string {
+  if (ctx.cseExprToVar !== undefined && e.k !== 'var' && e.k !== 'nat' && e.k !== 'u32' && e.k !== 'bool') {
+    const cseInfo = stsScalarCseKeyAndDeps(e, ctx);
+    const hit = cseInfo !== null ? ctx.cseExprToVar.get(cseInfo.key) : undefined;
+    if (hit !== undefined) return ctx.u32VarMap.get(hit.varName) ?? hit.varName;
+  }
   switch (e.k) {
     case 'var': {
       const resolved = ctx.varCopyMap?.get(e.n) ?? e.n;

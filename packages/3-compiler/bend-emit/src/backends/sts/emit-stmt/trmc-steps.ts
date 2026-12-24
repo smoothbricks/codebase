@@ -14,6 +14,7 @@ import {
 import { type MatchedRecordTrmcStep, matchOptionTrmcStep, matchRightFoldStep } from '../../../phases/loop-superopt.js';
 import { type StsEmitCtx, stsNatMaxBound, type StsNatRepr, stsTy } from '../../../phases/sts-analysis.js';
 import { stsExpr, stsU32OperandWith } from '../emit-expr.js';
+import { hoistEagerSelfStepCse } from './step-cse.js';
 
 export interface StsTrmcBufSpec {
   readonly arrElemTy: string;
@@ -71,8 +72,9 @@ function emitBackToFrontFold(
 }
 
 export function stsEmitSelfStepAssigns(args: readonly Expr[], tco: TcoCtx, ind: string, ctx: StsEmitCtx): string {
-  let out = '';
-  for (const op of scheduleIrTcoMoves(tco.params, args)) {
+  const { prelude, rewrittenArgs } = hoistEagerSelfStepCse(args, tco, ind, ctx, stsExpr);
+  let out = prelude;
+  for (const op of scheduleIrTcoMoves(tco.params, rewrittenArgs)) {
     const p = op.param;
     const isI32Local = ctx.int32LocalVars?.has(p.name) === true;
     const keepU32 = ctx.knownU32Vars.has(p.name) && (p.ty.k === 'u32' || (p.ty.k === 'nat' && ctx.natRepr === 'u32'));

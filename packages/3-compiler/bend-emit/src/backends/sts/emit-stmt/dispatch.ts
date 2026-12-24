@@ -34,6 +34,7 @@ import {
 import { stsExpr, stsU32OperandWith } from '../emit-expr.js';
 import { stsUncheckedF64MonotoneExpr } from '../u32-expr.js';
 import { stsEmitAdtOrListMatch } from './match-adt.js';
+import { collapseStsRelationalExpr, killVarInStsCseMap, stsScalarCseKeyAndDeps } from './step-cse.js';
 import { stsEmitRecordTrmcStep, stsEmitRetTrmcOrFold } from './trmc-steps.js';
 
 export function stsStmt(s: Stmt, ind: string, tco: TcoCtx | null, ctx: StsEmitCtx): string {
@@ -65,8 +66,14 @@ export function stsStmt(s: Stmt, ind: string, tco: TcoCtx | null, ctx: StsEmitCt
       return `${ind}return ${retCode};\n`;
     }
     case 'let': {
+      let effE = collapseStsRelationalExpr(s.e, ctx);
+      if (s.ty.k === 'nat' || s.ty.k === 'u32' || s.ty.k === 'bool') {
+        const preCse = stsScalarCseKeyAndDeps(effE, ctx);
+        const hit = preCse !== null ? ctx.cseExprToVar?.get(preCse.key) : undefined;
+        if (hit !== undefined) effE = { k: 'var', n: hit.varName, ty: s.ty };
+      }
       const nextKnown =
-        (s.ty.k === 'u32' || (s.ty.k === 'nat' && ctx.natRepr === 'u32')) && isGuaranteedStsU32Expr(s.e, ctx)
+        (s.ty.k === 'u32' || (s.ty.k === 'nat' && ctx.natRepr === 'u32')) && isGuaranteedStsU32Expr(effE, ctx)
           ? new Set([...ctx.knownU32Vars, s.n])
           : ctx.knownU32Vars;
       const lowerEnv = stsLowerEnvFromCtx(ctx);
@@ -74,13 +81,13 @@ export function stsStmt(s: Stmt, ind: string, tco: TcoCtx | null, ctx: StsEmitCt
       const nextMinBounds = new Map(ctx.varMinBounds ?? []);
       if (s.ty.k === 'u32') {
         nextBounds.set(s.n, 0xffffffff);
-        nextMinBounds.set(s.n, stsNatMinBound(s.e, lowerEnv));
+        nextMinBounds.set(s.n, stsNatMinBound(effE, lowerEnv));
       } else if (s.ty.k === 'nat') {
         nextBounds.set(
           s.n,
-          Math.min(MAX_SAFE_NAT, stsNatMaxBound(s.e, ctx.varMaxBounds, ctx.condRules, ctx.fnReturnMaxBounds)),
+          Math.min(MAX_SAFE_NAT, stsNatMaxBound(effE, ctx.varMaxBounds, ctx.condRules, ctx.fnReturnMaxBounds)),
         );
-        nextMinBounds.set(s.n, stsNatMinBound(s.e, lowerEnv));
+        nextMinBounds.set(s.n, stsNatMinBound(effE, lowerEnv));
       } else {
         nextBounds.delete(s.n);
         nextMinBounds.delete(s.n);
@@ -89,9 +96,9 @@ export function stsStmt(s: Stmt, ind: string, tco: TcoCtx | null, ctx: StsEmitCt
       if (s.ty.k === 'nat' || s.ty.k === 'u32') {
         const cmpTy = s.ty.k === 'u32' ? ('u32' as const) : ('nat' as const);
         const selfVar: Expr = { k: 'var', n: s.n, ty: s.ty };
-        if (s.e.k === 'var' && s.e.n !== s.n) {
+        if (effE.k === 'var' && effE.n !== s.n) {
           nextGeVars = refineStsGePairsForCond(
-            { k: 'cmp', op: '==', ty: cmpTy, a: selfVar, b: s.e },
+            { k: 'cmp', op: '==', ty: cmpTy, a: selfVar, b: effE },
             true,
             nextGeVars,
             ctx.condRules,
@@ -138,7 +145,7 @@ export function stsStmt(s: Stmt, ind: string, tco: TcoCtx | null, ctx: StsEmitCt
       } else {
         nextNonEmpty.delete(s.n);
       }
-      const inlinedLet = expandStsInlineCall(s.e, ctx.condRules);
+      const inlinedLet = expandStsInlineCall(effE, ctx.condRules);
       if (
         (s.ty.k === 'nat' || s.ty.k === 'u32') &&
         inlinedLet !== null &&
@@ -211,13 +218,23 @@ export function stsStmt(s: Stmt, ind: string, tco: TcoCtx | null, ctx: StsEmitCt
       }
       if (
         (s.ty.k === 'nat' || s.ty.k === 'u32' || s.ty.k === 'bool') &&
-        s.e.k === 'var' &&
-        s.e.n !== s.n &&
-        !(tco?.params.some((p) => p.name === s.n || p.name === (s.e.k === 'var' ? s.e.n : '')) === true)
+        effE.k === 'var' &&
+        effE.n !== s.n &&
+        !(tco?.params.some((p) => p.name === s.n || p.name === (effE.k === 'var' ? effE.n : '')) === true)
       ) {
-        const rootTarget = ctx.varCopyMap?.get(s.e.n) ?? s.e.n;
+        const rootTarget = ctx.varCopyMap?.get(effE.n) ?? effE.n;
         if (!(tco?.params.some((p) => p.name === rootTarget) === true)) {
           nextCopyMap.set(s.n, rootTarget);
+        }
+      }
+      const nextCseMap = killVarInStsCseMap(ctx.cseExprToVar, s.n);
+      if (s.ty.k === 'nat' || s.ty.k === 'u32' || s.ty.k === 'bool') {
+        const cseInfo = stsScalarCseKeyAndDeps(effE, ctx);
+        if (cseInfo !== null && !cseInfo.deps.has(s.n)) {
+          const targetVar = nextCopyMap.get(s.n) ?? s.n;
+          if (!(tco?.params.some((p) => p.name === targetVar) === true)) {
+            nextCseMap.set(cseInfo.key, { varName: targetVar, deps: cseInfo.deps });
+          }
         }
       }
       const nextCtx: StsEmitCtx = {
@@ -228,6 +245,7 @@ export function stsStmt(s: Stmt, ind: string, tco: TcoCtx | null, ctx: StsEmitCt
         varGeVars: nextGeVars,
         nonEmptyListVars: nextNonEmpty,
         varCopyMap: nextCopyMap,
+        cseExprToVar: nextCseMap,
         letEnv: nextLetEnv,
         boolCondEnv: nextCondEnv,
       };
@@ -260,10 +278,10 @@ export function stsStmt(s: Stmt, ind: string, tco: TcoCtx | null, ctx: StsEmitCt
       }
       const bodyCode = stsStmt(s.body, ind, tco, nextCtx);
       if (!new RegExp(`\\b${s.n}\\b`).test(bodyCode)) {
-        if (!stsExprMayThrow(s.e, ctx)) return bodyCode;
-        return `${ind}void (${stsExpr(s.e, ctx)});\n${bodyCode}`;
+        if (!stsExprMayThrow(effE, ctx)) return bodyCode;
+        return `${ind}void (${stsExpr(effE, ctx)});\n${bodyCode}`;
       }
-      const initCode = stsExpr(s.e, ctx);
+      const initCode = stsExpr(effE, ctx);
       return `${ind}const ${s.n}: ${stsTy(s.ty, ctx)} = ${initCode};\n${bodyCode}`;
     }
     case 'unreachable':

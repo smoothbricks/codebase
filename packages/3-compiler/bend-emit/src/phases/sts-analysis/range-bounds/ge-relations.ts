@@ -89,8 +89,19 @@ export function stsLowerEnvFromCtx(ctx: StsEmitCtx): StsLowerBoundEnv {
 }
 
 export function stsExprProvenGe(a: Expr, b: Expr, ctx: StsEmitCtx): boolean {
-  if (a.k === 'var' && b.k === 'var' && (a.n === b.n || ctx.varGeVars?.get(a.n)?.has(b.n) === true)) {
-    return true;
+  if (a.k === 'var' && b.k === 'var') {
+    const an = ctx.varCopyMap?.get(a.n) ?? a.n;
+    const bn = ctx.varCopyMap?.get(b.n) ?? b.n;
+    if (
+      a.n === b.n ||
+      an === bn ||
+      ctx.varGeVars?.get(a.n)?.has(b.n) === true ||
+      ctx.varGeVars?.get(an)?.has(bn) === true ||
+      ctx.varGeVars?.get(a.n)?.has(bn) === true ||
+      ctx.varGeVars?.get(an)?.has(b.n) === true
+    ) {
+      return true;
+    }
   }
   const aMin = stsNatMinBound(a, stsLowerEnvFromCtx(ctx));
   const bMax = stsNatMaxBound(b, ctx.varMaxBounds, ctx.condRules, ctx.fnReturnMaxBounds);

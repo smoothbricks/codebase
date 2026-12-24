@@ -11,6 +11,7 @@ import {
   stsLowerEnvFromCtx,
   stsTy,
 } from '../../../phases/sts-analysis.js';
+import { collapseStsRelationalExpr } from '../emit-stmt/step-cse.js';
 import { tryCollapseStsContiguousEqChain } from '../u32-expr.js';
 
 function closedConstAtomTag(e: Expr): string | null {
@@ -127,6 +128,8 @@ export function stsEmitCallExpr(
       varMinBounds: refineStsMinBoundsForCond(exp.cond, false, lowerEnv),
       varGeVars: refineStsGePairsForCond(exp.cond, false, ctx.varGeVars, ctx.condRules),
     };
+    const collapsed = collapseStsRelationalExpr(e, ctx);
+    if (collapsed !== e) return emitExpr(collapsed, ctx);
     const staticCond = evalStaticStsCond(exp.cond, ctx);
     if (staticCond === true) return emitExpr(exp.trueExpr, tCtx);
     if (staticCond === false) return emitExpr(exp.falseExpr, fCtx);
