@@ -131,7 +131,7 @@ export function isLoadAccepted<T, Failure>(
 export function comparableByteTotal(
   transferred: number,
   total: number | undefined,
-): NoThrow<CheckFree<Steady<number | undefined>>> {
+): CheckFree<Steady<number | undefined>> {
   return total !== undefined && Number.isSafeInteger(total) && total >= transferred ? total : undefined;
 }
 
@@ -147,7 +147,10 @@ export function reduceByteProgress(
   const sameAttempt = attempt === progress.attempt;
   const previous = sameAttempt ? progress[sample.direction] : undefined;
   if (previous && sample.transferred < previous.transferred) return progress;
-  const total = comparableByteTotal(sample.transferred, sample.total);
+  const total =
+    sample.total !== undefined && Number.isSafeInteger(sample.total) && sample.total >= sample.transferred
+      ? sample.total
+      : undefined;
   if (previous && previous.transferred === sample.transferred && previous.total === total) return progress;
   const bytes: ByteCount = { transferred: sample.transferred, total };
   // Fixed field order and shape; no transient base object or dynamically shaped spread.
