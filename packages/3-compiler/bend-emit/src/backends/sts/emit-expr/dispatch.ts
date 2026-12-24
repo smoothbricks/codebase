@@ -1,7 +1,7 @@
 // Main expression code generator dispatcher for Scoped TypeScript (--sts-module) and TS (--ts-module).
 import { type Expr, rtId, tsRel, tyName } from '../../../phases/ir.js';
-import { evalStaticStsCond, type StsEmitCtx } from '../../../phases/sts-analysis.js';
-import { stsScalarCseKeyAndDeps } from '../emit-stmt/step-cse.js';
+import { evalStaticStsCond, type StsEmitCtx, stsExprMayThrow } from '../../../phases/sts-analysis.js';
+import { extractStsMinMaxOperands, stsScalarCseKeyAndDeps } from '../emit-stmt/step-cse.js';
 import { stsU32CmpOperand, stsU32Operand } from '../u32-expr.js';
 import { stsEmitCallExpr, stsEmitConsExpr, stsEmitCtorExpr } from './adt-and-call.js';
 import { stsEmitNatBinExpr, stsEmitNatCmpExpr, stsEmitNatUnExpr } from './nat-ops.js';
@@ -55,6 +55,31 @@ export function stsExpr(e: Expr, ctx: StsEmitCtx): string {
     case 'cmp': {
       const folded = evalStaticStsCond(e, ctx);
       if (folded !== null) return String(folded);
+      if (ctx.isSts && (e.op === '<' || e.op === '<=' || e.op === '>' || e.op === '>=')) {
+        const isCheapAtom = (x: Expr): boolean => x.k === 'var' || x.k === 'nat' || x.k === 'u32';
+        if (isCheapAtom(e.a)) {
+          const mmR = extractStsMinMaxOperands(e.b, ctx);
+          if (mmR !== null && !stsExprMayThrow(mmR.a, ctx) && !stsExprMayThrow(mmR.b, ctx)) {
+            const c1 = stsExpr({ k: 'cmp', ty: e.ty, op: e.op, a: e.a, b: mmR.a }, ctx);
+            const c2 = stsExpr({ k: 'cmp', ty: e.ty, op: e.op, a: e.a, b: mmR.b }, ctx);
+            const useAnd =
+              ((e.op === '>' || e.op === '>=') && mmR.kind === 'max') ||
+              ((e.op === '<' || e.op === '<=') && mmR.kind === 'min');
+            return `(${c1} ${useAnd ? '&&' : '||'} ${c2})`;
+          }
+        }
+        if (isCheapAtom(e.b)) {
+          const mmL = extractStsMinMaxOperands(e.a, ctx);
+          if (mmL !== null && !stsExprMayThrow(mmL.a, ctx) && !stsExprMayThrow(mmL.b, ctx)) {
+            const c1 = stsExpr({ k: 'cmp', ty: e.ty, op: e.op, a: mmL.a, b: e.b }, ctx);
+            const c2 = stsExpr({ k: 'cmp', ty: e.ty, op: e.op, a: mmL.b, b: e.b }, ctx);
+            const useAnd =
+              ((e.op === '<' || e.op === '<=') && mmL.kind === 'max') ||
+              ((e.op === '>' || e.op === '>=') && mmL.kind === 'min');
+            return `(${c1} ${useAnd ? '&&' : '||'} ${c2})`;
+          }
+        }
+      }
       if (e.ty === 'u32' || ctx.natRepr === 'u32') {
         return `(${stsU32CmpOperandWith(e.a, ctx)} ${tsRel(e.op)} ${stsU32CmpOperandWith(e.b, ctx)})`;
       }

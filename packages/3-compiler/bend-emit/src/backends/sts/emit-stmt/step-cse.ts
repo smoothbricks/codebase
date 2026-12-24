@@ -8,6 +8,7 @@ import {
   stsExprProvenGe,
   stsTy,
 } from '../../../phases/sts-analysis.js';
+import { tryCollapseStsBitImplication, tryCollapseStsContiguousEqChain } from '../u32-expr.js';
 
 export function resolveStsCopyVar(name: string, ctx: StsEmitCtx): string {
   return ctx.varCopyMap?.get(name) ?? name;
@@ -223,4 +224,115 @@ export function hoistEagerSelfStepCse(
   };
 
   return { prelude, rewrittenArgs: args.map(rewriteEager) };
+}
+
+export function extractStsMinMaxOperands(
+  e: Expr,
+  ctx: StsEmitCtx,
+): { readonly kind: 'min' | 'max'; readonly a: Expr; readonly b: Expr } | null {
+  const collapsed = collapseStsRelationalExpr(e, ctx);
+  if (collapsed !== e) return extractStsMinMaxOperands(collapsed, ctx);
+  if ((e.k === 'u32bin' || e.k === 'natbin') && (e.op === 'min' || e.op === 'max')) {
+    return { kind: e.op, a: e.a, b: e.b };
+  }
+  if (e.k === 'call') {
+    const exp = expandStsInlineCall(e, ctx.condRules);
+    if (exp !== null && exp.cond.k === 'cmp') {
+      const { op, a, b } = exp.cond;
+      const sameAtom = (x: Expr, y: Expr): boolean =>
+        (x.k === 'var' && y.k === 'var' && resolveStsCopyVar(x.n, ctx) === resolveStsCopyVar(y.n, ctx)) ||
+        (x.k === 'nat' && y.k === 'nat' && x.v === y.v) ||
+        (x.k === 'u32' && y.k === 'u32' && x.v >>> 0 === y.v >>> 0);
+      const isMin =
+        ((op === '<' || op === '<=') && sameAtom(a, exp.trueExpr) && sameAtom(b, exp.falseExpr)) ||
+        ((op === '>' || op === '>=') && sameAtom(b, exp.trueExpr) && sameAtom(a, exp.falseExpr));
+      const isMax =
+        ((op === '>' || op === '>=') && sameAtom(a, exp.trueExpr) && sameAtom(b, exp.falseExpr)) ||
+        ((op === '<' || op === '<=') && sameAtom(b, exp.trueExpr) && sameAtom(a, exp.falseExpr));
+      if (isMin) return { kind: 'min', a: exp.trueExpr, b: exp.falseExpr };
+      if (isMax) return { kind: 'max', a: exp.trueExpr, b: exp.falseExpr };
+    }
+  }
+  return null;
+}
+
+function exprIsCheapEagerPrefix(e: Expr, ctx: StsEmitCtx): boolean {
+  if (stsExprMayThrow(e, ctx)) return false;
+  switch (e.k) {
+    case 'var':
+    case 'nat':
+    case 'u32':
+    case 'bool':
+      return true;
+    case 'u32un':
+    case 'natun':
+    case 'u32tonat':
+    case 'u32fromnat':
+      return exprIsCheapEagerPrefix(e.a, ctx);
+    case 'u32shift':
+      return e.b.k === 'nat' && exprIsCheapEagerPrefix(e.a, ctx);
+    case 'u32bin':
+    case 'natbin':
+      if (e.op === 'div' || e.op === 'mod') return false;
+      return exprIsCheapEagerPrefix(e.a, ctx) && exprIsCheapEagerPrefix(e.b, ctx);
+    default:
+      return false;
+  }
+}
+
+export function trySplitStsRetInlineCondCall(
+  root: Expr,
+  ctx: StsEmitCtx,
+  emitExpr: (x: Expr, c: StsEmitCtx) => string,
+): { readonly cond: Expr; readonly trueRoot: Expr; readonly falseRoot: Expr } | null {
+  const walk = (e: Expr): { readonly cond: Expr; readonly trueRoot: Expr; readonly falseRoot: Expr } | null => {
+    if (e.k === 'call') {
+      if (tryCollapseStsContiguousEqChain(e, ctx, emitExpr) !== null) return null;
+      if (tryCollapseStsBitImplication(e, ctx, emitExpr) !== null) return null;
+      const exp = expandStsInlineCall(e, ctx.condRules);
+      if (exp !== null && exp.trueExpr.k !== 'bool' && exp.falseExpr.k !== 'bool') {
+        const collapsed = collapseStsRelationalExpr(e, ctx);
+        if (collapsed !== e) return walk(collapsed);
+        return { cond: exp.cond, trueRoot: exp.trueExpr, falseRoot: exp.falseExpr };
+      }
+      return null;
+    }
+    if (e.k === 'u32un' || e.k === 'natun' || e.k === 'u32fromnat' || (e.k === 'u32tonat' && e.op === 'to_nat')) {
+      const sp = walk(e.a);
+      return sp === null
+        ? null
+        : { cond: sp.cond, trueRoot: { ...e, a: sp.trueRoot }, falseRoot: { ...e, a: sp.falseRoot } };
+    }
+    if (e.k === 'u32shift' && e.b.k === 'nat') {
+      const sp = walk(e.a);
+      return sp === null
+        ? null
+        : { cond: sp.cond, trueRoot: { ...e, a: sp.trueRoot }, falseRoot: { ...e, a: sp.falseRoot } };
+    }
+    if (
+      (e.k === 'u32bin' &&
+        (e.op === 'add' ||
+          e.op === 'sub' ||
+          e.op === 'mul' ||
+          e.op === 'bit_and' ||
+          e.op === 'bit_or' ||
+          e.op === 'bit_xor')) ||
+      (e.k === 'natbin' &&
+        ctx.natRepr === 'u32' &&
+        (e.op === 'add' || e.op === 'mul' || e.op === 'bit_and' || e.op === 'bit_or' || e.op === 'bit_xor'))
+    ) {
+      const spA = walk(e.a);
+      if (spA !== null) {
+        return { cond: spA.cond, trueRoot: { ...e, a: spA.trueRoot }, falseRoot: { ...e, a: spA.falseRoot } };
+      }
+      if (exprIsCheapEagerPrefix(e.a, ctx)) {
+        const spB = walk(e.b);
+        if (spB !== null) {
+          return { cond: spB.cond, trueRoot: { ...e, b: spB.trueRoot }, falseRoot: { ...e, b: spB.falseRoot } };
+        }
+      }
+    }
+    return null;
+  };
+  return walk(root);
 }

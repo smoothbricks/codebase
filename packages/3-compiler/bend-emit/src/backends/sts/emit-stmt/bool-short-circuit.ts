@@ -277,41 +277,84 @@ export function emitFoldedStsEarlyReturnIf(condCode: string, tCode: string, fCod
       if (boolCollapsed !== null) return boolCollapsed;
     }
   }
-  // Parse single-guard `if (c2) { return A; }\n<tail>` blocks for short-circuit `&&` / `||` guard fusion:
-  const parseGuard = (
+  const dedentSpaces = (code: string, nSpaces: number): string => {
+    const pad = ' '.repeat(nSpaces);
+    return code
+      .split('\n')
+      .map((line) => (line.startsWith(pad) ? line.slice(nSpaces) : line))
+      .join('\n');
+  };
+  if (dedentSpaces(tCode, 2) === fCode && isPureReturnLeafAtom(condCode)) {
+    return fCode;
+  }
+  const parseLeadingIfBlock = (
     code: string,
     pad: string,
-  ): { readonly c: string; readonly ret: string; readonly tail: string } | null => {
+  ): { readonly c: string; readonly inner: string; readonly ret: string | null; readonly tail: string } | null => {
     const prefix = `${pad}if (`;
     if (!code.startsWith(prefix)) return null;
     const headEnd = code.indexOf(') {\n');
     if (headEnd <= prefix.length) return null;
     const c = code.slice(prefix.length, headEnd);
-    const closeTag = `\n${pad}}\n`;
-    const closeIdx = code.indexOf(closeTag, headEnd + 4);
-    if (closeIdx < 0) return null;
-    const inner = code.slice(headEnd + 4, closeIdx + 1);
-    const ret = extractSingleReturnExpr(inner);
-    if (ret === null) return null;
-    return { c, ret: stripOuterParens(ret), tail: code.slice(closeIdx + closeTag.length) };
+    let braceDepth = 1;
+    let inQuote: string | null = null;
+    let closeLineStart = -1;
+    for (let i = headEnd + 4; i < code.length; i++) {
+      const ch = code[i];
+      if (inQuote !== null) {
+        if (ch === '\\') i++;
+        else if (ch === inQuote) inQuote = null;
+        continue;
+      }
+      if (ch === '"' || ch === "'") {
+        inQuote = ch;
+      } else if (ch === '{') {
+        braceDepth++;
+      } else if (ch === '}') {
+        braceDepth--;
+        if (braceDepth === 0) {
+          const expectedStart = i - pad.length;
+          if (
+            expectedStart >= headEnd + 4 &&
+            code.slice(expectedStart, i + 2) === `${pad}}\n` &&
+            code[expectedStart - 1] === '\n'
+          ) {
+            closeLineStart = expectedStart;
+          }
+          break;
+        }
+      }
+    }
+    if (closeLineStart < 0) return null;
+    const inner = code.slice(headEnd + 4, closeLineStart);
+    const r = extractSingleReturnExpr(inner);
+    return {
+      c,
+      inner,
+      ret: r !== null ? stripOuterParens(r) : null,
+      tail: code.slice(closeLineStart + pad.length + 2),
+    };
   };
 
-  const tGuard = parseGuard(tCode, `${ind}  `);
-  if (tGuard !== null && fRet !== null) {
-    const tTailRet = extractSingleReturnExpr(tGuard.tail);
-    if (tTailRet !== null && stripOuterParens(tTailRet) === stripOuterParens(fRet)) {
-      return `${ind}if (${combineConj(condCode, tGuard.c)}) {\n${ind}  return ${tGuard.ret};\n${ind}}\n${ind}return ${stripOuterParens(fRet)};\n`;
+  const tIf = parseLeadingIfBlock(tCode, `${ind}  `);
+  if (tIf !== null) {
+    if (tIf.ret !== null && dedentSpaces(tIf.tail, 2) === fCode) {
+      return `${ind}if (${combineConj(condCode, tIf.c)}) {\n${ind}  return ${tIf.ret};\n${ind}}\n${fCode}`;
+    }
+    const tTailRet = extractSingleReturnExpr(tIf.tail);
+    if (tTailRet !== null && dedentSpaces(tIf.inner, 4) === fCode) {
+      return `${ind}if (${combineConj(condCode, negateBoolCode(tIf.c))}) {\n${ind}  return ${stripOuterParens(tTailRet)};\n${ind}}\n${fCode}`;
     }
   }
-  const fGuard = parseGuard(fCode, ind);
-  if (tRet !== null && fGuard !== null) {
+  const fIf = parseLeadingIfBlock(fCode, ind);
+  if (tRet !== null && fIf !== null && fIf.ret !== null) {
     const tClean = stripOuterParens(tRet);
-    if (tClean === fGuard.ret) {
-      return `${ind}if (${combineDisj(condCode, fGuard.c)}) {\n${ind}  return ${tClean};\n${ind}}\n${fGuard.tail}`;
+    if (tClean === fIf.ret) {
+      return `${ind}if (${combineDisj(condCode, fIf.c)}) {\n${ind}  return ${tClean};\n${ind}}\n${fIf.tail}`;
     }
-    const fTailRet = extractSingleReturnExpr(fGuard.tail);
+    const fTailRet = extractSingleReturnExpr(fIf.tail);
     if (fTailRet !== null && tClean === stripOuterParens(fTailRet)) {
-      return `${ind}if (${combineConj(negateBoolCode(condCode), fGuard.c)}) {\n${ind}  return ${fGuard.ret};\n${ind}}\n${ind}return ${tClean};\n`;
+      return `${ind}if (${combineConj(negateBoolCode(condCode), fIf.c)}) {\n${ind}  return ${fIf.ret};\n${ind}}\n${ind}return ${tClean};\n`;
     }
   }
   return `${ind}if (${condCode}) {\n${tCode}${ind}}\n${fCode}`;
@@ -359,4 +402,10 @@ export function tryCollapseStsBoolIfReturn(condCode: string, tCode: string, fCod
   const objMux = tryCollapseSameCtorObjReturn(condCode, tCore, fCore, negateBoolCode);
   if (objMux !== null) return `${ind}return ${objMux};\n`;
   return null;
+}
+
+export function splitTopLevelStsTernary(
+  raw: string,
+): { readonly cond: string; readonly yes: string; readonly no: string } | null {
+  return scanTopLevel(stripOuterParens(raw)).ternarySplit;
 }

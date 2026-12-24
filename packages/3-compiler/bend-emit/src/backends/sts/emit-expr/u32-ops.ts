@@ -63,12 +63,37 @@ export function stsEmitU32BinExpr(
       return `((${ua} - ${ub}) >>> 0)`;
     case 'mul':
       return stsU32MulCode(ua, e.a, ub, e.b);
-    case 'bit_and':
+    case 'bit_and': {
+      const cA = /^\d+$/.test(ua) ? Number(ua) >>> 0 : e.a.k === 'u32' || e.a.k === 'nat' ? e.a.v >>> 0 : null;
+      const cB = /^\d+$/.test(ub) ? Number(ub) >>> 0 : e.b.k === 'u32' || e.b.k === 'nat' ? e.b.v >>> 0 : null;
+      if ((cA === 0 && !stsExprMayThrow(e.b, ctx)) || (cB === 0 && !stsExprMayThrow(e.a, ctx))) return '0';
+      if (cA === 0xffffffff) return ub;
+      if (cB === 0xffffffff) return ua;
+      if (
+        cB !== null &&
+        (e.a.k === 'u32bin' || e.a.k === 'natbin') &&
+        e.a.op === 'bit_and' &&
+        (e.a.b.k === 'u32' || e.a.b.k === 'nat') &&
+        (e.a.b.v & cB) >>> 0 === e.a.b.v >>> 0
+      ) {
+        return ua;
+      }
       return `((${ua} & ${ub}) >>> 0)`;
-    case 'bit_or':
+    }
+    case 'bit_or': {
+      const cA = e.a.k === 'u32' || e.a.k === 'nat' ? e.a.v >>> 0 : null;
+      const cB = e.b.k === 'u32' || e.b.k === 'nat' ? e.b.v >>> 0 : null;
+      if (cA === 0) return ub;
+      if (cB === 0) return ua;
       return `((${ua} | ${ub}) >>> 0)`;
-    case 'bit_xor':
+    }
+    case 'bit_xor': {
+      const cA = e.a.k === 'u32' || e.a.k === 'nat' ? e.a.v >>> 0 : null;
+      const cB = e.b.k === 'u32' || e.b.k === 'nat' ? e.b.v >>> 0 : null;
+      if (cA === 0) return ub;
+      if (cB === 0) return ua;
       return `((${ua} ^ ${ub}) >>> 0)`;
+    }
     case 'min':
       return `(${u32CmpOp(e.a, ctx)} < ${u32CmpOp(e.b, ctx)} ? ${ua} : ${ub})`;
     case 'max':

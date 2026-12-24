@@ -14,7 +14,6 @@ import { matchRecordTrmcStmt } from '../../../phases/loop-superopt.js';
 import {
   canSingleCheckMonotoneF64,
   evalStaticStsCond,
-  expandStsInlineCall,
   killStsFieldAccessVars,
   killVarInStsGePairs,
   refineStsBoundsForCond,
@@ -28,16 +27,33 @@ import {
   stsNatSubtreeMayOverflow,
   stsTy,
 } from '../../../phases/sts-analysis.js';
-import { stsExpr, stsU32OperandWith } from '../emit-expr.js';
-import { stsUncheckedF64MonotoneExpr, tryCollapseStsContiguousEqChain } from '../u32-expr.js';
-import { emitFoldedStsEarlyReturnIf, tryCollapseStsBoolIfReturn } from './bool-short-circuit.js';
+import { stsExpr, stsU32CmpOperandWith, stsU32OperandWith } from '../emit-expr.js';
+import { stsUncheckedF64MonotoneExpr, tryCollapseStsBitImplicationParts } from '../u32-expr.js';
+import {
+  emitFoldedStsEarlyReturnIf,
+  splitTopLevelStsTernary,
+  tryCollapseStsBoolIfReturn,
+} from './bool-short-circuit.js';
 import { buildStsLetTransition } from './let-ctx.js';
 import { stsEmitAdtOrListMatch } from './match-adt.js';
-import { collapseStsRelationalExpr } from './step-cse.js';
+import { collapseStsRelationalExpr, extractStsMinMaxOperands, trySplitStsRetInlineCondCall } from './step-cse.js';
 import { stsEmitRecordTrmcStep, stsEmitRetTrmcOrFold } from './trmc-steps.js';
 
 function codeReadsLocalIdent(code: string, ident: string): boolean {
   return new RegExp(`(?<!\\.)\\b${ident}\\b`).test(code);
+}
+
+function isStsNumericScalarRetCtx(ctx: StsEmitCtx): boolean {
+  return ctx.isSts && ctx.nullaryRetAdt === undefined && (ctx.baseRetTy === 'UInt32' || ctx.baseRetTy === 'number');
+}
+
+function isStsInt32AssignSafeAtom(code: string): boolean {
+  if (/^[A-Za-z_$][A-Za-z0-9_$]*$/.test(code)) return true;
+  if (/^\d+$/.test(code)) {
+    const n = Number(code);
+    return Number.isSafeInteger(n) && n >= 0 && n <= 0x7fffffff;
+  }
+  return false;
 }
 
 export function stsStmt(s: Stmt, ind: string, tco: TcoCtx | null, ctx: StsEmitCtx): string {
@@ -72,25 +88,26 @@ export function stsStmt(s: Stmt, ind: string, tco: TcoCtx | null, ctx: StsEmitCt
           }
         }
       }
-      if (
-        tco === null &&
-        ctx.isSts &&
-        s.e.k === 'call' &&
-        tryCollapseStsContiguousEqChain(s.e, ctx, stsExpr) === null
-      ) {
-        const exp = expandStsInlineCall(s.e, ctx.condRules);
-        if (exp !== null && exp.trueExpr.k !== 'bool' && exp.falseExpr.k !== 'bool') {
-          const collapsedRel = collapseStsRelationalExpr(s.e, ctx);
-          if (collapsedRel !== s.e) return stsStmt({ k: 'ret', e: collapsedRel }, ind, null, ctx);
-          const staticCond = evalStaticStsCond(exp.cond, ctx);
+      if (tco === null && ctx.isSts) {
+        const collapsedTop = collapseStsRelationalExpr(s.e, ctx);
+        if (collapsedTop !== s.e) return stsStmt({ k: 'ret', e: collapsedTop }, ind, null, ctx);
+        const splitCall = trySplitStsRetInlineCondCall(s.e, ctx, stsExpr);
+        if (splitCall !== null) {
+          const staticCond = evalStaticStsCond(splitCall.cond, ctx);
           const lowerEnv = stsLowerEnvFromCtx(ctx);
           const mkBranchCtx = (pol: boolean): StsEmitCtx => ({
             ...ctx,
-            varMaxBounds: refineStsBoundsForCond(exp.cond, pol, ctx.varMaxBounds, ctx.condRules, ctx.fnReturnMaxBounds),
-            varMinBounds: refineStsMinBoundsForCond(exp.cond, pol, lowerEnv),
-            varGeVars: refineStsGePairsForCond(exp.cond, pol, ctx.varGeVars, ctx.condRules),
+            varMaxBounds: refineStsBoundsForCond(
+              splitCall.cond,
+              pol,
+              ctx.varMaxBounds,
+              ctx.condRules,
+              ctx.fnReturnMaxBounds,
+            ),
+            varMinBounds: refineStsMinBoundsForCond(splitCall.cond, pol, lowerEnv),
+            varGeVars: refineStsGePairsForCond(splitCall.cond, pol, ctx.varGeVars, ctx.condRules),
             possibleAdtCtors: narrowAdtFactsForTagCond(
-              exp.cond,
+              splitCall.cond,
               pol,
               ctx.possibleAdtCtors,
               ctx.tagPredRules,
@@ -98,14 +115,38 @@ export function stsStmt(s: Stmt, ind: string, tco: TcoCtx | null, ctx: StsEmitCt
               ctx.nullaryEqRules,
             ),
           });
-          if (staticCond === true) return stsStmt({ k: 'ret', e: exp.trueExpr }, ind, null, mkBranchCtx(true));
-          if (staticCond === false) return stsStmt({ k: 'ret', e: exp.falseExpr }, ind, null, mkBranchCtx(false));
-          const tRetCode = stsStmt({ k: 'ret', e: exp.trueExpr }, `${ind}  `, null, mkBranchCtx(true));
-          const fRetCode = stsStmt({ k: 'ret', e: exp.falseExpr }, ind, null, mkBranchCtx(false));
-          return emitFoldedStsEarlyReturnIf(stsExpr(exp.cond, ctx), tRetCode, fRetCode, ind);
+          if (staticCond === true) return stsStmt({ k: 'ret', e: splitCall.trueRoot }, ind, null, mkBranchCtx(true));
+          if (staticCond === false) return stsStmt({ k: 'ret', e: splitCall.falseRoot }, ind, null, mkBranchCtx(false));
+          const tRetCode = stsStmt({ k: 'ret', e: splitCall.trueRoot }, `${ind}  `, null, mkBranchCtx(true));
+          const fRetCode = stsStmt({ k: 'ret', e: splitCall.falseRoot }, ind, null, mkBranchCtx(false));
+          return emitFoldedStsEarlyReturnIf(stsExpr(splitCall.cond, ctx), tRetCode, fRetCode, ind);
+        }
+        if (
+          isStsNumericScalarRetCtx(ctx) &&
+          (s.e.k === 'u32bin' || (s.e.k === 'natbin' && ctx.natRepr === 'u32')) &&
+          (s.e.op === 'min' || s.e.op === 'max')
+        ) {
+          const cmpOp = s.e.op === 'min' ? '<' : '>';
+          const condCode = `${stsU32CmpOperandWith(s.e.a, ctx)} ${cmpOp} ${stsU32CmpOperandWith(s.e.b, ctx)}`;
+          const tRet = `${ind}  return ${stsU32OperandWith(s.e.a, ctx)};
+`;
+          const fRet = `${ind}return ${stsU32OperandWith(s.e.b, ctx)};
+`;
+          return emitFoldedStsEarlyReturnIf(condCode, tRet, fRet, ind);
         }
       }
       const rawRetCode = ctx.mustReturnU32 === true ? stsU32OperandWith(s.e, ctx) : stsExpr(s.e, ctx);
+      if (tco === null && isStsNumericScalarRetCtx(ctx)) {
+        const retTern = splitTopLevelStsTernary(rawRetCode);
+        if (retTern !== null) {
+          return emitFoldedStsEarlyReturnIf(
+            retTern.cond,
+            `${ind}  return ${retTern.yes};\n`,
+            `${ind}return ${retTern.no};\n`,
+            ind,
+          );
+        }
+      }
       return `${ind}return ${rawRetCode};\n`;
     }
     case 'let': {
@@ -157,6 +198,13 @@ export function stsStmt(s: Stmt, ind: string, tco: TcoCtx | null, ctx: StsEmitCt
           const condCode = stsExpr(s.e, ctx);
           const tCode = stsStmt(tArm, `${ind}  `, tco, tCtx);
           const fCode = stsStmt(fArm, tco === null ? ind : `${ind}  `, tco, fCtx);
+          if (tco === null && tArm.k === 'ret' && fArm.k === 'ret') {
+            const swarImpl = tryCollapseStsBitImplicationParts(s.e, tArm.e, fArm.e, ctx, stsExpr);
+            if (swarImpl !== null) return `${ind}return ${swarImpl};\n`;
+          }
+          if (tco === null && isStsNumericScalarRetCtx(ctx)) {
+            return emitFoldedStsEarlyReturnIf(condCode, tCode, fCode, ind);
+          }
           if (tco === null && tCtx.possibleAdtCtors === baseFacts && fCtx.possibleAdtCtors === baseFacts) {
             const collapsed = tryCollapseStsBoolIfReturn(condCode, tCode, fCode, ind);
             if (collapsed !== null) return collapsed;
@@ -170,6 +218,18 @@ export function stsStmt(s: Stmt, ind: string, tco: TcoCtx | null, ctx: StsEmitCt
       if (!codeReadsLocalIdent(bodyCode, s.n)) {
         if (!stsExprMayThrow(effE, ctx)) return bodyCode;
         return `${ind}void (${stsExpr(effE, ctx)});\n${bodyCode}`;
+      }
+      if (ctx.isSts && (s.ty.k === 'u32' || (s.ty.k === 'nat' && ctx.natRepr === 'u32'))) {
+        const mm = extractStsMinMaxOperands(effE, ctx);
+        if (mm !== null) {
+          const ua = stsU32OperandWith(mm.a, ctx);
+          const ub = stsU32OperandWith(mm.b, ctx);
+          if (isStsInt32AssignSafeAtom(ua) && isStsInt32AssignSafeAtom(ub)) {
+            const cmpOp = mm.kind === 'min' ? '<' : '>';
+            const condCode = `${stsU32CmpOperandWith(mm.a, ctx)} ${cmpOp} ${stsU32CmpOperandWith(mm.b, ctx)}`;
+            return `${ind}let ${s.n}: ${stsTy(s.ty, ctx)} = ${ub};\n${ind}if (${condCode}) {\n${ind}  ${s.n} = ${ua};\n${ind}}\n${bodyCode}`;
+          }
+        }
       }
       const initCode = stsExpr(effE, ctx);
       return `${ind}const ${s.n}: ${stsTy(s.ty, ctx)} = ${initCode};\n${bodyCode}`;
@@ -250,6 +310,9 @@ export function stsStmt(s: Stmt, ind: string, tco: TcoCtx | null, ctx: StsEmitCt
             : '';
         const fullSucc = `${bound}${succ}`;
         if (tco === null && bound === '') {
+          if (isStsNumericScalarRetCtx(ctx)) {
+            return emitFoldedStsEarlyReturnIf(`${scrutExpr} === 0`, zCode, fullSucc, ind);
+          }
           const collapsed = tryCollapseStsBoolIfReturn(`${scrutExpr} === 0`, zCode, fullSucc, ind);
           if (collapsed !== null) return collapsed;
         }
@@ -312,6 +375,9 @@ export function stsStmt(s: Stmt, ind: string, tco: TcoCtx | null, ctx: StsEmitCt
         }
         const tCode = bodyWith(armMap.get('True'), `${ind}  `, tCtx);
         const fCode = bodyWith(armMap.get('False'), tco === null ? ind : `${ind}  `, fCtx);
+        if (tco === null && isStsNumericScalarRetCtx(ctx)) {
+          return emitFoldedStsEarlyReturnIf(scrutExpr, tCode, fCode, ind);
+        }
         if (tco === null && tCtx.possibleAdtCtors === baseFacts && fCtx.possibleAdtCtors === baseFacts) {
           const collapsed = tryCollapseStsBoolIfReturn(scrutExpr, tCode, fCode, ind);
           if (collapsed !== null) return collapsed;

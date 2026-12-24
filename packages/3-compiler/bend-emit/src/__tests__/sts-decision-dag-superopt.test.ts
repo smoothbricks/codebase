@@ -381,3 +381,145 @@ def w92_high_bit_law():
     }
   });
 });
+
+test('Wave 93: branchless SWAR bit-implication closure, relational min/max expansion, embedded inline call lifting, and multi-tail guard fusion', async () => {
+  await withRealScriptcWorkspace(async (dir) => {
+    const bendPath = join(dir, 'wave93_swar_and_guards.bend');
+    const stsPath = join(dir, 'wave93_swar_and_guards.sts.ts');
+    writeFileSync(
+      bendPath,
+      `import Base
+
+def pick_u32(+c: Bool, +t: U32, +f: U32) -> U32:
+  match c:
+    case True{}:
+      t
+    case False{}:
+      f
+
+def u32_max(+a: U32, +b: U32) -> U32:
+  pick_u32(U32.is_gt(a, b), a, b)
+
+def close_pow2_u32(+m: U32) -> U32:
+  pick_u32(U32.is_eq(U32.and(m, 128), 0), m, U32.or(m, 64))
+
+def close_ss_u32(+m: U32) -> U32:
+  pick_u32(U32.is_eq(U32.and(m, 512), 0), m, U32.or(m, 1280))
+
+def close_implications_u32(+mask: U32) -> U32:
+  +m0: U32 = close_pow2_u32(close_ss_u32(U32.and(mask, 4095)))
+  U32.and(pick_u32(U32.is_eq(U32.and(m0, 32), 0), m0, U32.or(m0, 31)), 4095)
+
+def is_deductive_u32(+tag: U32) -> U32:
+  pick_u32(U32.is_eq(tag, 1), 1, pick_u32(U32.is_eq(tag, 2), 1, pick_u32(U32.is_eq(tag, 3), 1, pick_u32(U32.is_eq(tag, 4), 1, 0))))
+
+def effective_mask_u32(+proven: U32, +tag: U32) -> U32:
+  pick_u32(U32.is_eq(is_deductive_u32(tag), 0), 0, close_implications_u32(proven))
+
+def compute_gap_u32(+req: U32, +proven: U32, +tag: U32) -> U32:
+  U32.and(U32.and(req, 4095), U32.xor(effective_mask_u32(proven, tag), 4095))
+
+def needs_compaction_u32(+used: U32, +live: U32) -> U32:
+  pick_u32(U32.is_gt(used, u32_max(32768, U32.mul(live, 4))), 1, 0)
+
+def next_cap_u32(+live: U32, +add_len: U32) -> U32:
+  u32_max(16384, u32_max(U32.mul(live, 2), U32.add(U32.add(live, add_len), 4096)))
+
+def select_tier_nat(+verdict_only: Bool, +downstream_hit: Bool, +top_level: Bool, +self_contained: Bool) -> Nat:
+  match verdict_only:
+    case True{}:
+      1n
+    case False{}:
+      match downstream_hit:
+        case True{}:
+          match top_level:
+            case True{}:
+              match self_contained:
+                case True{}:
+                  2n
+                case False{}:
+                  3n
+            case False{}:
+              1n
+        case False{}:
+          match self_contained:
+            case True{}:
+              2n
+            case False{}:
+              3n
+
+law w93_swar_law:
+  {(close_implications_u32(544), compute_gap_u32(1599, 544, 0), compute_gap_u32(1599, 544, 2), needs_compaction_u32(40000, 8000), next_cap_u32(100, 200), select_tier_nat(False{}, True{}, False{}, True{})) == (1855, 1599, 0, 1, 16384, 1n) : U32 & U32 & U32 & U32 & U32 & Nat}
+
+def w93_swar_law():
+  {==}
+`,
+      'utf8',
+    );
+
+    await run([
+      bendPath,
+      '--fns',
+      'close_implications_u32,compute_gap_u32,needs_compaction_u32,next_cap_u32,select_tier_nat',
+      '--laws',
+      'w93_swar_law',
+      '--proven-kernel',
+      '--aspects-import',
+      '@smoothbricks/aspects',
+      '--sts-module',
+      stsPath,
+    ]);
+
+    const src = readFileSync(stsPath, 'utf8');
+    expect(strictTypeErrors(stsPath)).toEqual([]);
+    expect(src).not.toContain(' ? ');
+
+    const closeBody = src.split('export function close_implications_u32(').at(-1)?.split('\n}\n')[0] ?? '';
+    expect(closeBody).not.toContain('if (');
+    expect(closeBody).toContain('0 - ((');
+    expect(closeBody).toContain('<< 6');
+
+    const gapBody = src.split('export function compute_gap_u32(').at(-1)?.split('\n}\n')[0] ?? '';
+    expect(gapBody).not.toContain('& 4095) >>> 0) & 4095');
+
+    const compactBody = src.split('export function needs_compaction_u32(').at(-1)?.split('\n}\n')[0] ?? '';
+    expect(compactBody).toContain('> 32768');
+    expect(compactBody).toContain('&&');
+
+    const tierBody = src.split('export function select_tier_nat(').at(-1)?.split('\n}\n')[0] ?? '';
+    expect(tierBody).toContain('||');
+    expect(tierBody).toContain('&& !');
+
+    const mod: unknown = await import(stsPath);
+    const closeFn = getExportFn(mod, 'close_implications_u32');
+    const gapFn = getExportFn(mod, 'compute_gap_u32');
+    const compactFn = getExportFn(mod, 'needs_compaction_u32');
+    const capFn = getExportFn(mod, 'next_cap_u32');
+    const tierFn = getExportFn(mod, 'select_tier_nat');
+    expect(closeFn(512 | 128 | 32)).toBe(512 | 1280 | 128 | 64 | 32 | 31);
+    expect(gapFn(1599, 544, 0)).toBe(1599);
+    expect(gapFn(1599, 544, 2)).toBe(0);
+    expect(compactFn(30000, 100)).toBe(0);
+    expect(compactFn(40000, 8000)).toBe(1);
+    expect(compactFn(40000, 12000)).toBe(0);
+    expect(capFn(100, 200)).toBe(16384);
+    expect(capFn(20000, 100)).toBe(40000);
+    expect(tierFn(false, true, false, true)).toBe(1);
+    expect(tierFn(false, true, true, false)).toBe(3);
+
+    const scriptc = findTool('scriptc');
+    if (scriptc !== null) {
+      const llPath = join(dir, 'wave93_swar_and_guards.ll');
+      const sc = spawnSync(
+        scriptc,
+        ['build', stsPath, '--tier', 'static-only', '--strict', '--keep-exports', '--emit=llvm', '-o', llPath],
+        { encoding: 'utf8' },
+      );
+      expect({ status: sc.status, stderr: sc.stderr }).toEqual({ status: 0, stderr: '' });
+      const ll = readFileSync(llPath, 'utf8');
+      expect(ll).not.toMatch(/%s\d+ = alloca double/);
+      expect(ll).not.toContain('tern.');
+      expect(ll).not.toContain('@scr_exc_active');
+    }
+  });
+});

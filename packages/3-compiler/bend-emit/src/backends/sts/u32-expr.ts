@@ -212,3 +212,96 @@ export function tryCollapseStsContiguousEqChain(
   const elseCode = emitExpr(elseExpr, ctx);
   return `(${rangeCond} ? ${thenCode} : ${elseCode})`;
 }
+
+function extractBitAndMaskTest(
+  cond: Expr,
+  ctx: StsEmitCtx,
+): {
+  readonly varExpr: { readonly k: 'var'; readonly n: string; readonly ty: Ty };
+  readonly bitShift: number;
+  readonly bitMask: number;
+  readonly zeroBranchIsTrue: boolean;
+} | null {
+  if (cond.k !== 'cmp') return null;
+  if (cond.ty !== 'u32' && ctx.natRepr !== 'u32') return null;
+  const isZeroLit = (x: Expr): boolean => (x.k === 'u32' || x.k === 'nat') && x.v >>> 0 === 0;
+  let andExpr: Expr | null = null;
+  let zeroBranchIsTrue: boolean | null = null;
+  if (cond.op === '==' || cond.op === '!=') {
+    if (isZeroLit(cond.b)) {
+      andExpr = cond.a;
+      zeroBranchIsTrue = cond.op === '==';
+    } else if (isZeroLit(cond.a)) {
+      andExpr = cond.b;
+      zeroBranchIsTrue = cond.op === '==';
+    }
+  } else if (cond.op === '>' && isZeroLit(cond.b)) {
+    andExpr = cond.a;
+    zeroBranchIsTrue = false;
+  } else if (cond.op === '<' && isZeroLit(cond.a)) {
+    andExpr = cond.b;
+    zeroBranchIsTrue = false;
+  }
+  if (andExpr === null || zeroBranchIsTrue === null) return null;
+  if ((andExpr.k !== 'u32bin' && andExpr.k !== 'natbin') || andExpr.op !== 'bit_and') return null;
+  const parsePow2 = (x: Expr): { readonly sh: number; readonly mask: number } | null => {
+    if (x.k !== 'u32' && x.k !== 'nat') return null;
+    const sh = powerOfTwoShiftU32(x.v >>> 0);
+    return sh === null ? null : { sh, mask: (1 << sh) >>> 0 };
+  };
+  if (andExpr.a.k === 'var') {
+    const p = parsePow2(andExpr.b);
+    if (p !== null) return { varExpr: andExpr.a, bitShift: p.sh, bitMask: p.mask, zeroBranchIsTrue };
+  }
+  if (andExpr.b.k === 'var') {
+    const p = parsePow2(andExpr.a);
+    if (p !== null) return { varExpr: andExpr.b, bitShift: p.sh, bitMask: p.mask, zeroBranchIsTrue };
+  }
+  return null;
+}
+
+export function tryCollapseStsBitImplicationParts(
+  cond: Expr,
+  trueExpr: Expr,
+  falseExpr: Expr,
+  ctx: StsEmitCtx,
+  emitExpr: (x: Expr, c: StsEmitCtx) => string,
+): string | null {
+  if (!ctx.isSts) return null;
+  const test = extractBitAndMaskTest(cond, ctx);
+  if (test === null) return null;
+  const targetName = ctx.varCopyMap?.get(test.varExpr.n) ?? test.varExpr.n;
+  const isTargetVar = (x: Expr): boolean => x.k === 'var' && (ctx.varCopyMap?.get(x.n) ?? x.n) === targetName;
+  const zeroExpr = test.zeroBranchIsTrue ? trueExpr : falseExpr;
+  const setExpr = test.zeroBranchIsTrue ? falseExpr : trueExpr;
+  if (!isTargetVar(zeroExpr)) return null;
+  if ((setExpr.k !== 'u32bin' && setExpr.k !== 'natbin') || setExpr.op !== 'bit_or') return null;
+  let maskLit: number | null = null;
+  if (isTargetVar(setExpr.a) && (setExpr.b.k === 'u32' || setExpr.b.k === 'nat')) {
+    maskLit = setExpr.b.v >>> 0;
+  } else if (isTargetVar(setExpr.b) && (setExpr.a.k === 'u32' || setExpr.a.k === 'nat')) {
+    maskLit = setExpr.a.v >>> 0;
+  }
+  if (maskLit === null) return null;
+  const impliedMask = (maskLit & ~test.bitMask) >>> 0;
+  const xCode = stsU32Operand(test.varExpr, ctx, emitExpr);
+  if (impliedMask === 0) return xCode;
+  const bitExtract = test.bitShift === 0 ? `(${xCode} & 1)` : `((${xCode} >>> ${test.bitShift}) & 1)`;
+  const singleImpliedShift = powerOfTwoShiftU32(impliedMask);
+  if (singleImpliedShift !== null) {
+    const shifted = singleImpliedShift === 0 ? bitExtract : `(${bitExtract} << ${singleImpliedShift})`;
+    return `((${xCode} | ${shifted}) >>> 0)`;
+  }
+  const maskCode = impliedMask <= 0x7fffffff ? String(impliedMask) : `(${impliedMask} >>> 0)`;
+  return `((${xCode} | ((0 - ${bitExtract}) & ${maskCode})) >>> 0)`;
+}
+
+export function tryCollapseStsBitImplication(
+  root: Expr,
+  ctx: StsEmitCtx,
+  emitExpr: (x: Expr, c: StsEmitCtx) => string,
+): string | null {
+  const exp = expandStsInlineCall(root, ctx.condRules);
+  if (exp === null) return null;
+  return tryCollapseStsBitImplicationParts(exp.cond, exp.trueExpr, exp.falseExpr, ctx, emitExpr);
+}

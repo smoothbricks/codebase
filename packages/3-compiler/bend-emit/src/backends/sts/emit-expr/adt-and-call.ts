@@ -15,7 +15,7 @@ import {
 } from '../../../phases/sts-analysis.js';
 import { tryFoldStsPureTernaryExpr } from '../emit-stmt/bool-short-circuit.js';
 import { collapseStsRelationalExpr } from '../emit-stmt/step-cse.js';
-import { tryCollapseStsContiguousEqChain } from '../u32-expr.js';
+import { tryCollapseStsBitImplication, tryCollapseStsContiguousEqChain } from '../u32-expr.js';
 
 function closedConstAtomTag(e: Expr): string | null {
   if (e.k === 'nat' || e.k === 'u32' || e.k === 'bool' || e.k === 'nil') return e.k;
@@ -146,6 +146,8 @@ export function stsEmitCallExpr(
   }
   const rangeCollapsed = tryCollapseStsContiguousEqChain(e, ctx, emitExpr);
   if (rangeCollapsed !== null) return rangeCollapsed;
+  const bitImplCollapsed = tryCollapseStsBitImplication(e, ctx, emitExpr);
+  if (bitImplCollapsed !== null) return bitImplCollapsed;
   const exp = expandStsInlineCall(e, ctx.condRules);
   if (exp !== null) {
     const lowerEnv = stsLowerEnvFromCtx(ctx);
