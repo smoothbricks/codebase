@@ -33,8 +33,11 @@ export function stsModU32Expr(e: Expr, ctx: StsEmitCtx, emitExpr: (x: Expr, c: S
       return String(e.v >>> 0);
     case 'booltonat':
       return `(${emitExpr(e.a, ctx)} ? 1 : 0)`;
-    case 'var':
-      return ctx.u32VarMap.get(e.n) ?? (ctx.knownU32Vars.has(e.n) ? e.n : `(${e.n} >>> 0)`);
+    case 'var': {
+      const resolved = ctx.varCopyMap?.get(e.n) ?? e.n;
+      const vCode = ctx.fieldAccessMap?.get(resolved)?.expr ?? ctx.u32VarMap.get(resolved) ?? resolved;
+      return ctx.u32VarMap.has(resolved) || ctx.knownU32Vars.has(resolved) ? vCode : `(${vCode} >>> 0)`;
+    }
     case 'u32tonat':
       return stsU32Operand(e.a, ctx, emitExpr);
     case 'natun':

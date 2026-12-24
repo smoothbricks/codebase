@@ -1,4 +1,4 @@
-// Eta-reduction, constructor specialization, and exhaustive match default canonicalization.
+// Eta-reduction, path-sensitive constructor identity reuse, specialization, and exhaustive match default canonicalization.
 import { adtCtors } from '../../frontend.js';
 import {
   countRawVarUsesExpr,
@@ -12,6 +12,7 @@ import {
   tyName,
   withChildren,
 } from '../../ir.js';
+import { exprScalarDomain, pairKey, type RelContext } from './rel-facts.js';
 
 export interface KnownCtorBinding {
   readonly ctor: string;
@@ -29,11 +30,135 @@ export function isCanonicalCheapAtom(e: Expr): boolean {
   return e.k === 'var' || e.k === 'nat' || e.k === 'u32' || e.k === 'bool' || e.k === 'nil';
 }
 
-function etaRuleMatchesCtorArgs(rule: EtaCtorRule, args: readonly Expr[]): boolean {
+/** @establish */
+function exprEqualsKnownTarget(
+  arg: Expr,
+  target: Expr,
+  known: ReadonlyMap<string, KnownCtorBinding> | undefined,
+  rel: RelContext | undefined,
+  depth: number,
+): boolean {
+  if (target.k === 'var') return exprEqualsBoundVar(arg, target.n, known, rel, depth);
+  if (target.k === 'bool') {
+    if (arg.k === 'bool') return arg.v === target.v;
+    if (arg.k === 'var' && known !== undefined) {
+      const ak = known.get(arg.n);
+      return ak !== undefined && ak.args.length === 0 && ak.ctor === (target.v ? 'True' : 'False');
+    }
+    return false;
+  }
+  if (target.k === 'nil') {
+    if (arg.k === 'nil') return true;
+    if (arg.k === 'var' && known !== undefined) {
+      const ak = known.get(arg.n);
+      return ak !== undefined && ak.ctor === 'Nil' && ak.args.length === 0;
+    }
+    return false;
+  }
+  if (target.k === 'nat' || target.k === 'u32') {
+    if (arg.k === target.k) return arg.v === target.v;
+    if (arg.k === 'var' && rel !== undefined) {
+      const ab = rel.bounds.get(arg.n);
+      if (ab !== undefined && ab.min === ab.max && ab.min === target.v) return true;
+    }
+    return false;
+  }
+  return false;
+}
+
+/** @establish */
+function exprEqualsBoundVar(
+  arg: Expr,
+  bindName: string,
+  known: ReadonlyMap<string, KnownCtorBinding> | undefined,
+  rel: RelContext | undefined,
+  depth = 0,
+): boolean {
+  if (arg.k === 'var' && arg.n === bindName) return true;
+  if (depth > 4) return false;
+
+  if (rel !== undefined) {
+    const bb = rel.bounds.get(bindName);
+    if (bb !== undefined && bb.min === bb.max) {
+      if ((arg.k === 'nat' || arg.k === 'u32') && arg.v === bb.min) return true;
+      if (arg.k === 'var') {
+        const ab = rel.bounds.get(arg.n);
+        if (ab !== undefined && ab.min === ab.max && ab.min === bb.min) return true;
+      }
+    }
+    if (arg.k === 'var') {
+      const dom = exprScalarDomain(arg);
+      if (dom !== null && rel.orderFacts.get(pairKey(dom, bindName, arg.n)) === 'eq') return true;
+    }
+  }
+
+  const kc = known?.get(bindName);
+  if (kc === undefined) return false;
+
+  if (kc.ctor === 'True' || kc.ctor === 'False') {
+    const want = kc.ctor === 'True';
+    if (arg.k === 'bool') return arg.v === want;
+    if (arg.k === 'var') {
+      const ak = known?.get(arg.n);
+      return ak !== undefined && ak.args.length === 0 && ak.ctor === kc.ctor;
+    }
+    return false;
+  }
+
+  if (kc.ctor === 'Nil' && kc.args.length === 0) {
+    if (arg.k === 'nil') return true;
+    if (arg.k === 'var') {
+      const ak = known?.get(arg.n);
+      return ak !== undefined && ak.ctor === 'Nil' && ak.args.length === 0;
+    }
+    return false;
+  }
+
+  if (kc.ctor === 'Zero' && kc.args.length === 0) {
+    return arg.k === 'nat' && arg.v === 0;
+  }
+
+  if (kc.ctor === 'Con' && kc.args.length === 2) {
+    const [kh, kt] = kc.args;
+    if (kh === undefined || kt === undefined) return false;
+    if (arg.k === 'cons') {
+      return (
+        exprEqualsKnownTarget(arg.h, kh, known, rel, depth + 1) &&
+        exprEqualsKnownTarget(arg.t, kt, known, rel, depth + 1)
+      );
+    }
+    return false;
+  }
+
+  if (arg.k === 'ctor' && arg.ctor === kc.ctor && arg.args.length === kc.args.length) {
+    return arg.args.every((a, i) => {
+      const t = kc.args[i];
+      return t !== undefined && exprEqualsKnownTarget(a, t, known, rel, depth + 1);
+    });
+  }
+  if (arg.k === 'var') {
+    const ak = known?.get(arg.n);
+    if (ak !== undefined && ak.ctor === kc.ctor && ak.args.length === kc.args.length) {
+      return ak.args.every((a, i) => {
+        const t = kc.args[i];
+        return t !== undefined && exprEqualsKnownTarget(a, t, known, rel, depth + 1);
+      });
+    }
+  }
+  return false;
+}
+
+function etaRuleMatchesCtorArgs(
+  rule: EtaCtorRule,
+  args: readonly Expr[],
+  known: ReadonlyMap<string, KnownCtorBinding> | undefined,
+  rel: RelContext | undefined,
+): boolean {
   if (rule.bindNames.length !== args.length) return false;
   for (let i = 0; i < args.length; i++) {
     const arg = args[i];
-    if (arg === undefined || arg.k !== 'var' || arg.n !== rule.bindNames[i]) return false;
+    const bindName = rule.bindNames[i];
+    if (arg === undefined || bindName === undefined || !exprEqualsBoundVar(arg, bindName, known, rel)) return false;
   }
   return true;
 }
@@ -42,25 +167,29 @@ export function etaRuleKey(adtKey: string, ctor: string, bindNames: readonly str
   return `${adtKey}::${ctor}::${bindNames.join(',')}`;
 }
 
-export function etaReduceExpr(root: Expr, rules: ReadonlyMap<string, EtaCtorRule>): Expr {
+export function etaReduceExpr(
+  root: Expr,
+  rules: ReadonlyMap<string, EtaCtorRule>,
+  known?: ReadonlyMap<string, KnownCtorBinding>,
+  rel?: RelContext,
+): Expr {
   if (rules.size === 0) return root;
-  const step = withChildren(root, (ch) => etaReduceExpr(ch, rules));
-  if (step.k === 'ctor' && step.args.length > 0 && step.args.every((a) => a.k === 'var')) {
-    const key = etaRuleKey(
-      tyName(step.ty),
-      step.ctor,
-      step.args.map((a) => (a.k === 'var' ? a.n : '')),
-    );
-    const rule = rules.get(key);
-    if (rule !== undefined && etaRuleMatchesCtorArgs(rule, step.args)) {
-      return rule.scrutVar;
+  const step = withChildren(root, (ch) => etaReduceExpr(ch, rules, known, rel));
+  if (step.k === 'ctor' && step.args.length > 0) {
+    const adtKey = tyName(step.ty);
+    for (const rule of rules.values()) {
+      if (rule.adtKey === adtKey && rule.ctor === step.ctor && etaRuleMatchesCtorArgs(rule, step.args, known, rel)) {
+        return rule.scrutVar;
+      }
     }
   }
-  if (step.k === 'cons' && step.h.k === 'var' && step.t.k === 'var') {
-    const key = etaRuleKey(`List${tyName(step.el)}`, 'Con', [step.h.n, step.t.n]);
-    const rule = rules.get(key);
-    if (rule !== undefined && etaRuleMatchesCtorArgs(rule, [step.h, step.t])) {
-      return rule.scrutVar;
+  if (step.k === 'cons') {
+    const adtKey = `List${tyName(step.el)}`;
+    const pair: readonly Expr[] = [step.h, step.t];
+    for (const rule of rules.values()) {
+      if (rule.adtKey === adtKey && rule.ctor === 'Con' && etaRuleMatchesCtorArgs(rule, pair, known, rel)) {
+        return rule.scrutVar;
+      }
     }
   }
   return step;
@@ -204,12 +333,20 @@ export function canonicalizeMatchDefaults(s: Extract<Stmt, { k: 'match' }>): Ext
   }
   if (s.ty.k === 'list') {
     if (seen.has('Nil') && seen.has('Con')) return { ...s, dflt: null };
+    const only = s.arms[0];
+    if (s.arms.length === 1 && only !== undefined && only.ctor === 'Con') {
+      return { ...s, arms: [{ ctor: 'Nil', binds: [], body: s.dflt }, only], dflt: null };
+    }
     return s;
   }
   if (s.ty.k === 'adt') {
     const allCtors = adtCtors(s.ty);
     if (allCtors.length > 0 && allCtors.every((c) => seen.has(c.name))) {
       return { ...s, dflt: null };
+    }
+    const missing = allCtors.filter((c) => !seen.has(c.name));
+    if (allCtors.length > 0 && missing.length === 1 && missing[0] !== undefined && missing[0].fields.length === 0) {
+      return { ...s, arms: [...s.arms, { ctor: missing[0].name, binds: [], body: s.dflt }], dflt: null };
     }
   }
   return s;

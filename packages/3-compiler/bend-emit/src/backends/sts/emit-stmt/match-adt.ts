@@ -1,10 +1,10 @@
 import type { Acyclic, CheckFree } from '@smoothbricks/aspects';
-// ADT and List pattern-match emission with O(1) shape-tag `in` narrowing, path-sensitive constructor pruning, and bound-site UInt32 coercion.
+// ADT and List pattern-match emission with O(1) shape-tag `in` narrowing, path-sensitive constructor pruning, and 1-ctor field demand inlining.
+import { stmtMatchesScrut } from '../../../phases/canonical-superopt/simplify-stmt/eta-and-specialize.js';
 import { adtCtors } from '../../../phases/frontend.js';
 import {
   analyzeAdtMatchCollapse,
   type Arm,
-  children,
   type Expr,
   filterPossibleCtors,
   killAdtFactVars,
@@ -18,13 +18,8 @@ import {
   type Ty,
   tyName,
 } from '../../../phases/ir.js';
-import {
-  expandStsInlineCall,
-  killVarInStsGePairs,
-  type StsEmitCtx,
-  type StsNatRepr,
-  stsTy,
-} from '../../../phases/sts-analysis.js';
+import { killStsFieldAccessVars, killVarInStsGePairs, type StsEmitCtx, stsTy } from '../../../phases/sts-analysis.js';
+import { maxPathExpandedVarReads, maxPathU32Coercions, stmtBindsVarName } from './bool-short-circuit.js';
 
 const OBJECT_PROTO_PROPS = new Set([
   'constructor',
@@ -52,72 +47,7 @@ function pickUniqueCtorField(primary: CtorShapeDesc, secondary: CtorShapeDesc): 
   return null;
 }
 
-export function maxPathU32Coercions(
-  s: Stmt,
-  varName: string,
-  natRepr: StsNatRepr,
-  condRules: StsEmitCtx['condRules'],
-): number {
-  const exprCoercions = (e: Expr, inU32Op: boolean): number => {
-    const inlined = expandStsInlineCall(e, condRules);
-    if (inlined !== null) {
-      return (
-        exprCoercions(inlined.cond, false) +
-        Math.max(exprCoercions(inlined.trueExpr, inU32Op), exprCoercions(inlined.falseExpr, inU32Op))
-      );
-    }
-    if (e.k === 'var') {
-      return e.n === varName && inU32Op ? 1 : 0;
-    }
-    const dupTernary =
-      (e.k === 'natbin' && natRepr === 'u32' && (e.op === 'min' || e.op === 'max' || e.op === 'sub')) ||
-      (e.k === 'u32bin' && (e.op === 'min' || e.op === 'max'));
-    if (dupTernary) {
-      return exprCoercions(e.a, true) * 2 + exprCoercions(e.b, true) * 2;
-    }
-    const childInU32 =
-      e.k === 'u32bin' ||
-      e.k === 'u32un' ||
-      e.k === 'u32shift' ||
-      (e.k === 'u32tonat' && e.op === 'to_nat') ||
-      e.k === 'u32fromnat' ||
-      (e.k === 'cmp' && (e.ty === 'u32' || natRepr === 'u32')) ||
-      ((e.k === 'natbin' || e.k === 'natun') && natRepr === 'u32');
-    let sum = 0;
-    for (const ch of children(e)) sum += exprCoercions(ch, childInU32);
-    return sum;
-  };
-  const stmtCoercions = (st: Stmt): number => {
-    switch (st.k) {
-      case 'ret':
-        return exprCoercions(st.e, false);
-      case 'let':
-        return exprCoercions(st.e, false) + (st.n === varName ? 0 : stmtCoercions(st.body));
-      case 'unreachable':
-        return 0;
-      case 'match': {
-        let scrutCost = 0;
-        if (st.scrut === varName && st.ty.k === 'nat' && natRepr === 'u32') {
-          for (const a of st.arms) {
-            if (a.ctor === 'Succ' && a.binds[0] !== undefined) {
-              scrutCost = 1;
-              break;
-            }
-          }
-        }
-        let maxArm = st.dflt !== null ? stmtCoercions(st.dflt) : 0;
-        for (const a of st.arms) {
-          if (!a.binds.some((b) => b.n === varName)) {
-            const c = stmtCoercions(a.body);
-            if (c > maxArm) maxArm = c;
-          }
-        }
-        return scrutCost + maxArm;
-      }
-    }
-  };
-  return stmtCoercions(s);
-}
+export { maxPathU32Coercions } from './bool-short-circuit.js';
 
 /** @checkfree */
 function renameFreeVarStmt(st: Stmt, fromName: string, toName: string, varTy: Ty): CheckFree<Stmt> {
@@ -143,6 +73,20 @@ function renameFreeVarStmt(st: Stmt, fromName: string, toName: string, varTy: Ty
     }
   };
   return walk(st);
+}
+
+function tryBoolEqCollapse(
+  lhsCode: string,
+  rhsLit: string,
+  primaryBody: string,
+  dfltBody: string,
+  ind: string,
+): string | null {
+  const p = primaryBody.trim();
+  const d = dfltBody.trim();
+  if (p === 'return true;' && d === 'return false;') return `${ind}return ${lhsCode} === ${rhsLit};\n`;
+  if (p === 'return false;' && d === 'return true;') return `${ind}return ${lhsCode} !== ${rhsLit};\n`;
+  return null;
 }
 
 export function stsEmitAdtOrListMatch(
@@ -182,14 +126,6 @@ export function stsEmitAdtOrListMatch(
       }
       let out = `${ind}switch (${scrutExpr}) {\n`;
       if (collapse !== null) {
-        for (const c of collapse.explicitCtors) {
-          const tag = nullaryMap.get(c.name) ?? 0;
-          const armCtx: StsEmitCtx = {
-            ...ctx,
-            possibleAdtCtors: narrowAdtFactOnly(ctx.possibleAdtCtors, s.scrut, c.name),
-          };
-          out += `${ind}  case ${tag}: {\n${emitArmBody(armMap.get(c.name), `${ind}    `, armCtx)}${ind}  }\n`;
-        }
         const dfltCtx: StsEmitCtx = {
           ...ctx,
           possibleAdtCtors: narrowAdtFactExclude(
@@ -199,8 +135,46 @@ export function stsEmitAdtOrListMatch(
             new Set(collapse.explicitCtors.map((c) => c.name)),
           ),
         };
+        if (tco === null && collapse.explicitCtors.length === 1 && collapse.explicitCtors[0] !== undefined) {
+          const c0 = collapse.explicitCtors[0];
+          const tag0 = nullaryMap.get(c0.name) ?? 0;
+          const armCtx0: StsEmitCtx = {
+            ...ctx,
+            possibleAdtCtors: narrowAdtFactOnly(ctx.possibleAdtCtors, s.scrut, c0.name),
+          };
+          const eqRet = tryBoolEqCollapse(
+            scrutExpr,
+            String(tag0),
+            emitArmBody(armMap.get(c0.name), '', armCtx0),
+            emitStmt(collapse.majorityStmt, '', tco, dfltCtx),
+            ind,
+          );
+          if (eqRet !== null) return eqRet;
+        }
+        for (const c of collapse.explicitCtors) {
+          const tag = nullaryMap.get(c.name) ?? 0;
+          const armCtx: StsEmitCtx = {
+            ...ctx,
+            possibleAdtCtors: narrowAdtFactOnly(ctx.possibleAdtCtors, s.scrut, c.name),
+          };
+          out += `${ind}  case ${tag}: {\n${emitArmBody(armMap.get(c.name), `${ind}    `, armCtx)}${ind}  }\n`;
+        }
         out += `${ind}  default: {\n${emitStmt(collapse.majorityStmt, `${ind}    `, tco, dfltCtx)}${ind}  }\n`;
         return `${out}${ind}}\n`;
+      }
+      if (tco === null && ctors.length === 2 && ctors[0] !== undefined && ctors[1] !== undefined) {
+        const [n0, n1] = ctors;
+        const tag0 = nullaryMap.get(n0.name) ?? 0;
+        const out0 = emitArmBody(armMap.get(n0.name), '', {
+          ...ctx,
+          possibleAdtCtors: narrowAdtFactOnly(ctx.possibleAdtCtors, s.scrut, n0.name),
+        });
+        const out1 = emitArmBody(armMap.get(n1.name), '', {
+          ...ctx,
+          possibleAdtCtors: narrowAdtFactOnly(ctx.possibleAdtCtors, s.scrut, n1.name),
+        });
+        const eqRet = tryBoolEqCollapse(scrutExpr, String(tag0), out0, out1, ind);
+        if (eqRet !== null) return eqRet;
       }
       ctors.forEach((c, ci) => {
         const tag = nullaryMap.get(c.name) ?? 0;
@@ -223,9 +197,15 @@ export function stsEmitAdtOrListMatch(
           { name: 'Con', fields: [{ name: 'head' }, { name: 'tail' }] },
         ];
   const ctors = t.k === 'adt' ? filterPossibleCtors(s.scrut, allCtors, ctx.possibleAdtCtors) : allCtors;
+  const isSingleCtorRecord =
+    t.k === 'adt' &&
+    allCtors.length === 1 &&
+    /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(scrutExpr) &&
+    !(tco?.params.some((p) => p.name === s.scrut || p.name === scrutExpr) === true);
 
   const emitCtorDestructuredArm = (c: CtorShapeDesc, a: Arm | undefined, armInd: string): string => {
     const coercedBinds = new Set<string>();
+    const inlinedBinds = new Set<string>();
     if (a !== undefined) {
       for (const b of a.binds) {
         const isU32Bind = b.ty.k === 'u32' || (b.ty.k === 'nat' && ctx.natRepr === 'u32');
@@ -240,7 +220,9 @@ export function stsEmitAdtOrListMatch(
     let armNe =
       t.k === 'list' && c.name === 'Con' ? new Set([...(ctx.nonEmptyListVars ?? []), s.scrut]) : ctx.nonEmptyListVars;
     let armFacts = t.k === 'adt' ? narrowAdtFactOnly(ctx.possibleAdtCtors, s.scrut, c.name) : ctx.possibleAdtCtors;
+    let armFieldAccess = ctx.fieldAccessMap;
     if (a !== undefined && a.binds.length > 0) {
+      const bindNames = a.binds.map((b) => b.n);
       const nextMax = new Map(armMax);
       const nextMin = new Map(armMin ?? []);
       const nextNe = new Set(armNe ?? []);
@@ -251,10 +233,24 @@ export function stsEmitAdtOrListMatch(
         nextNe.delete(b.n);
         armGe = killVarInStsGePairs(armGe, b.n);
       }
-      armFacts = killAdtFactVars(
-        armFacts,
-        a.binds.map((b) => b.n),
-      );
+      armFacts = killAdtFactVars(armFacts, bindNames);
+      armFieldAccess = killStsFieldAccessVars(armFieldAccess, bindNames);
+      if (isSingleCtorRecord && !stmtBindsVarName(a.body, s.scrut) && !stmtBindsVarName(a.body, scrutExpr)) {
+        const nextFieldMap = new Map(armFieldAccess ?? []);
+        a.binds.forEach((b, i) => {
+          const fname = c.fields[i]?.name;
+          if (
+            fname !== undefined &&
+            !coercedBinds.has(b.n) &&
+            (b.ty.k === 'bool' || b.ty.k === 'nat' || !stmtMatchesScrut(a.body, b.n)) &&
+            maxPathExpandedVarReads(a.body, b.n, ctx.condRules) <= 1
+          ) {
+            inlinedBinds.add(b.n);
+            nextFieldMap.set(b.n, { scrutVar: scrutExpr, expr: `${scrutExpr}.${fname}` });
+          }
+        });
+        armFieldAccess = nextFieldMap;
+      }
       armMax = nextMax;
       armMin = nextMin;
       armNe = nextNe;
@@ -265,13 +261,14 @@ export function stsEmitAdtOrListMatch(
       varMaxBounds: armMax,
       varMinBounds: armMin,
       varGeVars: armGe,
+      fieldAccessMap: armFieldAccess,
       nonEmptyListVars: armNe,
       possibleAdtCtors: armFacts,
     };
     const bodyCode = emitArmBody(a, armInd, armCtx);
     let bindsOut = '';
     a?.binds.forEach((b, i) => {
-      if (new RegExp(`\\b${b.n}\\b`).test(bodyCode)) {
+      if (!inlinedBinds.has(b.n) && new RegExp(`(?<!\\.)\\b${b.n}\\b`).test(bodyCode)) {
         const fname = c.fields[i]?.name ?? refuse('field');
         const rhs = coercedBinds.has(b.n) ? `(${scrutExpr}.${fname} >>> 0)` : `${scrutExpr}.${fname}`;
         bindsOut += `${armInd}const ${b.n}: ${stsTy(b.ty, ctx)} = ${rhs};\n`;
@@ -317,6 +314,53 @@ export function stsEmitAdtOrListMatch(
   if (needKeepForDflt && s.dflt !== null) {
     dfltStmt = renameFreeVarStmt(s.dflt, s.scrut, keepVar, t);
   }
+  if (
+    tco === null &&
+    collapse !== null &&
+    !needKeepForCollapse &&
+    collapse.explicitCtors.length === 1 &&
+    collapse.explicitCtors[0] !== undefined
+  ) {
+    const ce = collapse.explicitCtors[0];
+    const ae = armMap.get(ce.name);
+    if (ae === undefined || ae.binds.every((b) => !stmtReadsVar(ae.body, b.n))) {
+      const dfltCtx: StsEmitCtx = {
+        ...ctx,
+        possibleAdtCtors: narrowAdtFactExclude(
+          ctx.possibleAdtCtors,
+          s.scrut,
+          ctors.map((c) => c.name),
+          new Set([ce.name]),
+        ),
+      };
+      const eqRet = tryBoolEqCollapse(
+        `${scrutExpr}.$`,
+        JSON.stringify(ce.name),
+        emitCtorDestructuredArm(ce, ae, ''),
+        emitStmt(collapse.majorityStmt, '', tco, dfltCtx),
+        ind,
+      );
+      if (eqRet !== null) return eqRet;
+    }
+  }
+  if (tco === null && collapse === null && ctors.length === 2 && c0 !== undefined && c1 !== undefined) {
+    const a0 = armMap.get(c0.name);
+    const a1 = armMap.get(c1.name);
+    if (
+      (a0 === undefined || a0.binds.every((b) => !stmtReadsVar(a0.body, b.n))) &&
+      (a1 === undefined || a1.binds.every((b) => !stmtReadsVar(a1.body, b.n)))
+    ) {
+      const eqRet = tryBoolEqCollapse(
+        `${scrutExpr}.$`,
+        JSON.stringify(c0.name),
+        emitCtorDestructuredArm(c0, a0, ''),
+        emitCtorDestructuredArm(c1, a1, ''),
+        ind,
+      );
+      if (eqRet !== null) return eqRet;
+    }
+  }
+
   const iterCtors = collapse !== null ? collapse.explicitCtors : ctors;
   const useFinalDefault = collapse === null && iterCtors.length >= 2;
   let out = needKeepForCollapse || needKeepForDflt ? `${ind}const ${keepVar}: ${stsTy(t, ctx)} = ${scrutExpr};\n` : '';

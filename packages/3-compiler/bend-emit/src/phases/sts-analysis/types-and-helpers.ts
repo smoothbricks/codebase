@@ -73,6 +73,7 @@ export interface StsEmitCtx {
   readonly baseRetTy?: string;
   readonly returnAspectSuffix?: string;
   readonly varCopyMap?: ReadonlyMap<string, string>;
+  readonly fieldAccessMap?: ReadonlyMap<string, { readonly scrutVar: string; readonly expr: string }>;
   readonly cseExprToVar?: ReadonlyMap<string, { readonly varName: string; readonly deps: ReadonlySet<string> }>;
   readonly varMaxBounds: ReadonlyMap<string, number>;
   readonly varMinBounds?: ReadonlyMap<string, number>;
@@ -362,4 +363,18 @@ export function u32ModMaskExpr(e: Expr): string {
   if (divisor === 0) return '';
   const shift = 31 - Math.clz32(divisor);
   return (1 << shift) >>> 0 === divisor ? String(divisor - 1) : '';
+}
+
+/** @checkfree */
+export function killStsFieldAccessVars(
+  map: StsEmitCtx['fieldAccessMap'],
+  names: readonly string[],
+): StsEmitCtx['fieldAccessMap'] {
+  if (map === undefined || map.size === 0 || names.length === 0) return map;
+  const killed = new Set(names);
+  const next = new Map<string, { readonly scrutVar: string; readonly expr: string }>();
+  for (const [k, v] of map) {
+    if (!killed.has(k) && !killed.has(v.scrutVar)) next.set(k, v);
+  }
+  return next;
 }

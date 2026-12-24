@@ -126,7 +126,7 @@ export function simplifyCanonicalFn(f: Fn, fns?: ReadonlyMap<string, Fn>): Fn {
       case 'unreachable':
         return s;
       case 'ret': {
-        const pre = etaReduceExpr(s.e, eta);
+        const pre = etaReduceExpr(s.e, eta, known, rel);
         if (enumDepth < 8) {
           const liftedRet = tryLiftNestedEnumPredCall(f, pre, (pe) => ({ k: 'ret', e: pe }), fns, uid);
           if (liftedRet !== null) return simp(liftedRet, known, eta, active, rel, enumDepth);
@@ -145,10 +145,10 @@ export function simplifyCanonicalFn(f: Fn, fns?: ReadonlyMap<string, Fn>): Fn {
           const wrapped = wrappers.reduceRight<Stmt>((acc, w) => w(acc), { k: 'ret', e: hoisted });
           return simp(wrapped, known, eta, active, rel);
         }
-        return { k: 'ret', e: simpExprFull(pre, known, active, rel) };
+        return { k: 'ret', e: etaReduceExpr(simpExprFull(pre, known, active, rel), eta, known, rel) };
       }
       case 'let': {
-        const preLet = etaReduceExpr(s.e, eta);
+        const preLet = etaReduceExpr(s.e, eta, known, rel);
         if (s.ty.k === 'bool' && enumDepth < 8) {
           const liftedLet = tryLiftNestedEnumPredCall(f, preLet, (pe) => ({ ...s, e: pe }), fns, uid);
           if (liftedLet !== null) return simp(liftedLet, known, eta, active, rel, enumDepth);
@@ -198,7 +198,7 @@ export function simplifyCanonicalFn(f: Fn, fns?: ReadonlyMap<string, Fn>): Fn {
           const wrapped = wrappers.reduceRight<Stmt>((acc, w) => w(acc), { ...s, e: hoisted });
           return simp(wrapped, known, eta, active, rel);
         }
-        const nextE = simpExprFull(preLet, known, active, rel);
+        const nextE = etaReduceExpr(simpExprFull(preLet, known, active, rel), eta, known, rel);
         if (nextE.k === 'var' || (isCanonicalCheapAtom(nextE) && !stmtMatchesScrut(s.body, s.n))) {
           const subst = new Map<string, Expr>([[s.n, nextE]]);
           return simp(substAndAlphaStmt(s.body, subst, uid), known, eta, active, rel);
