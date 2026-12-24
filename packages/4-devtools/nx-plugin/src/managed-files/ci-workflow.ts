@@ -317,18 +317,33 @@ export function defineCiWorkflow(options: CiWorkflowDefinitionOptions): CiWorkfl
 export const CI_CONCURRENCY_GROUP = 'CI-${{ github.event.pull_request.number || github.ref }}';
 
 /**
- * The CI workflow's name and its one job's id. A workflow whose tests are CI's (a release's) hands them to the
+ * The CI workflow's name and its push job's id. A workflow whose tests are CI's (a release's) hands them to the
  * setup-devenv action as `records-workflow` and `records-job`, so a task its Nx scope holds no record of is charged what
  * CI's pushes last recorded of it (specs/cowshed/05_gateway.md, "Without mbx, every Nx run budgets itself").
  */
 export const CI_WORKFLOW_NAME = 'CI';
 export const CI_JOB_ID = 'main';
 
+const STAGE_PR = [
+  "github.event_name == 'pull_request'",
+  `contains(fromJSON('["opened","reopened","synchronize"]'), github.event.action)`,
+  'github.event.pull_request.head.repo.full_name == github.repository',
+];
+
 export function renderCiWorkflowYaml(options: CiWorkflowDefinitionOptions): string {
   const steps = defineCiWorkflow(options);
+  // Platform artifacts must still be produced after validation, on the same runner.
+  const overlap =
+    options.actionsProvider !== 'forgejo' &&
+    options.deploy &&
+    options.e2eDeployment &&
+    !options.crossTestArchives?.length &&
+    !options.goCrossTestManifests?.length &&
+    !hasCiLinuxCrossMacosVerify(options);
   return [
-    renderCiWorkflowHeader(options),
-    renderCiWorkflowSteps(steps, options),
+    renderCiWorkflowHeader(options, overlap),
+    renderCiWorkflowSteps(steps, options, overlap ? 'producer' : 'serial'),
+    overlap ? renderPrValidationJob(steps, options) : '',
     renderCrossTestExecutionJob(options),
     renderCiMacosVerifyJob(options),
     renderE2eDeploymentJob(options),
@@ -336,7 +351,7 @@ export function renderCiWorkflowYaml(options: CiWorkflowDefinitionOptions): stri
   ].join('');
 }
 
-function renderCiWorkflowHeader(options: CiWorkflowDefinitionOptions): string {
+function renderCiWorkflowHeader(options: CiWorkflowDefinitionOptions, overlap: boolean): string {
   const forgejo = options.actionsProvider === 'forgejo';
   const workflowPermissions = forgejo
     ? ''
@@ -375,7 +390,7 @@ defaults:
 
 jobs:
   ${CI_JOB_ID}:
-    name: Validate
+${overlap ? `    # prettier-ignore\n    name: ${githubExpression(`${STAGE_PR.join(' && ')} && 'Build and deploy' || 'Validate'`)}` : '    name: Validate'}
 ${renderRunsOnLine(options.runsOn)}
     timeout-minutes: 45
 ${mainPermissions}${
@@ -388,10 +403,51 @@ ${mainPermissions}${
     if: \${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
 `
       : ''
-  }${environmentLine(options.deploy ? options.environments?.staging : undefined)}${renderMainJobOutputs(options)}    env:
+  }${environmentLine(options.deploy ? options.environments?.staging : undefined)}${renderMainJobOutputs(options)}${renderValidationEnv(options)}`;
+}
+
+function renderValidationEnv(options: CiWorkflowDefinitionOptions): string {
+  return `    env:
       GH_TOKEN: ${githubExpression('github.token')}
 ${remoteCacheJobEnvLines(options.remoteCache, 'internal')}${mbxRemoteJobEnvLines(options.mbxRemote, 'internal')}${cargoCredentialJobEnvLines(options.cargoCredentials)}${privateNpmReadTokenJobEnv(options)}    steps:
 `;
+}
+
+function renderPrValidationJob(steps: CiWorkflowStep[], options: CiWorkflowDefinitionOptions): string {
+  // A skipped required job counts as passing. Own Validate even when main fails,
+  // and fail before checkout in that case. An empty stage skips E2E, not validation.
+  const validation = steps
+    .filter(
+      ({ kind }) =>
+        kind !== CiWorkflowStepKind.Build &&
+        kind !== CiWorkflowStepKind.Deploy &&
+        // Keep repository-owned policy blocks on a single, unconditional step in main.
+        kind !== CiWorkflowStepKind.ManagedFilesCheck &&
+        kind !== CiWorkflowStepKind.ManagedFilesDispatch &&
+        kind !== CiWorkflowStepKind.SaveNxCache,
+    )
+    .map((step, index) => ({ ...step, number: index + 3 }));
+  return `
+  pr-validation:
+    # prettier-ignore
+    name: ${githubExpression(`${STAGE_PR.join(' && ')} && 'Validate' || 'PR validation'`)}
+    needs: main
+    # prettier-ignore
+    if: ${githubExpression(`!cancelled() && ${STAGE_PR.join(' && ')}`)}
+${renderRunsOnLine(options.runsOn)}
+    timeout-minutes: 45
+    permissions:
+      actions: read
+      contents: read
+${options.remoteCache?.auth === 'oidc' ? '      id-token: write\n' : ''}      statuses: write
+${environmentLine(options.environments?.staging)}${renderValidationEnv(options)}      # Step 1: GitHub adds "Set up job" automatically
+      # Step 2
+      - name: Require successful build and stage deploy
+        if: needs.main.result != 'success'
+        working-directory: .
+        run: exit 1
+
+${renderCiWorkflowSteps(validation, options, 'validator')}`;
 }
 
 function renderMainJobOutputs(options: CiWorkflowDefinitionOptions): string {
@@ -421,12 +477,22 @@ export function privateNpmReadTokenJobEnv(options: Pick<CiWorkflowDefinitionOpti
   return `      ${tokenEnv}: ${githubExpression(`secrets.${tokenEnv}`)}\n`;
 }
 
-function renderCiWorkflowSteps(steps: CiWorkflowStep[], options: CiWorkflowDefinitionOptions): string {
+type ValidationLane = 'serial' | 'producer' | 'validator';
+
+// A successful PR deploy hands off validation even if no project emitted a stage.
+const INLINE_VALIDATION = ["        if: github.event_name != 'pull_request' || steps.deploy.outcome == 'skipped'"];
+const UNCONDITIONAL: string[] = [];
+
+function renderCiWorkflowSteps(
+  steps: CiWorkflowStep[],
+  options: CiWorkflowDefinitionOptions,
+  lane: ValidationLane = 'serial',
+): string {
   const lines: string[] = [];
   for (const step of steps) {
     lines.push(...sectionLinesBefore(step, options));
     lines.push(...commentLinesForStep(step));
-    lines.push(...yamlLinesForStep(step, options));
+    lines.push(...yamlLinesForStep(step, options, lane));
     lines.push('');
   }
   return `${lines.join('\n').trimEnd()}\n`;
@@ -446,7 +512,7 @@ function sectionLinesBefore(step: CiWorkflowStep, options: CiWorkflowDefinitionO
 }
 
 function commentLinesForStep(step: CiWorkflowStep): string[] {
-  if (step.kind === CiWorkflowStepKind.Checkout) {
+  if (step.kind === CiWorkflowStepKind.Checkout && step.number === 2) {
     return ['      # Step 1: GitHub adds "Set up job" automatically', '      # Step 2'];
   }
   if (step.kind === CiWorkflowStepKind.CargoCredentials) {
@@ -488,7 +554,9 @@ function commentLinesForStep(step: CiWorkflowStep): string[] {
   return [`      # Step ${step.number}`];
 }
 
-function yamlLinesForStep(step: CiWorkflowStep, options: CiWorkflowDefinitionOptions): string[] {
+function yamlLinesForStep(step: CiWorkflowStep, options: CiWorkflowDefinitionOptions, lane: ValidationLane): string[] {
+  const inline = lane === 'producer' ? INLINE_VALIDATION : UNCONDITIONAL;
+  const cleanup = lane === 'validator' ? "always() && needs.main.result == 'success'" : 'always()';
   switch (step.kind) {
     case CiWorkflowStepKind.Checkout:
       return [
@@ -528,11 +596,11 @@ function yamlLinesForStep(step: CiWorkflowStep, options: CiWorkflowDefinitionOpt
     case CiWorkflowStepKind.Build:
       return nxSmartStep(step, 'build', 'Build');
     case CiWorkflowStepKind.BrowserTests:
-      return nxSmartStep(step, 'test-browser', 'Browser Tests');
+      return nxSmartStep(step, 'test-browser', 'Browser Tests', inline);
     case CiWorkflowStepKind.Lint:
-      return nxSmartStep(step, 'lint', 'Lint');
+      return nxSmartStep(step, 'lint', 'Lint', inline);
     case CiWorkflowStepKind.UnitTests:
-      return nxSmartStep(step, 'test', 'Unit Tests');
+      return nxSmartStep(step, 'test', 'Unit Tests', inline);
     case CiWorkflowStepKind.MacosVerifyCheck: {
       const darwinArchives = darwinCrossTestArchives(options);
       const darwinGoManifests = darwinGoCrossTestManifests(options);
@@ -696,9 +764,7 @@ function yamlLinesForStep(step: CiWorkflowStep, options: CiWorkflowDefinitionOpt
         '        id: deploy',
         '        if: >-',
         '          ${{',
-        "            (github.event_name == 'pull_request' &&",
-        '              contains(fromJSON(\'["opened","reopened","synchronize"]\'), github.event.action) &&',
-        '              github.event.pull_request.head.repo.full_name == github.repository) ||',
+        `            (${STAGE_PR.join(' &&\n              ')}) ||`,
         `            (github.event_name == 'push' && github.ref == ${stagingRefLiteral(options)})`,
         '          }}',
         ...deployStepSecretEnvLines(options),
@@ -733,14 +799,16 @@ function yamlLinesForStep(step: CiWorkflowStep, options: CiWorkflowDefinitionOpt
           'retention-days: 14',
           'include-hidden-files: true',
         ],
-        'always()',
+        lane === 'producer'
+          ? "always() && (github.event_name != 'pull_request' || steps.deploy.outcome == 'skipped' || !success())"
+          : cleanup,
       );
     case CiWorkflowStepKind.SaveNixDevenv:
       return [
         `      - name: ${step.name}`,
         '        # always() still saves after a red job. Nix NAR is ephemeral-only;',
         '        # devenv eval-cache also saves on host-nix when setup missed.',
-        '        if: always()',
+        `        if: ${cleanup}`,
         '        uses: ./.github/actions/save-nix-devenv',
         '        with:',
         '          devenv-cache-hit: ${{ steps.setup.outputs.devenv-cache-hit }}',
@@ -1383,9 +1451,10 @@ function renderOptionalLines(lines: string[]): string {
   return lines.length > 0 ? `${lines.join('\n')}\n` : '';
 }
 
-function nxSmartStep(step: CiWorkflowStep, target: string, name: string): string[] {
+function nxSmartStep(step: CiWorkflowStep, target: string, name: string, conditions = UNCONDITIONAL): string[] {
   return [
     `      - name: ${step.name}`,
+    ...conditions,
     `        run: ${step.kind === CiWorkflowStepKind.Build ? 'NX_VERBOSE_LOGGING=true ' : ''}smoo github-ci nx-smart --target ${target} --name "${name}" --step ${step.number}`,
   ];
 }

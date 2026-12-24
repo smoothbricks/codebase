@@ -919,12 +919,12 @@ describe('CI workflow definition', () => {
     }
   });
 
-  it('nixos config gates both jobs away from private runners for fork PRs', () => {
+  it('nixos config gates all three jobs away from private runners for fork PRs', () => {
     const rendered = renderCiWorkflowYaml(options({ deploy: true, e2eDeployment: true, runsOn: [...nixosRunsOn] }));
     const runnerExpression =
       "runs-on:\n      ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) &&\n      fromJSON('[\"nixos-latest-x64\",\"self-hosted\"]') || 'ubuntu-latest' }}";
 
-    expect(rendered.match(new RegExp(runnerExpression.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'g'))).toHaveLength(2);
+    expect(rendered.match(new RegExp(runnerExpression.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'g'))).toHaveLength(3);
     expect(rendered).toContain('uses: ./.github/actions/setup-devenv');
     expect(rendered).not.toContain('github-actions-bootstrap.sh');
   });
@@ -985,6 +985,7 @@ describe('renderCiWorkflowYaml with deploy configuration', () => {
       deployProvider: 'cloudflare',
       e2eDeployment: true,
       pushBranches: ['trunk'],
+      browserTests: true,
       environments: { staging: 'staging', production: 'production' },
       deploySecrets: { E2E_CONTROL_TOKEN: 'E2E_CONTROL_TOKEN', GITHUB_CLIENT_SECRET: 'EXAMPLE_GITHUB_CLIENT_SECRET' },
       e2eSecrets: { GIT_CRYPT_KEY_B64: 'GIT_CRYPT_KEY_B64' },
@@ -992,9 +993,191 @@ describe('renderCiWorkflowYaml with deploy configuration', () => {
     }),
   );
 
-  it('puts the staging environment on the validate and e2e jobs', () => {
-    expect(rendered).toContain('  main:\n    name: Validate\n');
-    expect((rendered.match(/ {4}environment: staging\n/g) ?? []).length).toBe(2);
+  it('keeps one Validate verdict and runs independent checks only for same-repository stage PRs', () => {
+    type Job = {
+      name: string;
+      needs?: string | string[];
+      environment: string;
+      if?: string;
+      steps: Array<{
+        run?: string;
+        if?: string;
+        uses?: string;
+        'working-directory'?: string;
+        with?: { name?: string };
+      }>;
+    };
+    const { jobs } = typia.assert<{
+      jobs: { main: Job; 'pr-validation': Job; 'e2e-deployment': Job; 'deploy-production': Job };
+    }>(Bun.YAML.parse(rendered));
+    const { main, 'pr-validation': validation, 'e2e-deployment': e2e, 'deploy-production': production } = jobs;
+    for (const job of [validation, e2e]) expect(job.needs).toBe('main');
+    for (const job of [main, validation, e2e]) expect(job.environment).toBe('staging');
+    expect(production.needs).toEqual(['main', 'e2e-deployment']);
+    expect(JSON.stringify(validation)).not.toMatch(/EXAMPLE_GITHUB_CLIENT_SECRET|GIT_CRYPT_KEY_B64|CLOUDFLARE/);
+
+    // Evaluate the generated guards on fixture events. Actions allows hyphens in property names.
+    function evaluate(
+      event: string,
+      result = 'success',
+      stage = 'preview',
+      e2eResult = 'success',
+      deployResult = result,
+    ) {
+      const github = {
+        event_name: ['trunk', 'other'].includes(event)
+          ? 'push'
+          : event === 'manual'
+            ? 'workflow_dispatch'
+            : 'pull_request',
+        event: {
+          action: event === 'fork' ? 'opened' : event,
+          pull_request: { head: { repo: { full_name: event === 'fork' ? 'fork' : 'repo' } } },
+        },
+        repository: 'repo',
+        ref: `refs/heads/${event}`,
+      };
+      const needs = {
+        main: { result, outputs: { 'deployment-stage': stage } },
+        'e2e-deployment': { result: e2eResult },
+      };
+      const context = {
+        github,
+        needs,
+        fromJSON: JSON.parse,
+        contains: (values: string[], value: string) => values.includes(value),
+        cancelled: () => result === 'cancelled',
+        success: () => result === 'success',
+        always: () => true,
+        steps: { deploy: { outcome: 'skipped' } },
+      };
+      function value(expression = 'true') {
+        const js = expression.replace(/^\$\{\{|\}\}$/g, '').replace(/\.(deployment-stage|e2e-deployment)/g, "['$1']");
+        return new Function(...Object.keys(context), `return (${js})`)(...Object.values(context));
+      }
+      const deploy = main.steps.find((step) => step.run?.includes('nx-deploy'));
+      if (value(deploy?.if)) context.steps.deploy.outcome = deployResult;
+      return value;
+    }
+
+    for (const event of ['opened', 'reopened', 'synchronize', 'fork', 'closed', 'manual', 'other', 'trunk']) {
+      const split = ['opened', 'reopened', 'synchronize'].includes(event);
+      const value = evaluate(event);
+      expect(value(main.name) === 'Validate').toBe(!split);
+      expect(value(validation.name) === 'Validate').toBe(split);
+      expect(value(validation.if)).toBe(split);
+      for (const target of ['--target lint ', '--target test ', '--target test-browser ']) {
+        const checks = [main, validation].flatMap((job) =>
+          job.steps.filter((step) => step.run?.includes(target)).map((step) => value(step.if)),
+        );
+        expect(checks).toEqual([!split, true]);
+      }
+      expect(value(production.if)).toBe(event === 'trunk');
+    }
+    const empty = evaluate('opened', 'success', '');
+    expect(empty(validation.if)).toBe(true);
+    expect(empty(e2e.if)).toBe(false);
+    expect(evaluate('opened')(e2e.if)).toBe(true);
+    expect(evaluate('opened', 'cancelled')(validation.if)).toBe(false);
+    expect(evaluate('fork', 'skipped')(validation.if)).toBe(false);
+    const failure = evaluate('opened', 'failure');
+    expect(failure(validation.if)).toBe(true);
+    expect(failure(e2e.if)).toBe(false);
+    const guard = validation.steps[0];
+    expect(guard).toMatchObject({ 'working-directory': '.', run: 'exit 1' });
+    expect(failure(guard?.if)).toBe(true);
+    expect(empty(guard?.if)).toBe(false);
+    const finalizers = validation.steps.filter((step) => step.if?.includes('always()'));
+    expect(finalizers.map((step) => step.uses)).toEqual([
+      expect.stringContaining('actions/upload-artifact@'),
+      './.github/actions/save-nix-devenv',
+    ]);
+    for (const step of finalizers) {
+      expect(failure(step.if)).toBe(false);
+      expect(empty(step.if)).toBe(true);
+    }
+    const trace = main.steps.find((step) => step.with?.name === 'trace-results-${{ github.run_id }}');
+    expect(failure(trace?.if)).toBe(true);
+    // Policy failed after a successful PR deploy: main must still upload diagnostics.
+    expect(evaluate('opened', 'failure', 'preview', 'skipped', 'success')(trace?.if)).toBe(true);
+    expect(empty(trace?.if)).toBe(false);
+    expect(evaluate('trunk', 'success', '', 'skipped')(production.if)).toBe(true);
+    expect(evaluate('trunk', 'success', 'stage', 'failure')(production.if)).toBe(false);
+    expect(evaluate('trunk', 'failure')(production.if)).toBe(false);
+  });
+
+  it('restores validation prerequisites without deploy permissions or push-only work and numbers each job locally', () => {
+    const workflow = renderCiWorkflowYaml(
+      options({
+        deploy: true,
+        e2eDeployment: true,
+        browserTests: true,
+        cargoCredentials: { registryTokenEnvs: ['CARGO_REGISTRIES_EXAMPLE_TOKEN'] },
+        sourceCheckouts: [{ path: '../sibling', repository: 'https://git.example.net/sibling.git' }],
+        remoteCache: { server: 'https://nx-cache.example.net', auth: 'oidc' },
+        privateNpm: { scope: '@example', readTokenEnv: 'READ_TOKEN' },
+      }),
+    );
+    type Job = {
+      env: Record<string, string>;
+      permissions: Record<string, string>;
+      steps: Array<{ run?: string; id?: string; uses?: string }>;
+    };
+    const { jobs } = typia.assert<{ jobs: { main: Job; 'pr-validation': Job; 'e2e-deployment': Job } }>(
+      Bun.YAML.parse(workflow),
+    );
+    const validation = jobs['pr-validation'];
+    expect(validation.env).toEqual(jobs.main.env);
+    expect(validation.permissions).toEqual({
+      actions: 'read',
+      contents: 'read',
+      'id-token': 'write',
+      statuses: 'write',
+    });
+    expect(validation.steps.slice(1, 7)).toEqual(jobs.main.steps.slice(0, 6));
+    expect(validation.steps.flatMap((step) => step.run?.match(/--target \S+/g) ?? [])).toEqual([
+      '--target lint',
+      '--target test',
+      '--target test-browser',
+    ]);
+    const policy = jobs.main.steps.find((step) => step.id === 'managed-drift');
+    expect(policy?.run).toBe('smoo monorepo check --warn');
+    expect(policy).not.toHaveProperty('if');
+    expect(validation.steps.some((step) => step.run?.includes('monorepo check'))).toBe(false);
+    expect(JSON.stringify(validation)).not.toMatch(/nx-deploy|dispatch-workflow|actions\/cache\/save/);
+    for (const job of Object.values(jobs)) {
+      for (const [index, step] of job.steps.entries()) {
+        if (step.run?.includes('smoo github-ci nx-')) expect(step.run).toEndWith(`--step ${index + 2}`);
+      }
+    }
+  });
+
+  it('retains the serial Validate job without deployed tests, on Forgejo and for platform verification', () => {
+    for (const overrides of [
+      { deploy: false, e2eDeployment: false },
+      { e2eDeployment: false },
+      { actionsProvider: 'forgejo' },
+      {
+        crossTestArchives: [
+          { triple: 'aarch64-apple-darwin', path: '.cache/nextest/archive-aarch64-apple-darwin.tar.zst' },
+        ],
+      },
+      { platformTargetGlobs: ['*-macos'], platformProducer: { kind: 'linux-cross', preflight: 'true' } },
+      {
+        goCrossTestManifests: [
+          {
+            project: 'lib',
+            triple: 'aarch64-apple-darwin',
+            target: 'go-cross-test-build-aarch64-apple-darwin',
+            path: 'dist/go-tests.json',
+          },
+        ],
+      },
+    ] satisfies Partial<CiWorkflowDefinitionOptions>[]) {
+      const workflow = renderCiWorkflowYaml(options({ deploy: true, e2eDeployment: true, ...overrides }));
+      expect(Bun.YAML.parse(workflow)).toMatchObject({ jobs: { main: { name: 'Validate' } } });
+      expect(workflow).not.toContain('  pr-validation:');
+    }
   });
 
   it('exposes extra deploy secrets on the deploy steps under their env names', () => {
