@@ -1066,10 +1066,7 @@ function charge_raw(mem_1208: MemoryModel, tokens_1209: number): number {
     }
     case 'MemProportional': {
       const measured_1565: number = mem_1208.measured;
-      if (measured_1565 === 0) {
-        return mem_1208.peak_kib;
-      }
-      if (tokens_1209 <= measured_1565) {
+      if (measured_1565 === 0 || tokens_1209 <= measured_1565) {
         return mem_1208.peak_kib;
       }
       const __mp_0_m1_m2: number = measured_1565 - 1;
