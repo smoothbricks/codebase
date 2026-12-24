@@ -28,7 +28,7 @@ export function isBigInt(value: unknown): value is bigint {
 /** @checkfree @establish Narrowed structural runtime guard */
 export function isPlainObject(value: unknown): value is Record<string, unknown> {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
-  const proto = Object.getPrototypeOf(value);
+  const proto: unknown = Object.getPrototypeOf(value);
   return proto === Object.prototype || proto === null;
 }
 

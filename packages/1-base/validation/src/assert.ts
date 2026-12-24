@@ -1,3 +1,5 @@
+import type { CheckFree } from '@smoothbricks/aspects';
+
 /** Assert value is defined (not null/undefined). Throws with message on failure. */
 /** @checkfree */
 export function assertDefined<T>(value: T | null | undefined, message?: string): asserts value is T {
@@ -8,7 +10,7 @@ export function assertDefined<T>(value: T | null | undefined, message?: string):
 
 /** Return a defined value or throw with message on failure. */
 /** @checkfree */
-export function expectDefined<T>(value: T | null | undefined, message?: string): T {
+export function expectDefined<T>(value: T | null | undefined, message?: string): CheckFree<T> {
   assertDefined(value, message);
   return value;
 }
