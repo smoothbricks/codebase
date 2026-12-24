@@ -82,8 +82,8 @@ const __C_ChildExpansionDecision_DiscardRecycled: Immutable<__Adt_ChildExpansion
 const __C_ChildExpansionDecision_RecordUnresolvedGap: Immutable<__Adt_ChildExpansionDecision_RecordUnresolvedGap> = {
   $: 'RecordUnresolvedGap',
 };
-const __C_RetirementVerdict_TaintLocks: Immutable<__Adt_RetirementVerdict_TaintLocks> = { $: 'TaintLocks' };
 const __C_RetirementVerdict_ClearOwner: Immutable<__Adt_RetirementVerdict_ClearOwner> = { $: 'ClearOwner' };
+const __C_RetirementVerdict_TaintLocks: Immutable<__Adt_RetirementVerdict_TaintLocks> = { $: 'TaintLocks' };
 
 /** @checkfree @establish */
 export function decide_lock_retirement(
@@ -126,22 +126,7 @@ export function merge_observation_gap(
   stepDecision_23: ChildExpansionDecision,
   probeFailed_24: boolean,
 ): NoThrow<CheckFree<Steady<boolean>>> {
-  if (priorGap_22) {
-    return true;
-  } else {
-    if (probeFailed_24) {
-      return true;
-    } else {
-      switch (stepDecision_23.$) {
-        case 'RecordUnresolvedGap': {
-          return true;
-        }
-        default: {
-          return false;
-        }
-      }
-    }
-  }
+  return priorGap_22 || probeFailed_24 || stepDecision_23.$ === 'RecordUnresolvedGap';
 }
 
 /** @checkfree @establish */

@@ -62,6 +62,7 @@ export const BEND_NEGATIVE_CHECKS: readonly string[] = [
   'falsified-law:release_reader_saturates_at_zero',
   'falsified-law:release_reader_decrements_active',
 ];
+/** @establish */
 function nat_add(a: number, b: number): number {
   const s = a + b;
   if (!(s < 281474976710656)) throw new Error('Nat past 2^48');
@@ -112,47 +113,28 @@ const __C_FlightJoinAction_JoinCacheHitFailed: Immutable<__Adt_FlightJoinAction_
 
 /** @checkfree @establish */
 export function flight_release_reader_step(state_138: PoolLifecycleState): NoThrow<CheckFree<PoolLifecycleState>> {
-  const closing_158: boolean = state_138.closing;
-  const runningFlights_159: number = state_138.runningFlights;
   const activeReaders_160: number = state_138.activeReaders;
   return {
     $: 'PoolLifecycleState',
-    closing: closing_158,
-    runningFlights: runningFlights_159,
+    closing: state_138.closing,
+    runningFlights: state_138.runningFlights,
     activeReaders: activeReaders_160 > 0 ? activeReaders_160 - 1 : 0,
   };
 }
 
 /** @checkfree @establish */
 export function pool_begin_shutdown(state_128: PoolLifecycleState): NoThrow<CheckFree<PoolLifecycleState>> {
-  const runningFlights_170: number = state_128.runningFlights;
-  const activeReaders_171: number = state_128.activeReaders;
   return {
     $: 'PoolLifecycleState',
     closing: true,
-    runningFlights: runningFlights_170,
-    activeReaders: activeReaders_171,
+    runningFlights: state_128.runningFlights,
+    activeReaders: state_128.activeReaders,
   };
 }
 
 /** @checkfree @establish */
 export function pool_can_delete_dir(state_84: PoolLifecycleState): NoThrow<CheckFree<Steady<boolean>>> {
-  const closing_184: boolean = state_84.closing;
-  const runningFlights_185: number = state_84.runningFlights;
-  const activeReaders_186: number = state_84.activeReaders;
-  if (closing_184) {
-    if (runningFlights_185 === 0) {
-      if (activeReaders_186 === 0) {
-        return true;
-      } else {
-        return false;
-      }
-    } else {
-      return false;
-    }
-  } else {
-    return false;
-  }
+  return state_84.closing && state_84.runningFlights === 0 && state_84.activeReaders === 0;
 }
 
 /** @establish */
@@ -161,42 +143,28 @@ export function flight_complete_step(
   succeeded_59: boolean,
   followerCount_60: number,
 ): PoolLifecycleState {
-  const closing_192: boolean = state_58.closing;
   const runningFlights_193: number = state_58.runningFlights;
-  const activeReaders_194: number = state_58.activeReaders;
   if (succeeded_59) {
     return {
       $: 'PoolLifecycleState',
-      closing: closing_192,
+      closing: state_58.closing,
       runningFlights: runningFlights_193 > 0 ? runningFlights_193 - 1 : 0,
-      activeReaders: nat_add(nat_add(followerCount_60, 1), activeReaders_194),
+      activeReaders: nat_add(nat_add(followerCount_60, 1), state_58.activeReaders),
     };
   } else {
     return {
       $: 'PoolLifecycleState',
-      closing: closing_192,
+      closing: state_58.closing,
       runningFlights: runningFlights_193 > 0 ? runningFlights_193 - 1 : 0,
-      activeReaders: activeReaders_194,
+      activeReaders: state_58.activeReaders,
     };
   }
 }
 
 /** @establish */
 export function flight_join_step(state_5: PoolLifecycleState, phase_6: FlightPhase): FlightJoinResult {
-  const closing_206: boolean = state_5.closing;
-  const runningFlights_207: number = state_5.runningFlights;
-  const activeReaders_208: number = state_5.activeReaders;
-  if (closing_206) {
-    return {
-      $: 'FlightJoinResult',
-      state: {
-        $: 'PoolLifecycleState',
-        closing: true,
-        runningFlights: runningFlights_207,
-        activeReaders: activeReaders_208,
-      },
-      action: __C_FlightJoinAction_JoinRejectClosing,
-    };
+  if (state_5.closing) {
+    return { $: 'FlightJoinResult', state: state_5, action: __C_FlightJoinAction_JoinRejectClosing };
   } else {
     switch (phase_6.$) {
       case 'FlightAbsent': {
@@ -205,23 +173,14 @@ export function flight_join_step(state_5: PoolLifecycleState, phase_6: FlightPha
           state: {
             $: 'PoolLifecycleState',
             closing: false,
-            runningFlights: nat_add(runningFlights_207, 1),
-            activeReaders: activeReaders_208,
+            runningFlights: nat_add(state_5.runningFlights, 1),
+            activeReaders: state_5.activeReaders,
           },
           action: __C_FlightJoinAction_JoinAsLeader,
         };
       }
       case 'FlightRunning': {
-        return {
-          $: 'FlightJoinResult',
-          state: {
-            $: 'PoolLifecycleState',
-            closing: false,
-            runningFlights: runningFlights_207,
-            activeReaders: activeReaders_208,
-          },
-          action: __C_FlightJoinAction_JoinAsFollower,
-        };
+        return { $: 'FlightJoinResult', state: state_5, action: __C_FlightJoinAction_JoinAsFollower };
       }
       case 'FlightSucceeded': {
         return {
@@ -229,23 +188,14 @@ export function flight_join_step(state_5: PoolLifecycleState, phase_6: FlightPha
           state: {
             $: 'PoolLifecycleState',
             closing: false,
-            runningFlights: runningFlights_207,
-            activeReaders: nat_add(activeReaders_208, 1),
+            runningFlights: state_5.runningFlights,
+            activeReaders: nat_add(state_5.activeReaders, 1),
           },
           action: __C_FlightJoinAction_JoinCacheHitReader,
         };
       }
       default: {
-        return {
-          $: 'FlightJoinResult',
-          state: {
-            $: 'PoolLifecycleState',
-            closing: false,
-            runningFlights: runningFlights_207,
-            activeReaders: activeReaders_208,
-          },
-          action: __C_FlightJoinAction_JoinCacheHitFailed,
-        };
+        return { $: 'FlightJoinResult', state: state_5, action: __C_FlightJoinAction_JoinCacheHitFailed };
       }
     }
   }

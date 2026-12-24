@@ -711,8 +711,7 @@ function place_alone(queue_837: List<Ask>): NoThrow<CheckFree<Steady<number & No
     if ('head' in queue_837) {
       const head_1358: Ask = queue_837.head;
       const tail_1359: List<Ask> = queue_837.tail;
-      const alone_1374: boolean = head_1358.alone;
-      if (alone_1374) {
+      if (head_1358.alone) {
         queue_837 = tail_1359;
         __acc__ = __acc__ + 1;
         continue tail;
@@ -732,8 +731,7 @@ function place_leaf(queue_839: List<Ask>): NoThrow<CheckFree<Steady<number & Non
     if ('head' in queue_839) {
       const head_1335: Ask = queue_839.head;
       const tail_1336: List<Ask> = queue_839.tail;
-      const lend_1353: boolean = head_1335.lend;
-      if (lend_1353) {
+      if (head_1335.lend) {
         return __acc__ as number & NonNegative & BitWidth<44>;
       } else {
         queue_839 = tail_1336;
@@ -756,9 +754,7 @@ function place_lend(
     if ('head' in queue_842) {
       const head_1307: Ask = queue_842.head;
       const tail_1308: List<Ask> = queue_842.tail;
-      const lend_1325: boolean = head_1307.lend;
-      const left_1326: number = head_1307.left;
-      if (lend_1325 && left_1326 < new_left_843) {
+      if (head_1307.lend && head_1307.left < new_left_843) {
         return __acc__ as number & NonNegative & BitWidth<44>;
       } else {
         queue_842 = tail_1308;
@@ -797,7 +793,6 @@ function stage_step(
   cap_kib_895: number,
   held_kib_896: number,
 ): StageStep {
-  const id_1657: number = req_892.id;
   const slots_1658: number = req_892.slots;
   const mem_kib_1659: number = req_892.mem_kib;
   if (
@@ -812,7 +807,7 @@ function stage_step(
     } else {
       return {
         $: 'StageTake',
-        grant: { $: 'StageGrant', id: id_1657, slots: slots_1658, mem_kib: has_mem_894 ? mem_kib_1659 : 0 },
+        grant: { $: 'StageGrant', id: req_892.id, slots: slots_1658, mem_kib: has_mem_894 ? mem_kib_1659 : 0 },
       };
     }
   }
@@ -865,7 +860,6 @@ function stage_after(
       if ('grant' in st_882) {
         const grant_1389: StageGrant = st_882.grant;
         const slots_1394: number = grant_1389.slots;
-        const mem_kib_1395: number = grant_1389.mem_kib;
         let __trmc_head_0: List<StageGrant> = { $: 'Con', head: grant_1389, tail: NIL };
         for (let __i_0: Int32 = (__trmc_buf_0.length - 1) | 0; __i_0 >= 0; __i_0 = (__i_0 - 1) | 0) {
           const __e__i_0 = __trmc_buf_0[__i_0];
@@ -878,7 +872,7 @@ function stage_after(
           grants: __trmc_head_0,
           waiting: __C_StageWait_StageWaitNone,
           free_slots: free_slots_883 > slots_1394 ? free_slots_883 - slots_1394 : 0,
-          held_kib: nat_add(held_kib_886, mem_kib_1395),
+          held_kib: nat_add(held_kib_886, grant_1389.mem_kib),
         };
       } else {
         const reason_1383: StageWait = st_882.reason;
@@ -943,10 +937,8 @@ export function release_holder(
     if ('head' in hs_511) {
       const head_952: Holder = hs_511.head;
       const tail_953: List<Holder> = hs_511.tail;
-      const id_958: number = head_952.id;
-      const tokens_959: number = head_952.tokens;
       const charge_kib_960: number = head_952.charge_kib;
-      if (id_508 === id_958) {
+      if (id_508 === head_952.id) {
         let __trmc_head_3: List<Holder> = tail_953;
         for (let __i_3: Int32 = (__trmc_buf_3.length - 1) | 0; __i_3 >= 0; __i_3 = (__i_3 - 1) | 0) {
           const __e__i_3 = __trmc_buf_3[__i_3];
@@ -957,7 +949,7 @@ export function release_holder(
         return {
           $: 'ReleaseResult',
           released: true,
-          free: nat_add(free_509, tokens_959),
+          free: nat_add(free_509, head_952.tokens),
           held_kib: held_kib_510 > charge_kib_960 ? held_kib_510 - charge_kib_960 : 0,
           holders: __trmc_head_3,
         };
@@ -1121,18 +1113,16 @@ function admit_step(
   active_locks_254: List<number>,
   lendable_255: boolean,
 ): Step {
-  const id_1073: number = req_248.id;
   const want_1074: number = req_248.want;
   const memory_1075: MemoryModel = req_248.memory;
   const floor_kib_1076: number = req_248.floor_kib;
   const lock_set_1077: List<number> = req_248.lock_set;
   const alone_1078: boolean = req_248.alone;
-  const lend_1080: boolean = req_248.lend;
   if (alone_1078 && holders_253 > 0) {
     return { $: 'Stop', reason: __C_WaitReason_WaitAlone };
   } else {
     if (locks_disjoint(lock_set_1077, active_locks_254)) {
-      if (lend_1080 && !lendable_255) {
+      if (req_248.lend && !lendable_255) {
         return { $: 'Stop', reason: __C_WaitReason_WaitSettle };
       } else {
         const __it_0_m1_m2_m3: boolean = has_mem_250 && charge_at(memory_1075, floor_kib_1076, 1) > cap_kib_251;
@@ -1153,7 +1143,7 @@ function admit_step(
                   $: 'Take',
                   grant: {
                     $: 'Grant',
-                    id: id_1073,
+                    id: req_248.id,
                     tokens: 1,
                     charge_kib: charge_at(memory_1075, floor_kib_1076, 1),
                     oversized: __it_0_m1_m2_m3,
@@ -1173,7 +1163,7 @@ function admit_step(
                   $: 'Take',
                   grant: {
                     $: 'Grant',
-                    id: id_1073,
+                    id: req_248.id,
                     tokens: __it_0_m2_m4_m3_m4_m5_m6_m7,
                     charge_kib: charge_at(memory_1075, floor_kib_1076, __it_0_m2_m4_m3_m4_m5_m6_m7),
                     oversized: __it_0_m1_m2_m3,
@@ -1188,7 +1178,7 @@ function admit_step(
                 $: 'Take',
                 grant: {
                   $: 'Grant',
-                  id: id_1073,
+                  id: req_248.id,
                   tokens: __it_0_m1_m2_m3_m4_m5,
                   charge_kib: 0,
                   oversized: __it_0_m1_m2_m3,
@@ -1202,7 +1192,7 @@ function admit_step(
         }
       }
     } else {
-      return { $: 'Skip', reason: __C_WaitReason_WaitLock, is_lend: lend_1080 };
+      return { $: 'Skip', reason: __C_WaitReason_WaitLock, is_lend: req_248.lend };
     }
   }
 }
@@ -1390,7 +1380,6 @@ function admit_after(
           const stop_reason_1877: WaitReason = st_1524.stop_reason;
           const tokens_1884: number = grant_1875.tokens;
           const charge_kib_1885: number = grant_1875.charge_kib;
-          const locks_1887: List<number> = grant_1875.locks;
           if (stop_after_1876) {
             let __trmc_head_0: List<Grant> = { $: 'Con', head: grant_1875, tail: NIL };
             for (let __i_0: Int32 = (__trmc_buf_0.length - 1) | 0; __i_0 >= 0; __i_0 = (__i_0 - 1) | 0) {
@@ -1408,7 +1397,7 @@ function admit_after(
               held_kib: nat_add(held_kib_1528, charge_kib_1885),
             };
           } else {
-            const c1__: List<number> = list_append_Nat(locks_1887, active_locks_1530);
+            const c1__: List<number> = list_append_Nat(grant_1875.locks, active_locks_1530);
             __trmc_buf_0.push(grant_1875);
             const __s0: number = free_1525 > tokens_1884 ? free_1525 - tokens_1884 : 0;
             const __s1: number = nat_add(held_kib_1528, charge_kib_1885);
@@ -1464,7 +1453,6 @@ function admit_after(
         default: {
           const grant_1753: Grant = st_1524.grant;
           const tokens_1762: number = grant_1753.tokens;
-          const charge_kib_1763: number = grant_1753.charge_kib;
           let __trmc_head_0: List<Grant> = { $: 'Con', head: grant_1753, tail: NIL };
           for (let __i_0: Int32 = (__trmc_buf_0.length - 1) | 0; __i_0 >= 0; __i_0 = (__i_0 - 1) | 0) {
             const __e__i_0 = __trmc_buf_0[__i_0];
@@ -1478,7 +1466,7 @@ function admit_after(
             waiting: wait_acc_1533,
             needs_cpu: false,
             free: free_1525 > tokens_1762 ? free_1525 - tokens_1762 : 0,
-            held_kib: nat_add(held_kib_1528, charge_kib_1763),
+            held_kib: nat_add(held_kib_1528, grant_1753.charge_kib),
           };
         }
       }
