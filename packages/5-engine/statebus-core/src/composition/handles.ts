@@ -36,6 +36,12 @@ export interface EncodedState {
   readonly key: string;
   readonly entries: readonly { readonly id?: EncodedValue; readonly value: EncodedValue }[];
 }
+function makeEncodedState(
+  key: string,
+  entries: readonly { readonly id?: EncodedValue; readonly value: EncodedValue }[],
+): EncodedState {
+  return { key, entries };
+}
 export interface EncodedEvent {
   readonly key: string;
   readonly payload: EncodedValue;
@@ -116,7 +122,9 @@ export class ScalarHandle<T> implements StateDeclaration, WritableHandle<T> {
     private readonly initial: () => T,
     private readonly options: DeclarationOptions<T>,
   ) {
-    this.interest = Object.freeze({ key: metadata.key });
+    const noId: string | number | undefined = undefined;
+    const raw: StateInterest = { key: metadata.key, id: noId };
+    this.interest = Object.freeze(raw);
   }
   initialize(runtime: ComposedRuntime): void {
     this.cells.set(runtime, atom(this.metadata.key, this.initial()));
@@ -136,7 +144,9 @@ export class ScalarHandle<T> implements StateDeclaration, WritableHandle<T> {
     this.cell(writableRuntime(state, this.ownerToken)).set(value);
   }
   capture(runtime: ComposedRuntime): EncodedState {
-    return { key: this.metadata.key, entries: [{ value: encode(this.options, this.cell(runtime).get()) }] };
+    return makeEncodedState(this.metadata.key, [
+      { id: undefined, value: encode(this.options, this.cell(runtime).get()) },
+    ]);
   }
   restore(runtime: ComposedRuntime, state: EncodedState): void {
     if (state.entries.length !== 1 || state.entries[0].id !== undefined) throw new Error('Invalid scalar checkpoint.');
@@ -150,12 +160,21 @@ interface KeyedCell<T> {
 }
 export class KeyedHandle<T, ID extends string | number> implements StateDeclaration {
   private readonly cells = new WeakMap<ComposedRuntime, Map<ID, KeyedCell<T>>>();
+  private readonly idEncodeOptions: DeclarationOptions<ID>;
+  private readonly valueEncodeOptions: DeclarationOptions<T>;
   constructor(
     readonly ownerToken: Owner,
     readonly metadata: DeclarationMetadata,
     private readonly initial: (id: ID) => T,
     private readonly options: DeclarationOptions<T> & { readonly idCodec: ValueCodec<ID> },
-  ) {}
+  ) {
+    this.idEncodeOptions = { codec: options.idCodec, classify: undefined, description: undefined };
+    this.valueEncodeOptions = {
+      codec: options.codec,
+      classify: options.classify,
+      description: options.description,
+    };
+  }
   initialize(runtime: ComposedRuntime): void {
     this.cells.set(runtime, new Map());
   }
@@ -195,14 +214,16 @@ export class KeyedHandle<T, ID extends string | number> implements StateDeclarat
     return this.options.idCodec.decode(interest.id);
   }
   capture(runtime: ComposedRuntime): EncodedState {
-    const entries: { id: EncodedValue; value: EncodedValue }[] = [];
+    const entries: { readonly id?: EncodedValue; readonly value: EncodedValue }[] = [];
     for (const [id, cell] of this.map(runtime)) {
       const value = cell.signal.get();
       // Merely reading a default must not become application state or change replay equivalence.
-      if (!Object.is(value, cell.initial))
-        entries.push({ id: encode({ codec: this.options.idCodec }, id), value: encode(this.options, value) });
+      if (!Object.is(value, cell.initial)) {
+        const encodedId: EncodedValue | undefined = encode(this.idEncodeOptions, id);
+        entries.push({ id: encodedId, value: encode(this.valueEncodeOptions, value) });
+      }
     }
-    return { key: this.metadata.key, entries };
+    return makeEncodedState(this.metadata.key, entries);
   }
   restore(runtime: ComposedRuntime, state: EncodedState): void {
     const map = this.map(runtime);
@@ -227,7 +248,9 @@ export class ResourceHandle<T, ID extends string | number> implements WritableHa
     this.state = state;
     this.id = id;
     this.ownerToken = state.ownerToken;
-    this.interest = Object.freeze({ key: state.metadata.key, id });
+    const resourceId: string | number | undefined = id;
+    const raw: StateInterest = { key: state.metadata.key, id: resourceId };
+    this.interest = Object.freeze(raw);
   }
   signal(runtime: ComposedRuntime): Signal<T> {
     return this.state.signal(runtime, this.id);

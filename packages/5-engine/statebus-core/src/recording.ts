@@ -191,7 +191,7 @@ export function classifyScenario(
 ): RecordedScenario {
   let complete = scenario.complete;
   const states = scenario.checkpoint.states.map((state) => ({
-    ...state,
+    key: state.key,
     entries: state.entries.filter((entry) => {
       const keep = include(entry.value.classification) && (!entry.id || include(entry.id.classification));
       if (!keep) complete = false;
@@ -199,12 +199,21 @@ export function classifyScenario(
     }),
   }));
   const waves = scenario.waves.map((wave) => ({
-    ...wave,
+    wave: wave.wave,
     events: wave.events.filter((event) => {
       const keep = include(event.payload.classification);
       if (!keep) complete = false;
       return keep;
     }),
   }));
-  return { ...scenario, checkpoint: { ...scenario.checkpoint, states }, waves, complete };
+  return {
+    formatVersion: scenario.formatVersion,
+    checkpoint: {
+      formatVersion: scenario.checkpoint.formatVersion,
+      schema: scenario.checkpoint.schema,
+      states,
+    },
+    waves,
+    complete,
+  };
 }

@@ -216,12 +216,15 @@ export class StateInterestRegistry<Key extends string = string> {
     // Validate and capture the complete lease before changing either exact or property counts.
     for (let index: Int32 = 0; index < len; index = (index + 1) | 0) {
       const value = interests[index];
-      if (typeof value === 'string') owned.push(Object.freeze({ key: value }));
-      else {
+      if (value === undefined) continue;
+      if (typeof value === 'string') {
+        const noId: string | number | undefined = undefined;
+        const raw: StateInterest<Key> = { key: value, id: noId };
+        owned.push(Object.freeze(raw));
+      } else {
         validateInterest(value);
-        owned.push(
-          value.id === undefined ? Object.freeze({ key: value.key }) : Object.freeze({ key: value.key, id: value.id }),
-        );
+        const raw: StateInterest<Key> = { key: value.key, id: value.id };
+        owned.push(Object.freeze(raw));
       }
     }
     this.adjust(owned, 1);
@@ -238,9 +241,10 @@ export class StateInterestRegistry<Key extends string = string> {
     const len: Int32 = interests.length | 0;
     for (let index: Int32 = 0; index < len; index = (index + 1) | 0) {
       const interest = interests[index];
+      if (interest === undefined) continue;
       const subscribers = (this.entries.get(interest)?.subscribers ?? 0) + delta;
       const propertyCount = (this.counts.get(interest.key) ?? 0) + delta;
-      const change = Object.freeze({ interest, subscribers });
+      const change: StateInterestChange<Key> = Object.freeze({ interest, subscribers });
       if (subscribers === 0) this.entries.delete(interest);
       else this.entries.set(interest, change);
       if (propertyCount === 0) this.counts.delete(interest.key);
