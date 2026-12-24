@@ -76,19 +76,18 @@ export function stsEmitSelfStepAssigns(args: readonly Expr[], tco: TcoCtx, ind: 
     const p = op.param;
     const isI32Local = ctx.int32LocalVars?.has(p.name) === true;
     const keepU32 = ctx.knownU32Vars.has(p.name) && (p.ty.k === 'u32' || (p.ty.k === 'nat' && ctx.natRepr === 'u32'));
+    const fmtI32Rhs = (ex: Expr): string => {
+      const code = stsExpr(ex, ctx);
+      if (ex.k === 'nat' && ex.v >= 0 && ex.v <= 0x7fffffff) return code;
+      if (ex.k === 'var' && ctx.int32LocalVars?.has(ctx.varCopyMap?.get(ex.n) ?? ex.n) === true) return code;
+      if (code.endsWith(' | 0)')) return code;
+      return `((${code}) | 0)`;
+    };
     if (op.k === 'direct') {
-      const rhs = isI32Local
-        ? `((${stsExpr(op.expr, ctx)}) | 0)`
-        : keepU32
-          ? stsU32OperandWith(op.expr, ctx)
-          : stsExpr(op.expr, ctx);
+      const rhs = isI32Local ? fmtI32Rhs(op.expr) : keepU32 ? stsU32OperandWith(op.expr, ctx) : stsExpr(op.expr, ctx);
       out += `${ind}${p.name} = ${rhs};\n`;
     } else if (op.k === 'save_temp') {
-      const rhs = isI32Local
-        ? `((${stsExpr(op.expr, ctx)}) | 0)`
-        : keepU32
-          ? stsU32OperandWith(op.expr, ctx)
-          : stsExpr(op.expr, ctx);
+      const rhs = isI32Local ? fmtI32Rhs(op.expr) : keepU32 ? stsU32OperandWith(op.expr, ctx) : stsExpr(op.expr, ctx);
       const tmpTy = isI32Local ? 'Int32' : stsTy(p.ty, ctx);
       out += `${ind}const __t${op.slot}: ${tmpTy} = ${rhs};\n`;
     } else {

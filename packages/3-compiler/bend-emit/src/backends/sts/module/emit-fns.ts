@@ -77,11 +77,24 @@ export function emitStsFunctions(prep: StsPreparedModule, meta: StsModuleMeta, u
     const isSteady = steadyFns.has(f.name);
     const hasAspects = isSts && meta.aspectsImport !== undefined;
     const useSteady = hasAspects && isSteady;
-    const mustReturnNonZero =
-      hasAspects && (f.ret.k === 'nat' || f.ret.k === 'u32') && (fnReturnMinBounds.get(f.name) ?? 0) >= 1;
+    const isScalarRet = f.ret.k === 'nat' || f.ret.k === 'u32';
+    const retMinB = fnReturnMinBounds.get(f.name) ?? 0;
+    const retMaxB = fnReturnMaxBounds.get(f.name);
+    const mustReturnNonZero = hasAspects && isScalarRet && retMinB >= 1;
+    const mustReturnBoundedInt =
+      hasAspects &&
+      isScalarRet &&
+      retMaxB !== undefined &&
+      Number.isSafeInteger(retMaxB) &&
+      retMaxB >= 0 &&
+      retMaxB <= 0x7fffffff &&
+      retMinB >= 0 &&
+      retMinB <= retMaxB;
+    const returnAspectSuffix =
+      (mustReturnNonZero ? ' & NonZero' : '') + (mustReturnBoundedInt ? ` & BoundedInt<${retMinB}, ${retMaxB}>` : '');
     const checkFreeDoc = isNoThrow ? '/** @checkfree */\n' : '';
     const baseRet = stsTy(f.ret, tyCtx);
-    const rawRet = mustReturnNonZero ? `${baseRet} & NonZero` : baseRet;
+    const rawRet = `${baseRet}${returnAspectSuffix}`;
     const innerRet = useSteady ? `Steady<${rawRet}>` : rawRet;
     const retTy = isSts && isNoThrow ? `NoThrow<CheckFree<${innerRet}>>` : innerRet;
     const paramsStr = f.params.map((x) => `${x.name}: ${stsTy(x.ty, tyCtx)}`).join(', ');
@@ -106,6 +119,7 @@ export function emitStsFunctions(prep: StsPreparedModule, meta: StsModuleMeta, u
       u32RetFns,
       mustReturnU32,
       mustReturnNonZero,
+      returnAspectSuffix,
       fnReturnMaxBounds,
       fnReturnMinBounds,
       used: usedHelpers,
@@ -115,6 +129,23 @@ export function emitStsFunctions(prep: StsPreparedModule, meta: StsModuleMeta, u
       const tcoParams = f.additiveAcc !== undefined ? [...f.params, f.additiveAcc] : f.params;
       const isScalarAcc = f.additiveAcc !== undefined && (f.additiveAcc.ty.k === 'nat' || f.additiveAcc.ty.k === 'u32');
       const int32LocalVars = new Set<string>();
+      let paramUnboxDecls = '';
+      const tcoParamsStr = f.params
+        .map((p) => {
+          if (
+            !isExported &&
+            isSts &&
+            natRepr !== 'u32' &&
+            p.ty.k === 'nat' &&
+            (varMaxBounds.get(p.name) ?? MAX_SAFE_NAT) <= 0x7fffffff
+          ) {
+            int32LocalVars.add(p.name);
+            paramUnboxDecls += `  let ${p.name}: Int32 = (__in_${p.name} | 0);\n`;
+            return `__in_${p.name}: ${stsTy(p.ty, tyCtx)}`;
+          }
+          return `${p.name}: ${stsTy(p.ty, tyCtx)}`;
+        })
+        .join(', ');
       if (f.additiveAcc !== undefined && isScalarAcc) {
         const accBound =
           f.additiveAcc.ty.k === 'u32' || natRepr === 'u32'
@@ -150,7 +181,7 @@ export function emitStsFunctions(prep: StsPreparedModule, meta: StsModuleMeta, u
         const accInit = useI32 ? `(${rawInit} | 0)` : rawInit;
         accDecl = `  let ${f.additiveAcc.name}: ${accTy} = ${accInit};\n`;
       }
-      return `\n${checkFreeDoc}${exp}function ${fnIdent}(${paramsStr}): ${retTy} {\n${norm.initLines}${accDecl}  tail: for (;;) {\n${stsStmt(f.body, '    ', tco, tcoCtx)}  }\n}\n`;
+      return `\n${checkFreeDoc}${exp}function ${fnIdent}(${tcoParamsStr}): ${retTy} {\n${norm.initLines}${paramUnboxDecls}${accDecl}  tail: for (;;) {\n${stsStmt(f.body, '    ', tco, tcoCtx)}  }\n}\n`;
     }
 
     const varUses = new Map<string, number>();

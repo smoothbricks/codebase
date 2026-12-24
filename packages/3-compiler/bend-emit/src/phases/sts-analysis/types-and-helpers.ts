@@ -2,7 +2,7 @@
 import type { Acyclic, CheckFree } from '@smoothbricks/aspects';
 import type { AdtTagPredRule, NullaryAdtEqRule } from '../interproc-superopt.js';
 import { type Expr, type NatBinOp, type NatUnOp, type Param, rtId, type Ty, tyName, type U32Op } from '../ir.js';
-import type { StsGePairs } from './range-bounds/lower-bounds.js';
+import type { StsGePairs } from './range-bounds/ge-relations.js';
 
 export type StsNatRepr = 'u32' | 'u64' | 'f64';
 
@@ -55,6 +55,8 @@ export interface StsEmitCtx {
   readonly noThrowFns?: ReadonlySet<string>;
   readonly int32LocalVars?: ReadonlySet<string>;
   readonly mustReturnNonZero?: boolean;
+  readonly returnAspectSuffix?: string;
+  readonly varCopyMap?: ReadonlyMap<string, string>;
   readonly varMaxBounds: ReadonlyMap<string, number>;
   readonly varMinBounds?: ReadonlyMap<string, number>;
   readonly varGeVars?: StsGePairs;

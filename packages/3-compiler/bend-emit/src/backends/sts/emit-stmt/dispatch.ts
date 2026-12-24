@@ -54,14 +54,14 @@ export function stsStmt(s: Stmt, ind: string, tco: TcoCtx | null, ctx: StsEmitCt
       ) {
         ctx.used.usesMaxSafeNat = true;
         const rawCode = stsUncheckedF64MonotoneExpr(s.e, ctx, stsExpr);
-        const retR = ctx.mustReturnNonZero === true ? '(__r as number & NonZero)' : '__r';
+        const sfx = ctx.returnAspectSuffix ?? (ctx.mustReturnNonZero === true ? ' & NonZero' : '');
+        const retR = sfx !== '' ? `(__r as number${sfx})` : '__r';
         return `${ind}const __r: number = ${rawCode};\n${ind}if (!(__r <= MAX_SAFE_NAT)) throw new Error("Nat past 2^48");\n${ind}return ${retR};\n`;
       }
       const rawRetCode = ctx.mustReturnU32 === true ? stsU32OperandWith(s.e, ctx) : stsExpr(s.e, ctx);
+      const sfx = ctx.returnAspectSuffix ?? (ctx.mustReturnNonZero === true ? ' & NonZero' : '');
       const retCode =
-        ctx.mustReturnNonZero === true
-          ? `(${rawRetCode} as ${stsTy(ctx.mustReturnU32 === true ? U32 : NAT, ctx)} & NonZero)`
-          : rawRetCode;
+        sfx !== '' ? `(${rawRetCode} as ${stsTy(ctx.mustReturnU32 === true ? U32 : NAT, ctx)}${sfx})` : rawRetCode;
       return `${ind}return ${retCode};\n`;
     }
     case 'let': {
@@ -139,6 +139,56 @@ export function stsStmt(s: Stmt, ind: string, tco: TcoCtx | null, ctx: StsEmitCt
         nextNonEmpty.delete(s.n);
       }
       const inlinedLet = expandStsInlineCall(s.e, ctx.condRules);
+      if (
+        (s.ty.k === 'nat' || s.ty.k === 'u32') &&
+        inlinedLet !== null &&
+        inlinedLet.cond.k === 'cmp' &&
+        inlinedLet.trueExpr.k === 'var' &&
+        inlinedLet.falseExpr.k === 'var'
+      ) {
+        const cmpTy = s.ty.k === 'u32' ? ('u32' as const) : ('nat' as const);
+        const selfVar: Expr = { k: 'var', n: s.n, ty: s.ty };
+        const { op, a: ca, b: cb } = inlinedLet.cond;
+        const tN = inlinedLet.trueExpr.n;
+        const fN = inlinedLet.falseExpr.n;
+        const isMin =
+          ((op === '<' || op === '<=') && ca.k === 'var' && cb.k === 'var' && ca.n === tN && cb.n === fN) ||
+          ((op === '>' || op === '>=') && ca.k === 'var' && cb.k === 'var' && cb.n === tN && ca.n === fN);
+        const isMax =
+          ((op === '>' || op === '>=') && ca.k === 'var' && cb.k === 'var' && ca.n === tN && cb.n === fN) ||
+          ((op === '<' || op === '<=') && ca.k === 'var' && cb.k === 'var' && cb.n === tN && ca.n === fN);
+        if (isMin) {
+          if (tN !== s.n)
+            nextGeVars = refineStsGePairsForCond(
+              { k: 'cmp', op: '>=', ty: cmpTy, a: inlinedLet.trueExpr, b: selfVar },
+              true,
+              nextGeVars,
+              ctx.condRules,
+            );
+          if (fN !== s.n)
+            nextGeVars = refineStsGePairsForCond(
+              { k: 'cmp', op: '>=', ty: cmpTy, a: inlinedLet.falseExpr, b: selfVar },
+              true,
+              nextGeVars,
+              ctx.condRules,
+            );
+        } else if (isMax) {
+          if (tN !== s.n)
+            nextGeVars = refineStsGePairsForCond(
+              { k: 'cmp', op: '>=', ty: cmpTy, a: selfVar, b: inlinedLet.trueExpr },
+              true,
+              nextGeVars,
+              ctx.condRules,
+            );
+          if (fN !== s.n)
+            nextGeVars = refineStsGePairsForCond(
+              { k: 'cmp', op: '>=', ty: cmpTy, a: selfVar, b: inlinedLet.falseExpr },
+              true,
+              nextGeVars,
+              ctx.condRules,
+            );
+        }
+      }
       const isAtom = (x: Expr): boolean => x.k === 'var' || x.k === 'nat' || x.k === 'u32' || x.k === 'bool';
       const pureCondLet =
         inlinedLet !== null &&
@@ -155,6 +205,21 @@ export function stsStmt(s: Stmt, ind: string, tco: TcoCtx | null, ctx: StsEmitCt
         if (k !== s.n && !exprReadsVarName(expr, s.n)) nextCondEnv.set(k, expr);
       }
       if (s.ty.k === 'bool') nextCondEnv.set(s.n, s.e);
+      const nextCopyMap = new Map<string, string>();
+      for (const [k, v] of ctx.varCopyMap ?? []) {
+        if (k !== s.n && v !== s.n) nextCopyMap.set(k, v);
+      }
+      if (
+        (s.ty.k === 'nat' || s.ty.k === 'u32' || s.ty.k === 'bool') &&
+        s.e.k === 'var' &&
+        s.e.n !== s.n &&
+        !(tco?.params.some((p) => p.name === s.n || p.name === (s.e.k === 'var' ? s.e.n : '')) === true)
+      ) {
+        const rootTarget = ctx.varCopyMap?.get(s.e.n) ?? s.e.n;
+        if (!(tco?.params.some((p) => p.name === rootTarget) === true)) {
+          nextCopyMap.set(s.n, rootTarget);
+        }
+      }
       const nextCtx: StsEmitCtx = {
         ...ctx,
         knownU32Vars: nextKnown,
@@ -162,6 +227,7 @@ export function stsStmt(s: Stmt, ind: string, tco: TcoCtx | null, ctx: StsEmitCt
         varMinBounds: nextMinBounds,
         varGeVars: nextGeVars,
         nonEmptyListVars: nextNonEmpty,
+        varCopyMap: nextCopyMap,
         letEnv: nextLetEnv,
         boolCondEnv: nextCondEnv,
       };
@@ -204,7 +270,8 @@ export function stsStmt(s: Stmt, ind: string, tco: TcoCtx | null, ctx: StsEmitCt
       return `${ind}throw new Error("unreachable");\n`;
     case 'match': {
       const t = s.ty;
-      const scrutExpr = ctx.u32VarMap.get(s.scrut) ?? s.scrut;
+      const rawScrut = ctx.varCopyMap?.get(s.scrut) ?? s.scrut;
+      const scrutExpr = ctx.u32VarMap.get(rawScrut) ?? rawScrut;
       const armMap = new Map<string, Arm>(s.arms.map((a) => [a.ctor, a]));
       const bodyWith = (a: Arm | undefined, ind2: string, armCtx: StsEmitCtx): string =>
         a !== undefined
@@ -213,8 +280,8 @@ export function stsStmt(s: Stmt, ind: string, tco: TcoCtx | null, ctx: StsEmitCt
             ? stsStmt(s.dflt, ind2, tco, armCtx)
             : `${ind2}throw new Error("unreachable");\n`;
       if (t.k === 'nat') {
-        const scrutMin = ctx.varMinBounds?.get(s.scrut) ?? 0;
-        const scrutMax = ctx.varMaxBounds.get(s.scrut) ?? MAX_SAFE_NAT;
+        const scrutMin = ctx.varMinBounds?.get(rawScrut) ?? ctx.varMinBounds?.get(s.scrut) ?? 0;
+        const scrutMax = ctx.varMaxBounds.get(rawScrut) ?? ctx.varMaxBounds.get(s.scrut) ?? MAX_SAFE_NAT;
         const succArm = armMap.get('Succ');
         const pb = succArm?.binds[0];
         const zCtx: StsEmitCtx = {
@@ -231,37 +298,47 @@ export function stsStmt(s: Stmt, ind: string, tco: TcoCtx | null, ctx: StsEmitCt
           pb !== undefined && ctx.nonEmptyListVars?.has(pb.n) === true
             ? new Set([...ctx.nonEmptyListVars].filter((x) => x !== pb.n))
             : ctx.nonEmptyListVars;
+        const isScrutI32 =
+          ctx.isSts &&
+          ctx.natRepr !== 'u32' &&
+          (ctx.int32LocalVars?.has(rawScrut) === true || ctx.int32LocalVars?.has(s.scrut) === true);
+        const succI32 =
+          isScrutI32 && pb !== undefined ? new Set([...(ctx.int32LocalVars ?? []), pb.n]) : ctx.int32LocalVars;
         const sCtx: StsEmitCtx = {
           ...ctx,
           knownU32Vars: succKnown,
+          int32LocalVars: succI32,
           varMaxBounds: refineStsBoundsForNatMatch(s.scrut, pb?.n, 'Succ', ctx.varMaxBounds),
           varMinBounds: refineStsMinBoundsForNatMatch(s.scrut, pb?.n, 'Succ', ctx.varMinBounds ?? new Map()),
           varGeVars: succGe,
           nonEmptyListVars: succNe,
         };
+        const predTy = isScrutI32 ? 'Int32' : stsTy(NAT, ctx);
         const predInit =
           ctx.natRepr === 'u32'
             ? ctx.u32VarMap.has(s.scrut) || ctx.knownU32Vars.has(s.scrut)
               ? `(${scrutExpr} - 1) >>> 0`
               : `((${scrutExpr} >>> 0) - 1) >>> 0`
-            : `${scrutExpr} - 1`;
+            : isScrutI32
+              ? `(${scrutExpr} - 1) | 0`
+              : `${scrutExpr} - 1`;
         if (scrutMin >= 1) {
           const succFlat = bodyWith(succArm, ind, sCtx);
           const boundFlat =
             pb !== undefined && new RegExp(`\\b${pb.n}\\b`).test(succFlat)
-              ? `${ind}const ${pb.n}: ${stsTy(NAT, ctx)} = ${predInit};\n`
+              ? `${ind}const ${pb.n}: ${predTy} = ${predInit};\n`
               : '';
           return `${boundFlat}${succFlat}`;
         }
         const succ = bodyWith(succArm, `${ind}  `, sCtx);
         const bound =
           pb !== undefined && new RegExp(`\\b${pb.n}\\b`).test(succ)
-            ? `${ind}  const ${pb.n}: ${stsTy(NAT, ctx)} = ${predInit};\n`
+            ? `${ind}  const ${pb.n}: ${predTy} = ${predInit};\n`
             : '';
         return `${ind}if (${scrutExpr} === 0) {\n${bodyWith(armMap.get('Zero'), `${ind}  `, zCtx)}${ind}} else {\n${bound}${succ}${ind}}\n`;
       }
       if (t.k === 'bool') {
-        const condExpr = ctx.boolCondEnv?.get(s.scrut);
+        const condExpr = ctx.boolCondEnv?.get(s.scrut) ?? ctx.boolCondEnv?.get(rawScrut);
         const lowerEnv = stsLowerEnvFromCtx(ctx);
         const tCtx: StsEmitCtx =
           condExpr !== undefined

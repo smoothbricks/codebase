@@ -1,6 +1,7 @@
 // Nat binary and unary expression code generation with NonZero & relational-guard strength reduction for STS/TS.
-import { type Expr, MAX_SAFE_NAT, powerOfTwoShiftU32, rtId } from '../../../phases/ir.js';
+import { type Expr, MAX_SAFE_NAT, powerOfTwoShiftU32, type Rel, rtId, tsRel } from '../../../phases/ir.js';
 import {
+  flipStsRel,
   isStsCheapAtom,
   type StsEmitCtx,
   stsExprMayThrow,
@@ -122,6 +123,9 @@ export function stsEmitNatBinExpr(
   const maxB = stsNatMaxBound(e, ctx.varMaxBounds, ctx.condRules, ctx.fnReturnMaxBounds);
   switch (e.op) {
     case 'add':
+      if (ctx.isSts && maxB <= 0x7fffffff && isInt32StsOperand(e.a, ctx) && isInt32StsOperand(e.b, ctx)) {
+        return `((${emitExpr(e.a, ctx)} + ${emitExpr(e.b, ctx)}) | 0)`;
+      }
       if (maxB <= MAX_SAFE_NAT) return `(${emitExpr(e.a, ctx)} + ${emitExpr(e.b, ctx)})`;
       ctx.used.natOps.add('add');
       return `${rtId('nat_add')}(${emitExpr(e.a, ctx)}, ${emitExpr(e.b, ctx)})`;
@@ -320,4 +324,52 @@ export function stsEmitNatUnExpr(
   }
   ctx.used.natOps.add(e.op);
   return `${rtId(`nat_${e.op}`)}(${emitExpr(e.a, ctx)})`;
+}
+
+function isInt32StsOperand(e: Expr, ctx: StsEmitCtx): boolean {
+  if (e.k === 'nat') return e.v >= 0 && e.v <= 0x7fffffff;
+  if (e.k === 'var') {
+    const resolved = ctx.varCopyMap?.get(e.n) ?? e.n;
+    return ctx.int32LocalVars?.has(resolved) === true;
+  }
+  return false;
+}
+
+function tryReduceNatSubCmp(
+  lhs: Expr,
+  op: Rel,
+  rhs: Expr,
+  ctx: StsEmitCtx,
+  emitExpr: (x: Expr, c: StsEmitCtx) => string,
+): string | null {
+  if (lhs.k !== 'natbin' || lhs.op !== 'sub') return null;
+  if (stsExprMayThrow(lhs.a, ctx) || stsExprMayThrow(lhs.b, ctx) || stsExprMayThrow(rhs, ctx)) return null;
+  const yMax = stsNatMaxBound(lhs.b, ctx.varMaxBounds, ctx.condRules, ctx.fnReturnMaxBounds);
+  const bMax = stsNatMaxBound(rhs, ctx.varMaxBounds, ctx.condRules, ctx.fnReturnMaxBounds);
+  if (yMax + bMax > Number.MAX_SAFE_INTEGER) return null;
+  const rhsIsZero = rhs.k === 'nat' && rhs.v === 0;
+  if (rhsIsZero) {
+    if (op === '>' || op === '!=') return `(${emitExpr(lhs.a, ctx)} > ${emitExpr(lhs.b, ctx)})`;
+    if (op === '<=' || op === '==') return `(${emitExpr(lhs.a, ctx)} <= ${emitExpr(lhs.b, ctx)})`;
+    return null;
+  }
+  const sumRhs = `(${emitExpr(lhs.b, ctx)} + ${emitExpr(rhs, ctx)})`;
+  if (op === '>' || op === '<=') return `(${emitExpr(lhs.a, ctx)} ${tsRel(op)} ${sumRhs})`;
+  const bMin = stsNatMinBound(rhs, stsLowerEnvFromCtx(ctx));
+  if (bMin >= 1 && (op === '>=' || op === '<')) {
+    return `(${emitExpr(lhs.a, ctx)} ${tsRel(op)} ${sumRhs})`;
+  }
+  return null;
+}
+
+export function stsEmitNatCmpExpr(
+  e: Expr & { readonly k: 'cmp' },
+  ctx: StsEmitCtx,
+  emitExpr: (x: Expr, c: StsEmitCtx) => string,
+): string {
+  const r1 = tryReduceNatSubCmp(e.a, e.op, e.b, ctx, emitExpr);
+  if (r1 !== null) return r1;
+  const r2 = tryReduceNatSubCmp(e.b, flipStsRel(e.op), e.a, ctx, emitExpr);
+  if (r2 !== null) return r2;
+  return `(${emitExpr(e.a, ctx)} ${tsRel(e.op)} ${emitExpr(e.b, ctx)})`;
 }

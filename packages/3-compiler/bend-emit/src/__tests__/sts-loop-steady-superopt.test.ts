@@ -134,8 +134,10 @@ def keep_status_law(fb):
     expect(strictTypeErrors(stsPath)).toEqual([]);
     expect(src).not.toContain('nat_add(');
     expect(src).toMatch(/export function list_len\([^)]*\): NoThrow<CheckFree<Steady<number>>>/);
-    expect(src).toMatch(/export function bounded_fuel_score\([^)]*\): NoThrow<CheckFree<Steady<number>>>/);
-    expect(src).toMatch(/export function bit_metrics\([^)]*\): NoThrow<CheckFree<Steady<number>>>/);
+    expect(src).toMatch(
+      /export function bounded_fuel_score\([^)]*\): NoThrow<CheckFree<Steady<number & BoundedInt<0, 192>>>>/,
+    );
+    expect(src).toMatch(/export function bit_metrics\([^)]*\): NoThrow<CheckFree<Steady<number & BoundedInt<0, 95>>>>/);
     expect(src).toMatch(/export function find_idx\([^)]*\): NoThrow<CheckFree<Found>>/);
     expect(src).toMatch(/export function keep_unless_none\([^)]*\): NoThrow<CheckFree<Steady<TriStatus>>>/);
     expect(src).toContain('let x: Int32 = a | 0;');

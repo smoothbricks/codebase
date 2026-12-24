@@ -3,7 +3,7 @@ import { type Expr, rtId, tsRel, tyName } from '../../../phases/ir.js';
 import { evalStaticStsCond, type StsEmitCtx } from '../../../phases/sts-analysis.js';
 import { stsU32Operand } from '../u32-expr.js';
 import { stsEmitCallExpr, stsEmitConsExpr, stsEmitCtorExpr } from './adt-and-call.js';
-import { stsEmitNatBinExpr, stsEmitNatUnExpr } from './nat-ops.js';
+import { stsEmitNatBinExpr, stsEmitNatCmpExpr, stsEmitNatUnExpr } from './nat-ops.js';
 import { stsEmitU32BinExpr, stsEmitU32FromNatExpr, stsEmitU32ShiftExpr, stsEmitU32UnExpr } from './u32-ops.js';
 
 export function stsU32OperandWith(e: Expr, ctx: StsEmitCtx): string {
@@ -12,8 +12,10 @@ export function stsU32OperandWith(e: Expr, ctx: StsEmitCtx): string {
 
 export function stsExpr(e: Expr, ctx: StsEmitCtx): string {
   switch (e.k) {
-    case 'var':
-      return ctx.u32VarMap.get(e.n) ?? e.n;
+    case 'var': {
+      const resolved = ctx.varCopyMap?.get(e.n) ?? e.n;
+      return ctx.u32VarMap.get(resolved) ?? resolved;
+    }
     case 'nat':
       return ctx.natRepr === 'u32' ? String(e.v >>> 0) : String(e.v);
     case 'u32':
@@ -41,9 +43,10 @@ export function stsExpr(e: Expr, ctx: StsEmitCtx): string {
     case 'cmp': {
       const folded = evalStaticStsCond(e, ctx);
       if (folded !== null) return String(folded);
-      return e.ty === 'u32' || ctx.natRepr === 'u32'
-        ? `(${stsU32OperandWith(e.a, ctx)} ${tsRel(e.op)} ${stsU32OperandWith(e.b, ctx)})`
-        : `(${stsExpr(e.a, ctx)} ${tsRel(e.op)} ${stsExpr(e.b, ctx)})`;
+      if (e.ty === 'u32' || ctx.natRepr === 'u32') {
+        return `(${stsU32OperandWith(e.a, ctx)} ${tsRel(e.op)} ${stsU32OperandWith(e.b, ctx)})`;
+      }
+      return stsEmitNatCmpExpr(e, ctx, stsExpr);
     }
     case 'append': {
       const elName = tyName(e.el);

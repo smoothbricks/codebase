@@ -310,7 +310,9 @@ def parse_items_law():
     expect(u32Src).toContain('const __trmc_buf_0: Grant[] = [];');
 
     // 2. Interprocedural return-bound propagation promotes scaled_budget in f64 mode to NoThrow<CheckFree<number>> with zero nat_add/nat_mul 2^48 checks:
-    expect(f64Src).toMatch(/export function scaled_budget\([^)]*\): NoThrow<CheckFree<Steady<number>>>/);
+    expect(f64Src).toMatch(
+      /export function scaled_budget\([^)]*\): NoThrow<CheckFree<Steady<number & BoundedInt<0, 84>>>>/,
+    );
     const f64ScaledBody = f64Src.split('export function scaled_budget(')[1]?.split('\n}\n')[0] ?? '';
     expect(f64ScaledBody).not.toContain('nat_add(');
     expect(f64ScaledBody).not.toContain('nat_mul(');
