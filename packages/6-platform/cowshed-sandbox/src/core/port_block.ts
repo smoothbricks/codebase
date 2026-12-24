@@ -57,28 +57,29 @@ export function ctz32(x: Int32): NoThrow<CheckFree<Steady<Int32>>> {
  * `base` is aligned to `size`, and `base + size - 1 <= 65535`.
  */
 /** @checkfree */
-export function isPortBlock(base: number, size: number): NoThrow<CheckFree<Steady<boolean>>> {
-  if (!Number.isInteger(base) || !Number.isInteger(size)) {
-    return false;
-  }
+function checkPortBlockRaw(base: number, size: number): NoThrow<CheckFree<Steady<boolean>>> {
   const b: Int32 = base | 0;
   const s: Int32 = size | 0;
-  if (b < 0 || b > 65535 || s < 2 || s > 65536) {
+  if (b !== base || s !== size || b < 0 || b > 65535 || s < 2 || s > 65536) {
     return false;
   }
   if ((s & (s - 1)) !== 0) {
     return false;
   }
-  if (b % s !== 0) {
+  if ((b & (s - 1)) !== 0) {
     return false;
   }
   return ((b + s - 1) | 0) <= 65535;
 }
 
-/** A macOS workspace port block additionally lies inside `MACOS_PORT_MIN..=MACOS_PORT_MAX`. */
 /** @checkfree */
-export function isMacosPortBlock(base: number, size: number): NoThrow<CheckFree<Steady<boolean>>> {
-  if (!isPortBlock(base, size)) {
+export function isPortBlock(base: number, size: number): NoThrow<CheckFree<Steady<boolean>>> {
+  return checkPortBlockRaw(base, size);
+}
+
+/** @checkfree */
+function checkMacosPortBlockRaw(base: number, size: number): NoThrow<CheckFree<Steady<boolean>>> {
+  if (!checkPortBlockRaw(base, size)) {
     return false;
   }
   const b: Int32 = base | 0;
@@ -86,55 +87,76 @@ export function isMacosPortBlock(base: number, size: number): NoThrow<CheckFree<
   return b >= MACOS_PORT_MIN && ((b + s - 1) | 0) <= MACOS_PORT_MAX;
 }
 
+/** A macOS workspace port block additionally lies inside `MACOS_PORT_MIN..=MACOS_PORT_MAX`. */
+/** @checkfree */
+export function isMacosPortBlock(base: number, size: number): NoThrow<CheckFree<Steady<boolean>>> {
+  return checkMacosPortBlockRaw(base, size);
+}
+
 /** @checkfree */
 export function createPortBlock(
   base: number,
   size: number,
 ): NoThrow<CheckFree<Result<PortBlock, InvalidPortBlockError>>> {
-  if (!isPortBlock(base, size)) {
+  if (!checkPortBlockRaw(base, size)) {
     return err({
       code: 'InvalidPortBlock',
       base: base | 0,
       size: size | 0,
-      message: `invalid port block at ${String(base)} with size ${String(size)}; a block is a power-of-two number of ports, at least 2, with its base aligned to its size`,
+      message: `invalid port block at ${base | 0} with size ${size | 0}; a block is a power-of-two number of ports, at least 2, with its base aligned to its size`,
     });
   }
   return ok({ base: base | 0, size: size | 0 });
 }
 
 /** @checkfree */
-export function portBlockLast(block: PortBlock): CheckFree<Steady<Int32>> {
+export function portBlockLast(block: PortBlock): NoThrow<CheckFree<Steady<Int32>>> {
   return (block.base + block.size - 1) | 0;
 }
 
 /** @checkfree */
-export function portBlockOverlaps(left: PortBlock, right: PortBlock): CheckFree<Steady<boolean>> {
-  return left.base <= portBlockLast(right) && right.base <= portBlockLast(left);
+export function portBlockOverlaps(left: PortBlock, right: PortBlock): NoThrow<CheckFree<Steady<boolean>>> {
+  const rightLast: Int32 = (right.base + right.size - 1) | 0;
+  const leftLast: Int32 = (left.base + left.size - 1) | 0;
+  return left.base <= rightLast && right.base <= leftLast;
 }
 
 /** @checkfree */
-export function portAllocationStart(allocation: PortAllocation): NoThrow<CheckFree<Steady<Int32>>> {
+function allocStartRaw(allocation: PortAllocation): NoThrow<CheckFree<Steady<Int32>>> {
   return allocation === 'host' ? MACOS_PORT_MIN : MACOS_FIXTURE_PORT_MIN;
 }
 
 /** @checkfree */
-export function portAllocationEnd(allocation: PortAllocation): NoThrow<CheckFree<Steady<Int32>>> {
+function allocEndRaw(allocation: PortAllocation): NoThrow<CheckFree<Steady<Int32>>> {
   return allocation === 'host' ? (MACOS_FIXTURE_PORT_MIN - 1) | 0 : MACOS_PORT_MAX;
 }
 
 /** @checkfree */
-export function portAllocationContains(allocation: PortAllocation, block: PortBlock): CheckFree<Steady<boolean>> {
-  if (!isMacosPortBlock(block.base, block.size)) {
+export function portAllocationStart(allocation: PortAllocation): NoThrow<CheckFree<Steady<Int32>>> {
+  return allocStartRaw(allocation);
+}
+
+/** @checkfree */
+export function portAllocationEnd(allocation: PortAllocation): NoThrow<CheckFree<Steady<Int32>>> {
+  return allocEndRaw(allocation);
+}
+
+/** @checkfree */
+export function portAllocationContains(
+  allocation: PortAllocation,
+  block: PortBlock,
+): NoThrow<CheckFree<Steady<boolean>>> {
+  if (!checkMacosPortBlockRaw(block.base, block.size)) {
     return false;
   }
-  const start: Int32 = portAllocationStart(allocation);
-  const end: Int32 = portAllocationEnd(allocation);
-  return block.base >= start && portBlockLast(block) <= end;
+  const start: Int32 = allocStartRaw(allocation);
+  const end: Int32 = allocEndRaw(allocation);
+  return block.base >= start && ((block.base + block.size - 1) | 0) <= end;
 }
 
 /** @checkfree */
 export function portBlockPorts(block: PortBlock): CheckFree<Result<readonly number[], InvalidPortBlockError>> {
-  if (!isPortBlock(block.base, block.size)) {
+  if (!checkPortBlockRaw(block.base, block.size)) {
     return err({
       code: 'InvalidPortBlock',
       base: block.base | 0,
@@ -143,7 +165,7 @@ export function portBlockPorts(block: PortBlock): CheckFree<Result<readonly numb
     });
   }
   const out: number[] = [];
-  const end: Int32 = portBlockLast(block);
+  const end: Int32 = (block.base + block.size - 1) | 0;
   for (let p: Int32 = block.base | 0; p <= end; p = (p + 1) | 0) {
     out.push(p);
   }
@@ -159,10 +181,10 @@ export function macosPortBlockCandidates(
   allocation: PortAllocation,
   size: number = NEW_PORT_BLOCK_SIZE,
 ): CheckFree<readonly PortBlock[]> {
-  const start: Int32 = portAllocationStart(allocation);
-  const end: Int32 = portAllocationEnd(allocation);
+  const start: Int32 = allocStartRaw(allocation);
+  const end: Int32 = allocEndRaw(allocation);
   const s: Int32 = size | 0;
-  if (!portAllocationContains(allocation, { base: start, size: s })) {
+  if (!checkMacosPortBlockRaw(start, s) || start < start || ((start + s - 1) | 0) > end) {
     return [];
   }
   const out: PortBlock[] = [];

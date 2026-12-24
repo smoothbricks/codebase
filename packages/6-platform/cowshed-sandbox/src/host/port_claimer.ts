@@ -11,7 +11,6 @@ import {
   type PortAllocation,
   type PortBlock,
   PortBlockBitset,
-  portBlockLast,
 } from '../core/port_block.js';
 import { err, ok, type Result } from '../core/result.js';
 
@@ -119,7 +118,8 @@ export async function claimKernelPortBlock(
     }
 
     const block = candidates[slot];
-    const endPort = portBlockLast(block);
+    if (block === undefined) continue;
+    const endPort: number = (block.base + block.size - 1) | 0;
     const bound: Server[] = [];
     let busy = false;
     let fatalError: PortClaimError | null = null;

@@ -22,7 +22,6 @@ import {
   type SandboxError,
   type SandboxProfileRole,
 } from '../policy.js';
-import { portBlockLast } from '../port_block.js';
 import { err, ok, type Result } from '../result.js';
 import {
   GIT_DEVELOPER_DIR,
@@ -163,7 +162,7 @@ export function renderSeatbeltPolicy(
     for (let i: Int32 = 0; i < (blocks.length | 0); i = (i + 1) | 0) {
       const block = blocks[i];
       if (block === undefined) continue;
-      const end: Int32 = portBlockLast(block);
+      const end: Int32 = (block.base + block.size - 1) | 0;
       for (let port: Int32 = block.base | 0; port <= end; port = (port + 1) | 0) {
         pushLine(profile, `(allow network-outbound (remote tcp "localhost:${String(port)}"))`);
       }
