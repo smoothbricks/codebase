@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from 'bun:test';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { constants as osConstants, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { managedAssetsRoot } from '@smoothbricks/nx-plugin/managed-assets';
@@ -185,9 +185,6 @@ describe('tooling/direnv/file-lock.ts', () => {
     const dir = makeTempDir('file-lock-cli-');
     const lockPath = join(dir, 'cli.flock');
     const logPath = join(dir, 'order.log');
-    const readyPath = join(dir, 'holder.ready');
-    const releasePath = join(dir, 'holder.release');
-
     const holder = Bun.spawn(
       [
         process.execPath,
@@ -196,25 +193,19 @@ describe('tooling/direnv/file-lock.ts', () => {
         '--',
         process.execPath,
         '-e',
-        `const { appendFileSync, existsSync, writeFileSync } = require('node:fs');
-         const cell = new Int32Array(new SharedArrayBuffer(4));
+        `const { appendFileSync, readFileSync } = require('node:fs');
          appendFileSync(process.argv[1], 'holder-start\\n');
-         writeFileSync(process.argv[2], 'ready\\n');
-         while (!existsSync(process.argv[3])) Atomics.wait(cell, 0, 0, 5);
+         process.stdout.write('READY\\n');
+         readFileSync(0);
          appendFileSync(process.argv[1], 'holder-end\\n');`,
         logPath,
-        readyPath,
-        releasePath,
       ],
-      { stdout: 'pipe', stderr: 'pipe' },
+      { stdin: 'pipe', stdout: 'pipe', stderr: 'pipe' },
     );
 
     try {
-      const deadline = Date.now() + 5_000;
-      while (!existsSync(readyPath)) {
-        if (Date.now() > deadline) throw new Error('timed out waiting for CLI holder readiness');
-        await Bun.sleep(5);
-      }
+      const readyLine = await readUntilNewline(holder.stdout);
+      expect(readyLine.trim()).toBe('READY');
 
       const waiter = Bun.spawn(
         [
@@ -236,7 +227,7 @@ describe('tooling/direnv/file-lock.ts', () => {
       const waitMsg = await readUntilNewline(waiter.stderr);
       expect(waitMsg.trim()).toBe('WAITING_FOR_LOCK');
 
-      writeFileSync(releasePath, 'go\n');
+      holder.stdin.end();
       expect(await holder.exited).toBe(0);
       expect(await waiter.exited).toBe(0);
 
