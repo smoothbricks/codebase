@@ -7,6 +7,11 @@ use cowshed_cli::run::{Ending, prepare, run_interruptible};
 const INTERRUPTED_SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 
 fn main() {
+    // Host-scheduled LLD wrapper (`cowshed-lld` symlink or `cowshed __lld`): negotiates real
+    // physical cores + memory with the host `mbx` pool before exec'ing `clang` + `ld.lld`.
+    if let Some(code) = cowshed_core::lld::dispatch() {
+        std::process::exit(code);
+    }
     // A bound command's gate (05_gateway.md "Land turns") becomes its command by exec with the
     // environment and descriptors its holder gave it: answered before anything else touches them.
     if let Some(code) = cowshed_core::land_turn::dispatch_gate() {

@@ -175,6 +175,24 @@
               -Qunused-arguments \
               "$@"
           else
+            cowshed_lld=""
+            if command -v cowshed-lld >/dev/null 2>&1; then
+              cowshed_lld="$(command -v cowshed-lld)"
+            elif [ -x "''${HOME:-}/.local/share/cowshed/bin/cowshed-lld" ]; then
+              cowshed_lld="''${HOME}/.local/share/cowshed/bin/cowshed-lld"
+            fi
+            if [ -n "$cowshed_lld" ]; then
+              exec "$cowshed_lld" --cc ${clang} --ld ${lld} -- \
+                --target="${targetPrefix}''${deploy}" \
+                -isysroot "$sdk" \
+                -L"$sdk/usr/lib" \
+                -F"$sdk/System/Library/Frameworks" \
+                -Wl,-arch,${arch} \
+                -Wl,-platform_version,macos,"$platform_min",${sdkVersions."26".version} \
+                -Wl,-adhoc_codesign \
+                -Qunused-arguments \
+                "$@"
+            fi
             exec ${clang} \
               --target="${targetPrefix}''${deploy}" \
               -isysroot "$sdk" \

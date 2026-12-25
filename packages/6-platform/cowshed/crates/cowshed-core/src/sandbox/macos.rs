@@ -345,9 +345,10 @@ pub(super) fn render(
                     reason: "the installed cowshed must resolve to one regular executable",
                 });
             }
-            // Only the installed copy is readable. Lookup of the stable name and its ancestors
-            // needs metadata, never directory contents.
-            for name in [&stable, &installed] {
+            // Only the installed copy is readable. Lookup of the stable name, its multi-call
+            // `cowshed-lld` link, and their ancestors needs metadata, never directory contents.
+            let lld_link = directory.join(crate::lld::BINARY_NAME);
+            for name in [&stable, &lld_link, &installed] {
                 for ancestor in name.ancestors() {
                     push_literal_rule(&mut profile, "allow file-read-metadata", ancestor)?;
                 }

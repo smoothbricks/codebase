@@ -3002,6 +3002,18 @@ runners in turn, which waited 261, 473, 664 and 887 s for it, and the run took 2
   `go test` start their own workers and read no make jobserver at all. Such a runner therefore runs under
   `bounded-exec`, whose runner kinds rewrite its own flag from the count: the plugin's inferred `mutation` target runs
   `cargo mutants` there, and a repository's declared Stryker, Vitest and `go test` targets do the same.
+- **Native and ThinLTO links (`cowshed-lld`).** `cowshed setup` installs `cowshed-lld` as a multi-call symlink beside
+  `cowshed` (admitted by the sandbox for both the CLI and library consumers). Any linker wrapper (`devenv.smoo.nix`
+  cross compilers, `stsc-rust-link`, or direct `go test` / `cargo` invocations that bypass a task runner) invokes
+  `cowshed-lld --cc <cc> [--ld <lld>] -- <args>`. Compile-only calls (`-c`, `-E`, `-S`, `--version`) exec the compiler
+  directly. Link calls request the host's real physical core count (never hyperthreads, no hardcoded cap) and memory
+  (`2GiB` for ThinLTO, `512MiB` for plain links) from the single Bend2-proven `mbx` pool via `mbx reserve`, inheriting
+  `MBX_SCHEDULER_PRIORITY` (defaulting to `low` outside `cowshed exec`) and the canonical build-cache `MBX_CACHE_DIR`.
+  Once admitted, `cowshed-lld` sizes `-Wl,--threads=<granted>` and `-Wl,--thinlto-jobs=<granted>` to `MBX_RESERVE_CPUS`
+  and enables a shared ThinLTO cache under `<MBX_CACHE_DIR>/thinlto/<llvm-major>-<target-triple>` so `rustc` and
+  `clang`/`stsc` bitcode formats never collide. When an outer reservation already holds the pool
+  (`MBX_SCHED_DISABLE=1`), concurrent ThinLTO sub-links take a per-hold exclusive `flock` so they run one at a time on
+  the hold's granted physical cores instead of OOM-thrashing.
 
 ### Gates and lands
 

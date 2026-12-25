@@ -1240,6 +1240,7 @@ fn stop_service(namespace: HostNamespace, purge: bool) -> Result<RemovalOutcome>
     remove_launch_agent(&target)?;
     if purge {
         remove_path_entries(executable.path())?;
+        let _ = fs::remove_file(executable.directory().join(cowshed_core::lld::BINARY_NAME));
         let companion =
             HostStableExecutable::new(&home, "nx-cache-server").map_err(launchd_error)?;
         let helper = HostStableExecutable::new(&home, HELPER_NAME).map_err(launchd_error)?;
@@ -2639,7 +2640,52 @@ where
     let executable = HostStableExecutable::new(home, COWSHED_BINARY_NAME).map_err(launchd_error)?;
     remove_planted_cargo_link(executor, &executable)?;
     install_stored_executable(executor, &executable, &executable_digest(source)?, source)?;
+    ensure_lld_symlink(&executable)?;
     Ok(executable)
+}
+
+/// Maintain the multi-call `cowshed-lld` symlink beside the installed `cowshed` binary so both
+/// `cowshed exec` workspaces and `cowshed-core` library consumers
+/// reach it automatically on `PATH` and inside sandboxes.
+fn ensure_lld_symlink(executable: &HostStableExecutable) -> Result<()> {
+    let link = executable.directory().join(cowshed_core::lld::BINARY_NAME);
+    let target = Path::new(COWSHED_BINARY_NAME);
+    if fs::read_link(&link).ok().as_deref() == Some(target) {
+        return Ok(());
+    }
+    if fs::symlink_metadata(&link).is_ok() {
+        let _ = fs::remove_file(&link);
+    }
+    crate::launchd::replace_symlink(target, &link).map_err(launchd_error)
+}
+
+/// Mirror `cowshed-lld` beside the user's `PATH` entry for `cowshed` (e.g. `~/.local/bin/cowshed-lld`)
+/// when that directory is writable and does not already hold a non-symlink file.
+fn ensure_path_lld_symlink(
+    path_entry: &crate::path_entry::PathEntryOutcome,
+    stable_cowshed: &Path,
+) {
+    let entry_path = match path_entry {
+        crate::path_entry::PathEntryOutcome::AlreadyInstalled { entry }
+        | crate::path_entry::PathEntryOutcome::Repointed { entry, .. } => entry,
+        _ => return,
+    };
+    let Some(entry_dir) = entry_path.parent() else {
+        return;
+    };
+    let Some(stable_dir) = stable_cowshed.parent() else {
+        return;
+    };
+    let target = stable_dir.join(cowshed_core::lld::BINARY_NAME);
+    let sibling = entry_dir.join(cowshed_core::lld::BINARY_NAME);
+    if fs::read_link(&sibling).ok().as_deref() == Some(target.as_path()) {
+        return;
+    }
+    match fs::symlink_metadata(&sibling) {
+        Ok(meta) if !meta.file_type().is_symlink() => return,
+        _ => {}
+    }
+    let _ = crate::launchd::replace_symlink(&target, &sibling);
 }
 
 /// Install the stored copy of `source` and point the stable name at it: `NoChange` when the stable
@@ -3632,12 +3678,15 @@ where
         // the Nx cache server.
         install_helper(executor, home, &candidate.source)?;
     }
+    ensure_lld_symlink(&executable)?;
     let from_installed_copy = executable.holds_copy(&candidate.source);
+    let path_entry = crate::path_entry::point_at(path, executable.path());
+    ensure_path_lld_symlink(&path_entry, executable.path());
     Ok(CliInstall::Installed {
         stable: executable.path().to_path_buf(),
         replaced,
         from_installed_copy,
-        path_entry: crate::path_entry::point_at(path, executable.path()),
+        path_entry,
     })
 }
 

@@ -306,13 +306,19 @@ fn compile(
         rules.admit(Path::new(root), Scope::Subtree, Access::Read, &every_deny)?;
     }
     if !git {
-        // The stable name; the rule ties to the installed copy it resolves to at launch.
+        // The stable name and its multi-call `cowshed-lld` link; each rule ties to the installed
+        // copy it resolves to at launch (also granted to `cowshed-core` library consumers).
+        let bin_dir = crate::host_dirs::installed_binary_directory(&config.home);
         rules.admit(
-            &crate::host_dirs::installed_binary_directory(&config.home).join("cowshed"),
+            &bin_dir.join("cowshed"),
             Scope::Literal,
             Access::Read,
             &every_deny,
         )?;
+        let lld_link = bin_dir.join(crate::lld::BINARY_NAME);
+        if lld_link.exists() {
+            rules.admit(&lld_link, Scope::Literal, Access::Read, &every_deny)?;
+        }
     }
     for grant in &policy.read_grants {
         rules.admit(grant, Scope::Subtree, Access::Read, &every_deny)?;
