@@ -18,15 +18,14 @@ import { constants as osConstants } from 'node:os';
 import path from 'node:path';
 import { getSystemErrorName } from 'node:util';
 
-declare const fileLockTargetBrand: unique symbol;
-export type FileLockTarget = string & { readonly [fileLockTargetBrand]: 'direnv.FileLockTarget' };
+export type FileLockTarget = string;
 
 export function asFileLockTarget(raw: string): FileLockTarget {
   const trimmed = raw.trim();
   if (trimmed.length === 0) {
     throw new Error('file-lock: lock target must be non-empty');
   }
-  return path.resolve(trimmed) as FileLockTarget;
+  return path.resolve(trimmed);
 }
 
 export interface FileLockOptions {
@@ -163,7 +162,11 @@ if (import.meta.main) {
     console.error('usage: file-lock.ts <lock-path> [--wait-message <msg>] -- <cmd> [args...]');
     process.exit(2);
   }
-  const target = asFileLockTarget(argv[0]!);
+  const rawTarget = argv[0];
+  if (rawTarget === undefined) {
+    process.exit(2);
+  }
+  const target = asFileLockTarget(rawTarget);
   let waitMessage: string | undefined;
   for (let i = 1; i < sep; i += 1) {
     if (argv[i] === '--wait-message' && i + 1 < sep) {
@@ -174,7 +177,10 @@ if (import.meta.main) {
       process.exit(2);
     }
   }
-  const cmd = argv[sep + 1]!;
+  const cmd = argv[sep + 1];
+  if (cmd === undefined) {
+    process.exit(2);
+  }
   const args = argv.slice(sep + 2);
   const result = withFileLock(
     target,
