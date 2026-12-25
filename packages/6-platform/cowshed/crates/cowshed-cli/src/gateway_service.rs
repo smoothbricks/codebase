@@ -1144,10 +1144,14 @@ pub(crate) fn installed_files(executable: &HostStableExecutable) -> Result<Vec<P
     }
     // The gateway host before the stable name it runs: launchd starts the host, so nothing it
     // could start is left once the host is gone.
-    if executable.name() == COWSHED_BINARY_NAME
-        && inspect_existing(&executable.gateway_host())?.is_some()
-    {
-        present.push(executable.gateway_host());
+    if executable.name() == COWSHED_BINARY_NAME {
+        let lld_link = executable.directory().join(cowshed_core::lld::BINARY_NAME);
+        if inspect_existing(&lld_link)?.is_some() {
+            present.push(lld_link);
+        }
+        if inspect_existing(&executable.gateway_host())?.is_some() {
+            present.push(executable.gateway_host());
+        }
     }
     if inspect_existing(executable.path())?.is_some() {
         present.push(executable.path().to_path_buf());
