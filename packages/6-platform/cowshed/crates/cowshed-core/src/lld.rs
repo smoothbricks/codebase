@@ -947,30 +947,37 @@ mod tests {
         fs::write(&fake_ld, "#!/bin/sh\nexit 0\n").unwrap();
         fs::set_permissions(&fake_ld, fs::Permissions::from_mode(0o755)).unwrap();
 
-        let status = Command::new(&fake_mbx)
-            .args([
-                "reserve",
-                "--cpus",
-                &physical_cpu_count().to_string(),
-                "--memory",
-                DEFAULT_THINLTO_MEMORY,
-                "--priority",
-                "low",
-                "--name",
-                "lld:thinlto",
-                "--",
-            ])
-            .arg(&fake_cc)
-            .args([
-                format!("--ld-path={}", fake_ld.display()),
-                "-Wl,--threads=12".to_string(),
-                "-Wl,--thinlto-jobs=12".to_string(),
-                format!("-Wl,--thinlto-cache-dir={}", cache_dir.display()),
-                "libstsc_core.thinlto.a".to_string(),
-            ])
-            .status()
-            .unwrap();
-        assert!(status.success());
+        let mut cmd = Command::new(&fake_mbx);
+        cmd.args([
+            "reserve",
+            "--cpus",
+            &physical_cpu_count().to_string(),
+            "--memory",
+            DEFAULT_THINLTO_MEMORY,
+            "--priority",
+            "low",
+            "--name",
+            "lld:thinlto",
+            "--",
+        ])
+        .arg(&fake_cc)
+        .args([
+            format!("--ld-path={}", fake_ld.display()),
+            "-Wl,--threads=12".to_string(),
+            "-Wl,--thinlto-jobs=12".to_string(),
+            format!("-Wl,--thinlto-cache-dir={}", cache_dir.display()),
+            "libstsc_core.thinlto.a".to_string(),
+        ]);
+        let deadline = cowshed_os::deadline::start(
+            "cowshed-lld e2e",
+            cowshed_os::deadline::Bound::new(
+                cowshed_os::deadline::LatencyClass::Ffi,
+                std::time::Duration::from_secs(10),
+            ),
+        );
+        let output =
+            cowshed_os::deadline::output_within("cowshed-lld e2e", &mut cmd, &deadline).unwrap();
+        assert!(output.status.success());
         let mbx_args = fs::read_to_string(&mbx_log).unwrap();
         let expected_phys = physical_cpu_count().to_string();
         assert!(mbx_args.lines().any(|l| l == "reserve"));
