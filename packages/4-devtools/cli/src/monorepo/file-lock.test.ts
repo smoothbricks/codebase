@@ -16,7 +16,8 @@ function makeTempDir(prefix: string): string {
 
 afterEach(() => {
   while (tempDirs.length > 0) {
-    const dir = tempDirs.pop()!;
+    const dir = tempDirs.pop();
+    if (dir === undefined) break;
     try {
       chmodSync(dir, 0o755);
     } catch {
