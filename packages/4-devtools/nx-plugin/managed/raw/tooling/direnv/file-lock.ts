@@ -184,7 +184,7 @@ if (import.meta.main) {
   const args = argv.slice(sep + 2);
   const result = withFileLock(
     target,
-    waitMessage !== undefined ? { onWait: () => console.error(waitMessage) } : undefined,
+    waitMessage !== undefined ? { onWait: () => process.stderr.write(`${waitMessage}\n`) } : undefined,
     () => spawnSync(cmd, args, { stdio: 'inherit' }),
   );
   if (result.error !== undefined) {
