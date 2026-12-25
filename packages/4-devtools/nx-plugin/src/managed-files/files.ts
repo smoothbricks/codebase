@@ -152,6 +152,12 @@ const managedFiles: ManagedFileDescriptor[] = [
   },
   {
     kind: 'raw',
+    source: 'tooling/direnv/file-lock.ts',
+    target: 'tooling/direnv/file-lock.ts',
+    executable: true,
+  },
+  {
+    kind: 'raw',
     source: 'tooling/direnv/installed-bun-links.ts',
     target: 'tooling/direnv/installed-bun-links.ts',
   },

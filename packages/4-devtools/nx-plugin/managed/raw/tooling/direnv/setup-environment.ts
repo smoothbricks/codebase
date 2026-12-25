@@ -2,13 +2,11 @@
 import { dlopen, FFIType, read as ffiRead } from 'bun:ffi';
 import {
   chmodSync,
-  closeSync,
   cpSync,
   existsSync,
   lstatSync,
   mkdirSync,
   mkdtempSync,
-  openSync,
   readdirSync,
   readFileSync,
   readlinkSync,
@@ -40,6 +38,7 @@ import {
   planDeclaredLinks,
   reportDeveloperLinks,
 } from './developer-links.ts';
+import { asFileLockTarget, withFileLockAsync } from './file-lock.ts';
 import { type BunInstallIntegrityError, danglingStoreLinks, verifyInstalledBunLinks } from './installed-bun-links.ts';
 import {
   type DeferredSecret,
@@ -567,35 +566,16 @@ async function installLocalDependencies(pending: readonly Installer[]): Promise<
  * and enters a read-only view of it (a read-only sandboxed job) as well.
  */
 async function withInstallLock<T>(run: () => Promise<T>): Promise<T> {
-  const LOCK_EX = 2;
-  const LOCK_NB = 4;
-  const libc = dlopen(process.platform === 'darwin' ? '/usr/lib/libSystem.B.dylib' : 'libc.so.6', {
-    flock: { args: [FFIType.i32, FFIType.i32], returns: FFIType.i32 },
-  });
-  const lockPath = path.join(projectRoot, 'node_modules', '.smoo-install.lock');
-  const fd = openInstallLock(lockPath);
-  try {
-    if (libc.symbols.flock(fd, LOCK_EX | LOCK_NB) !== 0) {
-      console.error(`setup-environment: waiting for another shell entry's install in ${projectRoot}`);
-      while (libc.symbols.flock(fd, LOCK_EX | LOCK_NB) !== 0) {
-        await Bun.sleep(100);
-      }
-    }
-    return await run();
-  } finally {
-    closeSync(fd);
-    libc.close();
-  }
-}
-
-function openInstallLock(lockPath: string): number {
-  try {
-    return openSync(lockPath, 'r');
-  } catch (error) {
-    if (!(error instanceof Error && 'code' in error && error.code === 'ENOENT')) throw error;
-  }
-  mkdirSync(path.dirname(lockPath), { recursive: true });
-  return openSync(lockPath, 'a');
+  const lockPath = asFileLockTarget(path.join(projectRoot, 'node_modules', '.smoo-install.lock'));
+  return withFileLockAsync(
+    lockPath,
+    {
+      onWait: () => {
+        console.error(`setup-environment: waiting for another shell entry's install in ${projectRoot}`);
+      },
+    },
+    run,
+  );
 }
 
 /** Explicit, locked missing-payload restoration; normal shell entry never scans payload. */

@@ -819,6 +819,7 @@ describe('snapshot declarations', () => {
       'cargo-fetch-bound.ts',
       'cargo-fetch-run.ts',
       'developer-links.ts',
+      'file-lock.ts',
       'installed-bun-links.ts',
       'linked-snapshots.ts',
       'secret-references.ts',

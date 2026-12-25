@@ -145,6 +145,7 @@ import type {
   KeepDeveloperLinksOptions,
   LinkGitSourcesOptions,
 } from '@smoothbricks/nx-plugin/managed-assets';
+import { asFileLockTarget, withFileLock } from './file-lock.ts';
 import {
   asJsonObject,
   assertExportsPublished,
@@ -2208,42 +2209,6 @@ function ensureConsumerSnapshotStore(root: string): string {
   );
 }
 
-function withDirectoryLock<T>(lockDir: string, action: () => T): T {
-  mkdirSync(path.dirname(lockDir), { recursive: true });
-  const pidFile = path.join(lockDir, 'pid');
-  const waitCell = new Int32Array(new SharedArrayBuffer(4));
-  for (;;) {
-    try {
-      mkdirSync(lockDir);
-      writeFileSync(pidFile, `${process.pid}\n`);
-      break;
-    } catch (error) {
-      if (!(error instanceof Error && 'code' in error && error.code === 'EEXIST')) throw error;
-      try {
-        const holder = Number.parseInt(readFileSync(pidFile, 'utf8').trim(), 10);
-        if (Number.isInteger(holder) && holder > 0) {
-          try {
-            process.kill(holder, 0);
-          } catch (killError) {
-            if (killError instanceof Error && 'code' in killError && killError.code === 'ESRCH') {
-              rmSync(lockDir, { recursive: true, force: true });
-              continue;
-            }
-          }
-        }
-      } catch {
-        // Holder is still writing pid or already releasing; wait briefly and retry.
-      }
-      Atomics.wait(waitCell, 0, 0, 50);
-    }
-  }
-  try {
-    return action();
-  } finally {
-    rmSync(lockDir, { recursive: true, force: true });
-  }
-}
-
 function verifyGitSourceCensusItem(directory: string, itemVal: JsonValue): boolean {
   const item = jsonObjectFields(itemVal);
   if (item === undefined) return false;
@@ -2720,9 +2685,9 @@ function ensureGitSourceRepoSlice(
 
   const cacheRoot = resolveGitSourcesCacheRoot();
   const repoKey = `${sha256HexOf(gitSource.remote).slice(0, 16)}-${gitSource.rev.slice(0, 12)}`;
-  const lockDir = path.join(cacheRoot, 'locks', `${repoKey}.lock`);
+  const lockFile = asFileLockTarget(path.join(cacheRoot, 'locks', `${repoKey}.flock`));
 
-  return withDirectoryLock(lockDir, () => {
+  return withFileLock(lockFile, undefined, () => {
     if (verifyGitSourceSlice(sealed, sliceId)) {
       return { id: sliceId, root: sealed };
     }

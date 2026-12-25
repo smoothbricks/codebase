@@ -250,6 +250,11 @@
       "import": "./managed/raw/tooling/direnv/developer-links.ts",
       "default": "./managed/raw/tooling/direnv/developer-links.ts"
     },
+    "./managed/direnv/file-lock": {
+      "types": "./managed/raw/tooling/direnv/file-lock.ts",
+      "import": "./managed/raw/tooling/direnv/file-lock.ts",
+      "default": "./managed/raw/tooling/direnv/file-lock.ts"
+    },
     "./managed/direnv/installed-bun-links": {
       "types": "./managed/raw/tooling/direnv/installed-bun-links.ts",
       "import": "./managed/raw/tooling/direnv/installed-bun-links.ts",

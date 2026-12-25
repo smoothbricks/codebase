@@ -1,0 +1,1 @@
+../../packages/4-devtools/nx-plugin/managed/raw/tooling/direnv/file-lock.ts
