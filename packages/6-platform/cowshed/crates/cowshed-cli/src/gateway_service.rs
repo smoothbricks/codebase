@@ -2666,30 +2666,47 @@ fn ensure_lld_symlink(executable: &HostStableExecutable) -> Result<()> {
 /// Mirror `cowshed-lld` beside the user's `PATH` entry for `cowshed` (e.g. `~/.local/bin/cowshed-lld`)
 /// when that directory is writable and does not already hold a non-symlink file.
 fn ensure_path_lld_symlink(
+    home: &Path,
     path_entry: &crate::path_entry::PathEntryOutcome,
     stable_cowshed: &Path,
 ) {
-    let entry_path = match path_entry {
-        crate::path_entry::PathEntryOutcome::AlreadyInstalled { entry }
-        | crate::path_entry::PathEntryOutcome::Repointed { entry, .. } => entry,
-        _ => return,
-    };
-    let Some(entry_dir) = entry_path.parent() else {
-        return;
-    };
     let Some(stable_dir) = stable_cowshed.parent() else {
         return;
     };
     let target = stable_dir.join(cowshed_core::lld::BINARY_NAME);
-    let sibling = entry_dir.join(cowshed_core::lld::BINARY_NAME);
-    if fs::read_link(&sibling).ok().as_deref() == Some(target.as_path()) {
-        return;
-    }
-    match fs::symlink_metadata(&sibling) {
-        Ok(meta) if !meta.file_type().is_symlink() => return,
+    let mut candidate_dirs: Vec<PathBuf> = Vec::new();
+    match path_entry {
+        crate::path_entry::PathEntryOutcome::AlreadyInstalled { entry }
+        | crate::path_entry::PathEntryOutcome::Repointed { entry, .. } => {
+            if let Some(dir) = entry.parent() {
+                candidate_dirs.push(dir.to_path_buf());
+            }
+        }
         _ => {}
     }
-    let _ = crate::launchd::replace_symlink(&target, &sibling);
+    let local_bin = home.join(".local/bin");
+    if local_bin.join(COWSHED_BINARY_NAME).exists()
+        && !candidate_dirs.iter().any(|d| d == &local_bin)
+    {
+        candidate_dirs.push(local_bin);
+    }
+    for entry_dir in candidate_dirs {
+        if entry_dir == stable_dir {
+            continue;
+        }
+        let sibling = entry_dir.join(cowshed_core::lld::BINARY_NAME);
+        if sibling == target {
+            continue;
+        }
+        if fs::read_link(&sibling).ok().as_deref() == Some(target.as_path()) {
+            continue;
+        }
+        match fs::symlink_metadata(&sibling) {
+            Ok(meta) if !meta.file_type().is_symlink() => continue,
+            _ => {}
+        }
+        let _ = crate::launchd::replace_symlink(&target, &sibling);
+    }
 }
 
 /// Install the stored copy of `source` and point the stable name at it: `NoChange` when the stable
@@ -3685,7 +3702,7 @@ where
     ensure_lld_symlink(&executable)?;
     let from_installed_copy = executable.holds_copy(&candidate.source);
     let path_entry = crate::path_entry::point_at(path, executable.path());
-    ensure_path_lld_symlink(&path_entry, executable.path());
+    ensure_path_lld_symlink(home, &path_entry, executable.path());
     Ok(CliInstall::Installed {
         stable: executable.path().to_path_buf(),
         replaced,
