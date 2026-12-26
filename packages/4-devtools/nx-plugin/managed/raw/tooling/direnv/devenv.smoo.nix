@@ -35,7 +35,7 @@
   # as TTSC_TSGO_BINARY and compiles its plugin hosts against the same source
   # via TTSC_TSGO_SOURCE.
   #
-  # The revision is vizanto/TypeScript feat/batch-gc-on-v7.1.2 (2a496d11ff),
+  # The revision is vizanto/TypeScript feat/batch-gc-on-v7.1.2 (e49c9797c9),
   # matching TypeScript 7.1.2 so typecheck, emit, and ttsc plugin hosts all
   # compile against the exact same compiler source.
   # The source also provides `internal/batch`, the collector pacing of a batch
@@ -48,13 +48,13 @@
   # module build.
   typecheckTsc = goPkgs.buildGo127Module {
     pname = "tsc";
-    version = "7.1.2-2a496d11";
+    version = "7.1.2-e49c9797";
     src = pkgs.fetchFromGitHub {
       owner = "vizanto";
       repo = "TypeScript";
-      rev = "2a496d11ff3ae758853cb50aabd1381797bc5647";
+      rev = "e49c9797c9a3a860571c8b9c5609a070c82ffe0d";
       sparseCheckout = ["tsc/cmd" "tsc/internal"];
-      hash = "sha256-vOKdtJs7FEJoqNP+FX9DSC/EokXf6atzQtMucIHUhJU=";
+      hash = "sha256-AGLMbPIr0fhuLOguWWZFMjhERzUsVRXb+09GKmfHNCA=";
     };
     modRoot = "tsc";
     subPackages = ["cmd/tsc"];
