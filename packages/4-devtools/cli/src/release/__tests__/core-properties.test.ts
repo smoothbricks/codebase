@@ -83,7 +83,12 @@ describe('release core properties', () => {
   it('builds exactly npm-missing release packages and never builds GitHub-only repairs', () => {
     fc.assert(
       fc.property(packageSubset(), packageSubset(), (npmMissingPackages, githubMissingPackages) => {
-        const plan = planPublishActions({ releasePackages: packages, npmMissingPackages, githubMissingPackages });
+        const plan = planPublishActions({
+          releasePackages: packages,
+          npmMissingPackages,
+          githubMissingPackages,
+          needs: new Map(),
+        });
 
         expect(plan.buildProjects).toEqual(npmMissingPackages.map((pkg) => pkg.projectName));
         expect(plan.publishPackages.map((action) => action.pkg.name)).toEqual(
