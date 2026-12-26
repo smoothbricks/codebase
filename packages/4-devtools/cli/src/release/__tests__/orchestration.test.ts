@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'bun:test';
+import type { DownloadState } from '../await-download.js';
 import { type ReleasePackageInfo, releaseTag, type ReleaseTarget } from '../core.js';
 import {
   bumpStableReleaseToNext,
@@ -411,6 +412,92 @@ describe('release orchestration', () => {
   });
 });
 
+describe('publishing packages that need each other', () => {
+  const MINUTE = 60_000;
+  const cli = releasePackage('cli');
+  const spa = releasePackage('spa');
+  const ui = releasePackage('ui');
+  const release = [cli, spa, ui];
+  const needs = { cli: ['spa'], spa: ['ui'] };
+
+  it('publishes a package only after everything it needs can be downloaded', async () => {
+    const shell = new RecordingRepairShell({
+      npmMissing: ['cli', 'spa', 'ui'],
+      needs,
+      downloadableAfterMs: { ui: 3 * MINUTE, spa: 13 * MINUTE },
+    });
+
+    const summary = await completeReleaseAtHead(shell, release, false, false);
+
+    expect(shell.events).toEqual(['publish ui', 'ui downloadable', 'publish spa', 'spa downloadable', 'publish cli']);
+    expect(shell.clock).toBe(16 * MINUTE);
+    // One line when a wait starts, one for each full minute after it, one when it ends.
+    expect(shell.logs.filter((line) => line.includes('ui@1.0.0 '))).toEqual([
+      'spa@1.0.0: waiting for ui@1.0.0 to be downloadable (0s of at most 20m): not there yet',
+      'spa@1.0.0: waiting for ui@1.0.0 to be downloadable (60s of at most 20m): not there yet',
+      'spa@1.0.0: waiting for ui@1.0.0 to be downloadable (120s of at most 20m): not there yet',
+      'spa@1.0.0: ui@1.0.0 can be downloaded after 180s.',
+    ]);
+    expect(summary.published.map((pkg) => pkg.name)).toEqual(['ui', 'spa', 'cli']);
+  });
+
+  it('stops at the limit without publishing the dependent, and a second start finishes the release', async () => {
+    const shell = new RecordingRepairShell({
+      npmMissing: ['cli', 'spa', 'ui'],
+      needs,
+      downloadableAfterMs: { ui: 25 * MINUTE },
+    });
+
+    await expect(completeReleaseAtHead(shell, release, false, false)).rejects.toThrow(
+      'ui@1.0.0 still cannot be downloaded from npm after 20 minutes (not there yet). ' +
+        'Stopped before publishing spa@1.0.0: neither it nor any package after it was published. ' +
+        'Starting the Publish workflow again is safe: it skips what is already published and waits for ui@1.0.0 again.',
+    );
+    expect(shell.clock).toBe(20 * MINUTE);
+    expect(shell.publishes.map((publish) => publish.name)).toEqual(['ui']);
+    expect(shell.githubCreates).toEqual([]);
+
+    const summary = await completeReleaseAtHead(shell, release, false, false);
+
+    expect(shell.publishes.map((publish) => publish.name)).toEqual(['ui', 'spa', 'cli']);
+    expect(shell.events).toEqual(['publish ui', 'ui downloadable', 'publish spa', 'spa downloadable', 'publish cli']);
+    expect(shell.clock).toBe(25 * MINUTE);
+    expect(summary.alreadyPublished.map((pkg) => pkg.name)).toEqual(['ui']);
+    expect(summary.published.map((pkg) => pkg.name)).toEqual(['spa', 'cli']);
+  });
+
+  it('waits for nothing in a dry run and shows the publish order', async () => {
+    const shell = new RecordingRepairShell({ npmMissing: ['cli', 'spa', 'ui'], needs, downloadableAfterMs: {} });
+
+    await completeReleaseAtHead(shell, release, true, false);
+
+    expect(shell.events).toEqual(['publish ui', 'publish spa', 'publish cli']);
+    expect(shell.clock).toBe(0);
+  });
+
+  it('waits for nothing when a package is released alone', async () => {
+    const shell = new RecordingRepairShell({ npmMissing: ['cli'], needs });
+
+    await completeReleaseAtHead(shell, [cli], false, false);
+
+    expect(shell.events).toEqual(['publish cli']);
+  });
+
+  it('orders a repaired release the same way', async () => {
+    const shell = new RecordingRepairShell({ needs });
+
+    await repairPendingTargets(shell, [releaseTarget('older-release', release, release, [])], 'restore-ref', false, {
+      prebuiltRepairs: true,
+    });
+
+    expect(shell.events).toEqual(['publish ui', 'ui downloadable', 'publish spa', 'spa downloadable', 'publish cli']);
+  });
+});
+
+function releasePackage(name: string): ReleasePackageInfo {
+  return { name, projectName: name, path: `packages/${name}`, version: '1.0.0' };
+}
+
 function releaseTarget(
   sha: string,
   packages: ReleasePackageInfo[],
@@ -437,9 +524,19 @@ class RecordingRepairShell implements ReleaseRepairShell<ReleasePackageInfo> {
   private readonly prebuilt: boolean;
   private readonly missingPrebuilt: Set<string>;
   readonly prepares: string[] = [];
+  /** Publishes and answered downloads, in the order they happened. */
+  readonly events: string[] = [];
+  readonly logs: string[] = [];
+  clock = 0;
+  private readonly needs: ReadonlyMap<string, readonly string[]>;
+  private readonly downloadableAfterMs: Readonly<Record<string, number>>;
+  private readonly publishedAt = new Map<string, number>();
 
   constructor(
     options: {
+      needs?: Record<string, string[]>;
+      /** How long after its publish npm serves a package; at once when absent. */
+      downloadableAfterMs?: Record<string, number>;
       npmMissing?: string[];
       githubMissing?: string[];
       prebuilt?: boolean;
@@ -450,6 +547,8 @@ class RecordingRepairShell implements ReleaseRepairShell<ReleasePackageInfo> {
     this.githubMissing = new Set(options.githubMissing ?? []);
     this.prebuilt = options.prebuilt === true;
     this.missingPrebuilt = new Set(options.missingPrebuilt ?? []);
+    this.needs = new Map(Object.entries(options.needs ?? {}));
+    this.downloadableAfterMs = options.downloadableAfterMs ?? {};
   }
 
   async prepareRepairTarget(target: ReleaseTarget<ReleasePackageInfo>): Promise<void> {
@@ -490,6 +589,36 @@ class RecordingRepairShell implements ReleaseRepairShell<ReleasePackageInfo> {
 
   async publishPackage(pkg: ReleasePackageInfo, distTag: string, dryRun: boolean): Promise<void> {
     this.publishes.push({ name: pkg.name, distTag, dryRun });
+    this.events.push(`publish ${pkg.name}`);
+    if (!dryRun) {
+      this.npmMissing.delete(pkg.name);
+      this.publishedAt.set(pkg.name, this.clock);
+    }
+  }
+
+  releaseNeeds(): ReadonlyMap<string, readonly string[]> {
+    return this.needs;
+  }
+
+  async downloadState(pkg: ReleasePackageInfo): Promise<DownloadState> {
+    const publishedAt = this.publishedAt.get(pkg.name) ?? 0;
+    if (this.clock < publishedAt + (this.downloadableAfterMs[pkg.name] ?? 0)) {
+      return { kind: 'unavailable', detail: 'not there yet' };
+    }
+    this.events.push(`${pkg.name} downloadable`);
+    return { kind: 'available' };
+  }
+
+  now(): number {
+    return this.clock;
+  }
+
+  async sleep(ms: number): Promise<void> {
+    this.clock += ms;
+  }
+
+  log(message: string): void {
+    this.logs.push(message);
   }
 
   async listGithubMissingPackages(packages: ReleasePackageInfo[]): Promise<ReleasePackageInfo[]> {
@@ -659,6 +788,8 @@ describe('deferRepairPackagesAwaitingIncomingFirstReleases', () => {
     expect(result.target).not.toBeNull();
     expect(packageNames(result.target?.npmPackages ?? [])).toEqual(['@scope/time']);
     expect(packageNames(result.target?.githubPackages ?? [])).toEqual(['@scope/time']);
+    // A deferred package is not published here, so nothing in this target may wait for it.
+    expect(packageNames(result.target?.packages ?? [])).toEqual(['@scope/time']);
   });
 
   it('returns null target when every pending package in the commit awaits an incoming first release', () => {

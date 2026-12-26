@@ -53,6 +53,11 @@ export async function publishWithAuthDiagnostics(
     if (!(error instanceof NpmPublishCommandError)) {
       throw error;
     }
+    // A rerun soon after a stopped release: npm holds the version, but its listing lags behind.
+    if (/cannot publish over the previously published version/i.test(error.stderr)) {
+      shell.log(`${packageVersion}: npm already has this version but does not list it yet; continuing.`);
+      return;
+    }
     const failure = classifyNpmPublishFailure(error.stderr);
     switch (failure.kind) {
       case 'auth':
