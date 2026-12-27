@@ -100,7 +100,8 @@
           {
             "target": "cargo-test",
             "projects": [
-              "cowshed"
+              "cowshed",
+              "procinfo"
             ]
           }
         ]
@@ -119,20 +120,21 @@
             "projects": [
               "*",
               "!cowshed",
+              "!procinfo",
               "!@smoothbricks/codebase"
             ]
           },
           {
             "target": "cargo-test",
             "projects": [
-              "lmao",
-              "procinfo"
+              "lmao"
             ]
           },
           {
             "target": "napi-test",
             "projects": [
-              "cowshed"
+              "cowshed",
+              "procinfo"
             ]
           },
           {

@@ -7,7 +7,6 @@
 //! `cowshed __lld`. Works identically inside `cowshed exec`, inside library consumers of `cowshed-core`
 //! library sandboxes, and from raw shells that bypass `kilnx` or `cowshed exec`.
 
-use std::collections::BTreeSet;
 use std::env;
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, OpenOptions};
@@ -115,6 +114,7 @@ pub fn physical_cpu_count() -> usize {
 
 #[cfg(any(target_os = "linux", test))]
 fn linux_physical_cpu_count(sysfs_cpu_root: &Path) -> Option<usize> {
+    use std::collections::BTreeSet;
     let entries = fs::read_dir(sysfs_cpu_root).ok()?;
     let mut pairs: BTreeSet<(String, String)> = BTreeSet::new();
     for entry in entries.flatten() {
