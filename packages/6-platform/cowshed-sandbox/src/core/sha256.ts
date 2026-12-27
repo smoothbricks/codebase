@@ -27,23 +27,29 @@ function writeWordBe(out: Uint8Array, base: Int32, word: Int32): NoThrow<Steady<
   out[(base + 3) | 0] = word & 0xff;
 }
 
+const TAIL_128 = new Uint8Array(128);
+const W_64 = new Int32Array(64);
+
 /**
- * Compute the 32-byte SHA-256 digest of `input`.
+ * Compute the 32-byte SHA-256 digest of `input` into `out[0..32)` without allocating.
  */
-export function sha256(input: Uint8Array): NoThrow<Uint8Array> {
+function sha256Into(input: Uint8Array, out: Uint8Array): NoThrow<Steady<void>> {
   const len: Int32 = input.length | 0;
   const fullEnd: Int32 = (len & ~63) | 0;
   const rem: Int32 = (len - fullEnd) | 0;
   const tailLen: Int32 = rem < 56 ? 64 : 128;
-  const tail = new Uint8Array(tailLen);
   for (let i: Int32 = 0; i < rem; i = (i + 1) | 0) {
-    tail[i] = input[(fullEnd + i) | 0];
+    TAIL_128[i] = input[(fullEnd + i) | 0];
   }
-  tail[rem] = 0x80;
+  TAIL_128[rem] = 0x80;
+  const padEnd: Int32 = (tailLen - 8) | 0;
+  for (let i: Int32 = (rem + 1) | 0; i < padEnd; i = (i + 1) | 0) {
+    TAIL_128[i] = 0;
+  }
   const bitLenHi: Int32 = (len >>> 29) | 0;
   const bitLenLo: Int32 = (len << 3) | 0;
-  writeWordBe(tail, (tailLen - 8) | 0, bitLenHi);
-  writeWordBe(tail, (tailLen - 4) | 0, bitLenLo);
+  writeWordBe(TAIL_128, padEnd, bitLenHi);
+  writeWordBe(TAIL_128, (tailLen - 4) | 0, bitLenLo);
 
   let h0: Int32 = 0x6a09e667 | 0;
   let h1: Int32 = 0xbb67ae85 | 0;
@@ -54,22 +60,21 @@ export function sha256(input: Uint8Array): NoThrow<Uint8Array> {
   let h6: Int32 = 0x1f83d9ab | 0;
   let h7: Int32 = 0x5be0cd19 | 0;
 
-  const w = new Int32Array(64);
   const totalBlocks: Int32 = ((fullEnd >> 6) + (tailLen >> 6)) | 0;
   for (let blk: Int32 = 0; blk < totalBlocks; blk = (blk + 1) | 0) {
     const inFull = ((blk << 6) | 0) < fullEnd;
-    const src = inFull ? input : tail;
+    const src = inFull ? input : TAIL_128;
     const off: Int32 = inFull ? (blk << 6) | 0 : ((blk << 6) - fullEnd) | 0;
     for (let i: Int32 = 0; i < 16; i = (i + 1) | 0) {
       const j: Int32 = (off + (i << 2)) | 0;
-      w[i] = (src[j] << 24) | (src[(j + 1) | 0] << 16) | (src[(j + 2) | 0] << 8) | src[(j + 3) | 0] | 0;
+      W_64[i] = (src[j] << 24) | (src[(j + 1) | 0] << 16) | (src[(j + 2) | 0] << 8) | src[(j + 3) | 0] | 0;
     }
     for (let i: Int32 = 16; i < 64; i = (i + 1) | 0) {
-      const w15: Int32 = w[(i - 15) | 0] | 0;
-      const w2: Int32 = w[(i - 2) | 0] | 0;
+      const w15: Int32 = W_64[(i - 15) | 0] | 0;
+      const w2: Int32 = W_64[(i - 2) | 0] | 0;
       const s0: Int32 = (rotr(w15, 7) ^ rotr(w15, 18) ^ (w15 >>> 3)) | 0;
       const s1: Int32 = (rotr(w2, 17) ^ rotr(w2, 19) ^ (w2 >>> 10)) | 0;
-      w[i] = (w[(i - 16) | 0] + s0 + w[(i - 7) | 0] + s1) | 0;
+      W_64[i] = (W_64[(i - 16) | 0] + s0 + W_64[(i - 7) | 0] + s1) | 0;
     }
 
     let a: Int32 = h0;
@@ -84,7 +89,7 @@ export function sha256(input: Uint8Array): NoThrow<Uint8Array> {
     for (let i: Int32 = 0; i < 64; i = (i + 1) | 0) {
       const S1: Int32 = (rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25)) | 0;
       const ch: Int32 = ((e & f) ^ (~e & g)) | 0;
-      const temp1: Int32 = (h + S1 + ch + K[i] + w[i]) | 0;
+      const temp1: Int32 = (h + S1 + ch + K[i] + W_64[i]) | 0;
       const S0: Int32 = (rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22)) | 0;
       const maj: Int32 = ((a & b) ^ (a & c) ^ (b & c)) | 0;
       const temp2: Int32 = (S0 + maj) | 0;
@@ -109,7 +114,6 @@ export function sha256(input: Uint8Array): NoThrow<Uint8Array> {
     h7 = (h7 + h) | 0;
   }
 
-  const out = new Uint8Array(32);
   writeWordBe(out, 0, h0);
   writeWordBe(out, 4, h1);
   writeWordBe(out, 8, h2);
@@ -118,5 +122,13 @@ export function sha256(input: Uint8Array): NoThrow<Uint8Array> {
   writeWordBe(out, 20, h5);
   writeWordBe(out, 24, h6);
   writeWordBe(out, 28, h7);
+}
+
+/**
+ * Compute the 32-byte SHA-256 digest of `input`.
+ */
+export function sha256(input: Uint8Array): Uint8Array {
+  const out = new Uint8Array(32);
+  sha256Into(input, out);
   return out;
 }
