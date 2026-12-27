@@ -103,6 +103,12 @@
               "cowshed",
               "procinfo"
             ]
+          },
+          {
+            "target": "napi-test",
+            "projects": [
+              "procinfo"
+            ]
           }
         ]
       },
@@ -133,8 +139,7 @@
           {
             "target": "napi-test",
             "projects": [
-              "cowshed",
-              "procinfo"
+              "cowshed"
             ]
           },
           {
