@@ -100,12 +100,11 @@
           {
             "target": "cargo-test",
             "projects": [
-              "cowshed",
-              "procinfo"
+              "cowshed"
             ]
           },
           {
-            "target": "napi-test",
+            "target": "test",
             "projects": [
               "procinfo"
             ]

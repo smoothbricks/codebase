@@ -189,6 +189,7 @@ describe('the real-APFS serial groups of this repository', () => {
       ),
       ...Object.keys(createTaskGraph(graph, {}, ['statebus-core'], ['verify-packages'], undefined, {}).tasks),
       ...Object.keys(createTaskGraph(graph, {}, ['cowshed'], ['cargo-test'], undefined, {}).tasks),
+      ...Object.keys(createTaskGraph(graph, {}, ['procinfo'], ['test'], undefined, {}).tasks),
     ];
     const landSet = [
       ...new Set([
