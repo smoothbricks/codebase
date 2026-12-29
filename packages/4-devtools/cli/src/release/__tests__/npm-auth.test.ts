@@ -184,6 +184,23 @@ describe('npm publish auth diagnostics', () => {
     expect(shell.logs).toEqual(['@scope/pkg@1.2.3: publish result already visible on npm; continuing.']);
   });
 
+  it('continues when npm already took the version but does not list it yet', async () => {
+    const shell = new RecordingPublishShell({
+      publishFails: true,
+      publishFailure: npmFailure(
+        'npm error code E403\nnpm error 403 403 Forbidden - PUT https://registry.npmjs.org/@scope%2fpkg - You cannot publish over the previously published versions: 1.2.3.\n',
+      ),
+    });
+
+    await publishWithAuthDiagnostics(pkg, shell, { tokenPresent: false });
+
+    expect(shell.errors).toEqual([]);
+    expect(shell.summaries).toEqual([]);
+    expect(shell.logs).toEqual([
+      '@scope/pkg@1.2.3: npm already has this version but does not list it yet; continuing.',
+    ]);
+  });
+
   it('names runner policy and does not publish when GitHub Actions provenance is self-hosted', async () => {
     const shell = new RecordingPublishShell({ publishFails: false });
     const npmArgs = ['publish', 'pkg.tgz', '--access', 'public', '--tag', 'latest', '--provenance'];

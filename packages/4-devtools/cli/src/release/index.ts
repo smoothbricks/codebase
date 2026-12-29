@@ -71,6 +71,7 @@ import {
 } from '@smoothbricks/nx-plugin/workspace-config-policy';
 import { ciApiContext } from '../github-ci/api.js';
 import { type ProjectTargets, readProjectTargets } from '../nx/index.js';
+import { npmDownloadState } from './await-download.js';
 import {
   bootstrapNpmPackages,
   type BootstrapNpmPackagesOptions,
@@ -146,6 +147,7 @@ import {
   selectRegistryForPackage,
   withPrivateNpmUserconfig,
 } from './private-npm.js';
+import { releaseNeeds } from './release-needs.js';
 import { retagUnpublished, type RetagUnpublishedTagUpdate } from './retag-unpublished.js';
 import {
   type CiForgeContext,
@@ -1515,6 +1517,13 @@ function releaseCompletionShell(root: string, prebuiltOutputs?: string[]): Relea
         packages,
         prebuilt,
       ),
+    releaseNeeds: (packages) => releaseNeeds(root, packages),
+    // Only npmjs serves a file later than its listing; a private registry is never waited for.
+    downloadState: async (pkg) =>
+      selectRegistryForPackage(root, pkg.name) ? { kind: 'available' } : npmDownloadState(pkg),
+    now: () => performance.now(),
+    sleep: (ms) => delay(ms),
+    log: (message) => console.log(message),
     publishPackage: (pkg, distTag, dryRun) => publishPackedPackage(root, pkg, distTag, dryRun),
     listGithubMissingPackages: (packages) => listMissingGithubReleasePackages(root, packages),
     createGithubRelease: (pkg, dryRun) => createGithubRelease(root, pkg, dryRun),

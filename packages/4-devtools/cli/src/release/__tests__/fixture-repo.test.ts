@@ -711,6 +711,22 @@ class LocalGitRepairShell implements ReleaseRepairShell<ReleasePackageInfo> {
     this.publishes.push({ name: pkg.name, version: pkg.version, distTag, dryRun });
   }
 
+  releaseNeeds(): ReadonlyMap<string, readonly string[]> {
+    return new Map();
+  }
+
+  async downloadState(): Promise<{ kind: 'available' }> {
+    return { kind: 'available' };
+  }
+
+  now(): number {
+    return 0;
+  }
+
+  async sleep(): Promise<void> {}
+
+  log(): void {}
+
   async listGithubMissingPackages(): Promise<ReleasePackageInfo[]> {
     return [];
   }

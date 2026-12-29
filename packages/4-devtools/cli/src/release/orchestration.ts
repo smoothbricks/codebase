@@ -1,4 +1,5 @@
 import type { ReleaseVersionMode } from '@smoothbricks/nx-plugin/managed-files/publish-workflow';
+import { awaitDownload, type DownloadWaitShell } from './await-download.js';
 import { firstReleaseVersion, type ReleasePackageInfo, type ReleaseTarget } from './core.js';
 import { planPublishActions } from './publish-plan.js';
 
@@ -15,7 +16,11 @@ export interface ReleaseSummary<Package extends ReleasePackageInfo = ReleasePack
   noRelease: boolean;
 }
 
-export interface ReleaseCompletionShell<Package extends ReleasePackageInfo = ReleasePackageInfo> {
+export interface ReleaseCompletionShell<
+  Package extends ReleasePackageInfo = ReleasePackageInfo,
+> extends DownloadWaitShell<Package> {
+  /** The package names each of `packages` names as dependencies in the checked-out release. */
+  releaseNeeds(packages: Package[]): ReadonlyMap<string, readonly string[]>;
   gitHead(): Promise<string>;
   pushReleaseRefs(packages: Package[], targetRef?: string): Promise<boolean>;
   listNpmMissingPackages(packages: Package[]): Promise<Package[]>;
@@ -282,13 +287,14 @@ export function deferRepairPackagesAwaitingIncomingFirstReleases<Package extends
     return { target, deferred: [] };
   }
   const deferredNames = new Set(deferred.map((pkg) => pkg.name));
+  const packages = target.packages.filter((pkg) => !deferredNames.has(pkg.name));
   const npmPackages = target.npmPackages.filter((pkg) => !deferredNames.has(pkg.name));
   const githubPackages = target.githubPackages.filter((pkg) => !deferredNames.has(pkg.name));
   if (npmPackages.length === 0 && githubPackages.length === 0) {
     return { target: null, deferred };
   }
   return {
-    target: { ...target, npmPackages, githubPackages },
+    target: { ...target, packages, npmPackages, githubPackages },
     deferred,
   };
 }
@@ -440,11 +446,20 @@ async function completePlannedRelease<Package extends ReleasePackageInfo>(
     releasePackages: input.packages,
     npmMissingPackages: input.npmMissingPackages,
     githubMissingPackages: input.githubMissingPackages,
+    needs: input.npmMissingPackages.length > 0 ? shell.releaseNeeds(input.packages) : new Map(),
   });
   if (plan.buildProjects.length > 0) {
     await shell.buildReleaseCandidate(plan.publishPackages.map((action) => action.pkg));
   }
-  for (const { pkg, distTag } of plan.publishPackages) {
+  const downloadable = new Set<Package>();
+  for (const { pkg, distTag, awaits } of plan.publishPackages) {
+    // npm shows a version before it can be installed, so a dependent published too early is a broken install.
+    for (const needed of input.dryRun ? [] : awaits) {
+      if (!downloadable.has(needed)) {
+        await awaitDownload(shell, needed, pkg);
+        downloadable.add(needed);
+      }
+    }
     await shell.publishPackage(pkg, distTag, input.dryRun);
   }
   const githubReleaseLinks: Array<{ pkg: Package; url: string }> = [];

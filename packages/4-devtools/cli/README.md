@@ -1772,6 +1772,13 @@ Publishing:
 - `smoo release publish` pushes missing branch/tag refs, publishes missing npm versions, creates or updates GitHub
   Releases, and writes a GitHub Step Summary. Already published npm versions are skipped, so reruns after auth or
   network failures retry only the package versions npm does not have yet.
+- Packages are published in dependency order: each one after the packages of the same release it names in
+  `dependencies`, `devDependencies`, `peerDependencies` or `optionalDependencies`. Before publishing it, smoo waits
+  until npm both lists each of those versions and serves its file, so people keep getting the previous version until the
+  new one can be installed. It asks every 10 seconds, prints a line each minute, and stops after 20 minutes for one
+  package; rerunning the workflow then continues where it stopped. The job's own `timeout-minutes` still applies to all
+  waits together. Packages that need each other keep their release order, and dry runs and private registries wait for
+  nothing.
 - After a successful non-dry-run stable release at the branch tip, `smoo release publish` runs an untagged
   `prerelease --preid next` version bump for the released stable packages and pushes that branch commit. This prepares
   the codebase for the next development prerelease without creating prerelease release tags or publishing npm packages.
