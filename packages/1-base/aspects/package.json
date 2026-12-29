@@ -51,6 +51,78 @@
       "types": "./dist/globals.d.ts",
       "import": "./dist/globals.js",
       "default": "./dist/globals.js"
+    },
+    "./types": {
+      "scriptc": "./src/types.ts",
+      "types": "./dist/types.d.ts",
+      "import": "./dist/types.js",
+      "default": "./dist/types.js"
+    },
+    "./brands": {
+      "scriptc": "./src/brands.ts",
+      "types": "./dist/brands.d.ts",
+      "import": "./dist/brands.js",
+      "default": "./dist/brands.js"
+    },
+    "./bytes": {
+      "scriptc": "./src/bytes.ts",
+      "types": "./dist/bytes.d.ts",
+      "import": "./dist/bytes.js",
+      "default": "./dist/bytes.js"
+    },
+    "./digests": {
+      "scriptc": "./src/digests.ts",
+      "types": "./dist/digests.d.ts",
+      "import": "./dist/digests.js",
+      "default": "./dist/digests.js"
+    },
+    "./numeric": {
+      "scriptc": "./src/numeric.ts",
+      "types": "./dist/numeric.d.ts",
+      "import": "./dist/numeric.js",
+      "default": "./dist/numeric.js"
+    },
+    "./encoding": {
+      "scriptc": "./src/encoding.ts",
+      "types": "./dist/encoding.d.ts",
+      "import": "./dist/encoding.js",
+      "default": "./dist/encoding.js"
+    },
+    "./posix": {
+      "scriptc": "./src/posix.ts",
+      "types": "./dist/posix.d.ts",
+      "import": "./dist/posix.js",
+      "default": "./dist/posix.js"
+    },
+    "./network": {
+      "scriptc": "./src/network.ts",
+      "types": "./dist/network.d.ts",
+      "import": "./dist/network.js",
+      "default": "./dist/network.js"
+    },
+    "./auth": {
+      "scriptc": "./src/auth.ts",
+      "types": "./dist/auth.d.ts",
+      "import": "./dist/auth.js",
+      "default": "./dist/auth.js"
+    },
+    "./contracts": {
+      "scriptc": "./src/contracts.ts",
+      "types": "./dist/contracts.d.ts",
+      "import": "./dist/contracts.js",
+      "default": "./dist/contracts.js"
+    },
+    "./memory": {
+      "scriptc": "./src/memory.ts",
+      "types": "./dist/memory.d.ts",
+      "import": "./dist/memory.js",
+      "default": "./dist/memory.js"
+    },
+    "./operators": {
+      "scriptc": "./src/operators.ts",
+      "types": "./dist/operators.d.ts",
+      "import": "./dist/operators.js",
+      "default": "./dist/operators.js"
     }
   },
   "files": [

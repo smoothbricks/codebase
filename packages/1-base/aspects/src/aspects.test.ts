@@ -1,4 +1,7 @@
 import { describe, expect, it } from 'bun:test';
+import { existsSync, readdirSync, readFileSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import './globals.js';
 import type {
   ChildPid as ExperimentalChildPid,
@@ -226,6 +229,20 @@ import {
   type ValidSemVer,
   type WithAspect,
 } from './index.js';
+import type {
+  Aligned as TypesAligned,
+  Ascii as TypesAscii,
+  Aspect as TypesAspect,
+  AspectResult as TypesAspectResult,
+  Blake3Hex as TypesBlake3Hex,
+  ByteCount as TypesByteCount,
+  HasAspect as TypesHasAspect,
+  HexLowerString as TypesHexLowerString,
+  JwtToken as TypesJwtToken,
+  NetworkPort as TypesNetworkPort,
+  PosixFd as TypesPosixFd,
+  PureFilterOp as TypesPureFilterOp,
+} from './types.js';
 
 const encoder = new TextEncoder();
 
@@ -2182,5 +2199,531 @@ describe('BitSummary, DenseInterval & JS global .d.ts aspect augmentations', () 
     expect<string[]>(keys).toEqual(['a', 'b']);
     expect<number[]>(uniq).toEqual([1, 2, 3]);
     expect(sortedI32[0]).toBe(1);
+  });
+});
+
+describe('zero-regex charCodeAt validator parity across all ASCII/UTF-16 boundaries', () => {
+  const SAMPLE_NON_ASCII = ['\u0080', '\u00ff', '\u0100', '\u00c9', '\u03a9', '\u20ac', '\u{1f600}'];
+
+  it('matches exact character classes for isAsciiString, isAsciiDigitsString, isNoAsciiUpperString, isNoC0ControlString, isNoJsonEscapeString, and isNoGlobMetaString', () => {
+    // Empty string semantics
+    expect(isAsciiString('')).toBe(true);
+    expect(isAsciiDigitsString('')).toBe(false);
+    expect(isNoAsciiUpperString('')).toBe(true);
+    expect(isNoC0ControlString('')).toBe(true);
+    expect(isNoJsonEscapeString('')).toBe(true);
+    expect(isNoGlobMetaString('')).toBe(true);
+
+    // Exhaustive 0x00..0xff boundary scan for single-character strings
+    for (let code = 0; code <= 0xff; code += 1) {
+      const ch = String.fromCharCode(code);
+      expect(isAsciiString(ch)).toBe(code <= 0x7f);
+      expect(isAsciiDigitsString(ch)).toBe(code >= 0x30 && code <= 0x39);
+      expect(isNoAsciiUpperString(ch)).toBe(!(code >= 0x41 && code <= 0x5a));
+      expect(isNoC0ControlString(ch)).toBe(!(code <= 0x1f || code === 0x7f));
+      expect(isNoJsonEscapeString(ch)).toBe(!(code <= 0x1f || code === 0x22 || code === 0x5c));
+      expect(isNoGlobMetaString(ch)).toBe(
+        !(code === 0x2a || code === 0x3f || code === 0x5b || code === 0x5d || code === 0x7b),
+      );
+    }
+
+    // Multi-char positions for isAsciiString (covers 4-code-unit unrolled loop + tail lengths 1..9)
+    for (let len = 1; len <= 9; len += 1) {
+      const base = 'a'.repeat(len);
+      expect(isAsciiString(base)).toBe(true);
+      for (let pos = 0; pos < len; pos += 1) {
+        const mutated = `${base.slice(0, pos)}\u0080${base.slice(pos + 1)}`;
+        expect(isAsciiString(mutated)).toBe(false);
+      }
+    }
+
+    // Non-ASCII and surrogate edge cases
+    for (const s of SAMPLE_NON_ASCII) {
+      expect(isAsciiString(s)).toBe(false);
+      expect(isAsciiDigitsString(s)).toBe(false);
+      expect(isNoAsciiUpperString(s)).toBe(true);
+      expect(isNoC0ControlString(s)).toBe(true);
+      expect(isNoJsonEscapeString(s)).toBe(true);
+      expect(isNoGlobMetaString(s)).toBe(true);
+    }
+
+    // isNoJsonEscapeString UTF-16 surrogate & escape interleavings
+    expect(isNoJsonEscapeString('\ud800')).toBe(false); // lone high
+    expect(isNoJsonEscapeString('\udbff')).toBe(false); // lone high upper bound
+    expect(isNoJsonEscapeString('\udc00')).toBe(false); // lone low
+    expect(isNoJsonEscapeString('\udfff')).toBe(false); // lone low upper bound
+    expect(isNoJsonEscapeString('\ud800a')).toBe(false); // high followed by non-low
+    expect(isNoJsonEscapeString('\ud800"')).toBe(false); // high followed by quote
+    expect(isNoJsonEscapeString('\ud83d\ude00')).toBe(true); // valid surrogate pair
+    expect(isNoJsonEscapeString('ok\ud83d\ude00!')).toBe(true);
+    expect(isNoJsonEscapeString('\ud83d\ude00"')).toBe(false); // valid pair followed by quote
+    expect(isNoJsonEscapeString('\ud83d\ude00\\')).toBe(false); // valid pair followed by backslash
+    expect(isNoJsonEscapeString('\ud83d\ude00\x1f')).toBe(false); // valid pair followed by C0
+    expect(isNoJsonEscapeString('\x7f')).toBe(true); // DEL is not a JSON escape
+
+    // Explicit neighbors for glob meta: '*', '?', '[', ']', '{' (note '}' is allowed)
+    expect(isNoGlobMetaString(')+>@Z\\^z|}')).toBe(true);
+    expect(isNoGlobMetaString('a*b')).toBe(false);
+    expect(isNoGlobMetaString('a?b')).toBe(false);
+    expect(isNoGlobMetaString('a[b')).toBe(false);
+    expect(isNoGlobMetaString('a]b')).toBe(false);
+    expect(isNoGlobMetaString('a{b')).toBe(false);
+  });
+
+  it('matches exact character classes and padding rules for hex, digest64, base64, base64url, base32, and nix32', () => {
+    const isLowerHexCode = (c: number): boolean => (c >= 0x30 && c <= 0x39) || (c >= 0x61 && c <= 0x66);
+    const isBase64Code = (c: number): boolean =>
+      (c >= 0x41 && c <= 0x5a) || (c >= 0x61 && c <= 0x7a) || (c >= 0x30 && c <= 0x39) || c === 0x2b || c === 0x2f;
+    const isBase64UrlCode = (c: number): boolean =>
+      (c >= 0x41 && c <= 0x5a) || (c >= 0x61 && c <= 0x7a) || (c >= 0x30 && c <= 0x39) || c === 0x2d || c === 0x5f;
+    const isBase32LowerCode = (c: number): boolean => (c >= 0x61 && c <= 0x7a) || (c >= 0x32 && c <= 0x37);
+    const isNix32Code = (c: number): boolean =>
+      (c >= 0x30 && c <= 0x39) || (c >= 0x61 && c <= 0x7a && c !== 0x65 && c !== 0x6f && c !== 0x74 && c !== 0x75);
+
+    // Empty strings
+    expect(isHexLowerString('')).toBe(true);
+    expect(isHex64Lower('')).toBe(false);
+    expect(isBlake3Hex('')).toBe(false);
+    expect(isSha256Hex('')).toBe(false);
+    expect(isBase64String('')).toBe(true);
+    expect(isBase64UrlString('')).toBe(true);
+    expect(isBase32LowerString('')).toBe(true);
+    expect(isNix32String('')).toBe(true);
+
+    // Exhaustive 0x00..0xff scan for every encoding alphabet
+    const hexPrefix63 = '0'.repeat(63);
+    for (let code = 0; code <= 0xff; code += 1) {
+      const ch = String.fromCharCode(code);
+
+      // Hex (2-char pair in both slots) + 64-char digests
+      const expectHex = isLowerHexCode(code);
+      expect(isHexLowerString(`${ch}0`)).toBe(expectHex);
+      expect(isHexLowerString(`0${ch}`)).toBe(expectHex);
+      expect(isHex64Lower(`${hexPrefix63}${ch}`)).toBe(expectHex);
+      expect(isBlake3Hex(`${ch}${hexPrefix63}`)).toBe(expectHex);
+      expect(isSha256Hex(`${'a'.repeat(31)}${ch}${'f'.repeat(32)}`)).toBe(expectHex);
+
+      // Base64 (unpadded 4-char block, 1-pad block, 2-pad block; note `AAA=` is valid 1-pad)
+      const expectB64 = isBase64Code(code);
+      expect(isBase64String(`${ch}AAA`)).toBe(expectB64);
+      expect(isBase64String(`AAA${ch}`)).toBe(expectB64 || code === 0x3d);
+      expect(isBase64String(`${ch}AA=`)).toBe(expectB64);
+      expect(isBase64String(`A${ch}A=`)).toBe(expectB64);
+      expect(isBase64String(`${ch}A==`)).toBe(expectB64);
+
+      // Base64url (4-char unpadded block + 2-char and 3-char blocks)
+      const expectB64Url = isBase64UrlCode(code);
+      expect(isBase64UrlString(`${ch}AAA`)).toBe(expectB64Url);
+      expect(isBase64UrlString(`AAA${ch}`)).toBe(expectB64Url);
+      expect(isBase64UrlString(`${ch}A`)).toBe(expectB64Url);
+      expect(isBase64UrlString(`${ch}AA`)).toBe(expectB64Url);
+
+      // Base32 lowercase (8-char block + 2-char block)
+      const expectB32 = isBase32LowerCode(code);
+      expect(isBase32LowerString(`${ch}aaaaaaa`)).toBe(expectB32);
+      expect(isBase32LowerString(`aaaaaaa${ch}`)).toBe(expectB32);
+      expect(isBase32LowerString(`${ch}a`)).toBe(expectB32);
+
+      // Nix32
+      expect(isNix32String(ch)).toBe(isNix32Code(code));
+    }
+
+    // Odd hex & wrong digest lengths
+    expect(isHexLowerString('a')).toBe(false);
+    expect(isHexLowerString('abc')).toBe(false);
+    expect(isHex64Lower('a'.repeat(63))).toBe(false);
+    expect(isHex64Lower('a'.repeat(65))).toBe(false);
+
+    // Base64 padding & misplaced '=' edge cases
+    expect(isBase64String('AAAA')).toBe(true);
+    expect(isBase64String('AAA=')).toBe(true);
+    expect(isBase64String('AAE=')).toBe(true);
+    expect(isBase64String('AAB=')).toBe(false); // non-zero trailing pad bits (pad=1)
+    expect(isBase64String('AAC=')).toBe(false);
+    expect(isBase64String('AAD=')).toBe(false);
+    expect(isBase64String('AA==')).toBe(true);
+    expect(isBase64String('AQ==')).toBe(true);
+    expect(isBase64String('Ag==')).toBe(true);
+    expect(isBase64String('Aw==')).toBe(true);
+    expect(isBase64String('AB==')).toBe(false); // non-zero trailing pad bits (pad=2)
+    expect(isBase64String('AP==')).toBe(false);
+    expect(isBase64String('A===')).toBe(false); // 3 pads forbidden
+    expect(isBase64String('====')).toBe(false); // all pads forbidden
+    expect(isBase64String('=AAA')).toBe(false); // leading pad forbidden
+    expect(isBase64String('AA=A')).toBe(false); // interior pad forbidden
+    expect(isBase64String('=AA=')).toBe(false); // leading + trailing pad forbidden
+    expect(isBase64String('A=A=')).toBe(false); // interior + trailing pad forbidden
+    expect(isBase64String('=A==')).toBe(false); // leading + double pad forbidden
+    expect(isBase64String('AAAA=AA=')).toBe(false); // interior pad in multi-block forbidden
+    expect(isBase64String('AAAA!A==')).toBe(false); // non-b64 char before valid pad tail
+    expect(isBase64String('!AAAAA==')).toBe(false); // non-b64 char in first block before valid pad tail
+    expect(isBase64String('AAAAAA==')).toBe(true);
+    expect(isBase64String('AAAAAAA=')).toBe(true);
+    expect(isBase64String('AA=')).toBe(false); // length % 4 !== 0
+
+    // Base64url remainder & pad-bit edge cases
+    expect(isBase64UrlString('A')).toBe(false); // rem === 1
+    expect(isBase64UrlString('AA')).toBe(true); // rem === 2, lastVal=0
+    expect(isBase64UrlString('AQ')).toBe(true); // rem === 2, lastVal=16
+    expect(isBase64UrlString('AB')).toBe(false); // rem === 2, non-zero pad bits
+    expect(isBase64UrlString('AAA')).toBe(true); // rem === 3, lastVal=0
+    expect(isBase64UrlString('AAE')).toBe(true); // rem === 3, lastVal=4
+    expect(isBase64UrlString('AAB')).toBe(false); // rem === 3, non-zero pad bits
+    expect(isBase64UrlString('AA==')).toBe(false); // '=' rejected
+
+    // Base32 lowercase remainder & pad-bit edge cases
+    expect(isBase32LowerString('a')).toBe(false); // rem 1
+    expect(isBase32LowerString('aaa')).toBe(false); // rem 3
+    expect(isBase32LowerString('aaaaaa')).toBe(false); // rem 6
+    expect(isBase32LowerString('ae')).toBe(true); // rem 2, 'e'=4 -> (4 & 0x03) === 0
+    expect(isBase32LowerString('ab')).toBe(false); // rem 2, 'b'=1 -> non-zero
+    expect(isBase32LowerString('aaaq')).toBe(true); // rem 4, 'q'=16 -> (16 & 0x0f) === 0
+    expect(isBase32LowerString('aaab')).toBe(false); // rem 4, 'b'=1 -> non-zero
+    expect(isBase32LowerString('aaaac')).toBe(true); // rem 5, 'c'=2 -> (2 & 0x01) === 0
+    expect(isBase32LowerString('aaaab')).toBe(false); // rem 5, 'b'=1 -> non-zero
+    expect(isBase32LowerString('aaaaaai')).toBe(true); // rem 7, 'i'=8 -> (8 & 0x07) === 0
+    expect(isBase32LowerString('aaaaaab')).toBe(false); // rem 7, 'b'=1 -> non-zero
+
+    // Nix32 excluded characters ('e', 'o', 't', 'u') and non-ASCII
+    expect(isNix32String('0123456789abcdfghijklmnpqrsvwxyz')).toBe(true);
+    expect(isNix32String('e')).toBe(false);
+    expect(isNix32String('o')).toBe(false);
+    expect(isNix32String('t')).toBe(false);
+    expect(isNix32String('u')).toBe(false);
+    expect(isNix32String('0123\u0080')).toBe(false);
+  });
+});
+
+describe('zero-regex source discipline, pure ./types entrypoint, and subpath exports', () => {
+  const srcDir = dirname(fileURLToPath(import.meta.url));
+  const pkgRoot = resolve(srcDir, '..');
+
+  const REGEX_PRECEDING_KEYWORDS = new Set([
+    'return',
+    'throw',
+    'case',
+    'in',
+    'of',
+    'typeof',
+    'void',
+    'delete',
+    'await',
+    'yield',
+    'else',
+    'do',
+    'new',
+  ]);
+  const REGEX_PRECEDING_PUNCT = new Set([
+    '(',
+    '[',
+    '{',
+    ',',
+    ';',
+    ':',
+    '=',
+    '!',
+    '?',
+    '&',
+    '|',
+    '^',
+    '~',
+    '+',
+    '-',
+    '*',
+    '%',
+    '<',
+    '>',
+    '=>',
+  ]);
+
+  function findRegexViolationsInSource(file: string, source: string): string[] {
+    const violations: string[] = [];
+    const len = source.length;
+    let i = 0;
+    let line = 1;
+    let canStartRegex = true;
+
+    const isIdentStart = (c: number): boolean =>
+      (c >= 0x41 && c <= 0x5a) || (c >= 0x61 && c <= 0x7a) || c === 0x5f || c === 0x24;
+    const isIdentPart = (c: number): boolean => isIdentStart(c) || (c >= 0x30 && c <= 0x39);
+
+    while (i < len) {
+      const ch = source[i];
+      const next = i + 1 < len ? source[i + 1] : '';
+
+      // Whitespace
+      if (ch === '\n') {
+        line += 1;
+        i += 1;
+        continue;
+      }
+      if (ch === ' ' || ch === '\t' || ch === '\r') {
+        i += 1;
+        continue;
+      }
+
+      // Line comment
+      if (ch === '/' && next === '/') {
+        i += 2;
+        while (i < len && source[i] !== '\n') i += 1;
+        continue;
+      }
+
+      // Block comment
+      if (ch === '/' && next === '*') {
+        i += 2;
+        while (i + 1 < len && !(source[i] === '*' && source[i + 1] === '/')) {
+          if (source[i] === '\n') line += 1;
+          i += 1;
+        }
+        i += 2;
+        continue;
+      }
+
+      // Quoted string literal
+      if (ch === "'" || ch === '"') {
+        const quote = ch;
+        i += 1;
+        while (i < len && source[i] !== quote) {
+          if (source[i] === '\\') {
+            i += 2;
+            continue;
+          }
+          if (source[i] === '\n') line += 1;
+          i += 1;
+        }
+        i += 1;
+        canStartRegex = false;
+        continue;
+      }
+
+      // Template literal (scan contents outside ${...} expressions)
+      if (ch === '`') {
+        i += 1;
+        while (i < len && source[i] !== '`') {
+          if (source[i] === '\\') {
+            i += 2;
+            continue;
+          }
+          if (source[i] === '$' && source[i + 1] === '{') {
+            i += 2;
+            let depth = 1;
+            const exprStart = i;
+            while (i < len && depth > 0) {
+              if (source[i] === '{') depth += 1;
+              else if (source[i] === '}') depth -= 1;
+              if (source[i] === '\n') line += 1;
+              if (depth > 0) i += 1;
+            }
+            const inner = findRegexViolationsInSource(file, source.slice(exprStart, i));
+            violations.push(...inner);
+            i += 1;
+            continue;
+          }
+          if (source[i] === '\n') line += 1;
+          i += 1;
+        }
+        i += 1;
+        canStartRegex = false;
+        continue;
+      }
+
+      // Regex literal vs division operator
+      if (ch === '/') {
+        if (canStartRegex) {
+          const start = i;
+          const startLine = line;
+          i += 1;
+          let inClass = false;
+          while (i < len && source[i] !== '\n') {
+            if (source[i] === '\\') {
+              i += 2;
+              continue;
+            }
+            if (source[i] === '[') inClass = true;
+            else if (source[i] === ']') inClass = false;
+            else if (source[i] === '/' && !inClass) {
+              i += 1;
+              while (i < len && isIdentStart(source.charCodeAt(i))) i += 1;
+              break;
+            }
+            i += 1;
+          }
+          violations.push(`${file}:${startLine} regex literal ${source.slice(start, i)}`);
+          canStartRegex = false;
+          continue;
+        }
+        i += 1;
+        canStartRegex = true;
+        continue;
+      }
+
+      // Identifier / keyword
+      const code = source.charCodeAt(i);
+      if (isIdentStart(code)) {
+        const start = i;
+        i += 1;
+        while (i < len && isIdentPart(source.charCodeAt(i))) i += 1;
+        const word = source.slice(start, i);
+        if (word === 'RegExp') {
+          violations.push(`${file}:${line} RegExp reference`);
+        }
+        canStartRegex = REGEX_PRECEDING_KEYWORDS.has(word);
+        continue;
+      }
+
+      // Number literal
+      if (code >= 0x30 && code <= 0x39) {
+        i += 1;
+        while (i < len && (isIdentPart(source.charCodeAt(i)) || source[i] === '.')) i += 1;
+        canStartRegex = false;
+        continue;
+      }
+
+      // Arrow punctuation `=>`
+      if (ch === '=' && next === '>') {
+        i += 2;
+        canStartRegex = true;
+        continue;
+      }
+
+      // Single-char punctuation
+      i += 1;
+      canStartRegex = REGEX_PRECEDING_PUNCT.has(ch);
+    }
+
+    return violations;
+  }
+
+  function stripJsComments(source: string): string {
+    let out = '';
+    const len = source.length;
+    let i = 0;
+    while (i < len) {
+      if (source[i] === '/' && source[i + 1] === '/') {
+        i += 2;
+        while (i < len && source[i] !== '\n') i += 1;
+        continue;
+      }
+      if (source[i] === '/' && source[i + 1] === '*') {
+        i += 2;
+        while (i + 1 < len && !(source[i] === '*' && source[i + 1] === '/')) i += 1;
+        i += 2;
+        continue;
+      }
+      out += source[i];
+      i += 1;
+    }
+    return out.trim();
+  }
+
+  it('contains zero RegExp references or regex literals in non-test src/ files', () => {
+    // Self-check the scanner on positive and negative samples
+    expect(findRegexViolationsInSource('sample.ts', 'const r = /[a-z]+/i;').length).toBe(1);
+    expect(findRegexViolationsInSource('sample.ts', 'const r = new RegExp("a");').length).toBe(1);
+    expect(findRegexViolationsInSource('sample.ts', 'const x = a / b; // /comment/').length).toBe(0);
+    expect(findRegexViolationsInSource('sample.ts', 'const s = "/string/ RegExp";').length).toBe(0);
+
+    const entries = readdirSync(srcDir)
+      .filter((name) => name.endsWith('.ts') && !name.endsWith('.test.ts') && !name.endsWith('.spec.ts'))
+      .sort();
+    expect(entries.length).toBeGreaterThan(0);
+
+    const violations: string[] = [];
+    for (const file of entries) {
+      const fullPath = join(srcDir, file);
+      const source = readFileSync(fullPath, 'utf8');
+      violations.push(...findRegexViolationsInSource(file, source));
+    }
+
+    expect(violations).toEqual([]);
+  });
+
+  it('emits dist/types.js with zero runtime imports, exports, or statements and resolves all types via ./types', async () => {
+    const distTypesPath = join(pkgRoot, 'dist', 'types.js');
+    expect(existsSync(distTypesPath)).toBe(true);
+
+    const jsSource = readFileSync(distTypesPath, 'utf8');
+    const scan = new Bun.Transpiler({ loader: 'js' }).scan(jsSource);
+    expect(scan.imports).toEqual([]);
+    expect(scan.exports).toEqual([]);
+    const stripped = stripJsComments(jsSource);
+    expect(stripped === '' || stripped === 'export {};' || stripped === 'export{}').toBe(true);
+
+    const typesModule = await import('./types.js');
+    expect<string[]>(Object.keys(typesModule)).toEqual([]);
+
+    // Compile-time check that key aspect brands/types resolve cleanly from ./types
+    type _CheckTypesEntrypoint = [
+      TypesHasAspect<TypesAspect<string, TypesAscii>, TypesAscii>,
+      TypesHasAspect<TypesBlake3Hex, 'Blake3'>,
+      TypesHasAspect<TypesHexLowerString, 'HexLower'>,
+      TypesHasAspect<TypesNetworkPort, 'NonZero'>,
+      TypesHasAspect<TypesByteCount, 'ByteCount'>,
+      TypesPosixFd extends number ? true : false,
+      TypesHasAspect<TypesJwtToken, 'CompactJws'>,
+      TypesAspectResult<string> extends { readonly ok: boolean } ? true : false,
+      TypesAligned<8> extends 'Aligned(8)' ? true : false,
+      'FilterOp' extends TypesPureFilterOp ? true : false,
+    ];
+    const _proof: _CheckTypesEntrypoint = [true, true, true, true, true, true, true, true, true, true];
+    expect(_proof.length).toBe(10);
+  });
+
+  it('declares granular package.json subpath exports matching src/ and dist/', () => {
+    const pkgJsonRaw: unknown = JSON.parse(readFileSync(join(pkgRoot, 'package.json'), 'utf8'));
+    expect(typeof pkgJsonRaw).toBe('object');
+    expect(pkgJsonRaw !== null).toBe(true);
+    if (typeof pkgJsonRaw !== 'object' || pkgJsonRaw === null || !('exports' in pkgJsonRaw)) {
+      throw new Error('Expected package.json exports map');
+    }
+    const exportsMap = pkgJsonRaw.exports;
+    if (typeof exportsMap !== 'object' || exportsMap === null) {
+      throw new Error('Expected package.json exports to be an object');
+    }
+
+    const expectedSubpaths = [
+      '.',
+      './source',
+      './globals',
+      './types',
+      './brands',
+      './bytes',
+      './digests',
+      './numeric',
+      './encoding',
+      './posix',
+      './network',
+      './auth',
+      './contracts',
+      './memory',
+      './operators',
+    ];
+
+    for (const subpath of expectedSubpaths) {
+      expect(subpath in exportsMap).toBe(true);
+      const entry = Reflect.get(exportsMap, subpath);
+      expect(typeof entry).toBe('object');
+      expect(entry !== null).toBe(true);
+      if (typeof entry !== 'object' || entry === null) {
+        throw new Error(`Expected object export entry for ${subpath}`);
+      }
+      for (const condition of ['scriptc', 'types', 'import', 'default']) {
+        const target = Reflect.get(entry, condition);
+        expect(typeof target).toBe('string');
+        if (typeof target !== 'string') {
+          throw new Error(`Expected string target for ${subpath}.${condition}`);
+        }
+        expect(existsSync(resolve(pkgRoot, target))).toBe(true);
+      }
+
+      if (subpath !== '.' && subpath !== './source') {
+        const stem = subpath.slice(2);
+        expect(Reflect.get(entry, 'scriptc')).toBe(`./src/${stem}.ts`);
+        expect(Reflect.get(entry, 'types')).toBe(`./dist/${stem}.d.ts`);
+        expect(Reflect.get(entry, 'import')).toBe(`./dist/${stem}.js`);
+        expect(Reflect.get(entry, 'default')).toBe(`./dist/${stem}.js`);
+      }
+    }
   });
 });

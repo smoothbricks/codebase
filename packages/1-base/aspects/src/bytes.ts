@@ -99,16 +99,6 @@ export type Stride<Base extends number = number, Step extends number = number> =
 
 // ── Sound Runtime Boundary Admission Predicates ──────────────────────────────
 
-// oxlint-disable-next-line no-control-regex
-const NON_ASCII_RE = /[^\x00-\x7f]/;
-const NON_ASCII_DIGIT_RE = /[^0-9]/;
-const ASCII_UPPER_RE = /[A-Z]/;
-// oxlint-disable-next-line no-control-regex
-const C0_OR_DEL_RE = /[\x00-\x1f\x7f]/;
-// oxlint-disable-next-line no-control-regex
-const JSON_ESCAPE_RE = /[\x00-\x1f"\\]/;
-const GLOB_META_RE = /[*?{[\]]/;
-
 const nativeIsWellFormed: ((value: string) => boolean) | undefined = (() => {
   const desc = Object.getOwnPropertyDescriptor(String.prototype, 'isWellFormed');
   if (desc === undefined || typeof desc.value !== 'function') {
@@ -150,7 +140,22 @@ export function isAsciiBytes<T extends Uint8Array>(bytes: T): bytes is WithAspec
  * @establish Ascii, Utf8
  */
 export function isAsciiString(value: string): value is Aspect<string, Ascii | Utf8> {
-  return !NON_ASCII_RE.test(value);
+  const len = value.length;
+  let i = 0;
+  const n4 = len - 3;
+  while (i < n4) {
+    if ((value.charCodeAt(i) | value.charCodeAt(i + 1) | value.charCodeAt(i + 2) | value.charCodeAt(i + 3)) > 0x7f) {
+      return false;
+    }
+    i += 4;
+  }
+  while (i < len) {
+    if (value.charCodeAt(i) > 0x7f) {
+      return false;
+    }
+    i += 1;
+  }
+  return true;
 }
 
 /**
@@ -304,7 +309,14 @@ export function isNoAsciiUpperBytes<T extends Uint8Array>(bytes: T): bytes is Wi
  * @establish NoAsciiUpper
  */
 export function isNoAsciiUpperString(value: string): value is Aspect<string, NoAsciiUpper> {
-  return !ASCII_UPPER_RE.test(value);
+  const len = value.length;
+  for (let i = 0; i < len; i += 1) {
+    const c = value.charCodeAt(i);
+    if (c >= 0x41 && c <= 0x5a) {
+      return false;
+    }
+  }
+  return true;
 }
 
 /**
@@ -328,7 +340,14 @@ export function isNoC0ControlBytes<T extends Uint8Array>(bytes: T): bytes is Wit
  * @establish NoC0Control
  */
 export function isNoC0ControlString(value: string): value is Aspect<string, NoC0Control> {
-  return !C0_OR_DEL_RE.test(value);
+  const len = value.length;
+  for (let i = 0; i < len; i += 1) {
+    const c = value.charCodeAt(i);
+    if (c <= 0x1f || c === 0x7f) {
+      return false;
+    }
+  }
+  return true;
 }
 
 /**
@@ -373,10 +392,24 @@ export function isNoJsonEscapeBytes<T extends Uint8Array>(bytes: T): bytes is Wi
  * @establish NoJsonEscape, Utf8
  */
 export function isNoJsonEscapeString(value: string): value is Aspect<string, NoJsonEscape | Utf8> {
-  if (JSON_ESCAPE_RE.test(value)) {
-    return false;
+  const len = value.length;
+  for (let i = 0; i < len; i += 1) {
+    const c = value.charCodeAt(i);
+    if (c <= 0x1f || c === 0x22 || c === 0x5c) {
+      return false;
+    }
+    if (c >= 0xd800 && c <= 0xdfff) {
+      if (c > 0xdbff || i + 1 >= len) {
+        return false;
+      }
+      const next = value.charCodeAt(i + 1);
+      if (next < 0xdc00 || next > 0xdfff) {
+        return false;
+      }
+      i += 1;
+    }
   }
-  return isValidUtf16String(value);
+  return true;
 }
 
 /**
@@ -396,7 +429,17 @@ export function isAsciiDigitsString(
   string,
   AsciiDigits | NonEmpty | Ascii | Utf8 | NoAsciiUpper | NoC0Control | NoPercentOrPlus | NoPercent | NoJsonEscape
 > {
-  return value.length > 0 && !NON_ASCII_DIGIT_RE.test(value);
+  const len = value.length;
+  if (len === 0) {
+    return false;
+  }
+  for (let i = 0; i < len; i += 1) {
+    const c = value.charCodeAt(i);
+    if (c < 0x30 || c > 0x39) {
+      return false;
+    }
+  }
+  return true;
 }
 
 /**
@@ -447,7 +490,14 @@ export function isNoBackslashBytes<T extends Uint8Array>(bytes: T): bytes is Wit
  * @establish NoGlobMeta
  */
 export function isNoGlobMetaString(value: string): value is Aspect<string, NoGlobMeta> {
-  return !GLOB_META_RE.test(value);
+  const len = value.length;
+  for (let i = 0; i < len; i += 1) {
+    const c = value.charCodeAt(i);
+    if (c === 0x2a || c === 0x3f || c === 0x7b || c === 0x5b || c === 0x5d) {
+      return false;
+    }
+  }
+  return true;
 }
 
 /**

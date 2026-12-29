@@ -91,10 +91,17 @@ export type Sha256Hex = HexDigest64<Sha256>;
 
 // ── Sound Boundary Admission Predicates ──────────────────────────────────────
 
-const NON_HEX_LOWER_RE = /[^0-9a-f]/;
-
 function isLowerHexStringOfLength(value: string, expectedLength: number): boolean {
-  return value.length === expectedLength && !NON_HEX_LOWER_RE.test(value);
+  if (value.length !== expectedLength) {
+    return false;
+  }
+  for (let i = 0; i < expectedLength; i += 1) {
+    const c = value.charCodeAt(i);
+    if (!((c >= 0x30 && c <= 0x39) || (c >= 0x61 && c <= 0x66))) {
+      return false;
+    }
+  }
+  return true;
 }
 
 /**

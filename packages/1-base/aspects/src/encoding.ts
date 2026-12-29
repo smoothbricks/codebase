@@ -206,12 +206,37 @@ function decodeBase32LowerQuintet(c: number): number {
   return -1;
 }
 
-const NON_HEX_LOWER_RE = /[^0-9a-f]/;
-const NON_BASE64_RE = /[^A-Za-z0-9+/]/;
-const BASE64_PADDED_RE = /^[A-Za-z0-9+/]+={1,2}$/;
-const NON_BASE64URL_RE = /[^A-Za-z0-9\-_]/;
-const NON_BASE32_LOWER_RE = /[^a-z2-7]/;
-const NON_NIX32_RE = /[^0-9a-df-np-sv-z]/;
+function isHexLowerChar(c: number): boolean {
+  return (c >= 0x30 && c <= 0x39) || (c >= 0x61 && c <= 0x66);
+}
+
+function isBase64Char(c: number): boolean {
+  return (
+    (c >= 0x41 && c <= 0x5a) || // A-Z
+    (c >= 0x61 && c <= 0x7a) || // a-z
+    (c >= 0x30 && c <= 0x39) || // 0-9
+    c === 0x2b || // '+'
+    c === 0x2f // '/'
+  );
+}
+
+function isBase64UrlChar(c: number): boolean {
+  return (
+    (c >= 0x41 && c <= 0x5a) || // A-Z
+    (c >= 0x61 && c <= 0x7a) || // a-z
+    (c >= 0x30 && c <= 0x39) || // 0-9
+    c === 0x2d || // '-'
+    c === 0x5f // '_'
+  );
+}
+
+function isBase32LowerChar(c: number): boolean {
+  return (c >= 0x61 && c <= 0x7a) || (c >= 0x32 && c <= 0x37);
+}
+
+function isNix32Char(c: number): boolean {
+  return (c >= 0x30 && c <= 0x39) || (c >= 0x61 && c <= 0x7a && c !== 0x65 && c !== 0x6f && c !== 0x74 && c !== 0x75);
+}
 
 /**
  * Verifies that `value` is even-length canonical lowercase hexadecimal text
@@ -220,7 +245,12 @@ const NON_NIX32_RE = /[^0-9a-df-np-sv-z]/;
  * @establish EncodedText(hex), HexLower, CanonicalEncoding, InjectiveEncoding, Ascii, Utf8, NoAsciiUpper, NoC0Control, NoNulBytes, NoPercentOrPlus, NoJsonEscape
  */
 export function isHexLowerString(value: string): value is HexLowerString {
-  return (value.length & 1) === 0 && !NON_HEX_LOWER_RE.test(value);
+  const len = value.length;
+  if ((len & 1) !== 0) return false;
+  for (let i = 0; i < len; i += 1) {
+    if (!isHexLowerChar(value.charCodeAt(i))) return false;
+  }
+  return true;
 }
 
 /**
@@ -243,14 +273,19 @@ export function isBase64String(value: string): value is Base64String {
       pad = 2;
     }
   }
-  if (pad === 0) {
-    return !NON_BASE64_RE.test(value);
+  let checkEnd = len;
+  if (pad > 0) {
+    const lastDataIdx = len - pad - 1;
+    const lastVal = decodeBase64Sextet(value.charCodeAt(lastDataIdx));
+    if (lastVal < 0) return false;
+    if (pad === 1 && (lastVal & 0x03) !== 0) return false;
+    if (pad === 2 && (lastVal & 0x0f) !== 0) return false;
+    checkEnd = lastDataIdx;
   }
-  const lastVal = decodeBase64Sextet(value.charCodeAt(len - pad - 1));
-  if (lastVal < 0) return false;
-  if (pad === 1 && (lastVal & 0x03) !== 0) return false;
-  if (pad === 2 && (lastVal & 0x0f) !== 0) return false;
-  return BASE64_PADDED_RE.test(value);
+  for (let i = 0; i < checkEnd; i += 1) {
+    if (!isBase64Char(value.charCodeAt(i))) return false;
+  }
+  return true;
 }
 
 /**
@@ -266,13 +301,18 @@ export function isBase64UrlString(value: string): value is Base64UrlString {
   const rem = len & 3;
   if (rem === 1) return false;
   if (len === 0) return true;
+  let checkEnd = len;
   if (rem !== 0) {
     const lastVal = decodeBase64UrlSextet(value.charCodeAt(len - 1));
     if (lastVal < 0) return false;
     if (rem === 2 && (lastVal & 0x0f) !== 0) return false;
     if (rem === 3 && (lastVal & 0x03) !== 0) return false;
+    checkEnd = len - 1;
   }
-  return !NON_BASE64URL_RE.test(value);
+  for (let i = 0; i < checkEnd; i += 1) {
+    if (!isBase64UrlChar(value.charCodeAt(i))) return false;
+  }
+  return true;
 }
 
 /**
@@ -288,14 +328,19 @@ export function isBase32LowerString(value: string): value is Base32LowerString {
   const rem = len & 7;
   if (rem === 1 || rem === 3 || rem === 6) return false;
   if (len === 0) return true;
+  let checkEnd = len;
   if (rem !== 0) {
     const lastVal = decodeBase32LowerQuintet(value.charCodeAt(len - 1));
     if (lastVal < 0) return false;
     // Unused low bits: rem=2 -> 2 bits (0x03), rem=4 -> 4 bits (0x0f), rem=5 -> 1 bit (0x01), rem=7 -> 3 bits (0x07)
     const mask = rem === 2 ? 0x03 : rem === 4 ? 0x0f : rem === 5 ? 0x01 : 0x07;
     if ((lastVal & mask) !== 0) return false;
+    checkEnd = len - 1;
   }
-  return !NON_BASE32_LOWER_RE.test(value);
+  for (let i = 0; i < checkEnd; i += 1) {
+    if (!isBase32LowerChar(value.charCodeAt(i))) return false;
+  }
+  return true;
 }
 
 /**
@@ -305,7 +350,11 @@ export function isBase32LowerString(value: string): value is Base32LowerString {
  * @establish EncodedText(nix32), CanonicalEncoding, InjectiveEncoding, Ascii, Utf8, NoAsciiUpper, NoC0Control, NoNulBytes, NoPercentOrPlus, NoJsonEscape
  */
 export function isNix32String(value: string): value is Nix32String {
-  return !NON_NIX32_RE.test(value);
+  const len = value.length;
+  for (let i = 0; i < len; i += 1) {
+    if (!isNix32Char(value.charCodeAt(i))) return false;
+  }
+  return true;
 }
 
 /**
