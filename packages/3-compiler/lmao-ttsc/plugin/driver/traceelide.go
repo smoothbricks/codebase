@@ -14,6 +14,8 @@
 package lmao
 
 import (
+	"strings"
+
 	shimast "github.com/microsoft/typescript-go/shim/ast"
 )
 
@@ -52,6 +54,9 @@ type traceStatement struct {
 // on the untouched tree.
 func (t *fileTransformer) collectTraceStatements(root *shimast.Node) []traceStatement {
 	if t.checker == nil {
+		return nil
+	}
+	if t.file != nil && !strings.Contains(t.file.Text(), "trace") {
 		return nil
 	}
 	var statements []traceStatement

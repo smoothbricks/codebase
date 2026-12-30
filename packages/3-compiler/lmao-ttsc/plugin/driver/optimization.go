@@ -851,6 +851,9 @@ func (t *fileTransformer) collectOptimizations(root *shimast.Node, emitHints boo
 	if t.checker == nil {
 		return nil
 	}
+	if emitHints && t.file != nil && !strings.Contains(t.file.Text(), "defineOp") {
+		return nil
+	}
 	var hints []hintRewrite
 	seenDefineModule := false
 	var visit func(*shimast.Node)
@@ -864,7 +867,6 @@ func (t *fileTransformer) collectOptimizations(root *shimast.Node, emitHints boo
 				t.collectLogVocabulary(call)
 			}
 			_, name := calleeNames(call)
-			provenLmaoCall := hasLmaoCallProvenance(t.checker, call)
 			switch name {
 			case "defineModule":
 				if emitHints {
@@ -882,14 +884,14 @@ func (t *fileTransformer) collectOptimizations(root *shimast.Node, emitHints boo
 					seenDefineModule = true
 				}
 			case "defineOp":
-				if emitHints && provenLmaoCall && len(call.Arguments.Nodes) >= 2 && len(call.Arguments.Nodes) < 4 && isNamedType(t.checker, call.AsNode(), "Op") {
+				if emitHints && len(call.Arguments.Nodes) >= 2 && len(call.Arguments.Nodes) < 4 && hasLmaoCallProvenance(t.checker, call) && isNamedType(t.checker, call.AsNode(), "Op") {
 					hints = append(hints, hintRewrite{
 						call:   call,
 						single: t.analyzeOpCompileMetadata(call.Arguments.Nodes[1]),
 					})
 				}
 			case "defineOps":
-				if emitHints && provenLmaoCall && len(call.Arguments.Nodes) == 1 && call.Arguments.Nodes[0].Kind == shimast.KindObjectLiteralExpression && isNamedType(t.checker, call.AsNode(), "OpGroup") {
+				if emitHints && len(call.Arguments.Nodes) == 1 && call.Arguments.Nodes[0].Kind == shimast.KindObjectLiteralExpression && hasLmaoCallProvenance(t.checker, call) && isNamedType(t.checker, call.AsNode(), "OpGroup") {
 					group := collectDefineOpsHints(t, call.Arguments.Nodes[0].AsObjectLiteralExpression())
 					if len(group) > 0 {
 						hints = append(hints, hintRewrite{

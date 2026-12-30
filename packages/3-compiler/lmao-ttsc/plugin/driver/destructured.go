@@ -1,6 +1,8 @@
 package lmao
 
 import (
+	"strings"
+
 	shimast "github.com/microsoft/typescript-go/shim/ast"
 )
 
@@ -32,6 +34,9 @@ type destructuredRewrite struct {
 // literal and leaves every one of its span calls on the public dispatcher.
 func (t *fileTransformer) collectDestructuredRewrites(root *shimast.Node) []destructuredRewrite {
 	if t.checker == nil {
+		return nil
+	}
+	if t.file != nil && !strings.Contains(t.file.Text(), "span") {
 		return nil
 	}
 	var rewrites []destructuredRewrite
