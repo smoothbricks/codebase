@@ -95,29 +95,32 @@ var (
 	_ driver.EmitTransformPlugin   = plugin{}
 )
 
+type compiledProgramEntry struct {
+	opts compilerOptions
+	comp *programCompilation
+}
+
 var (
-	compiledProgramMu   sync.Mutex
-	compiledProgramKey  *driver.Program
-	compiledProgramOpts compilerOptions
-	compiledProgramVal  *programCompilation
+	compiledProgramMu sync.Mutex
+	compiledPrograms  = map[*driver.Program]compiledProgramEntry{}
 )
 
 func storeProgramCompilation(prog *driver.Program, options compilerOptions, comp *programCompilation) {
 	compiledProgramMu.Lock()
 	defer compiledProgramMu.Unlock()
-	compiledProgramKey = prog
-	compiledProgramOpts = options
-	compiledProgramVal = comp
+	if len(compiledPrograms) >= 256 {
+		clear(compiledPrograms)
+	}
+	compiledPrograms[prog] = compiledProgramEntry{opts: options, comp: comp}
 }
 
 func takeProgramCompilation(prog *driver.Program, options compilerOptions) *programCompilation {
 	compiledProgramMu.Lock()
 	defer compiledProgramMu.Unlock()
-	if compiledProgramKey == prog && compiledProgramOpts == options && compiledProgramVal != nil {
-		comp := compiledProgramVal
-		compiledProgramKey = nil
-		compiledProgramVal = nil
-		return comp
+	entry, ok := compiledPrograms[prog]
+	if ok && entry.opts == options && entry.comp != nil {
+		delete(compiledPrograms, prog)
+		return entry.comp
 	}
 	return nil
 }
@@ -201,8 +204,54 @@ type programCompilation struct {
 	files map[*shimast.SourceFile]*collectedFile
 }
 
+type symbolTriState uint8
+
+const (
+	symbolUnknown symbolTriState = iota
+	symbolFalse
+	symbolTrue
+	symbolDynamic
+)
+
+type programTypeCache struct {
+	lmaoContextTypes        map[*shimchecker.Type]bool
+	spanLoggerTypes         map[*shimchecker.Type]bool
+	recvIsLmaoContext       map[*shimast.Symbol]symbolTriState
+	recvIsSpanLogger        map[*shimast.Symbol]symbolTriState
+	ctorIsNoOpTracer        map[*shimast.Symbol]symbolTriState
+	ctorIsTestTracer        map[*shimast.Symbol]symbolTriState
+	calleeReturnsTestTracer map[*shimast.Symbol]symbolTriState
+}
+
+func newProgramTypeCache() *programTypeCache {
+	return &programTypeCache{
+		lmaoContextTypes:        make(map[*shimchecker.Type]bool, 64),
+		spanLoggerTypes:         make(map[*shimchecker.Type]bool, 64),
+		recvIsLmaoContext:       make(map[*shimast.Symbol]symbolTriState, 128),
+		recvIsSpanLogger:        make(map[*shimast.Symbol]symbolTriState, 128),
+		ctorIsNoOpTracer:        make(map[*shimast.Symbol]symbolTriState, 64),
+		ctorIsTestTracer:        make(map[*shimast.Symbol]symbolTriState, 64),
+		calleeReturnsTestTracer: make(map[*shimast.Symbol]symbolTriState, 256),
+	}
+}
+
+func fileMayContainLmaoOptimizations(text string) bool {
+	return strings.Contains(text, "defineModule") ||
+		strings.Contains(text, ".ok(") ||
+		strings.Contains(text, ".err(") ||
+		strings.Contains(text, ".blocked(") ||
+		strings.Contains(text, ".span(") ||
+		strings.Contains(text, ".info(") ||
+		strings.Contains(text, ".debug(") ||
+		strings.Contains(text, ".warn(") ||
+		strings.Contains(text, ".error(") ||
+		strings.Contains(text, ".trace(") ||
+		strings.Contains(text, ".fatal(")
+}
+
 func collectProgramCompilation(prog *driver.Program, options compilerOptions) (*programCompilation, error) {
 	collector := newProgramVocabularyCollector()
+	typeCache := newProgramTypeCache()
 	compilation := &programCompilation{files: map[*shimast.SourceFile]*collectedFile{}}
 	type pendingFile struct {
 		transformer *fileTransformer
@@ -213,7 +262,7 @@ func collectProgramCompilation(prog *driver.Program, options compilerOptions) (*
 		if sf == nil || sf.IsDeclarationFile {
 			continue
 		}
-		t := &fileTransformer{file: sf, cwd: options.cwd, checker: prog.Checker, processed: map[*shimast.CallExpression]bool{}, opSpans: map[*shimast.CallExpression]bool{}, fnSpans: map[*shimast.CallExpression]bool{}, blockedReceivers: map[*shimast.Node]bool{}, resultReceivers: map[*shimast.Node]bool{}, logReceivers: map[*shimast.Node]bool{}, elidedStatements: map[*shimast.Node]bool{}, physicalLogCalls: map[*shimast.CallExpression]callMessagePhysicalLayout{}, currentLogLocalIDs: map[*shimast.CallExpression]uint16{}, vocabulary: collector}
+		t := &fileTransformer{file: sf, cwd: options.cwd, checker: prog.Checker, typeCache: typeCache, processed: map[*shimast.CallExpression]bool{}, opSpans: map[*shimast.CallExpression]bool{}, fnSpans: map[*shimast.CallExpression]bool{}, blockedReceivers: map[*shimast.Node]bool{}, resultReceivers: map[*shimast.Node]bool{}, logReceivers: map[*shimast.Node]bool{}, elidedStatements: map[*shimast.Node]bool{}, physicalLogCalls: map[*shimast.CallExpression]callMessagePhysicalLayout{}, currentLogLocalIDs: map[*shimast.CallExpression]uint16{}, vocabulary: collector}
 		pending = append(pending, pendingFile{transformer: t, traces: t.collectTraceStatements(sf.AsNode())})
 	}
 	// Trace elision (spec 01o §6.3) runs after its detection on the untouched
@@ -237,7 +286,9 @@ func collectProgramCompilation(prog *driver.Program, options compilerOptions) (*
 	}
 	for _, file := range pending {
 		t := file.transformer
-		t.collectOptimizations(t.file.AsNode(), false)
+		if fileMayContainLmaoOptimizations(t.file.Text()) {
+			t.collectOptimizations(t.file.AsNode(), false)
+		}
 		t.destructures = t.collectDestructuredRewrites(t.file.AsNode())
 		t.collectTestTraceDiagnostics()
 		compilation.files[t.file] = &collectedFile{transformer: t}
@@ -251,13 +302,17 @@ func collectProgramCompilation(prog *driver.Program, options compilerOptions) (*
 	}
 	staticLogs, staticSpans := resolveVocabularyIDs(catalog, collector)
 	for sf, collected := range compilation.files {
-		collected.transformer.staticLogIDs = staticLogs
-		collected.transformer.staticSpanNameIDs = staticSpans
-		collected.transformer.vocabularySize = len(catalog.Entries)
-		collected.hintRewrites = collected.transformer.collectOptimizations(sf.AsNode(), true)
+		t := collected.transformer
+		t.staticLogIDs = staticLogs
+		t.staticSpanNameIDs = staticSpans
+		t.vocabularySize = len(catalog.Entries)
+		collected.hintRewrites = t.collectOptimizations(sf.AsNode(), true)
 		collected.registrationEntries = catalogEntriesForFile(catalog, collector.fileKeys[string(sf.FileName())])
-		collected.transformer.vocabularyOrdinals = vocabularyOrdinals(collected.registrationEntries)
-		collected.tagInlines, collected.logInlines, collected.resultInlines = collected.transformer.collectTagInlines(sf.AsNode())
+		t.vocabularyOrdinals = vocabularyOrdinals(collected.registrationEntries)
+		if len(t.logReceivers) > 0 || len(t.resultReceivers) > 0 || len(t.blockedReceivers) > 0 ||
+			strings.Contains(sf.Text(), ".tag") || strings.Contains(sf.Text(), ".fatal(") {
+			collected.tagInlines, collected.logInlines, collected.resultInlines = t.collectTagInlines(sf.AsNode())
+		}
 	}
 	return compilation, nil
 }
@@ -385,6 +440,7 @@ type fileTransformer struct {
 	vocabularyOrdinals map[globalVocabularyID]int
 	vocabularySize     int
 	checker            *shimchecker.Checker
+	typeCache          *programTypeCache
 	spanLoggerTypes    map[*shimchecker.Type]bool
 	logFieldMatches    map[logFieldMatchKey]bool
 }

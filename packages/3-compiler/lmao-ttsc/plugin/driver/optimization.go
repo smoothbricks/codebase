@@ -820,10 +820,138 @@ func isNamedType(chk *shimchecker.Checker, node *shimast.Node, name string) bool
 	if typ == nil {
 		return false
 	}
-	if sym := shimchecker.Type_getTypeNameSymbol(typ); sym != nil && shimast.SymbolNameOf(sym) == name {
+	return isTypeNamedSingle(typ, name)
+}
+
+func isTypeNamedSingle(t *shimchecker.Type, name string) bool {
+	if t == nil {
+		return false
+	}
+	if sym := shimchecker.Type_getTypeNameSymbol(t); sym != nil && shimast.SymbolNameOf(sym) == name {
 		return true
 	}
-	return strings.HasPrefix(chk.TypeToString(typ), name+"<")
+	if sym := t.Symbol(); sym != nil && shimast.SymbolNameOf(sym) == name {
+		return true
+	}
+	if t.IsIntersection() {
+		for _, member := range t.Types() {
+			if isTypeNamedSingle(member, name) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// classifyTypeAgainstNames reports whether t (or a control-flow narrowing of t)
+// can match any name in names: symbolTrue if t itself matches (non-union),
+// symbolDynamic if t is any/unknown/type-parameter or a union containing a
+// matching/dynamic constituent, and symbolFalse if no narrowing of t can match.
+func classifyTypeAgainstNames(chk *shimchecker.Checker, t *shimchecker.Type, names []string) symbolTriState {
+	if t == nil {
+		return symbolDynamic
+	}
+	flags := t.Flags()
+	if (flags & (shimchecker.TypeFlagsAny | shimchecker.TypeFlagsUnknown | shimchecker.TypeFlagsTypeParameter)) != 0 {
+		return symbolDynamic
+	}
+	if t.IsUnion() {
+		for _, member := range t.Types() {
+			st := classifyTypeAgainstNames(chk, member, names)
+			if st == symbolTrue || st == symbolDynamic {
+				return symbolDynamic
+			}
+		}
+		return symbolFalse
+	}
+	if isTypeNamedAmong(chk, t, names) {
+		return symbolTrue
+	}
+	return symbolFalse
+}
+
+func (t *fileTransformer) isLmaoContextTypeCached(typ *shimchecker.Type) bool {
+	if typ == nil {
+		return false
+	}
+	if t.typeCache != nil {
+		if hit, ok := t.typeCache.lmaoContextTypes[typ]; ok {
+			return hit
+		}
+		v := isLmaoContextType(t.checker, typ)
+		t.typeCache.lmaoContextTypes[typ] = v
+		return v
+	}
+	return isLmaoContextType(t.checker, typ)
+}
+
+func (t *fileTransformer) isSpanLoggerTypeCached(typ *shimchecker.Type) bool {
+	if typ == nil {
+		return false
+	}
+	if t.typeCache != nil {
+		if hit, ok := t.typeCache.spanLoggerTypes[typ]; ok {
+			return hit
+		}
+		v := isSpanLoggerType(t.checker, typ)
+		t.typeCache.spanLoggerTypes[typ] = v
+		return v
+	}
+	if hit, ok := t.spanLoggerTypes[typ]; ok {
+		return hit
+	}
+	v := isSpanLoggerType(t.checker, typ)
+	if t.spanLoggerTypes == nil {
+		t.spanLoggerTypes = make(map[*shimchecker.Type]bool, 4)
+	}
+	t.spanLoggerTypes[typ] = v
+	return v
+}
+
+func (t *fileTransformer) exprIsLmaoContext(expr *shimast.Node) bool {
+	if expr == nil || t.checker == nil {
+		return false
+	}
+	if t.typeCache != nil && expr.Kind == shimast.KindIdentifier {
+		if sym := t.checker.GetSymbolAtLocation(expr); sym != nil {
+			st := t.typeCache.recvIsLmaoContext[sym]
+			if st == symbolUnknown {
+				symType := shimchecker.Checker_getTypeOfSymbol(t.checker, sym)
+				st = classifyTypeAgainstNames(t.checker, symType, lmaoContextTypeNames)
+				t.typeCache.recvIsLmaoContext[sym] = st
+			}
+			if st == symbolFalse {
+				return false
+			}
+			if st == symbolTrue {
+				return true
+			}
+		}
+	}
+	return t.isLmaoContextTypeCached(t.checker.GetTypeAtLocation(expr))
+}
+
+func (t *fileTransformer) exprIsSpanLogger(expr *shimast.Node) bool {
+	if expr == nil || t.checker == nil {
+		return false
+	}
+	if t.typeCache != nil && expr.Kind == shimast.KindIdentifier {
+		if sym := t.checker.GetSymbolAtLocation(expr); sym != nil {
+			st := t.typeCache.recvIsSpanLogger[sym]
+			if st == symbolUnknown {
+				symType := shimchecker.Checker_getTypeOfSymbol(t.checker, sym)
+				st = classifyTypeAgainstNames(t.checker, symType, spanLoggerTypeNames)
+				t.typeCache.recvIsSpanLogger[sym] = st
+			}
+			if st == symbolFalse {
+				return false
+			}
+			if st == symbolTrue {
+				return true
+			}
+		}
+	}
+	return t.isSpanLoggerTypeCached(t.checker.GetTypeAtLocation(expr))
 }
 
 func isNamedLmaoType(chk *shimchecker.Checker, node *shimast.Node, name string) bool {
@@ -863,10 +991,11 @@ func (t *fileTransformer) collectOptimizations(root *shimast.Node, emitHints boo
 		}
 		if node.Kind == shimast.KindCallExpression {
 			call := node.AsCallExpression()
+			isLogReceiver := false
 			if !emitHints {
-				t.collectLogVocabulary(call)
+				isLogReceiver = t.collectLogVocabulary(call)
 			}
-			_, name := calleeNames(call)
+			recv, name := calleeNames(call)
 			switch name {
 			case "defineModule":
 				if emitHints {
@@ -907,26 +1036,22 @@ func (t *fileTransformer) collectOptimizations(root *shimast.Node, emitHints boo
 				if emitHints {
 					break
 				}
-				if recv, _ := calleeNames(call); recv != nil {
-					if recvType := t.checker.GetTypeAtLocation(recv); recvType != nil && isLmaoContextType(t.checker, recvType) {
-						t.blockedReceivers[recv] = true
-					}
+				if recv != nil && t.exprIsLmaoContext(recv) {
+					t.blockedReceivers[recv] = true
 				}
 			case "ok", "err":
 				if emitHints {
 					break
 				}
-				if recv, _ := calleeNames(call); recv != nil {
-					if recvType := t.checker.GetTypeAtLocation(recv); recvType != nil && isLmaoContextType(t.checker, recvType) {
-						t.resultReceivers[recv] = true
-					}
+				if recv != nil && t.exprIsLmaoContext(recv) {
+					t.resultReceivers[recv] = true
 				}
 			case "info", "debug", "warn", "error", "trace":
 				if emitHints {
 					break
 				}
-				if recv, _ := calleeNames(call); recv != nil {
-					if recvType := t.checker.GetTypeAtLocation(recv); recvType != nil && isSpanLoggerType(t.checker, recvType) {
+				if recv != nil {
+					if isLogReceiver || (t.vocabulary == nil && t.exprIsSpanLogger(recv)) {
 						t.logReceivers[recv] = true
 					}
 				}
@@ -934,23 +1059,23 @@ func (t *fileTransformer) collectOptimizations(root *shimast.Node, emitHints boo
 				if emitHints {
 					break
 				}
-				recv, _ := calleeNames(call)
 				if recv != nil && len(call.Arguments.Nodes) >= 2 && len(call.Arguments.Nodes) <= 10 &&
 					(recv.Kind == shimast.KindIdentifier || recv.Kind == shimast.KindThisKeyword) {
 					opOrFn := call.Arguments.Nodes[1]
 					plainFunction := opOrFn.Kind == shimast.KindArrowFunction || opOrFn.Kind == shimast.KindFunctionExpression
-					provenOp := opOrFn.Kind == shimast.KindIdentifier && isNamedLmaoType(t.checker, opOrFn, "Op")
-					recvType := t.checker.GetTypeAtLocation(recv)
-					provenContext := recvType != nil && isLmaoContextType(t.checker, recvType)
-					if provenOp && provenContext {
-						t.opSpans[call] = true
-					}
-					if plainFunction && provenContext {
-						t.fnSpans[call] = true
-					}
-					if provenContext && (plainFunction || provenOp) && t.vocabulary != nil {
-						if text, literal := literalVocabularyValue(call.Arguments.Nodes[0]); literal {
-							t.vocabulary.add(vocabularySpanName, text, call, string(t.file.FileName()))
+					provenContext := t.exprIsLmaoContext(recv)
+					if provenContext {
+						provenOp := opOrFn.Kind == shimast.KindIdentifier && isNamedLmaoType(t.checker, opOrFn, "Op")
+						if provenOp {
+							t.opSpans[call] = true
+						}
+						if plainFunction {
+							t.fnSpans[call] = true
+						}
+						if (plainFunction || provenOp) && t.vocabulary != nil {
+							if text, literal := literalVocabularyValue(call.Arguments.Nodes[0]); literal {
+								t.vocabulary.add(vocabularySpanName, text, call, string(t.file.FileName()))
+							}
 						}
 					}
 				}

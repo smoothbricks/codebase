@@ -187,16 +187,18 @@ type logTemplate struct {
 	fields []vocabularyField
 }
 
-func (t *fileTransformer) collectLogVocabulary(call *shimast.CallExpression) {
+func (t *fileTransformer) collectLogVocabulary(call *shimast.CallExpression) bool {
 	if t.checker == nil || t.vocabulary == nil || call == nil || call.Expression.Kind != shimast.KindPropertyAccessExpression {
-		return
+		return false
 	}
 	if !logMethods[shimast.NodeText(call.Expression.AsPropertyAccessExpression().Name())] {
-		return
+		return false
 	}
-	if template, ok := t.logTemplateOf(call); ok {
+	template, ok, isLogger := t.logTemplateOfWithLogger(call)
+	if ok {
 		t.vocabulary.addRecord(vocabularyLogTemplate, template.text, template.fields, call, string(t.file.FileName()))
 	}
+	return isLogger
 }
 
 // logTemplateOf validates one direct logger call while the checker still sees
@@ -204,6 +206,11 @@ func (t *fileTransformer) collectLogVocabulary(call *shimast.CallExpression) {
 // breaks the level/template policy reports its diagnostic; a call that is not a
 // proved LMAO log call returns nothing silently.
 func (t *fileTransformer) logTemplateOf(call *shimast.CallExpression) (template logTemplate, ok bool) {
+	template, ok, _ = t.logTemplateOfWithLogger(call)
+	return template, ok
+}
+
+func (t *fileTransformer) logTemplateOfWithLogger(call *shimast.CallExpression) (template logTemplate, ok bool, isLogger bool) {
 	if t.checker == nil || t.vocabulary == nil || call.Expression.Kind != shimast.KindPropertyAccessExpression || containsOptionalChain(call.AsNode()) {
 		return
 	}
@@ -213,21 +220,10 @@ func (t *fileTransformer) logTemplateOf(call *shimast.CallExpression) (template 
 		return
 	}
 	receiver := member.Expression
-	receiverType := t.checker.GetTypeAtLocation(receiver)
-	if receiverType == nil {
+	if !t.exprIsSpanLogger(receiver) {
 		return
 	}
-	isLogger, cachedLogger := t.spanLoggerTypes[receiverType]
-	if !cachedLogger {
-		isLogger = isSpanLoggerType(t.checker, receiverType)
-		if t.spanLoggerTypes == nil {
-			t.spanLoggerTypes = make(map[*shimchecker.Type]bool, 4)
-		}
-		t.spanLoggerTypes[receiverType] = isLogger
-	}
-	if !isLogger {
-		return
-	}
+	isLogger = true
 	if !hasLmaoCallProvenance(t.checker, call) {
 		t.addLogDiagnostic("LMAO_LOGGER_PROOF_REQUIRED", call, "logger receiver is not proven to originate from @smoothbricks/lmao")
 		return
@@ -272,7 +268,7 @@ func (t *fileTransformer) logTemplateOf(call *shimast.CallExpression) (template 
 			t.addLogDiagnostic("LMAO_PLACEHOLDER_MISMATCH", call, "every placeholder requires a matching structured field")
 			return
 		}
-		return logTemplate{text: cooked}, true
+		return logTemplate{text: cooked}, true, true
 	}
 	if args[1].Kind != shimast.KindObjectLiteralExpression {
 		t.addLogDiagnostic("LMAO_FIELDS_NOT_OBJECT_LITERAL", call, "structured fields must be a plain object literal")
@@ -307,7 +303,7 @@ func (t *fileTransformer) logTemplateOf(call *shimast.CallExpression) (template 
 		}
 		expectedType := logFieldParamType(t.checker, fieldSchemaType, name)
 		if expectedType == nil {
-			expectedType = logFieldParamType(t.checker, receiverType, name)
+			expectedType = logFieldParamType(t.checker, t.checker.GetTypeAtLocation(receiver), name)
 		}
 		actualType := t.checker.GetTypeAtLocation(value)
 		matched := false
@@ -342,5 +338,5 @@ func (t *fileTransformer) logTemplateOf(call *shimast.CallExpression) (template 
 		t.addLogDiagnostic("LMAO_PLACEHOLDER_MISMATCH", call, "placeholder and field keys must match exactly")
 		return
 	}
-	return logTemplate{text: cooked, fields: fields}, true
+	return logTemplate{text: cooked, fields: fields}, true, true
 }

@@ -98,11 +98,110 @@ func (t *fileTransformer) hasAdjacentTestTraceInvariant(node *shimast.Node, rule
 	return false
 }
 
+var (
+	noOpTracerTypeNames = []string{"NoOpTracer"}
+	testTracerTypeNames = []string{"TestTracer"}
+)
+
+func classifySignaturesReturnAgainstNames(
+	chk *shimchecker.Checker,
+	fnType *shimchecker.Type,
+	kind shimchecker.SignatureKind,
+	names []string,
+) symbolTriState {
+	if fnType == nil {
+		return symbolDynamic
+	}
+	flags := fnType.Flags()
+	if (flags & (shimchecker.TypeFlagsAny | shimchecker.TypeFlagsUnknown | shimchecker.TypeFlagsTypeParameter)) != 0 {
+		return symbolDynamic
+	}
+	sigs := shimchecker.Checker_getSignaturesOfType(chk, fnType, kind)
+	if len(sigs) == 0 {
+		return symbolFalse
+	}
+	allTrue := true
+	anyMatchOrDynamic := false
+	for _, sig := range sigs {
+		retType := shimchecker.Checker_getReturnTypeOfSignature(chk, sig)
+		st := classifyTypeAgainstNames(chk, retType, names)
+		switch st {
+		case symbolTrue:
+			anyMatchOrDynamic = true
+		case symbolDynamic:
+			anyMatchOrDynamic = true
+			allTrue = false
+		default:
+			allTrue = false
+		}
+	}
+	if allTrue {
+		return symbolTrue
+	}
+	if anyMatchOrDynamic {
+		return symbolDynamic
+	}
+	return symbolFalse
+}
+
+func (t *fileTransformer) newExprIsNamedCached(node *shimast.Node, ne *shimast.NewExpression, name string, names []string) bool {
+	if t.typeCache != nil && (ne.Expression.Kind == shimast.KindIdentifier || ne.Expression.Kind == shimast.KindPropertyAccessExpression) {
+		if sym := t.checker.GetSymbolAtLocation(ne.Expression); sym != nil {
+			cache := t.typeCache.ctorIsTestTracer
+			if name == "NoOpTracer" {
+				cache = t.typeCache.ctorIsNoOpTracer
+			}
+			st := cache[sym]
+			if st == symbolUnknown {
+				ctorType := shimchecker.Checker_getTypeOfSymbol(t.checker, sym)
+				st = classifySignaturesReturnAgainstNames(t.checker, ctorType, shimchecker.SignatureKindConstruct, names)
+				cache[sym] = st
+			}
+			if st == symbolFalse {
+				return false
+			}
+			if st == symbolTrue {
+				return true
+			}
+		}
+	}
+	return isNamedType(t.checker, node, name)
+}
+
+func (t *fileTransformer) callExprReturnsTestTracer(node *shimast.Node, ce *shimast.CallExpression) bool {
+	if t.typeCache != nil && (ce.Expression.Kind == shimast.KindIdentifier || ce.Expression.Kind == shimast.KindPropertyAccessExpression) {
+		if sym := t.checker.GetSymbolAtLocation(ce.Expression); sym != nil {
+			st := t.typeCache.calleeReturnsTestTracer[sym]
+			if st == symbolUnknown {
+				calleeType := shimchecker.Checker_getTypeOfSymbol(t.checker, sym)
+				st = classifySignaturesReturnAgainstNames(t.checker, calleeType, shimchecker.SignatureKindCall, testTracerTypeNames)
+				t.typeCache.calleeReturnsTestTracer[sym] = st
+			}
+			if st == symbolFalse {
+				return false
+			}
+			if st == symbolTrue {
+				return true
+			}
+		}
+	}
+	return isNamedType(t.checker, node, "TestTracer")
+}
+
 func (t *fileTransformer) collectTestTraceDiagnostics() {
 	if t.file == nil || t.checker == nil || t.vocabulary == nil {
 		return
 	}
 	if !isTestTraceLintFile(string(t.file.FileName())) {
+		return
+	}
+	text := t.file.Text()
+	hasNew := strings.Contains(text, "new ")
+	hasCreateNoOp := strings.Contains(text, "createNoOpTracer")
+	hasNoOpConst := strings.Contains(text, "NOOP_TRACER")
+	hasToThrow := strings.Contains(text, "toThrow")
+	hasTestBlock := strings.Contains(text, "test") || strings.Contains(text, "it")
+	if !hasNew && !hasCreateNoOp && !hasNoOpConst && !hasToThrow && !hasTestBlock {
 		return
 	}
 	var visit func(*shimast.Node)
@@ -112,14 +211,24 @@ func (t *fileTransformer) collectTestTraceDiagnostics() {
 		}
 		switch node.Kind {
 		case shimast.KindNewExpression:
-			t.checkNoOpTracerNewExpr(node)
+			if hasNew {
+				t.checkNoOpTracerNewExpr(node)
+			}
 		case shimast.KindCallExpression:
 			call := node.AsCallExpression()
-			t.checkNoOpTracerCallExpr(node, call)
-			t.checkThrowOverSpanErr(node, call)
-			t.checkUnobservedTestTracerBlock(call)
+			if hasCreateNoOp {
+				t.checkNoOpTracerCallExpr(node, call)
+			}
+			if hasToThrow {
+				t.checkThrowOverSpanErr(node, call)
+			}
+			if hasTestBlock {
+				t.checkUnobservedTestTracerBlock(call)
+			}
 		case shimast.KindIdentifier:
-			t.checkNoOpTracerConstIdent(node)
+			if hasNoOpConst {
+				t.checkNoOpTracerConstIdent(node)
+			}
 		}
 		node.ForEachChild(func(child *shimast.Node) bool {
 			visit(child)
@@ -135,7 +244,7 @@ func (t *fileTransformer) checkNoOpTracerNewExpr(node *shimast.Node) {
 		return
 	}
 	name := leafIdentText(ne.Expression)
-	if name != "NoOpTracer" && !isNamedType(t.checker, node, "NoOpTracer") {
+	if name != "NoOpTracer" && !t.newExprIsNamedCached(node, ne, "NoOpTracer", noOpTracerTypeNames) {
 		return
 	}
 	if t.hasAdjacentTestTraceInvariant(node, "LMAO_TEST_NOOP_TRACER") {
@@ -448,13 +557,13 @@ func (t *fileTransformer) isTestTracerInit(init *shimast.Node) bool {
 	}
 	if init.Kind == shimast.KindNewExpression {
 		ne := init.AsNewExpression()
-		if leafIdentText(ne.Expression) == "TestTracer" || isNamedType(t.checker, init, "TestTracer") {
+		if ne.Expression != nil && (leafIdentText(ne.Expression) == "TestTracer" || t.newExprIsNamedCached(init, ne, "TestTracer", testTracerTypeNames)) {
 			return true
 		}
 	}
 	if init.Kind == shimast.KindCallExpression {
 		ce := init.AsCallExpression()
-		if leafIdentText(ce.Expression) == "createTestTracer" || isNamedType(t.checker, init, "TestTracer") {
+		if ce.Expression != nil && (leafIdentText(ce.Expression) == "createTestTracer" || t.callExprReturnsTestTracer(init, ce)) {
 			return true
 		}
 	}

@@ -31,8 +31,6 @@
 package lmao
 
 import (
-	"strings"
-
 	shimast "github.com/microsoft/typescript-go/shim/ast"
 	shimchecker "github.com/microsoft/typescript-go/shim/checker"
 )
@@ -51,20 +49,7 @@ type resultInline struct {
 }
 
 func isLmaoContextType(chk *shimchecker.Checker, t *shimchecker.Type) bool {
-	name := chk.TypeToString(t)
-	for _, w := range lmaoContextTypeNames {
-		if name == w || strings.HasPrefix(name, w+"<") {
-			return true
-		}
-	}
-	if sym := shimchecker.Type_getTypeNameSymbol(t); sym != nil {
-		for _, w := range lmaoContextTypeNames {
-			if shimast.SymbolNameOf(sym) == w {
-				return true
-			}
-		}
-	}
-	return false
+	return isTypeNamedAmong(chk, t, lmaoContextTypeNames)
 }
 
 // findResultInline analyzes an ok/err chain. Checker queries only; no mutation.

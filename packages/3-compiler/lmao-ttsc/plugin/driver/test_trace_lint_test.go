@@ -233,3 +233,52 @@ test('observes extractFacts', () => {
 		t.Fatalf("observed extractFacts should pass, got: %v", err)
 	}
 }
+
+func TestLmaoTestTraceLintPreservesAliasesAndHelperReturnTypes(t *testing.T) {
+	aliasedNoOp := `
+import { NoOpTracer } from '@smoothbricks/lmao';
+const LocalAlias = NoOpTracer;
+test('uses aliased noop', () => {
+  const a = new LocalAlias();
+  expect(a).toBe(a);
+});
+`
+	err := runTestTraceLintFixture(t, "src/alias-noop.test.ts", aliasedNoOp)
+	if err == nil || !strings.Contains(err.Error(), "LMAO_TEST_NOOP_TRACER") {
+		t.Fatalf("expected LMAO_TEST_NOOP_TRACER for aliased constructor, got: %v", err)
+	}
+
+	helperUnobserved := `
+import { TestTracer, type SpanContext } from '@smoothbricks/lmao';
+declare function runOp(ctx: SpanContext): number;
+function makeHelperTracer(): TestTracer { return new TestTracer(); }
+test('uses helper tracer unobserved', () => {
+  const tracer = makeHelperTracer();
+  const out = tracer.trace((ctx) => runOp(ctx));
+  expect(out).toBe(1);
+});
+`
+	err = runTestTraceLintFixture(t, "src/helper-unobserved.test.ts", helperUnobserved)
+	if err == nil || !strings.Contains(err.Error(), "LMAO_TEST_UNOBSERVED_TRACER") {
+		t.Fatalf("expected LMAO_TEST_UNOBSERVED_TRACER for helper returning TestTracer, got: %v", err)
+	}
+}
+
+func TestProgramCompilationCacheIsPerProgram(t *testing.T) {
+	p1 := &driver.Program{}
+	p2 := &driver.Program{}
+	opts := compilerOptions{cwd: "/tmp/a", tsconfig: "/tmp/a/tsconfig.json", trace: traceEntriesKept}
+	c1 := &programCompilation{}
+	c2 := &programCompilation{}
+	storeProgramCompilation(p1, opts, c1)
+	storeProgramCompilation(p2, opts, c2)
+	if got := takeProgramCompilation(p1, opts); got != c1 {
+		t.Fatalf("takeProgramCompilation(p1) = %p, want %p (concurrent program entry was clobbered)", got, c1)
+	}
+	if got := takeProgramCompilation(p2, opts); got != c2 {
+		t.Fatalf("takeProgramCompilation(p2) = %p, want %p", got, c2)
+	}
+	if got := takeProgramCompilation(p1, opts); got != nil {
+		t.Fatalf("second takeProgramCompilation(p1) = %p, want nil", got)
+	}
+}
