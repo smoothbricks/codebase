@@ -99,15 +99,6 @@ export type Stride<Base extends number = number, Step extends number = number> =
 
 // ── Sound Runtime Boundary Admission Predicates ──────────────────────────────
 
-const nativeIsWellFormed: ((value: string) => boolean) | undefined = (() => {
-  const desc = Object.getOwnPropertyDescriptor(String.prototype, 'isWellFormed');
-  if (desc === undefined || typeof desc.value !== 'function') {
-    return undefined;
-  }
-  const fn: (this: string) => boolean = desc.value;
-  return (value: string): boolean => fn.call(value);
-})();
-
 /**
  * Verifies that every byte in `bytes` is 7-bit ASCII (`< 0x80`).
  * An empty byte slice vacuously satisfies `Ascii` (and `Utf8`), without implying `NonEmpty`.
@@ -242,9 +233,6 @@ export function isUtf8Bytes<T extends Uint8Array>(bytes: T): bytes is WithAspect
  * @establish Utf8
  */
 export function isValidUtf16String(value: string): value is Aspect<string, Utf8> {
-  if (nativeIsWellFormed !== undefined) {
-    return nativeIsWellFormed(value);
-  }
   const len = value.length;
   for (let i = 0; i < len; i++) {
     const c = value.charCodeAt(i);
