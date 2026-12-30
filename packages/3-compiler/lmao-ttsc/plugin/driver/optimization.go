@@ -935,19 +935,53 @@ func (t *fileTransformer) exprIsSpanLogger(expr *shimast.Node) bool {
 	if expr == nil || t.checker == nil {
 		return false
 	}
-	if t.typeCache != nil && expr.Kind == shimast.KindIdentifier {
-		if sym := t.checker.GetSymbolAtLocation(expr); sym != nil {
-			st := t.typeCache.recvIsSpanLogger[sym]
-			if st == symbolUnknown {
-				symType := shimchecker.Checker_getTypeOfSymbol(t.checker, sym)
-				st = classifyTypeAgainstNames(t.checker, symType, spanLoggerTypeNames)
-				t.typeCache.recvIsSpanLogger[sym] = st
+	if t.typeCache != nil {
+		switch expr.Kind {
+		case shimast.KindIdentifier:
+			if sym := t.checker.GetSymbolAtLocation(expr); sym != nil {
+				st := t.typeCache.recvIsSpanLogger[sym]
+				if st == symbolUnknown {
+					symType := shimchecker.Checker_getTypeOfSymbol(t.checker, sym)
+					st = classifyTypeAgainstNames(t.checker, symType, spanLoggerTypeNames)
+					t.typeCache.recvIsSpanLogger[sym] = st
+				}
+				if st == symbolFalse {
+					return false
+				}
+				if st == symbolTrue {
+					return true
+				}
 			}
-			if st == symbolFalse {
-				return false
-			}
-			if st == symbolTrue {
-				return true
+		case shimast.KindPropertyAccessExpression:
+			pa := expr.AsPropertyAccessExpression()
+			if pa != nil && pa.Name() != nil {
+				if shimast.NodeText(pa.Name()) == "log" && pa.Expression != nil && pa.Expression.Kind == shimast.KindIdentifier {
+					if sym := t.checker.GetSymbolAtLocation(pa.Expression); sym != nil {
+						st := t.typeCache.recvIsLmaoContext[sym]
+						if st == symbolUnknown {
+							symType := shimchecker.Checker_getTypeOfSymbol(t.checker, sym)
+							st = classifyTypeAgainstNames(t.checker, symType, lmaoContextTypeNames)
+							t.typeCache.recvIsLmaoContext[sym] = st
+						}
+						if st == symbolTrue {
+							return true
+						}
+					}
+				}
+				if propSym := t.checker.GetSymbolAtLocation(pa.Name()); propSym != nil {
+					st := t.typeCache.recvIsSpanLogger[propSym]
+					if st == symbolUnknown {
+						symType := shimchecker.Checker_getTypeOfSymbol(t.checker, propSym)
+						st = classifyTypeAgainstNames(t.checker, symType, spanLoggerTypeNames)
+						t.typeCache.recvIsSpanLogger[propSym] = st
+					}
+					if st == symbolFalse {
+						return false
+					}
+					if st == symbolTrue {
+						return true
+					}
+				}
 			}
 		}
 	}
