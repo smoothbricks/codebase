@@ -2668,6 +2668,7 @@ export function wireTtscPreloadedTestTargets(
   preloadedTests: readonly TtscPreloadedTestBinding[],
   hostTarget: InferredTargetConfig | null,
   dependencyProjects: readonly string[],
+  projectName?: string,
 ): void {
   if (preloadedTests.length === 0) return;
   const declaredHostTarget = declaredTargets['ttsc-plugin-hosts'];
@@ -2675,6 +2676,14 @@ export function wireTtscPreloadedTestTargets(
   if (!keepsSplitHostAggregate && hostTarget !== null) {
     targets['ttsc-plugin-hosts'] = hostTarget;
   }
+  // Include the project itself alongside its workspace dependency closure once outside the loop so Nx
+  // never rejects `{ projects: [...], target: 'ttsc-plugin-hosts' }` when every dependency lacks a hosts target.
+  const depHostProjects =
+    dependencyProjects.length === 0
+      ? null
+      : projectName !== undefined && !dependencyProjects.includes(projectName)
+        ? [projectName, ...dependencyProjects]
+        : [...dependencyProjects];
   for (const { name, effectiveCwd } of preloadedTests) {
     const declaredSummary = declaredTargets[name];
     const executor = declaredSummary?.executor !== undefined ? declaredSummary.executor : targets[name]?.executor;
@@ -2687,11 +2696,8 @@ export function wireTtscPreloadedTestTargets(
     if (!namedDeps.includes('ttsc-plugin-hosts')) {
       target.dependsOn = [...(target.dependsOn ?? []), 'ttsc-plugin-hosts'];
     }
-    if (dependencyProjects.length > 0) {
-      target.dependsOn = [
-        ...(target.dependsOn ?? []),
-        { projects: [...dependencyProjects], target: 'ttsc-plugin-hosts' },
-      ];
+    if (depHostProjects !== null) {
+      target.dependsOn = [...(target.dependsOn ?? []), { projects: [...depHostProjects], target: 'ttsc-plugin-hosts' }];
     }
     const relCacheDir = ttscPluginHostsCacheDirForCwd(projectRoot, effectiveCwd);
     const rawOptions = target.options;
@@ -2834,6 +2840,7 @@ export function finalizeProjectInference(facts: FinalizeProjectInferenceFacts): 
     facts.ttscPreloadedTests,
     facts.ttscHostTarget,
     facts.ttscDependencyProjects,
+    facts.projectName,
   );
 
   const host = facts.hostPlatform === null ? undefined : hostPlatformTag(facts.hostPlatform);

@@ -791,7 +791,7 @@ describe('@smoothbricks/nx-plugin/model and /inference contracts', () => {
       // The test's ttsc compile lists the root of each package it reaches, where that package's ttsc-plugin-hosts writes
       // `.cache/ttsc-plugin-hosts`: a listing that moves mid-compile fails it (TtscUnstableGenerationError).
       expect(demoProject?.targets?.test?.dependsOn).toContainEqual({
-        projects: ['@parity/live-dep'],
+        projects: ['@parity/demo', '@parity/live-dep'],
         target: 'ttsc-plugin-hosts',
       });
       expect(demoProject?.targets?.test?.dependsOn).toContainEqual({ projects: ['nx-plugin'], target: 'build' });
