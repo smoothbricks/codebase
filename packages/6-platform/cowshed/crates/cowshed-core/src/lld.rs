@@ -70,29 +70,36 @@ pub struct LinkPlan {
     pub nested_hold: bool,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum DispatchTarget<'a> {
+    Entry(&'a [OsString]),
+    Exec(&'a [OsString]),
+}
+
+fn classify_dispatch<'a>(argv0: &OsStr, rest: &'a [OsString]) -> Option<DispatchTarget<'a>> {
+    if let Some((first, tail)) = rest.split_first() {
+        if first == OsStr::new(EXEC_VERB) {
+            return Some(DispatchTarget::Exec(tail));
+        }
+        if first == OsStr::new(DISPATCH_VERB) {
+            return Some(DispatchTarget::Entry(tail));
+        }
+    }
+    let invoked_as_lld = Path::new(argv0)
+        .file_name()
+        .is_some_and(|name| name == OsStr::new(BINARY_NAME));
+    invoked_as_lld.then_some(DispatchTarget::Entry(rest))
+}
+
 /// Early multi-call dispatch at the top of `cowshed` `main()`, before Tokio or threads start.
 pub fn dispatch() -> Option<i32> {
     let mut args = env::args_os();
     let argv0 = args.next()?;
-    let invoked_as_lld = Path::new(&argv0)
-        .file_name()
-        .is_some_and(|name| name == OsStr::new(BINARY_NAME));
-
-    if invoked_as_lld {
-        let rest: Vec<OsString> = args.collect();
-        return Some(run_entry(&rest));
+    let rest: Vec<OsString> = args.collect();
+    match classify_dispatch(&argv0, &rest)? {
+        DispatchTarget::Entry(args) => Some(run_entry(args)),
+        DispatchTarget::Exec(args) => Some(run_exec(args)),
     }
-
-    let first = args.next()?;
-    if first == OsStr::new(DISPATCH_VERB) {
-        let rest: Vec<OsString> = args.collect();
-        return Some(run_entry(&rest));
-    }
-    if first == OsStr::new(EXEC_VERB) {
-        let rest: Vec<OsString> = args.collect();
-        return Some(run_exec(&rest));
-    }
-    None
 }
 
 /// Count real physical CPU cores (excluding SMT/hyperthreads), falling back to logical parallelism
@@ -624,6 +631,9 @@ fn run_entry(raw: &[OsString]) -> i32 {
         && let Some(mbx) = plan.mbx_executable.as_deref()
         && let Ok(self_exe) = env::current_exe()
     {
+        // On macOS, `current_exe()` can preserve the `cowshed-lld` symlink path; resolve it so
+        // `mbx reserve` execs `cowshed __lld-exec` directly.
+        let self_exe = fs::canonicalize(&self_exe).unwrap_or(self_exe);
         let mut cmd_args: Vec<OsString> = vec![
             OsString::from("reserve"),
             OsString::from("--cpus"),
@@ -765,6 +775,53 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn classify_dispatch_handles_lld_symlink_and_verbs() {
+        let os = |items: &[&str]| -> Vec<OsString> { items.iter().map(OsString::from).collect() };
+        let lld_argv0 = OsStr::new("/usr/local/bin/cowshed-lld");
+        let cowshed_argv0 = OsStr::new("/usr/local/bin/cowshed");
+
+        // macOS `current_exe()` may return the unresolved `cowshed-lld` symlink when `mbx reserve`
+        // invokes `<self_exe> __lld-exec --cc <cc> ...`; dispatch must still route to `Exec`.
+        let exec_args = os(&["__lld-exec", "--cc", "/usr/bin/clang", "--", "foo.o"]);
+        let target = classify_dispatch(lld_argv0, &exec_args);
+        assert_eq!(target, Some(DispatchTarget::Exec(&exec_args[1..])));
+        let parsed = parse_wrapper_args(&exec_args[1..], None, None, None)
+            .expect("exec args after stripping __lld-exec must parse");
+        assert_eq!(parsed.cc, PathBuf::from("/usr/bin/clang"));
+        assert_eq!(parsed.passthrough, os(&["foo.o"]));
+
+        let entry_verb_args = os(&["__lld", "--cc", "/usr/bin/clang", "--", "foo.o"]);
+        assert_eq!(
+            classify_dispatch(lld_argv0, &entry_verb_args),
+            Some(DispatchTarget::Entry(&entry_verb_args[1..]))
+        );
+
+        let direct_args = os(&["--cc", "/usr/bin/clang", "--", "foo.o"]);
+        assert_eq!(
+            classify_dispatch(lld_argv0, &direct_args),
+            Some(DispatchTarget::Entry(&direct_args[..]))
+        );
+
+        assert_eq!(
+            classify_dispatch(lld_argv0, &[]),
+            Some(DispatchTarget::Entry(&[]))
+        );
+
+        assert_eq!(
+            classify_dispatch(cowshed_argv0, &exec_args),
+            Some(DispatchTarget::Exec(&exec_args[1..]))
+        );
+        assert_eq!(
+            classify_dispatch(cowshed_argv0, &entry_verb_args),
+            Some(DispatchTarget::Entry(&entry_verb_args[1..]))
+        );
+
+        let cli_args = os(&["ls"]);
+        assert_eq!(classify_dispatch(cowshed_argv0, &cli_args), None);
+        assert_eq!(classify_dispatch(cowshed_argv0, &[]), None);
     }
 
     #[test]
