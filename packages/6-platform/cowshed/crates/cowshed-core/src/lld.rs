@@ -229,12 +229,12 @@ pub fn parse_wrapper_args(
 
 /// Inspect linker arguments (including `@responsefile`s) for ThinLTO, compile-only, and existing LLD flags.
 pub fn analyze_link_args(ld: Option<&Path>, args: &[OsString]) -> LinkSignals {
+    let ld_name = ld.and_then(Path::file_name).and_then(OsStr::to_str);
+    let explicit_non_darwin_ld = ld_name
+        .is_some_and(|n| n.contains("wasm-ld") || (n.contains("ld.lld") && !n.contains("ld64")));
     let mut signals = LinkSignals {
-        darwin_ld64: ld
-            .and_then(Path::file_name)
-            .and_then(OsStr::to_str)
-            .is_some_and(|n| n.contains("ld64"))
-            || cfg!(target_os = "macos"),
+        darwin_ld64: ld_name.is_some_and(|n| n.contains("ld64"))
+            || (cfg!(target_os = "macos") && !explicit_non_darwin_ld),
         ..LinkSignals::default()
     };
 
@@ -270,6 +270,11 @@ fn inspect_token(signals: &mut LinkSignals, token: &str) {
     }
     if token.contains("ld64.lld") {
         signals.darwin_ld64 = true;
+    } else if token.starts_with("--target=wasm")
+        || token.contains("-linux-")
+        || token.contains("wasm-ld")
+    {
+        signals.darwin_ld64 = false;
     }
     if token.contains("--thinlto-jobs") || token.contains("--lto-jobs") {
         signals.has_thinlto_jobs = true;
@@ -889,6 +894,30 @@ mod tests {
         );
         assert!(!built_explicit.contains(&OsString::from("-Wl,--thinlto-jobs=16")));
         assert!(!built_explicit.contains(&OsString::from("-Wl,--threads=16")));
+
+        // Explicit wasm-ld / wasm32 target never uses Darwin Mach-O -cache_path_lto even on macOS.
+        let wasm_args = vec![
+            OsString::from("--target=wasm32-unknown-unknown"),
+            OsString::from("shard0.thinlto.o"),
+        ];
+        let wasm_sig = analyze_link_args(Some(Path::new("/nix/store/x/bin/wasm-ld")), &wasm_args);
+        assert!(!wasm_sig.darwin_ld64);
+        let built_wasm = build_cc_args(
+            Some(Path::new("/nix/store/x/bin/wasm-ld")),
+            &wasm_args,
+            &wasm_sig,
+            8,
+            Some(&cache),
+        );
+        assert!(built_wasm.contains(&OsString::from(format!(
+            "-Wl,--thinlto-cache-dir={}",
+            cache.display()
+        ))));
+        assert!(
+            !built_wasm
+                .iter()
+                .any(|a| a.to_string_lossy().contains("-cache_path_lto"))
+        );
     }
 
     #[test]
